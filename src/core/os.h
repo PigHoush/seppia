@@ -15,6 +15,7 @@
 #include <memory>
 #include <optional>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -313,10 +314,32 @@ std::FILE* open_temp_file_exclusive(const std::filesystem::path& path) noexcept;
 void create_dir_private(const std::filesystem::path& dir);
 void sync_file(std::FILE* fp, const std::filesystem::path& path);
 
+enum class IoErrorClass : uint8_t {
+    io_error = 0,
+    enospc = 1,
+    unsupported_direct = 2,
+};
+
+class IoError : public std::runtime_error {
+  public:
+    IoError(IoErrorClass kind, const std::string& message)
+        : std::runtime_error(message), kind_(kind) {}
+
+    IoErrorClass kind() const noexcept { return kind_; }
+
+  private:
+    IoErrorClass kind_ = IoErrorClass::io_error;
+};
+
 FileHandle open_readonly(const std::filesystem::path& path);
+FileHandle open_direct_readonly(const std::filesystem::path& path, bool& is_direct_out);
+std::optional<uint64_t> file_size_bytes(FileHandle handle) noexcept;
 void close_file(FileHandle handle) noexcept;
 void pread_all(FileHandle handle, uint64_t offset_bytes, std::size_t size_bytes, std::byte* dst);
+std::size_t pread_direct(FileHandle handle, uint64_t aligned_offset_bytes,
+                         std::size_t aligned_bytes, std::byte* aligned_dst);
 
+void sync_parent_dir(const std::filesystem::path& path) noexcept;
 void atomic_replace(const std::filesystem::path& tmp, const std::filesystem::path& final_path,
                     bool accept_existing_on_race = false);
 

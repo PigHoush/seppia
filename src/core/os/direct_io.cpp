@@ -580,6 +580,34 @@ void read_direct_batch_async(int fd, std::size_t file_size, std::size_t align,
 }
 #endif
 
+#ifdef _WIN32
+IoErrorClass classify_win32_error(DWORD err) noexcept {
+    if (err == ERROR_DISK_FULL || err == ERROR_HANDLE_DISK_FULL) return IoErrorClass::enospc;
+    if (err == ERROR_INVALID_PARAMETER || err == ERROR_NOT_SUPPORTED) {
+        return IoErrorClass::unsupported_direct;
+    }
+    return IoErrorClass::io_error;
+}
+#else
+IoErrorClass classify_errno(int err) noexcept {
+    if (err == ENOSPC
+#ifdef EDQUOT
+        || err == EDQUOT
+#endif
+    ) {
+        return IoErrorClass::enospc;
+    }
+    if (err == EINVAL || err == EOPNOTSUPP
+#ifdef ENOTSUP
+        || err == ENOTSUP
+#endif
+    ) {
+        return IoErrorClass::unsupported_direct;
+    }
+    return IoErrorClass::io_error;
+}
+#endif
+
 }  // namespace detail
 
 DirectWriter::DirectWriter(const fs::path& path, std::size_t preallocate_bytes) : path_(path) {
@@ -598,8 +626,10 @@ DirectWriter::DirectWriter(const fs::path& path, std::size_t preallocate_bytes) 
                         CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
     }
     if (h == INVALID_HANDLE_VALUE) {
-        throw std::runtime_error("DirectWriter: cannot create " + path_utf8(path) +
-                                 " (win32 error " + std::to_string(GetLastError()) + ")");
+        const DWORD err = GetLastError();
+        throw IoError(detail::classify_win32_error(err),
+                      "DirectWriter: cannot create " + path_utf8(path) + " (win32 error " +
+                          std::to_string(err) + ")");
     }
     LARGE_INTEGER li{};
     li.QuadPart = static_cast<LONGLONG>(preallocate_bytes);
@@ -608,8 +638,9 @@ DirectWriter::DirectWriter(const fs::path& path, std::size_t preallocate_bytes) 
         CloseHandle(h);
         std::error_code rm_ec;
         fs::remove(path, rm_ec);
-        throw std::runtime_error("DirectWriter: resize failed for " + path_utf8(path) +
-                                 " (win32 error " + std::to_string(err) + ")");
+        throw IoError(detail::classify_win32_error(err),
+                      "DirectWriter: resize failed for " + path_utf8(path) + " (win32 error " +
+                          std::to_string(err) + ")");
     }
     handle_ = h;
     is_direct_.store(direct, std::memory_order_release);
@@ -635,8 +666,10 @@ DirectWriter::DirectWriter(const fs::path& path, std::size_t preallocate_bytes) 
     is_direct_.store(false, std::memory_order_release);
 #endif
     if (fd < 0) {
-        throw std::runtime_error("DirectWriter: cannot create " + path_utf8(path) + ": " +
-                                 std::generic_category().message(errno));
+        const int err = errno;
+        throw IoError(detail::classify_errno(err),
+                      "DirectWriter: cannot create " + path_utf8(path) + ": " +
+                          std::generic_category().message(err));
     }
     int trunc_rc = 0;
     do {
@@ -647,8 +680,9 @@ DirectWriter::DirectWriter(const fs::path& path, std::size_t preallocate_bytes) 
         ::close(fd);
         std::error_code rm_ec;
         fs::remove(path, rm_ec);
-        throw std::runtime_error("DirectWriter: ftruncate failed for " + path_utf8(path) + ": " +
-                                 std::generic_category().message(err));
+        throw IoError(detail::classify_errno(err),
+                      "DirectWriter: ftruncate failed for " + path_utf8(path) + ": " +
+                          std::generic_category().message(err));
     }
     fd_ = fd;
 #endif
@@ -710,8 +744,9 @@ void DirectWriter::truncate_and_close(std::size_t exact_bytes) {
     }
     (void)CloseHandle(h);
     if (!ok) {
-        throw std::runtime_error("DirectWriter::truncate_and_close: finalize failed for " +
-                                 path_utf8(path_) + " (win32 error " + std::to_string(err) + ")");
+        throw IoError(detail::classify_win32_error(err),
+                      "DirectWriter::truncate_and_close: finalize failed for " +
+                          path_utf8(path_) + " (win32 error " + std::to_string(err) + ")");
     }
 #else
     if (fd_ < 0) return;
@@ -738,9 +773,9 @@ void DirectWriter::truncate_and_close(std::size_t exact_bytes) {
     }
     (void)::close(fd);
     if (!ok) {
-        throw std::runtime_error("DirectWriter::truncate_and_close: finalize failed for " +
-                                 path_utf8(path_) + ": " +
-                                 std::generic_category().message(err));
+        throw IoError(detail::classify_errno(err),
+                      "DirectWriter::truncate_and_close: finalize failed for " +
+                          path_utf8(path_) + ": " + std::generic_category().message(err));
     }
 #endif
 }
@@ -787,8 +822,9 @@ void DirectWriter::pwrite_aligned(std::size_t aligned_offset, const void* aligne
                     continue;
                 }
             }
-            throw std::runtime_error("DirectWriter: write failed for " + path_utf8(path_) +
-                                     " (win32 error " + std::to_string(err) + ")");
+            throw IoError(detail::classify_win32_error(err),
+                          "DirectWriter: write failed for " + path_utf8(path_) + " (win32 error " +
+                              std::to_string(err) + ")");
         }
         done += wrote;
     }
@@ -811,8 +847,9 @@ void DirectWriter::pwrite_aligned(std::size_t aligned_offset, const void* aligne
         }
 #endif
         const int err = n < 0 ? errno : EIO;
-        throw std::runtime_error("DirectWriter: pwrite failed for " + path_utf8(path_) + ": " +
-                                 std::generic_category().message(err));
+        throw IoError(detail::classify_errno(err),
+                      "DirectWriter: pwrite failed for " + path_utf8(path_) + ": " +
+                          std::generic_category().message(err));
     }
 #endif
 }

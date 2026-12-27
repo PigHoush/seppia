@@ -1038,7 +1038,21 @@ KvResidentRuntimeStats NemochonkRuntime::kv_resident_stats() const noexcept {
     };
 }
 
-void NemochonkRuntime::prepare_page_transfer(Stream stream, std::optional<SlotRef> state_slot) {
+namespace {
+
+constexpr uint32_t k_state_bundle_magic = 0x4E4D434Bu;
+constexpr uint32_t k_state_bundle_schema_version = 1u;
+
+bool slot_ref_in_bounds(const State& st, SlotRef slot) noexcept {
+    if (slot.kind == SlotKind::checkpoint) {
+        return slot.id >= 0 && slot.id < st.checkpoint_slots;
+    }
+    return slot.id >= 0 && slot.id < st.max_slots;
+}
+
+}  // namespace
+
+void NemochonkRuntime::prepare_transfer(Stream stream, std::optional<SlotRef> state_slot) {
     if (state_slot.has_value()) {
         flush_pending_gdp_if_needed(stream);
     }
@@ -1048,14 +1062,18 @@ void NemochonkRuntime::prepare_page_transfer(Stream stream, std::optional<SlotRe
     }
 }
 
-bool NemochonkRuntime::describe_page_segments(std::span<const int32_t> page_ids,
-                                              std::optional<SlotRef> state_slot,
-                                              cuda::PackPlan& plan) const {
+bool NemochonkRuntime::describe_state_bundle(std::span<const int32_t> page_ids,
+                                             std::optional<SlotRef> state_slot,
+                                             StateBundle& out_bundle) const {
+    out_bundle = StateBundle{};
+    if (!state_ || !weights_) return false;
     const State& st = *state_;
+    if (state_slot.has_value() && !slot_ref_in_bounds(st, *state_slot)) return false;
+
     const ArchConfig& arch = weights_->arch;
     const KvLayerBytes pb =
         single_layer_kv_bytes(st.kv_fmt, kernels::attn::k_kv_page_tokens, model_);
-    plan.clear();
+    cuda::PackPlan& plan = out_bundle.vram_segments;
     plan.segments.reserve(static_cast<std::size_t>(st.num_dsa) * 4u +
                           (state_slot.has_value() ? static_cast<std::size_t>(st.num_gdp) * 2u : 0u));
     const bool kv_res = st.kv_resident.is_active();
@@ -1122,16 +1140,34 @@ bool NemochonkRuntime::describe_page_segments(std::span<const int32_t> page_ids,
                           rec_b);
             }
         }
+        out_bundle.slot_metadata = {
+            static_cast<int32_t>(k_state_bundle_magic),
+            static_cast<int32_t>(k_state_bundle_schema_version),
+        };
     }
-    return true;
+    out_bundle.host_mirror_bytes = host_kv_pages_bytes(page_ids);
+    out_bundle.requires_host_visible_sync = (out_bundle.host_mirror_bytes > 0);
+    out_bundle.family_magic = k_state_bundle_magic;
+    out_bundle.schema_version = k_state_bundle_schema_version;
+    return !out_bundle.empty();
 }
 
-void NemochonkRuntime::finalize_page_unpack(Stream, std::optional<SlotRef> state_slot) {
+void NemochonkRuntime::finalize_unpack(Stream, std::optional<SlotRef> state_slot) {
     State& st = *state_;
     if (state_slot.has_value() && state_slot->kind != SlotKind::checkpoint &&
         state_slot->id >= 0 && state_slot->id < st.max_slots) {
         st.prev_chunk_last_pos[static_cast<std::size_t>(state_slot->id)] = -1;
     }
+}
+
+bool NemochonkRuntime::apply_slot_metadata(SlotRef state_slot,
+                                           std::span<const int32_t> metadata) {
+    if (!state_ || !slot_ref_in_bounds(*state_, state_slot)) return false;
+    const bool has_slot_state = state_->num_gdp > 0 || kv::is_sealed(state_->kv_fmt);
+    if (metadata.empty()) return !has_slot_state;
+    if (metadata.size() != 2u) return false;
+    return metadata[0] == static_cast<int32_t>(k_state_bundle_magic) &&
+           metadata[1] == static_cast<int32_t>(k_state_bundle_schema_version);
 }
 
 bool NemochonkRuntime::sleep_to_ram(std::size_t ram_floor_bytes) {

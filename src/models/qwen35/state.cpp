@@ -976,17 +976,34 @@ void Qwen35Runtime::copy_kv_pages(std::span<const int32_t> dst_pages,
     }
 }
 
-void Qwen35Runtime::prepare_page_transfer(Stream stream, std::optional<SlotRef>) {
+namespace {
+constexpr uint32_t k_qwen35_state_magic = 0x51573335u;
+constexpr uint32_t k_qwen35_state_schema_version = 1u;
+constexpr std::size_t k_qwen35_slot_meta_words = 4u;
+
+int try_resolve_phys_slot(const State& st, SlotRef ref) noexcept {
+    if (ref.kind == SlotKind::active) {
+        return (ref.id >= 0 && ref.id < st.max_slots) ? ref.id : -1;
+    }
+    if (ref.id < 0 || ref.id >= st.checkpoint_slots) return -1;
+    const int phys = st.max_slots + ref.id;
+    return phys < k_max_total_slots ? phys : -1;
+}
+}  // namespace
+
+void Qwen35Runtime::prepare_transfer(Stream stream, std::optional<SlotRef>) {
     flush_pending_gdn_if_needed(stream);
 }
 
-bool Qwen35Runtime::describe_page_segments(std::span<const int32_t> page_ids,
-                                           std::optional<SlotRef> state_slot,
-                                           cuda::PackPlan& plan) const {
-    SEPPIA_CHECK(state_->batch_pool_initialized, "qwen35::describe_page_segments: pool not initialized");
+bool Qwen35Runtime::describe_state_bundle(std::span<const int32_t> page_ids,
+                                          std::optional<SlotRef> state_slot,
+                                          StateBundle& out_bundle) const {
+    out_bundle = StateBundle{};
+    SEPPIA_CHECK(state_->batch_pool_initialized,
+                 "qwen35::describe_state_bundle: pool not initialized");
     const KvPlaneBytes pb =
         layer_kv_bytes(state_->kv_fmt, kernels::attn::k_kv_page_tokens, model_);
-    plan.clear();
+    cuda::PackPlan& plan = out_bundle.vram_segments;
     plan.segments.reserve(static_cast<std::size_t>(state_->num_full) * 3u +
                           static_cast<std::size_t>(state_->num_gdn) * 2u + 32u);
     for (int f = 0; f < state_->num_full; ++f) {
@@ -1003,6 +1020,11 @@ bool Qwen35Runtime::describe_page_segments(std::span<const int32_t> page_ids,
                                                   state_->mapped_kv_pages, pb.aux);
         }
     }
+    out_bundle.host_mirror_bytes = host_kv_pages_bytes(page_ids);
+    out_bundle.requires_host_visible_sync = (out_bundle.host_mirror_bytes > 0);
+    out_bundle.family_magic = k_qwen35_state_magic;
+    out_bundle.schema_version = k_qwen35_state_schema_version;
+
     if (state_slot.has_value()) {
         const int phys = resolve_phys_slot(*state_, *state_slot);
         const auto bank = static_cast<std::size_t>(state_->pending_gdn.cur_bank & 1);
@@ -1030,11 +1052,19 @@ bool Qwen35Runtime::describe_page_segments(std::span<const int32_t> page_ids,
                 plan.push(byte_off(state_->v_win[fi], phys, state_->win_slot_stride_bytes), win_b);
             }
         }
+        const uint64_t delta_bits =
+            static_cast<uint64_t>(state_->rope_pos_delta[static_cast<std::size_t>(phys)]);
+        out_bundle.slot_metadata = {
+            static_cast<int32_t>(k_qwen35_state_magic),
+            static_cast<int32_t>(k_qwen35_state_schema_version),
+            static_cast<int32_t>(delta_bits & 0xFFFFFFFFULL),
+            static_cast<int32_t>((delta_bits >> 32) & 0xFFFFFFFFULL),
+        };
     }
-    return true;
+    return !out_bundle.empty();
 }
 
-void Qwen35Runtime::finalize_page_unpack(Stream stream, std::optional<SlotRef> state_slot) {
+void Qwen35Runtime::finalize_unpack(Stream stream, std::optional<SlotRef> state_slot) {
     if (!state_slot.has_value() || state_->num_gdn <= 0) return;
     const int phys = resolve_phys_slot(*state_, *state_slot);
     const auto src_bank = static_cast<std::size_t>(state_->pending_gdn.cur_bank & 1);
@@ -1055,28 +1085,23 @@ void Qwen35Runtime::finalize_page_unpack(Stream stream, std::optional<SlotRef> s
     state_->dma_batch.copy_async(ops, stream);
 }
 
-namespace {
-constexpr int32_t k_qwen35_slot_meta_magic = 0x51354D01;
-}
-
-std::vector<int32_t> Qwen35Runtime::pack_slot_metadata(SlotRef state_slot) const {
-    const int phys = resolve_phys_slot(*state_, state_slot);
-    const uint64_t delta_bits =
-        static_cast<uint64_t>(state_->rope_pos_delta[static_cast<std::size_t>(phys)]);
-    return {
-        k_qwen35_slot_meta_magic,
-        static_cast<int32_t>(delta_bits & 0xFFFFFFFFULL),
-        static_cast<int32_t>((delta_bits >> 32) & 0xFFFFFFFFULL),
-    };
-}
-
-void Qwen35Runtime::unpack_slot_metadata(SlotRef state_slot, std::span<const int32_t> metadata) {
-    if (metadata.size() < 3u || metadata[0] != k_qwen35_slot_meta_magic) return;
-    const int phys = resolve_phys_slot(*state_, state_slot);
-    const uint64_t lo = static_cast<uint32_t>(metadata[1]);
-    const uint64_t hi = static_cast<uint32_t>(metadata[2]);
-    state_->rope_pos_delta[static_cast<std::size_t>(phys)] =
-        static_cast<int64_t>(lo | (hi << 32));
+bool Qwen35Runtime::apply_slot_metadata(SlotRef state_slot, std::span<const int32_t> metadata) {
+    if (!state_->batch_pool_initialized) return false;
+    const int phys = try_resolve_phys_slot(*state_, state_slot);
+    if (phys < 0) return false;
+    const bool has_slot_state = state_->num_gdn > 0 || kv::is_sealed(state_->kv_fmt);
+    if (metadata.empty()) return !has_slot_state;
+    if (metadata.size() != k_qwen35_slot_meta_words) return false;
+    if (static_cast<uint32_t>(metadata[0]) != k_qwen35_state_magic) return false;
+    if (static_cast<uint32_t>(metadata[1]) != k_qwen35_state_schema_version) return false;
+    const uint64_t lo = static_cast<uint32_t>(metadata[2]);
+    const uint64_t hi = static_cast<uint32_t>(metadata[3]);
+    const int64_t delta = static_cast<int64_t>(lo | (hi << 32));
+    const int64_t max_ctx = static_cast<int64_t>(
+        std::max({cfg_.max_ctx_tokens, cfg_.cap_ctx_tokens, model_.max_position_embeddings, 1}));
+    if (delta > 0 || delta < -max_ctx) return false;
+    state_->rope_pos_delta[static_cast<std::size_t>(phys)] = delta;
+    return true;
 }
 
 bool Qwen35Runtime::sleep_to_ram(std::size_t) {

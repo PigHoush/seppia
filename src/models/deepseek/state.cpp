@@ -7,6 +7,7 @@
 #include "core/perf.h"
 #include "kernels/attn/sparse_indexer.h"
 #include "kernels/dense/dense.h"
+#include "models/common/model.h"
 #include "seppia/vram.h"
 
 #include <cuda_runtime.h>
@@ -697,20 +698,27 @@ int RuntimeState::shrink_kv_pages(int target_pages, bool release_to_driver,
     return mapped_kv_pages;
 }
 
-bool RuntimeState::describe_page_segments(std::span<const int32_t> page_ids,
-                                          std::optional<SlotRef> state_slot,
-                                          cuda::PackPlan& plan) const {
-    plan.clear();
+bool RuntimeState::describe_state_bundle(std::span<const int32_t> page_ids,
+                                         std::optional<SlotRef> state_slot,
+                                         std::size_t host_mirror_bytes,
+                                         StateBundle& out_bundle) const {
+    out_bundle = StateBundle{};
+    out_bundle.family_magic = k_state_bundle_magic;
+    out_bundle.schema_version = k_state_bundle_schema_version;
+    out_bundle.host_mirror_bytes = host_mirror_bytes;
+    out_bundle.requires_host_visible_sync = (host_mirror_bytes > 0);
+
     const bool kv_res = kv_resident_active();
-    plan.segments.reserve(kv_sources.size() * 4u + window_rings.size() + 16u);
+    out_bundle.vram_segments.segments.reserve(kv_sources.size() * 4u + window_rings.size() + 16u);
     for (const auto& src : kv_sources) {
         if (!kv_res && src.comp_page_stride_bytes > 0) {
-            cuda::append_coalesced_plane_segments(plan, src.compressed_kv_data(),
+            cuda::append_coalesced_plane_segments(out_bundle.vram_segments,
+                                                  src.compressed_kv_data(),
                                                   src.comp_page_stride_bytes, page_ids,
                                                   mapped_kv_pages);
         }
         if (src.idx_page_stride_bytes > 0) {
-            cuda::append_coalesced_plane_segments(plan, src.indexer_k_data(),
+            cuda::append_coalesced_plane_segments(out_bundle.vram_segments, src.indexer_k_data(),
                                                   src.idx_page_stride_bytes, page_ids,
                                                   mapped_kv_pages);
         }
@@ -719,46 +727,67 @@ bool RuntimeState::describe_page_segments(std::span<const int32_t> page_ids,
         const int phys = resolve_phys_slot(*state_slot);
         const auto pu = static_cast<std::size_t>(phys);
         for (std::size_t l = 0; l < window_rings.size(); ++l) {
-            plan.push(window_ring_ptr(static_cast<int>(l), phys), window_slot_stride_bytes);
+            out_bundle.vram_segments.push(window_ring_ptr(static_cast<int>(l), phys),
+                                          window_slot_stride_bytes);
         }
         const std::size_t dim_bytes = static_cast<std::size_t>(cfg.head_dim) * sizeof(float);
         for (const auto& src : kv_sources) {
-            plan.push(static_cast<std::byte*>(src.state_kv.data()) + pu * dim_bytes, dim_bytes);
-            plan.push(static_cast<std::byte*>(src.state_score.data()) + pu * dim_bytes, dim_bytes);
-            plan.push(static_cast<int32_t*>(src.state_valid.data()) + pu, sizeof(int32_t));
+            out_bundle.vram_segments.push(
+                static_cast<std::byte*>(src.state_kv.data()) + pu * dim_bytes, dim_bytes);
+            out_bundle.vram_segments.push(
+                static_cast<std::byte*>(src.state_score.data()) + pu * dim_bytes, dim_bytes);
+            out_bundle.vram_segments.push(static_cast<int32_t*>(src.state_valid.data()) + pu,
+                                          sizeof(int32_t));
         }
+        const auto& recent = slot_recent_tokens[pu];
+        out_bundle.slot_metadata.reserve(5u + kv_sources.size() + recent.size());
+        out_bundle.slot_metadata.push_back(k_slot_meta_magic);
+        out_bundle.slot_metadata.push_back(k_slot_meta_schema_version);
+        out_bundle.slot_metadata.push_back(static_cast<int32_t>(slot_pos[pu]));
+        out_bundle.slot_metadata.push_back(static_cast<int32_t>(kv_sources.size()));
+        for (const auto& src : kv_sources) {
+            out_bundle.slot_metadata.push_back(static_cast<int32_t>(src.compress_lens[pu]));
+        }
+        out_bundle.slot_metadata.push_back(static_cast<int32_t>(recent.size()));
+        out_bundle.slot_metadata.insert(out_bundle.slot_metadata.end(), recent.begin(),
+                                        recent.end());
     }
-    return true;
+    return !out_bundle.empty();
 }
 
-std::vector<int32_t> RuntimeState::pack_slot_metadata(SlotRef state_slot) const {
-    const int phys = resolve_phys_slot(state_slot);
-    const auto pu = static_cast<std::size_t>(phys);
-    const auto& recent = slot_recent_tokens[pu];
-    std::vector<int32_t> out;
-    out.reserve(4u + kv_sources.size() + recent.size());
-    out.push_back(k_slot_meta_magic);
-    out.push_back(static_cast<int32_t>(slot_pos[pu]));
-    out.push_back(static_cast<int32_t>(kv_sources.size()));
-    for (const auto& src : kv_sources) {
-        out.push_back(static_cast<int32_t>(src.compress_lens[pu]));
+bool RuntimeState::apply_slot_metadata(SlotRef state_slot, std::span<const int32_t> metadata,
+                                       Stream stream) {
+    constexpr std::size_t k_header_words = 4u;
+    if (metadata.size() < k_header_words + 1u) return false;
+    if (metadata[0] != k_slot_meta_magic || metadata[1] != k_slot_meta_schema_version) {
+        return false;
     }
-    out.push_back(static_cast<int32_t>(recent.size()));
-    out.insert(out.end(), recent.begin(), recent.end());
-    return out;
-}
+    const int32_t pos = metadata[2];
+    const int32_t raw_n_src = metadata[3];
+    if (pos < 0 || raw_n_src < 0) return false;
+    const std::size_t n_src = static_cast<std::size_t>(raw_n_src);
+    if (n_src != kv_sources.size()) return false;
+    if (metadata.size() < k_header_words + n_src + 1u) return false;
+    for (std::size_t i = 0; i < n_src; ++i) {
+        if (metadata[k_header_words + i] < 0) return false;
+    }
+    const int32_t raw_recent_n = metadata[k_header_words + n_src];
+    if (raw_recent_n < 0) return false;
+    const std::size_t recent_n = static_cast<std::size_t>(raw_recent_n);
+    const std::size_t expected_size = k_header_words + n_src + 1u + recent_n;
+    if (metadata.size() != expected_size) return false;
 
-void RuntimeState::unpack_slot_metadata(SlotRef state_slot, std::span<const int32_t> metadata,
-                                        Stream stream) {
-    if (metadata.size() < 4u || metadata[0] != k_slot_meta_magic) return;
     const int phys = resolve_phys_slot(state_slot);
     const auto pu = static_cast<std::size_t>(phys);
-    slot_pos[pu] = metadata[1];
-    const std::size_t n_src = static_cast<std::size_t>(std::max(0, metadata[2]));
-    if (n_src != kv_sources.size() || metadata.size() < 4u + n_src) return;
+    const auto recent_begin =
+        metadata.begin() + static_cast<std::ptrdiff_t>(k_header_words + n_src + 1u);
+    std::vector<int32_t> next_recent(recent_begin,
+                                     recent_begin + static_cast<std::ptrdiff_t>(recent_n));
+
+    slot_pos[pu] = pos;
     for (std::size_t i = 0; i < n_src; ++i) {
         auto& src = kv_sources[i];
-        src.compress_lens[pu] = std::max(0, metadata[3u + i]);
+        src.compress_lens[pu] = metadata[k_header_words + i];
         CUDA_CHECK(cudaMemcpyAsync(static_cast<int32_t*>(src.compress_len_dev.data()) + pu,
                                    &src.compress_lens[pu], sizeof(int32_t), cudaMemcpyHostToDevice,
                                    stream));
@@ -766,12 +795,8 @@ void RuntimeState::unpack_slot_metadata(SlotRef state_slot, std::span<const int3
                                    &src.compress_lens[pu], sizeof(int32_t), cudaMemcpyHostToDevice,
                                    stream));
     }
-    const std::size_t recent_n = static_cast<std::size_t>(std::max(0, metadata[3u + n_src]));
-    if (metadata.size() >= 4u + n_src + recent_n) {
-        auto& recent = slot_recent_tokens[pu];
-        recent.assign(metadata.begin() + static_cast<std::ptrdiff_t>(4u + n_src),
-                      metadata.begin() + static_cast<std::ptrdiff_t>(4u + n_src + recent_n));
-    }
+    slot_recent_tokens[pu] = std::move(next_recent);
+    return true;
 }
 
 int32_t* RuntimeState::host_top_idx_buf(std::size_t count) {

@@ -165,7 +165,7 @@ void test_soak_7day_virtual_clock() {
         e.tenant_ns = static_cast<uint64_t>(step % 4);
         std::vector<tier::SlabEvicted> ev;
         if (auto alloc = slab.alloc(e, 2048, &ev)) {
-            slab.mark_restorable(alloc->id);
+            slab.commit_resident(alloc->id);
         }
         if ((step % 8) == 0) {
             if ((step % 160) == 80) {
@@ -182,7 +182,7 @@ void test_soak_7day_virtual_clock() {
         const KvPoolStats ks = loop.kv_pool().stats();
         SEPPIA_TEST_CHECK(ks.radix_nodes <= ks.reserved_max_pages * 4 + 64);
         SEPPIA_TEST_CHECK(loop.kv_pool().evict_heap_size() <=
-                          static_cast<std::size_t>(ks.reserved_max_pages) * 4 + 64);
+                          static_cast<std::size_t>(ks.radix_nodes) * 2 + 64);
         SEPPIA_TEST_CHECK(loop.kv_pool().freed_pages_size() <=
                           static_cast<std::size_t>(ks.reserved_max_pages) + 64);
         SEPPIA_TEST_CHECK(slab.usage().used_bytes <= k_slab_budget_bytes);
@@ -211,6 +211,9 @@ void test_soak_7day_virtual_clock() {
     const engine::LoopStats final_ls = loop.stats();
     SEPPIA_TEST_EQ(final_ls.active_slots, 0);
     SEPPIA_TEST_EQ(final_ls.kv.active_pages, 0);
+    SEPPIA_TEST_EQ(final_ls.kv.radix_nodes, 1);
+    SEPPIA_TEST_CHECK(loop.kv_pool().evict_heap_size() <= std::size_t{66});
+    SEPPIA_TEST_CHECK(loop.kv_pool().nodes_vector_size() <= std::size_t{260});
     SEPPIA_TEST_EQ(slab.usage().used_bytes, std::size_t{0});
     SEPPIA_TEST_EQ(disk_store->stats().disk->used_bytes, std::size_t{0});
     SEPPIA_TEST_EQ(disk_store->stats().disk->slots_used, 0);
@@ -223,7 +226,8 @@ void test_soak_7day_virtual_clock() {
     SEPPIA_TEST_CHECK(wall_timer.elapsed_s() < 8.0);
 
     test::emit_matrix_ledger("soak_7day_virtual_clock", "M5", "soak_7day_virtual_clock",
-                             "604800s_o1_ceilings_zero_leak", true, "state_conservation", k_steps);
+                             "VOPR-KV-13:604800s_o1_ceilings_zero_leak", true,
+                             "state_conservation", k_steps);
 }
 
 }  // namespace

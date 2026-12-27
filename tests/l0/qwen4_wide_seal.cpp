@@ -307,11 +307,11 @@ void run_round(q4::Qwen4Runtime& rt, draft::Drafter& drafter, DeviceArray<float>
     std::iota(pages.rbegin(), pages.rend(), 0);
     rt.reset_slot(0);
     rt.set_slot_pages(0, pages);
-    cuda::PackPlan plan;
-    SEPPIA_TEST_CHECK(rt.describe_page_segments({}, models::SlotRef{0}, plan));
-    SEPPIA_TEST_EQ(plan.segments.size(), 5u);
+    models::StateBundle bundle{};
+    SEPPIA_TEST_CHECK(rt.describe_state_bundle({}, models::SlotRef{0}, bundle));
+    SEPPIA_TEST_EQ(bundle.vram_segments.segments.size(), 5u);
     for (int i = 1; i <= 4; ++i) {
-        const auto seg = plan.segments[i];
+        const auto seg = bundle.vram_segments.segments[i];
         CUDA_CHECK(cudaMemsetAsync(seg.ptr, t.poison, seg.bytes, stream));
     }
     std::vector<float> logits(k_vocab);
@@ -349,7 +349,7 @@ void run_round(q4::Qwen4Runtime& rt, draft::Drafter& drafter, DeviceArray<float>
     SEPPIA_TEST_EQ(perf::state().spec_graph.replays.load(), static_cast<int>(graph));
     if (repeat) SEPPIA_TEST_EQ(perf::state().spec_graph.captures.load(), 0);
     for (int i = 0; i < 4; ++i) {
-        const auto seg = plan.segments[1 + i];
+        const auto seg = bundle.vram_segments.segments[1 + i];
         Words words(seg.bytes / sizeof(uint16_t));
         CUDA_CHECK(cudaMemcpy(words.data(), seg.ptr, seg.bytes, cudaMemcpyDeviceToHost));
         check_cache(t, i, words);

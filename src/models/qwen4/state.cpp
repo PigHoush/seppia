@@ -26,6 +26,21 @@ namespace seppia::models::qwen4 {
 namespace {
 
 constexpr std::size_t k_align = model::k_align_bytes;
+constexpr uint32_t k_qwen4_bundle_magic = 0x51573430u;
+constexpr uint32_t k_qwen4_bundle_schema_version = 1u;
+constexpr std::size_t k_qwen4_slot_meta_header_words = 5u;
+
+std::optional<int> try_resolve_phys_slot(const State& st, SlotRef ref) noexcept {
+    if (ref.kind == SlotKind::active) {
+        if (ref.id < 0 || ref.id >= st.max_slots) return std::nullopt;
+        return ref.id;
+    }
+    if (ref.kind == SlotKind::checkpoint) {
+        if (ref.id < 0 || ref.id >= st.checkpoint_slots) return std::nullopt;
+        return st.max_slots + ref.id;
+    }
+    return std::nullopt;
+}
 
 int resolve_phys_slot(const State& st, SlotRef ref) {
     if (ref.kind == SlotKind::active) {
@@ -997,7 +1012,7 @@ SlotSampleResult Qwen4Runtime::sample_logits_row(int32_t slot_id, const float* l
                                                       stream_.get());
 }
 
-void Qwen4Runtime::prepare_page_transfer(Stream stream, std::optional<SlotRef> state_slot) {
+void Qwen4Runtime::prepare_transfer(Stream stream, std::optional<SlotRef> state_slot) {
     if (state_slot.has_value()) {
         flush_pending_gdn_if_needed(stream);
     }
@@ -1007,13 +1022,20 @@ void Qwen4Runtime::prepare_page_transfer(Stream stream, std::optional<SlotRef> s
     }
 }
 
-bool Qwen4Runtime::describe_page_segments(std::span<const int32_t> page_ids,
-                                          std::optional<SlotRef> state_slot,
-                                          cuda::PackPlan& plan) const {
+bool Qwen4Runtime::describe_state_bundle(std::span<const int32_t> page_ids,
+                                         std::optional<SlotRef> state_slot,
+                                         StateBundle& out_bundle) const {
+    out_bundle = StateBundle{};
+    out_bundle.family_magic = k_qwen4_bundle_magic;
+    out_bundle.schema_version = k_qwen4_bundle_schema_version;
+    out_bundle.host_mirror_bytes = host_kv_pages_bytes(page_ids);
+    out_bundle.requires_host_visible_sync = (out_bundle.host_mirror_bytes > 0);
+    if (state_ == nullptr) return !out_bundle.empty();
+
     const State& st = *state_;
     const KvLayerBytes pb =
         single_layer_kv_bytes(st.kv_fmt, kernels::attn::k_kv_page_tokens, model_);
-    plan.clear();
+    cuda::PackPlan& plan = out_bundle.vram_segments;
     plan.segments.reserve(static_cast<std::size_t>(st.num_full) * 4u + 64u);
     const bool kv_res = st.kv_resident.is_active();
     for (int f = 0; f < st.num_full; ++f) {
@@ -1038,32 +1060,33 @@ bool Qwen4Runtime::describe_page_segments(std::span<const int32_t> page_ids,
     }
     if (state_slot.has_value()) {
         const int slot = resolve_phys_slot(st, *state_slot);
+        const auto su = static_cast<std::size_t>(slot);
         for (int g = 0; g < st.num_gdn; ++g) {
             const auto gi = static_cast<std::size_t>(g);
-            const std::size_t cb = static_cast<std::size_t>(st.gdn_conv_slot_stride) * sizeof(float);
-            plan.push(st.gdn_conv[0][gi] + static_cast<std::size_t>(slot) *
-                                               static_cast<std::size_t>(st.gdn_conv_slot_stride),
-                      cb);
+            if (st.gdn_conv_slot_stride > 0 && st.gdn_conv[0][gi] != nullptr) {
+                const std::size_t cb =
+                    static_cast<std::size_t>(st.gdn_conv_slot_stride) * sizeof(float);
+                plan.push(
+                    st.gdn_conv[0][gi] + su * static_cast<std::size_t>(st.gdn_conv_slot_stride),
+                    cb);
+            }
         }
         if (st.gdn_rec_base != nullptr && st.gdn_rec_slot_stride > 0) {
             const std::size_t rb = static_cast<std::size_t>(st.gdn_rec_slot_stride) * sizeof(float);
-            plan.push(st.gdn_rec_base + static_cast<std::size_t>(slot) *
-                                            static_cast<std::size_t>(st.gdn_rec_slot_stride),
-                      rb);
+            plan.push(st.gdn_rec_base + su * static_cast<std::size_t>(st.gdn_rec_slot_stride), rb);
         }
         if (st.has_ple && st.ple_conv != nullptr) {
             const std::size_t plb =
                 static_cast<std::size_t>(st.ple_conv_slot_stride) * sizeof(float);
-            plan.push(st.ple_conv + static_cast<std::size_t>(slot) *
-                                        static_cast<std::size_t>(st.ple_conv_slot_stride),
-                      plb);
+            plan.push(st.ple_conv + su * static_cast<std::size_t>(st.ple_conv_slot_stride), plb);
         }
         for (int f = 0; f < st.num_full; ++f) {
-            const std::size_t tb =
-                static_cast<std::size_t>(st.qsa_tail_slot_stride) * sizeof(float);
-            plan.push(st.qsa_k_tail[f] + static_cast<std::size_t>(slot) *
-                                             static_cast<std::size_t>(st.qsa_tail_slot_stride),
-                      tb);
+            if (st.qsa_tail_slot_stride > 0 && st.qsa_k_tail[f] != nullptr) {
+                const std::size_t tb =
+                    static_cast<std::size_t>(st.qsa_tail_slot_stride) * sizeof(float);
+                plan.push(
+                    st.qsa_k_tail[f] + su * static_cast<std::size_t>(st.qsa_tail_slot_stride), tb);
+            }
             if (st.sink_slot_stride > 0 && st.kv_k_sink[f] != nullptr) {
                 const auto sb = static_cast<std::size_t>(st.sink_slot_stride);
                 plan.push(byte_offset(st.kv_k_sink[f], slot, st.sink_slot_stride), sb);
@@ -1075,14 +1098,31 @@ bool Qwen4Runtime::describe_page_segments(std::span<const int32_t> page_ids,
                 plan.push(byte_offset(st.kv_v_win[f], slot, st.win_slot_stride), wb);
             }
         }
+
+        const uint64_t delta_bits = static_cast<uint64_t>(st.rope_pos_delta[su]);
+        const bool has_ple_prev = su < st.host_slot_ple_prev.size();
+        const std::size_t ple_count = has_ple_prev ? st.host_slot_ple_prev[su].size() : 0u;
+        out_bundle.slot_metadata.reserve(k_qwen4_slot_meta_header_words + ple_count);
+        out_bundle.slot_metadata.push_back(static_cast<int32_t>(k_qwen4_bundle_magic));
+        out_bundle.slot_metadata.push_back(static_cast<int32_t>(k_qwen4_bundle_schema_version));
+        out_bundle.slot_metadata.push_back(static_cast<int32_t>(delta_bits & 0xFFFFFFFFULL));
+        out_bundle.slot_metadata.push_back(
+            static_cast<int32_t>((delta_bits >> 32) & 0xFFFFFFFFULL));
+        out_bundle.slot_metadata.push_back(static_cast<int32_t>(ple_count));
+        if (ple_count > 0) {
+            const auto& prev = st.host_slot_ple_prev[su];
+            out_bundle.slot_metadata.insert(out_bundle.slot_metadata.end(), prev.begin(),
+                                            prev.end());
+        }
     }
-    return true;
+    return !out_bundle.empty();
 }
 
-void Qwen4Runtime::finalize_page_unpack(Stream stream, std::optional<SlotRef> state_slot) {
-    if (!state_slot.has_value()) return;
+void Qwen4Runtime::finalize_unpack(Stream stream, std::optional<SlotRef> state_slot) {
+    if (!state_slot.has_value() || state_ == nullptr) return;
     Stream s = stream != nullptr ? stream : stream_.get();
     const int slot = resolve_phys_slot(*state_, *state_slot);
+    if (state_->gdn_conv_slot_stride <= 0) return;
     const std::size_t cb = static_cast<std::size_t>(state_->gdn_conv_slot_stride) * sizeof(float);
     for (int g = 0; g < state_->num_gdn; ++g) {
         const auto gi = static_cast<std::size_t>(g);
@@ -1093,48 +1133,44 @@ void Qwen4Runtime::finalize_page_unpack(Stream stream, std::optional<SlotRef> st
     }
 }
 
-namespace {
-constexpr int32_t k_qwen4_slot_meta_magic = 0x51344D01;
-}
+bool Qwen4Runtime::apply_slot_metadata(SlotRef state_slot, std::span<const int32_t> metadata) {
+    if (state_ == nullptr) return false;
+    const std::optional<int> slot_opt = try_resolve_phys_slot(*state_, state_slot);
+    if (!slot_opt.has_value()) return false;
+    const bool has_slot_state =
+        state_->num_gdn > 0 || state_->has_ple || kv::is_sealed(state_->kv_fmt);
+    if (metadata.empty()) return !has_slot_state;
+    if (metadata.size() < k_qwen4_slot_meta_header_words) return false;
+    if (static_cast<uint32_t>(metadata[0]) != k_qwen4_bundle_magic) return false;
+    if (static_cast<uint32_t>(metadata[1]) != k_qwen4_bundle_schema_version) return false;
 
-std::vector<int32_t> Qwen4Runtime::pack_slot_metadata(SlotRef state_slot) const {
-    const int slot = resolve_phys_slot(*state_, state_slot);
-    const uint64_t delta_bits =
-        static_cast<uint64_t>(state_->rope_pos_delta[static_cast<std::size_t>(slot)]);
-    std::vector<int32_t> out;
-    out.reserve(4u + k_max_ple_ngram);
-    out.push_back(k_qwen4_slot_meta_magic);
-    out.push_back(static_cast<int32_t>(delta_bits & 0xFFFFFFFFULL));
-    out.push_back(static_cast<int32_t>((delta_bits >> 32) & 0xFFFFFFFFULL));
-    const bool has_ple_prev = static_cast<std::size_t>(slot) < state_->host_slot_ple_prev.size();
-    const std::size_t ple_count =
-        has_ple_prev ? state_->host_slot_ple_prev[static_cast<std::size_t>(slot)].size() : 0u;
-    out.push_back(static_cast<int32_t>(ple_count));
-    if (ple_count > 0) {
-        const auto& prev = state_->host_slot_ple_prev[static_cast<std::size_t>(slot)];
-        out.insert(out.end(), prev.begin(), prev.end());
+    const auto su = static_cast<std::size_t>(*slot_opt);
+    if (su >= state_->rope_pos_delta.size()) return false;
+
+    const int32_t ple_count_i32 = metadata[4];
+    if (ple_count_i32 < 0) return false;
+    const auto ple_count = static_cast<std::size_t>(ple_count_i32);
+    const bool has_ple_prev = su < state_->host_slot_ple_prev.size();
+    const std::size_t expected_ple_count =
+        has_ple_prev ? state_->host_slot_ple_prev[su].size() : 0u;
+    if (ple_count != expected_ple_count) return false;
+    if (metadata.size() != k_qwen4_slot_meta_header_words + ple_count) return false;
+
+    for (std::size_t i = 0; i < ple_count; ++i) {
+        const int32_t tok = metadata[k_qwen4_slot_meta_header_words + i];
+        if (tok < -1 || (model_.vocab_size > 0 && tok >= model_.vocab_size)) return false;
     }
-    return out;
-}
 
-void Qwen4Runtime::unpack_slot_metadata(SlotRef state_slot, std::span<const int32_t> metadata) {
-    if (metadata.size() < 4u || metadata[0] != k_qwen4_slot_meta_magic) return;
-    const int slot = resolve_phys_slot(*state_, state_slot);
-    const uint64_t lo = static_cast<uint32_t>(metadata[1]);
-    const uint64_t hi = static_cast<uint32_t>(metadata[2]);
-    state_->rope_pos_delta[static_cast<std::size_t>(slot)] =
-        static_cast<int64_t>(lo | (hi << 32));
-    const int32_t ple_count = metadata[3];
-    if (ple_count > 0 && static_cast<std::size_t>(slot) < state_->host_slot_ple_prev.size()) {
-        auto& prev = state_->host_slot_ple_prev[static_cast<std::size_t>(slot)];
-        if (static_cast<std::size_t>(ple_count) <= prev.size() &&
-            metadata.size() >= 4u + static_cast<std::size_t>(ple_count)) {
-            prev.fill(-1);
-            for (int32_t i = 0; i < ple_count; ++i) {
-                prev[static_cast<std::size_t>(i)] = metadata[4u + static_cast<std::size_t>(i)];
-            }
+    const uint64_t lo = static_cast<uint32_t>(metadata[2]);
+    const uint64_t hi = static_cast<uint32_t>(metadata[3]);
+    state_->rope_pos_delta[su] = static_cast<int64_t>(lo | (hi << 32));
+    if (has_ple_prev) {
+        auto& prev = state_->host_slot_ple_prev[su];
+        for (std::size_t i = 0; i < ple_count; ++i) {
+            prev[i] = metadata[k_qwen4_slot_meta_header_words + i];
         }
     }
+    return true;
 }
 
 std::size_t Qwen4Runtime::vision_encode_scratch_bytes(

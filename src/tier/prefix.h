@@ -1,6 +1,7 @@
 #pragma once
 
 #include "seppia/tier.h"
+#include "tier/state.h"
 
 #include <algorithm>
 #include <cstddef>
@@ -46,8 +47,8 @@ std::optional<PrefixMatch> find_longest_prefix(
     const std::size_t min_len = min_tokens > 0 ? static_cast<std::size_t>(min_tokens) : 0;
     const SlotT* best = nullptr;
     for (const SlotT& s : slots) {
-        if constexpr (requires { s.is_restorable; }) {
-            if (!s.is_restorable) continue;
+        if constexpr (requires { s.state; }) {
+            if (!is_restorable_block(s.state)) continue;
         }
         const Entry& entry = s.meta->entry;
         if (entry.tenant_ns != tenant_ns) continue;

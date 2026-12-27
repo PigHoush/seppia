@@ -44,6 +44,13 @@ bool prefix_images_match(int prefix_tokens, std::span<const tier::ImageDigest> p
     return idx == prefix_images.size();
 }
 
+TierLevel tier_level_for_store(const tier::Store& store, uint64_t id) noexcept {
+    if (const auto m = store.meta(id); m != nullptr) {
+        return tier_level_of(m->resident);
+    }
+    return store.kind() == tier::Kind::disk ? TierLevel::l3_disk : TierLevel::l2_ram;
+}
+
 }  // namespace
 
 void Loop::reload_tier_index() {
@@ -53,7 +60,7 @@ void Loop::reload_tier_index() {
         const auto& m = *it;
         if (!m || m->id == 0 || m->entry.tokens.empty()) continue;
         (void)kv_pool_.attach_tier_entry(m->entry.tokens, m->entry.image_digests,
-                                         m->entry.tenant_ns, m->id);
+                                         m->entry.tenant_ns, m->id, tier_level_of(m->resident));
     }
 }
 
@@ -113,7 +120,8 @@ bool Loop::park_snapshot_to_tier(tier::Entry entry, std::span<const int32_t> pag
                 store_->find_prefix(entry.tokens, exact_len, entry.tenant_ns, entry.image_digests);
             exact_hit.has_value() && exact_hit->matched_tokens == exact_len) {
             (void)kv_pool_.attach_tier_entry(entry.tokens, entry.image_digests, entry.tenant_ns,
-                                             exact_hit->id);
+                                             exact_hit->id,
+                                             tier_level_for_store(*store_, exact_hit->id));
             if (out_store_id != nullptr) *out_store_id = exact_hit->id;
             return true;
         }
@@ -125,7 +133,9 @@ bool Loop::park_snapshot_to_tier(tier::Entry entry, std::span<const int32_t> pag
     }
 
     if (state_slot.has_value()) {
-        entry.runtime_metadata = runtime_.pack_slot_metadata(*state_slot);
+        models::StateBundle bundle{};
+        (void)runtime_.describe_state_bundle(page_ids, state_slot, bundle);
+        entry.runtime_metadata = std::move(bundle.slot_metadata);
     }
     auto transfer = [&](auto&& submit) {
         bool ok = false;
@@ -136,13 +146,19 @@ bool Loop::park_snapshot_to_tier(tier::Entry entry, std::span<const int32_t> pag
             ok = submit();
         } catch (const admission::Exhausted& e) {
             perf::state().note("tier_park_pressure", e.what());
+        } catch (const std::bad_alloc&) {
+            perf::state().note("tier_bg_park_oversize",
+                               "KV park host snapshot allocation exceeded available RAM");
+            kv_state_.force_fence_park_reads();
+            drain_store_evictions();
+            return false;
         } catch (...) {
-            if (ops_.fence_park_reads) ops_.fence_park_reads();
+            kv_state_.force_fence_park_reads();
             drain_store_evictions();
             throw;
         }
-        if (ok) record_park_read(state_slot);
-        else if (ops_.fence_park_reads) ops_.fence_park_reads();
+        if (ok) kv_state_.record_park_read(state_slot);
+        else kv_state_.force_fence_park_reads();
         drain_store_evictions();
         return ok;
     };
@@ -159,6 +175,11 @@ bool Loop::park_snapshot_to_tier(tier::Entry entry, std::span<const int32_t> pag
             (state_slot.has_value() ? batch_spec_.checkpoint_bytes : std::size_t{0});
         const std::size_t max_bg_park_bytes = tier::detail::choose_bg_park_budget_bytes(
             os::host_mem_info().effective_available_bytes());
+        if (est_bytes > max_bg_park_bytes) {
+            perf::state().note("tier_bg_park_oversize",
+                               "background KV disk park entry exceeds single-entry RAM cap");
+            return false;
+        }
         {
             std::lock_guard lock(bg_park_mu_);
             if (est_bytes > 0 && bg_park_inflight_bytes_ + est_bytes > max_bg_park_bytes) {
@@ -167,21 +188,24 @@ bool Loop::park_snapshot_to_tier(tier::Entry entry, std::span<const int32_t> pag
                 return false;
             }
         }
+        const uint64_t submit_gen = kv_pool_.next_tier_generation();
         std::vector<std::byte> blob;
         if (!transfer([&] { return ops_.snapshot_pages_to_bytes(page_ids, state_slot, blob); })) {
             return false;
         }
-        enqueue_bg_park(std::move(entry), std::move(blob), protected_id);
+        enqueue_bg_park(std::move(entry), std::move(blob), protected_id, submit_gen);
         return true;
     }
 
     if (ops_.park_pages == nullptr) return false;
+    const uint64_t submit_gen = kv_pool_.next_tier_generation();
     uint64_t store_id = 0;
     const bool ok = transfer([&] {
         return ops_.park_pages(entry, page_ids, state_slot, protected_id, store_id);
     });
     if (!ok || store_id == 0) return false;
-    (void)kv_pool_.attach_tier_entry(entry.tokens, entry.image_digests, entry.tenant_ns, store_id);
+    (void)kv_pool_.attach_tier_entry(entry.tokens, entry.image_digests, entry.tenant_ns, store_id,
+                                     tier_level_for_store(*store_, store_id), submit_gen);
     if (out_store_id != nullptr) *out_store_id = store_id;
     return true;
 }
@@ -337,12 +361,12 @@ bool Loop::park_active_to_tier(const ActiveReq& ar, bool warmed_prefix) {
                false, allow_active_state) > 0;
 }
 
-int Loop::park_idle_slot0_to_tier(uint64_t protected_id, bool skip_live_checkpoint,
+int Loop::park_idle_warm_to_tier(uint64_t protected_id, bool skip_live_checkpoint,
                                   uint64_t* out_store_id, bool force_sync) {
-    if (!idle_slot0_.active) return 0;
-    return park_prefix_for_slot(0, idle_slot0_.tokens, idle_slot0_.image_digests,
-                                idle_slot0_.tenant_ns, idle_slot0_.saved_split,
-                                idle_slot0_.prompt_tokens, false, protected_id,
+    if (!kv_state_.has_idle_warm()) return 0;
+    const WarmSlot& warm = kv_state_.idle_warm();
+    return park_prefix_for_slot(0, warm.tokens, warm.image_digests, warm.tenant_ns,
+                                warm.saved_split, warm.prompt_tokens, false, protected_id,
                                 skip_live_checkpoint, true, out_store_id, force_sync);
 }
 
@@ -413,7 +437,8 @@ bool Loop::park_cached_branches_above(int page_limit, uint64_t protected_id) {
             if (const auto hit =
                     store_->find_prefix(br.tokens, exact_len, eff_tenant, br.image_digests);
                 hit.has_value()) {
-                (void)kv_pool_.attach_tier_entry(br.tokens, br.image_digests, eff_tenant, hit->id);
+                (void)kv_pool_.attach_tier_entry(br.tokens, br.image_digests, eff_tenant, hit->id,
+                                                 tier_level_for_store(*store_, hit->id));
                 parked_branches.push_back(&br);
                 continue;
             }
@@ -466,10 +491,18 @@ std::size_t Loop::run_force_park_on_worker() {
     return std::max(parked, flushed);
 }
 
-void Loop::enqueue_bg_park(tier::Entry entry, std::vector<std::byte> blob, uint64_t protected_id) {
+void Loop::enqueue_bg_park(tier::Entry entry, std::vector<std::byte> blob, uint64_t protected_id,
+                           uint64_t submit_generation) {
     const uint64_t key = park_entry_key_hash(entry);
     std::unique_lock lock(bg_park_mu_);
     if (bg_park_stopping_) return;
+    const std::size_t max_bg_park_bytes =
+        tier::detail::choose_bg_park_budget_bytes(os::host_mem_info().effective_available_bytes());
+    if (blob.size() > max_bg_park_bytes) {
+        perf::state().note("tier_bg_park_oversize",
+                           "dropped background KV disk park entry exceeding single-entry cap");
+        return;
+    }
     for (auto it = bg_park_queue_.begin(); it != bg_park_queue_.end(); ++it) {
         if (it->key_hash == key && it->entry.tenant_ns == entry.tenant_ns &&
             it->entry.tokens == entry.tokens && it->entry.image_digests == entry.image_digests) {
@@ -478,8 +511,6 @@ void Loop::enqueue_bg_park(tier::Entry entry, std::vector<std::byte> blob, uint6
             break;
         }
     }
-    const std::size_t max_bg_park_bytes =
-        tier::detail::choose_bg_park_budget_bytes(os::host_mem_info().effective_available_bytes());
     while (!bg_park_queue_.empty() &&
            bg_park_queued_bytes_ + bg_park_inflight_bytes_ + blob.size() > max_bg_park_bytes) {
         bg_park_queued_bytes_ -= bg_park_queue_.front().blob.size();
@@ -492,8 +523,16 @@ void Loop::enqueue_bg_park(tier::Entry entry, std::vector<std::byte> blob, uint6
                            "dropped background KV disk park entry under in-flight RAM cap");
         return;
     }
-    bg_park_queued_bytes_ += blob.size();
-    bg_park_queue_.push_back(BgParkJob{std::move(entry), std::move(blob), key, protected_id});
+    const std::size_t blob_bytes = blob.size();
+    try {
+        bg_park_queue_.push_back(
+            BgParkJob{std::move(entry), std::move(blob), key, protected_id, submit_generation});
+    } catch (const std::bad_alloc&) {
+        perf::state().note("tier_bg_park_oversize",
+                           "dropped background KV disk park job on host allocation failure");
+        return;
+    }
+    bg_park_queued_bytes_ += blob_bytes;
     lock.unlock();
     bg_park_cv_.notify_one();
 }
@@ -577,7 +616,9 @@ void Loop::bg_park_main() noexcept {
                 drain_store_evictions();
                 if (id.has_value() && *id != 0) {
                     (void)kv_pool_.attach_tier_entry(job.entry.tokens, job.entry.image_digests,
-                                                     job.entry.tenant_ns, *id);
+                                                     job.entry.tenant_ns, *id,
+                                                     tier_level_for_store(*store_, *id),
+                                                     job.submit_generation);
                 }
             }
         } catch (const std::exception& e) {

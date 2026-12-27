@@ -844,7 +844,7 @@ int main() {
             }
             bool restore_chunked(uint64_t id, std::size_t total_bytes,
                                  const ChunkReader& read_chunk, seppia::Stream stream,
-                                 seppia::CancelToken) override {
+                                 seppia::CancelToken, bool) override {
                 if (!entry_meta_ || entry_meta_->id != id || total_bytes != blob_.size()) {
                     return false;
                 }
@@ -1039,6 +1039,82 @@ int main() {
             nullptr));
         SEPPIA_TEST_CHECK(read_calls >= 2);
         SEPPIA_TEST_EQ(out, payload);
+    }
+
+    {
+        constexpr std::size_t k_kib = 1024;
+        seppia::test::TempDir tmp("seppia_c3_l2_oversize_l3_spill");
+        auto disk = disk::open(tmp.path(), 4 * 1024 * k_kib, Fingerprint{});
+        std::atomic<int> calls{0};
+        ChunkedHostStore store(/*budget_bytes=*/512 * k_kib, /*chunk_bytes=*/128 * k_kib,
+                               make_cpu_chunk_allocator(&calls), std::move(disk));
+        const auto small = make_pattern(128 * k_kib, 0x31);
+        const auto id_small = store.park_bytes(make_entry({101, 102}), small);
+        SEPPIA_TEST_CHECK(id_small.has_value());
+        SEPPIA_TEST_EQ(store.meta(*id_small)->resident, Location::host_ram);
+
+        const auto oversize_bytes = make_pattern(768 * k_kib, 0x42);
+        const auto id_over_b = store.park_bytes(make_entry({201, 202}), oversize_bytes);
+        SEPPIA_TEST_CHECK(id_over_b.has_value());
+        SEPPIA_TEST_EQ(store.meta(*id_over_b)->resident, Location::disk);
+        SEPPIA_TEST_CHECK(store.meta(*id_small) != nullptr);
+        SEPPIA_TEST_EQ(store.meta(*id_small)->resident, Location::host_ram);
+
+        const auto oversize_chunked = make_pattern(768 * k_kib, 0x53);
+        const auto id_over_c = store.park_chunked(
+            make_entry({301, 302}), oversize_chunked.size(),
+            [&](std::size_t off, std::size_t len, std::byte* dst, bool, seppia::Stream) {
+                std::memcpy(dst, oversize_chunked.data() + off, len);
+                return true;
+            },
+            nullptr);
+        SEPPIA_TEST_CHECK(id_over_c.has_value());
+        SEPPIA_TEST_EQ(store.meta(*id_over_c)->resident, Location::disk);
+        SEPPIA_TEST_CHECK(store.meta(*id_small) != nullptr);
+
+        std::vector<std::byte> out_b(oversize_bytes.size());
+        SEPPIA_TEST_CHECK(store.restore_bytes(*id_over_b, out_b));
+        SEPPIA_TEST_EQ(out_b, oversize_bytes);
+
+        std::vector<std::byte> out_c(oversize_chunked.size());
+        SEPPIA_TEST_CHECK(store.restore_chunked(
+            *id_over_c, oversize_chunked.size(),
+            [&](std::size_t off, std::size_t len, const std::byte* src, bool, seppia::Stream) {
+                std::memcpy(out_c.data() + off, src, len);
+                return true;
+            },
+            nullptr));
+        SEPPIA_TEST_EQ(out_c, oversize_chunked);
+
+        std::vector<std::byte> out_s(small.size());
+        SEPPIA_TEST_CHECK(store.restore_bytes(*id_small, out_s));
+        SEPPIA_TEST_EQ(out_s, small);
+    }
+
+    {
+        constexpr std::size_t k_kib = 1024;
+        std::atomic<int> calls{0};
+        ChunkedHostStore store(/*budget_bytes=*/512 * k_kib, /*chunk_bytes=*/128 * k_kib,
+                               make_cpu_chunk_allocator(&calls));
+        const auto kept = make_pattern(128 * k_kib, 0x71);
+        const auto id_kept = store.park_bytes(make_entry({401, 402}), kept);
+        SEPPIA_TEST_CHECK(id_kept.has_value());
+
+        bool threw = false;
+        try {
+            (void)store.park_chunked(
+                make_entry({403, 404}), 256 * k_kib,
+                [](std::size_t, std::size_t, std::byte*, bool, seppia::Stream) -> bool {
+                    throw std::runtime_error("simulated staging write failure");
+                },
+                nullptr);
+        } catch (const std::runtime_error&) {
+            threw = true;
+        }
+        SEPPIA_TEST_CHECK(threw);
+        SEPPIA_TEST_CHECK(!store.find_prefix(std::array<int32_t, 2>{403, 404}, 1).has_value());
+        SEPPIA_TEST_EQ(store.stats().host->slots_used, 1);
+        SEPPIA_TEST_CHECK(store.meta(*id_kept) != nullptr);
     }
 
     });

@@ -248,13 +248,37 @@ class CudaDisk final : public Store {
         return inner_->park_chunks(std::move(entry), chunks, protected_id);
     }
 
+    std::optional<uint64_t> park_chunked(Entry entry, std::size_t total_bytes,
+                                         const ChunkWriter& write_chunk, Stream stream,
+                                         uint64_t protected_id = 0) override {
+        const auto disk_stats = inner_->stats().disk;
+        if (disk_stats.has_value() && total_bytes > disk_stats->budget_bytes) {
+            return std::nullopt;
+        }
+        std::vector<std::byte> blob;
+        try {
+            blob.resize(total_bytes);
+        } catch (const std::bad_alloc&) {
+            return std::nullopt;
+        }
+        if (total_bytes > 0) {
+            cuda::StreamDrain drain(stream);
+            if (!write_chunk(0, total_bytes, blob.data(), false, stream)) return std::nullopt;
+            cuda::sync_download(stream);
+            drain.disarm();
+        }
+        return inner_->park_bytes(std::move(entry), blob, protected_id);
+    }
+
     bool restore_bytes(uint64_t id, std::span<std::byte> out_blob) override {
         return inner_->restore_bytes(id, out_blob);
     }
 
     bool restore_chunked(uint64_t id, std::size_t total_bytes, const ChunkReader& read_chunk,
-                         Stream stream, CancelToken cancel = {}) override {
-        return inner_->restore_chunked(id, total_bytes, read_chunk, stream, cancel);
+                         Stream stream, CancelToken cancel = {},
+                         bool requires_host_visible_sync = false) override {
+        return inner_->restore_chunked(id, total_bytes, read_chunk, stream, cancel,
+                                       requires_host_visible_sync);
     }
 
     void remove(uint64_t id) override { inner_->remove(id); }

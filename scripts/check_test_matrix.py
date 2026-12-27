@@ -873,6 +873,50 @@ def check_m5_static(repo_root: Path) -> list[str]:
     cbmc_py = repo_root / "scripts" / "prove_memory_layout.py"
     if not cbmc_py.is_file() or "EXPECTED_CLAIMS" not in cbmc_py.read_text(encoding="utf-8", errors="replace"):
         errors.append("M5: scripts/prove_memory_layout.py missing dynamic EXPECTED_CLAIMS")
+
+    # C3 Stage-1: state enum contiguity static_asserts, C3 perf-note tags, VOPR-KV-01..14.
+    kv_state_h = repo_root / "src" / "engine" / "kv_state.h"
+    if not kv_state_h.is_file():
+        errors.append("M5: src/engine/kv_state.h missing")
+    else:
+        kv_h = strip_cpp_comments_keep_strings(kv_state_h.read_text(encoding="utf-8", errors="replace"))
+        for sym in ("PageState", "BlockState", "SlotState", "ReuseMissReason"):
+            if f"static_assert(static_cast<uint8_t>({sym}::" not in kv_h:
+                errors.append(f"M5: src/engine/kv_state.h missing contiguity static_assert for {sym}")
+
+    c3_tags = (
+        "tier_disk_enospc",
+        "tier_disk_io_error",
+        "tier_checksum_corrupt",
+        "tier_metadata_mismatch",
+        "tier_bg_park_oversize",
+        "tier_tombstone_quarantined",
+        "kv_vmm_shrink_rollback",
+    )
+    src_tags, _ = extract_perf_notes(repo_root)
+    tests_text = ""
+    tests_dir = repo_root / "tests"
+    if tests_dir.is_dir():
+        for tp in sorted(tests_dir.rglob("*.cpp")):
+            tests_text += tp.read_text(encoding="utf-8", errors="replace")
+    for tag in c3_tags:
+        if tag not in src_tags:
+            errors.append(f"M5: C3 perf-note tag '{tag}' missing from src/")
+        if f'"{tag}"' not in tests_text:
+            errors.append(f"M5: C3 perf-note tag '{tag}' is not referenced in tests/")
+
+    vopr_cpp = repo_root / "tests" / "cpu" / "engine" / "seppia_vopr.cpp"
+    if vopr_cpp.is_file():
+        vopr_text = vopr_cpp.read_text(encoding="utf-8", errors="replace")
+        for idx in range(1, 15):
+            inv = f"VOPR-KV-{idx:02d}"
+            if inv not in vopr_text:
+                errors.append(f"M5: tests/cpu/engine/seppia_vopr.cpp missing {inv}")
+    soak_cpp = repo_root / "tests" / "cpu" / "engine" / "soak_7day_virtual_clock.cpp"
+    if soak_cpp.is_file():
+        soak_text = soak_cpp.read_text(encoding="utf-8", errors="replace")
+        if "VOPR-KV-13" not in soak_text:
+            errors.append("M5: tests/cpu/engine/soak_7day_virtual_clock.cpp missing VOPR-KV-13")
     return errors
 
 
@@ -940,6 +984,16 @@ def check_m10_static(repo_root: Path) -> list[str]:
     disk_h = repo_root / "src" / "tier" / "disk.h"
     if disk_h.is_file() and "OpenOptions" in disk_h.read_text(encoding="utf-8", errors="replace"):
         errors.append("M10: ad-hoc disk::OpenOptions still present in src/tier/disk.h")
+    kv_tier_src = ""
+    for sub in ("src/tier", "src/engine", "src/core/os"):
+        d = repo_root / sub
+        if d.is_dir():
+            for fp in sorted(d.rglob("*")):
+                if fp.is_file() and fp.suffix.lower() in CPP_EXTS:
+                    kv_tier_src += fp.read_text(encoding="utf-8", errors="replace")
+    for pt in ("vram_oom", "host_pin_oom", "disk_enospc", "disk_eio", "disk_torn_write"):
+        if f"fault::Point::{pt}" not in kv_tier_src:
+            errors.append(f"M10: fault::Point::{pt} is not wired in src/tier/, src/engine/, or src/core/os/")
     for legacy_fake in ("src/engine/fake.h", "src/engine/fake.cpp"):
         if (repo_root / legacy_fake).exists():
             errors.append(f"M10: legacy simulator '{legacy_fake}' still exists")
@@ -986,6 +1040,31 @@ def check_m1_static(repo_root: Path) -> list[str]:
             stext = strip_cpp_comments_keep_strings(syn_cpp.read_text(encoding="utf-8", errors="replace"))
             if not re.search(r"\.ready\s*=\s*true\b", stext):
                 errors.append(f"M1: tests/common/synthetic/{fam}.cpp must set .ready = true")
+
+        fam_dir = repo_root / "src" / "models" / fam
+        fam_hdr_text = ""
+        fam_cpp_text = ""
+        if fam_dir.is_dir():
+            for fp in sorted(fam_dir.glob("*.h")):
+                fam_hdr_text += strip_cpp_comments_keep_strings(fp.read_text(encoding="utf-8", errors="replace")) + "\n"
+            for fp in sorted(fam_dir.glob("*.cpp")):
+                fam_cpp_text += strip_cpp_comments_keep_strings(fp.read_text(encoding="utf-8", errors="replace")) + "\n"
+        has_bundle_override = bool(
+            re.search(r"\bdescribe_state_bundle\s*\([^;{]*\)\s*const\s+override\b", fam_hdr_text + fam_cpp_text)
+            or re.search(r"::describe_state_bundle\s*\(", fam_cpp_text)
+        )
+        if not has_bundle_override:
+            errors.append(
+                f"M1: runtime family '{fam}' must override describe_state_bundle(...) in src/models/{fam}/"
+            )
+        has_meta_override = bool(
+            re.search(r"\bapply_slot_metadata\s*\([^;{]*\)\s*override\b", fam_hdr_text + fam_cpp_text)
+            or re.search(r"::apply_slot_metadata\s*\(", fam_cpp_text)
+        )
+        if not has_meta_override:
+            errors.append(
+                f"M1: runtime family '{fam}' must override apply_slot_metadata(...) in src/models/{fam}/"
+            )
 
     for req_test, req_label in (
         ("family_host_contract", "cpu"),

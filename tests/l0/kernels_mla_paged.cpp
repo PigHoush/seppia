@@ -1015,16 +1015,16 @@ void test_deepseek_runtime_paged_batch_park_rollback_and_i9_r02(GpuContext& ctx)
     }
     SEPPIA_TEST_CHECK(max_diff <= 2e-2f);
 
-    cuda::PackPlan plan{};
+    models::StateBundle bundle{};
     const models::SlotRef s0_ref{.id = 0, .kind = models::SlotKind::active};
-    SEPPIA_TEST_CHECK(rt.describe_page_segments(pages_s0, s0_ref, plan));
-    SEPPIA_TEST_CHECK(plan.total_bytes > 0u);
-    const std::vector<int32_t> meta = rt.pack_slot_metadata(s0_ref);
+    SEPPIA_TEST_CHECK(rt.describe_state_bundle(pages_s0, s0_ref, bundle));
+    SEPPIA_TEST_CHECK(bundle.vram_segments.total_bytes > 0u);
+    const std::vector<int32_t>& meta = bundle.slot_metadata;
     SEPPIA_TEST_CHECK(!meta.empty());
 
-    std::vector<std::byte> parked(plan.total_bytes);
+    std::vector<std::byte> parked(bundle.vram_segments.total_bytes);
     std::size_t cursor = 0;
-    for (const auto& seg : plan.segments) {
+    for (const auto& seg : bundle.vram_segments.segments) {
         CUDA_CHECK(cudaMemcpyAsync(parked.data() + cursor, seg.ptr, seg.bytes,
                                    cudaMemcpyDeviceToHost, rt.stream()));
         cursor += seg.bytes;
@@ -1038,12 +1038,12 @@ void test_deepseek_runtime_paged_batch_park_rollback_and_i9_r02(GpuContext& ctx)
     rt.reset_slot(0);
     rt.set_slot_pages(0, pages_s0);
     cursor = 0;
-    for (const auto& seg : plan.segments) {
+    for (const auto& seg : bundle.vram_segments.segments) {
         CUDA_CHECK(cudaMemcpyAsync(seg.ptr, parked.data() + cursor, seg.bytes,
                                    cudaMemcpyHostToDevice, rt.stream()));
         cursor += seg.bytes;
     }
-    rt.unpack_slot_metadata(s0_ref, meta);
+    SEPPIA_TEST_CHECK(rt.apply_slot_metadata(s0_ref, meta));
     const float* next_restored_dev = rt.decode_logits(13, static_cast<int>(p0.size()) + 1);
     std::vector<float> next_restored(static_cast<std::size_t>(rt.vocab_size()), 0.0f);
     rt.copy_logits_to_host(next_restored_dev, next_restored);

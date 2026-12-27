@@ -107,10 +107,12 @@ void describe_muse_glimmer_segments(const State& st, const ArchParams& arch,
     }
 
     if (state_slot.has_value()) {
+        const int limit =
+            state_slot->kind == SlotKind::checkpoint ? st.checkpoint_slots : st.max_slots;
+        SEPPIA_CHECK(state_slot->id >= 0 && state_slot->id < limit,
+                     "muse_glimmer::describe_state_bundle: state_slot out of range");
         const int sid = state_slot->kind == SlotKind::checkpoint ? (st.max_slots + state_slot->id)
                                                                  : state_slot->id;
-        SEPPIA_CHECK(sid >= 0 && sid < st.max_slots + st.checkpoint_slots,
-                     "muse_glimmer::describe_page_segments: state_slot out of range");
         if (st.num_swa > 0 && st.swa_ring_slot_stride_bytes > 0) {
             const std::size_t ring_b = static_cast<std::size_t>(st.swa_ring_slot_stride_bytes);
             const std::size_t off = static_cast<std::size_t>(sid) * ring_b;
@@ -143,6 +145,10 @@ void describe_muse_glimmer_segments(const State& st, const ArchParams& arch,
         }
     }
 }
+
+constexpr uint32_t k_state_bundle_magic = 0x4D53474Cu;
+constexpr uint32_t k_state_bundle_schema_version = 1u;
+constexpr std::size_t k_slot_metadata_words = 6u;
 
 }  // namespace
 
@@ -933,16 +939,59 @@ void Runtime::copy_kv_pages(std::span<const int32_t> dst_pages,
     }
 }
 
-void Runtime::prepare_page_transfer(Stream stream, std::optional<SlotRef> state_slot) {
+void Runtime::prepare_transfer(Stream stream, std::optional<SlotRef> state_slot) {
     if (state_slot.has_value()) {
         flush_pending_swa_if_needed(stream);
     }
 }
 
-bool Runtime::describe_page_segments(std::span<const int32_t> page_ids,
-                                     std::optional<SlotRef> state_slot,
-                                     cuda::PackPlan& plan) const {
-    describe_muse_glimmer_segments(*state_, weights_->arch, page_ids, state_slot, plan);
+bool Runtime::describe_state_bundle(std::span<const int32_t> page_ids,
+                                    std::optional<SlotRef> state_slot,
+                                    StateBundle& out_bundle) const {
+    out_bundle = StateBundle{};
+    if (!state_ || !weights_) return false;
+    describe_muse_glimmer_segments(*state_, weights_->arch, page_ids, state_slot,
+                                   out_bundle.vram_segments);
+    out_bundle.host_mirror_bytes = host_kv_pages_bytes(page_ids);
+    out_bundle.requires_host_visible_sync = (out_bundle.host_mirror_bytes > 0);
+    out_bundle.family_magic = k_state_bundle_magic;
+    out_bundle.schema_version = k_state_bundle_schema_version;
+    if (state_slot.has_value()) {
+        out_bundle.slot_metadata = {
+            static_cast<int32_t>(k_state_bundle_magic),
+            static_cast<int32_t>(k_state_bundle_schema_version),
+            static_cast<int32_t>(state_->kv_fmt),
+            state_->num_swa,
+            state_->num_full,
+            weights_->arch.sliding_window_tokens,
+        };
+    }
+    return !out_bundle.empty();
+}
+
+void Runtime::finalize_unpack(Stream stream, std::optional<SlotRef> state_slot) {
+    (void)stream;
+    (void)state_slot;
+}
+
+bool Runtime::apply_slot_metadata(SlotRef state_slot, std::span<const int32_t> metadata) {
+    if (!state_ || !weights_) return false;
+    const State& st = *state_;
+    const int limit =
+        state_slot.kind == SlotKind::checkpoint ? st.checkpoint_slots : st.max_slots;
+    if (state_slot.id < 0 || state_slot.id >= limit) {
+        return false;
+    }
+    const bool has_slot_state =
+        batch_branch_mode(st.num_swa, st.kv_fmt) == BranchMode::checkpointed;
+    if (metadata.empty()) return !has_slot_state;
+    if (metadata.size() != k_slot_metadata_words) return false;
+    if (static_cast<uint32_t>(metadata[0]) != k_state_bundle_magic) return false;
+    if (static_cast<uint32_t>(metadata[1]) != k_state_bundle_schema_version) return false;
+    if (metadata[2] != static_cast<int32_t>(st.kv_fmt)) return false;
+    if (metadata[3] != st.num_swa) return false;
+    if (metadata[4] != st.num_full) return false;
+    if (metadata[5] != weights_->arch.sliding_window_tokens) return false;
     return true;
 }
 

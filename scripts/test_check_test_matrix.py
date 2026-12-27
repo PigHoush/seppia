@@ -174,6 +174,48 @@ def _make_minimal_valid_repo(root: Path) -> None:
     (root / "src" / "core" / "fault.cpp").write_text("// fault\n", encoding="utf-8")
     (root / "src" / "tier").mkdir(parents=True, exist_ok=True)
     (root / "src" / "tier" / "disk.h").write_text("namespace seppia::tier::disk {}\n", encoding="utf-8")
+    (root / "src" / "tier" / "disk.cpp").write_text(
+        'void f() {\n'
+        '  perf::state().note("tier_disk_enospc", "d");\n'
+        '  perf::state().note("tier_disk_io_error", "d");\n'
+        '  perf::state().note("tier_checksum_corrupt", "d");\n'
+        '  perf::state().note("tier_tombstone_quarantined", "d");\n'
+        '  (void)fault::should_fail(fault::Point::vram_oom);\n'
+        '  (void)fault::should_fail(fault::Point::host_pin_oom);\n'
+        '  (void)fault::should_fail(fault::Point::disk_enospc);\n'
+        '  (void)fault::should_fail(fault::Point::disk_eio);\n'
+        '  (void)fault::should_fail(fault::Point::disk_torn_write);\n'
+        '}\n',
+        encoding="utf-8",
+    )
+    (root / "src" / "engine").mkdir(parents=True, exist_ok=True)
+    (root / "src" / "engine" / "kv_state.h").write_text(
+        "static_assert(static_cast<uint8_t>(PageState::Unmapped) == 0);\n"
+        "static_assert(static_cast<uint8_t>(BlockState::Empty) == 0);\n"
+        "static_assert(static_cast<uint8_t>(SlotState::Free) == 0);\n"
+        "static_assert(static_cast<uint8_t>(ReuseMissReason::none_cold) == 0);\n",
+        encoding="utf-8",
+    )
+    (root / "src" / "engine" / "kv_state.cpp").write_text(
+        'void g() {\n'
+        '  perf::state().note("tier_metadata_mismatch", "d");\n'
+        '  perf::state().note("tier_bg_park_oversize", "d");\n'
+        '  perf::state().note("kv_vmm_shrink_rollback", "d");\n'
+        '}\n',
+        encoding="utf-8",
+    )
+    (root / "tests" / "cpu" / "engine").mkdir(parents=True, exist_ok=True)
+    (root / "tests" / "cpu" / "engine" / "seppia_vopr.cpp").write_text(
+        "\n".join(f'const char* v{i} = "VOPR-KV-{i:02d}";' for i in range(1, 15))
+        + "\n"
+        + 'const char* t[] = {"tier_disk_enospc","tier_disk_io_error","tier_checksum_corrupt",'
+        + '"tier_metadata_mismatch","tier_bg_park_oversize","tier_tombstone_quarantined","kv_vmm_shrink_rollback"};\n',
+        encoding="utf-8",
+    )
+    (root / "tests" / "cpu" / "engine" / "soak_7day_virtual_clock.cpp").write_text(
+        'const char* s = "VOPR-KV-13";\n',
+        encoding="utf-8",
+    )
     (root / "tests" / "fuzz").mkdir(parents=True, exist_ok=True)
     reg_lines = []
     for idx in range(13):
@@ -202,6 +244,11 @@ def _make_minimal_valid_repo(root: Path) -> None:
     (root / "src" / "models" / "alpha" / "probe.cpp").write_text(
         'const FamilyCaps c{.supported_kv_mask = 1, .supported_drafter_mask = 1};\n'
         'void f() { perf::state().note("alpha_fallback", "reason"); }\n',
+        encoding="utf-8",
+    )
+    (root / "src" / "models" / "alpha" / "state.cpp").write_text(
+        "bool AlphaRuntime::describe_state_bundle(std::span<const int32_t>, std::optional<SlotRef>, StateBundle&) const { return false; }\n"
+        "bool AlphaRuntime::apply_slot_metadata(SlotRef, std::span<const int32_t> m) { return m.empty(); }\n",
         encoding="utf-8",
     )
     (root / "tests" / "common" / "synthetic").mkdir(parents=True, exist_ok=True)
@@ -571,6 +618,20 @@ class CheckTestMatrixTest(unittest.TestCase):
             presets = root / "CMakePresets.json"
             presets.write_text(json.dumps({"configurePresets": [{"name": "sm89"}]}), encoding="utf-8")
             self.assertNotEqual(mod.main(["--repo", str(root), "--static", "--strict", "--axes", "M2"]), 0)
+
+    def test_static_m1_requires_describe_state_bundle_and_apply_slot_metadata(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _make_minimal_valid_repo(root)
+            self.assertEqual(mod.main(["--repo", str(root), "--static", "--strict", "--axes", "M1"]), 0)
+
+            state_cpp = root / "src" / "models" / "alpha" / "state.cpp"
+            orig = state_cpp.read_text(encoding="utf-8")
+            state_cpp.write_text("// missing describe_state_bundle\n", encoding="utf-8")
+            self.assertNotEqual(mod.main(["--repo", str(root), "--static", "--strict", "--axes", "M1"]), 0)
+
+            state_cpp.write_text(orig, encoding="utf-8")
+            self.assertEqual(mod.main(["--repo", str(root), "--static", "--strict", "--axes", "M1"]), 0)
 
     def test_cupti_ledger_verifies_arch_exact_reachability(self) -> None:
         with tempfile.TemporaryDirectory() as td:

@@ -243,7 +243,9 @@ class Store {
 
     virtual bool restore_chunked(uint64_t id, std::size_t total_bytes,
                                  const ChunkReader& read_chunk, Stream stream,
-                                 CancelToken cancel = {}) {
+                                 CancelToken cancel = {},
+                                 bool requires_host_visible_sync = false) {
+        (void)requires_host_visible_sync;
         if (cancel.is_requested()) return false;
         std::vector<std::byte> blob(total_bytes);
         if (!restore_bytes(id, blob)) return false;

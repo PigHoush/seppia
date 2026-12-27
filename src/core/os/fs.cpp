@@ -369,6 +369,69 @@ FileHandle open_readonly(const fs::path& path) {
 #endif
 }
 
+FileHandle open_direct_readonly(const fs::path& path, bool& is_direct_out) {
+#ifdef _WIN32
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_READ,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                           OPEN_EXISTING,
+                           FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED, nullptr);
+    if (h != INVALID_HANDLE_VALUE) {
+        is_direct_out = true;
+        return reinterpret_cast<FileHandle>(h);
+    }
+    const DWORD err = GetLastError();
+    if (err == ERROR_INVALID_PARAMETER) {
+        is_direct_out = false;
+        return open_readonly(path);
+    }
+    throw IoError(IoErrorClass::io_error,
+                  "os::open_direct_readonly: cannot open " + path_utf8(path) + " (win32 error " +
+                      std::to_string(err) + ")");
+#else
+    int fd = -1;
+#ifdef __linux__
+    do {
+        fd = ::open(path.c_str(), O_RDONLY | O_DIRECT | O_CLOEXEC);
+    } while (fd < 0 && errno == EINTR);
+    if (fd >= 0) {
+        is_direct_out = true;
+        return static_cast<FileHandle>(fd);
+    }
+    if (errno == EINVAL || errno == EOPNOTSUPP
+#ifdef ENOTSUP
+        || errno == ENOTSUP
+#endif
+    ) {
+        is_direct_out = false;
+        return open_readonly(path);
+    }
+    throw IoError(IoErrorClass::io_error, "os::open_direct_readonly: cannot open " +
+                                              path_utf8(path) + ": " +
+                                              std::generic_category().message(errno));
+#else
+    is_direct_out = false;
+    return open_readonly(path);
+#endif
+#endif
+}
+
+std::optional<uint64_t> file_size_bytes(FileHandle handle) noexcept {
+    if (handle == k_invalid_file) return std::nullopt;
+#ifdef _WIN32
+    LARGE_INTEGER sz{};
+    if (!GetFileSizeEx(reinterpret_cast<HANDLE>(handle), &sz) || sz.QuadPart < 0) {
+        return std::nullopt;
+    }
+    return static_cast<uint64_t>(sz.QuadPart);
+#else
+    struct stat st {};
+    if (::fstat(static_cast<int>(handle), &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0) {
+        return std::nullopt;
+    }
+    return static_cast<uint64_t>(st.st_size);
+#endif
+}
+
 uint64_t FileVersion::fingerprint() const noexcept {
     const uint64_t values[]{volume, file, size_bytes, static_cast<uint64_t>(change_s),
                             static_cast<uint64_t>(change_ns), static_cast<uint64_t>(write_s),
@@ -458,6 +521,66 @@ void pread_all(FileHandle handle, uint64_t offset_bytes, std::size_t size_bytes,
 #endif
 }
 
+std::size_t pread_direct(FileHandle handle, uint64_t aligned_offset_bytes,
+                         std::size_t aligned_bytes, std::byte* aligned_dst) {
+    if (aligned_bytes == 0) return 0;
+    if (handle == k_invalid_file || aligned_dst == nullptr) {
+        throw std::invalid_argument("os::pread_direct: invalid handle or destination");
+    }
+#ifdef _WIN32
+    const auto sz = file_size_bytes(handle);
+    if (!sz.has_value() || aligned_offset_bytes >= *sz) return 0;
+    const std::size_t expected =
+        std::min<std::size_t>(aligned_bytes, static_cast<std::size_t>(*sz - aligned_offset_bytes));
+    void* file = reinterpret_cast<void*>(handle);
+    bool invalid_param = false;
+    const std::size_t done = detail::read_overlapped(
+        file, "os::pread_direct", "NO_BUFFERING", static_cast<std::size_t>(aligned_offset_bytes),
+        aligned_dst, aligned_bytes, expected, detail::k_direct_align_min_bytes, &invalid_param);
+    if (invalid_param) {
+        throw IoError(IoErrorClass::unsupported_direct,
+                      "os::pread_direct: ReadFile NO_BUFFERING invalid parameter");
+    }
+    return done;
+#else
+    const int fd = static_cast<int>(handle);
+    std::size_t total = 0;
+    while (total < aligned_bytes) {
+        const std::size_t want = std::min<std::size_t>(aligned_bytes - total, std::size_t{1} << 30);
+        const ssize_t got =
+            ::pread(fd, aligned_dst + total, want, static_cast<off_t>(aligned_offset_bytes + total));
+        if (got < 0) {
+            if (errno == EINTR) continue;
+            const IoErrorClass cls = (errno == EINVAL || errno == EOPNOTSUPP)
+                                         ? IoErrorClass::unsupported_direct
+                                         : IoErrorClass::io_error;
+            throw IoError(cls, std::string("os::pread_direct: pread failed: ") +
+                                   std::generic_category().message(errno));
+        }
+        if (got == 0) break;
+        total += static_cast<std::size_t>(got);
+    }
+    return total;
+#endif
+}
+
+void sync_parent_dir(const fs::path& path) noexcept {
+#ifdef _WIN32
+    (void)path;
+#else
+    const fs::path parent = path.has_parent_path() ? path.parent_path() : fs::path(".");
+    int dir_fd = -1;
+    do {
+        dir_fd = ::open(parent.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    } while (dir_fd < 0 && errno == EINTR);
+    if (dir_fd >= 0) {
+        while (::fsync(dir_fd) != 0 && errno == EINTR) {
+        }
+        (void)::close(dir_fd);
+    }
+#endif
+}
+
 void atomic_replace(const fs::path& tmp, const fs::path& final_path,
                     bool accept_existing_on_race) {
 #ifdef _WIN32
@@ -474,10 +597,15 @@ void atomic_replace(const fs::path& tmp, const fs::path& final_path,
         const std::size_t words =
             (buf_bytes + sizeof(std::uintptr_t) - 1) / sizeof(std::uintptr_t);
         std::vector<std::uintptr_t> buf(words, 0);
-        HANDLE h = ::CreateFileW(tmp.c_str(), DELETE,
+        HANDLE h = ::CreateFileW(tmp.c_str(), DELETE | GENERIC_WRITE,
                                  FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
                                  OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
-        if (h == INVALID_HANDLE_VALUE) return false;
+        if (h == INVALID_HANDLE_VALUE) {
+            h = ::CreateFileW(tmp.c_str(), DELETE,
+                              FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                              OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+            if (h == INVALID_HANDLE_VALUE) return false;
+        }
         auto* info = reinterpret_cast<FILE_RENAME_INFO*>(buf.data());
         info->Flags = FILE_RENAME_FLAG_REPLACE_IF_EXISTS | FILE_RENAME_FLAG_POSIX_SEMANTICS;
         info->RootDirectory = nullptr;
@@ -485,6 +613,7 @@ void atomic_replace(const fs::path& tmp, const fs::path& final_path,
         std::memcpy(info->FileName, dst.data(), name_bytes);
         const BOOL ok = ::SetFileInformationByHandle(h, FileRenameInfoEx, info,
                                                      static_cast<DWORD>(buf_bytes));
+        if (ok) (void)::FlushFileBuffers(h);
         (void)::CloseHandle(h);
         return ok != 0;
     };
@@ -492,10 +621,14 @@ void atomic_replace(const fs::path& tmp, const fs::path& final_path,
     constexpr int k_max_attempts = 16;
     for (int attempt = 0; attempt < k_max_attempts; ++attempt) {
 #if defined(FILE_RENAME_FLAG_POSIX_SEMANTICS) && defined(FILE_RENAME_FLAG_REPLACE_IF_EXISTS)
-        if (try_posix_rename()) return;
+        if (try_posix_rename()) {
+            sync_parent_dir(final_path);
+            return;
+        }
 #endif
         if (::MoveFileExW(tmp.c_str(), final_path.c_str(),
                           MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+            sync_parent_dir(final_path);
             return;
         }
         err = ::GetLastError();
@@ -520,16 +653,7 @@ void atomic_replace(const fs::path& tmp, const fs::path& final_path,
     std::error_code ec;
     fs::rename(tmp, final_path, ec);
     if (ec) throw std::runtime_error(path_utf8(tmp) + ": rename failed: " + ec.message());
-    const fs::path parent = final_path.has_parent_path() ? final_path.parent_path() : fs::path(".");
-    int dir_fd = -1;
-    do {
-        dir_fd = ::open(parent.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-    } while (dir_fd < 0 && errno == EINTR);
-    if (dir_fd >= 0) {
-        while (::fsync(dir_fd) != 0 && errno == EINTR) {
-        }
-        (void)::close(dir_fd);
-    }
+    sync_parent_dir(final_path);
 #endif
 }
 
