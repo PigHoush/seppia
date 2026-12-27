@@ -137,9 +137,8 @@ void MtpDrafter::observe_slots(std::span<const draft::ObserveSlot> slots,
         auto sc = c.scope();
         auto h_in = c.alloc<__nv_bfloat16>(plan.total_rows, hidden);
         const int active_kv_slots = batch_staging_.stage_observe_batch(
-            slots, accepted_token_ids, taps_bf16_dev, hidden, slot_pool_,
-            rt_.runtime_state().rope_pos_delta, image_token_id(), h_in.data, host_tok_stage_,
-            stream);
+            slots, accepted_token_ids, taps_bf16_dev, hidden, slot_pool_, rt_.rope_pos_delta(),
+            image_token_id(), h_in.data, host_tok_stage_, stream);
         CUDA_CHECK(cudaMemcpyAsync(dev_tok_in_, host_tok_stage_,
                                    static_cast<std::size_t>(plan.total_rows) * sizeof(int32_t),
                                    cudaMemcpyHostToDevice, s));
@@ -196,9 +195,8 @@ draft::BatchProposeHandle MtpDrafter::propose_slots_begin(draft::Source source,
             slots[static_cast<std::size_t>(req_idx)].anchor_token_id};
         observe_tokens(anchor_arr);
     }
-    (void)batch_staging_.stage_propose_inputs(slots, batch, slot_pool_,
-                                              rt_.runtime_state().rope_pos_delta, image_token_id(),
-                                              stream);
+    (void)batch_staging_.stage_propose_inputs(slots, batch, slot_pool_, rt_.rope_pos_delta(),
+                                              image_token_id(), stream);
 
     auto s = static_cast<cudaStream_t>(stream);
     const int draft_vocab = active_draft_vocab();
@@ -305,9 +303,8 @@ void MtpDrafter::emit_kv_only_slot(nn::Ctx& c, int32_t slot_id, int tokens, cons
 
     auto sc = c.scope();
     std::optional<kernels::dense::Q8WorkspaceScope> q8_scope;
-    if (!c.is_measuring() && rt_.runtime_state().q8_workspace.data() != nullptr) {
-        q8_scope.emplace(rt_.runtime_state().q8_workspace.data(),
-                         rt_.runtime_state().q8_workspace.bytes());
+    if (!c.is_measuring() && rt_.q8_workspace().data() != nullptr) {
+        q8_scope.emplace(rt_.q8_workspace().data(), rt_.q8_workspace().bytes());
     }
     auto h = c.alloc<__nv_bfloat16>(tokens, hidden);
     auto x = c.alloc<__nv_bfloat16>(tokens, hidden);
@@ -402,9 +399,8 @@ void MtpDrafter::emit_kv_only_slots(nn::Ctx& c, int total_rows, int bucket_slots
 
     auto sc = c.scope();
     std::optional<kernels::dense::Q8WorkspaceScope> q8_scope;
-    if (!c.is_measuring() && rt_.runtime_state().q8_workspace.data() != nullptr) {
-        q8_scope.emplace(rt_.runtime_state().q8_workspace.data(),
-                         rt_.runtime_state().q8_workspace.bytes());
+    if (!c.is_measuring() && rt_.q8_workspace().data() != nullptr) {
+        q8_scope.emplace(rt_.q8_workspace().data(), rt_.q8_workspace().bytes());
     }
     auto h = c.alloc<__nv_bfloat16>(total_rows, hidden);
     auto x = c.alloc<__nv_bfloat16>(total_rows, hidden);
@@ -495,8 +491,7 @@ void MtpDrafter::run_kv_pairs_slot(int32_t slot_id, std::span<const int32_t> tok
     const int hidden = rt_.config().hidden;
     const int rope_delta =
         (slot_id >= 0 && slot_id < k_max_total_slots)
-            ? static_cast<int>(
-                  rt_.runtime_state().rope_pos_delta[static_cast<std::size_t>(slot_id)])
+            ? static_cast<int>(rt_.rope_pos_delta()[static_cast<std::size_t>(slot_id)])
             : 0;
     auto s = static_cast<cudaStream_t>(stream);
 
