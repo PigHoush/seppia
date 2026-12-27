@@ -771,9 +771,9 @@ void test_slot_pin_and_destroy_before_publish(const text::ChatFormat& fmt, Matri
             ~LifeToken() noexcept { t->on_destroy(); }
         };
         auto tok = std::make_shared<LifeToken>(tracker);
-        FakeConfig cfg = make_reply_cfg(id, fmt, "swap-ok");
+        ContractConfig cfg = make_reply_cfg(id, fmt, "swap-ok");
         cfg.on_start = [tok] {};
-        return std::make_unique<FakeEngine>(std::move(cfg));
+        return std::make_unique<ContractEngine>(std::move(cfg));
     };
 
     serve::ModelSpec spec;
@@ -869,7 +869,7 @@ void test_seven_step_sigterm_unwind_under_load(const text::ChatFormat& fmt, Matr
                 std::unique_lock lk(swap_mu);
                 swap_cv.wait_for(lk, std::chrono::seconds(2), [&] { return release_swap; });
             }
-            FakeConfig cfg = make_reply_cfg(sp.id, fmt, "stream token sequence");
+            ContractConfig cfg = make_reply_cfg(sp.id, fmt, "stream token sequence");
             if (sp.id == m1.id) {
                 cfg.default_tokens.assign(40, 101);
                 cfg.token_delay_s = 0.03;
@@ -881,7 +881,7 @@ void test_seven_step_sigterm_unwind_under_load(const text::ChatFormat& fmt, Matr
                     stream_cv.notify_all();
                 };
             }
-            return serve::LoadedModel{std::make_unique<FakeEngine>(std::move(cfg)), fmt};
+            return serve::LoadedModel{std::make_unique<ContractEngine>(std::move(cfg)), fmt};
         });
     SEPPIA_TEST_CHECK(router.load(m1.id).ok());
 
@@ -1052,7 +1052,7 @@ void test_butcher_admin_cancel_queued_swap_returns_503(const text::ChatFormat& f
             std::unique_lock lk(load_mu);
             load_cv.wait_for(lk, std::chrono::seconds(5), [&] { return release_m2; });
         }
-        return serve::LoadedModel{std::make_unique<FakeEngine>(make_reply_cfg(sp.id, fmt, "ok")),
+        return serve::LoadedModel{std::make_unique<ContractEngine>(make_reply_cfg(sp.id, fmt, "ok")),
                                   fmt};
     });
     SEPPIA_TEST_CHECK(router.load(m1.id).ok());
@@ -1144,9 +1144,9 @@ void test_butcher_adopt_loaded_vs_close(const text::ChatFormat& fmt, MatrixLedge
             ~LifeTok() noexcept { c->fetch_sub(1, std::memory_order_acq_rel); }
         };
         auto tok = std::make_shared<LifeTok>(live_engines);
-        FakeConfig cfg = make_reply_cfg(id, fmt, "v");
+        ContractConfig cfg = make_reply_cfg(id, fmt, "v");
         cfg.on_start = [tok] {};
-        return std::make_unique<FakeEngine>(std::move(cfg));
+        return std::make_unique<ContractEngine>(std::move(cfg));
     };
 
     serve::ModelSpec m1{.id = "adopt-close-m1", .max_model_len = 4096};
@@ -1181,7 +1181,7 @@ void test_butcher_sigterm_admin_drain_and_resume_locked(const text::ChatFormat& 
     std::condition_variable start_cv;
     bool req_started = false;
 
-    FakeConfig cfg = make_reply_cfg("sig-m1", fmt, "slow");
+    ContractConfig cfg = make_reply_cfg("sig-m1", fmt, "slow");
     cfg.default_tokens.assign(40, 101);
     cfg.token_delay_s = 0.025;
     cfg.on_start = [&] {
@@ -1195,7 +1195,7 @@ void test_butcher_sigterm_admin_drain_and_resume_locked(const text::ChatFormat& 
     serve::ModelSpec m1{.id = "sig-m1", .max_model_len = 4096};
     serve::RouterOptions ropts;
     serve::ModelRouter router({m1}, ropts);
-    router.adopt_loaded(m1.id, std::make_unique<FakeEngine>(std::move(cfg)), fmt);
+    router.adopt_loaded(m1.id, std::make_unique<ContractEngine>(std::move(cfg)), fmt);
 
     serve::ServerOptions sopts;
     sopts.separate_admin_listener = true;
