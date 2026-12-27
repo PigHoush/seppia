@@ -129,14 +129,12 @@ const DriverApi& driver() {
                              (dl.missing_sym ? dl.missing_sym : "unknown"));
 }
 
-void check_driver(CUresult result, const char* what) {
+void check_driver(CUresult result, const char* what, bool force_fatal = false) {
     if (result == CUDA_SUCCESS) return;
     const char* name = "unknown";
     driver().get_error_name(result, &name);
-    const int code = static_cast<int>(result);
-    throw seppia::DeviceError(code, is_fatal_cuda_error_code(code),
-                              std::string("cuda::Heap: ") + what + " failed: " +
-                                  (name ? name : "unknown"));
+    cuda::check_driver(static_cast<int>(result), name, (std::string("cuda::Heap: ") + what).c_str(),
+                       force_fatal);
 }
 
 CUmemAllocationProp make_prop(int device) noexcept {
@@ -245,19 +243,15 @@ VmmChunk::VmmChunk(std::size_t size, int id) : bytes(size), device(id) {
     CUmemGenericAllocationHandle allocation = 0;
     grant_.back([&] {
         const auto result = cu.mem_create(&allocation, bytes, &prop, 0);
-        if (classify_vmm_error(static_cast<int>(result)) == VmmErrorKind::exhausted) {
-            if (static_cast<int>(result) == static_cast<int>(cudaErrorOperatingSystem)) {
-                const cudaError_t probe = cudaStreamQuery(nullptr);
-                if (probe != cudaSuccess && probe != cudaErrorNotReady) {
-                    (void)cudaGetLastError();
-                    if (is_fatal_error(probe)) {
-                        check(probe, "cuMemCreate", __FILE__, __LINE__);
-                    }
-                }
-            }
+        const bool healthy = (static_cast<int>(result) == static_cast<int>(cudaErrorOperatingSystem))
+                                 ? is_device_healthy_after_os_error(id)
+                                 : false;
+        const auto kind = classify_vmm_error(static_cast<int>(result), healthy);
+        if (kind == VmmErrorKind::exhausted) {
             throw admission::Exhausted(resource, "cuMemCreate");
         }
-        check_driver(result, "cuMemCreate");
+        check_driver(result, "cuMemCreate",
+                     static_cast<int>(result) == static_cast<int>(cudaErrorOperatingSystem));
     }, [&] {
         if (allocation) check_driver(cu.mem_release(allocation), "cuMemRelease");
     });
@@ -277,7 +271,7 @@ void VmmChunk::unmap() {
 }
 
 void VmmChunk::drop() {
-    DeviceGuard guard(device);
+    NothrowDeviceGuard guard(device);
     std::exception_ptr unmap_error;
     if (address_) {
         try {
@@ -416,9 +410,7 @@ void Heap::ensure_reserved(std::size_t min_bytes) {
         return;
     }
     const DriverApi& cu = driver();
-    std::size_t free_bytes = 0;
-    std::size_t total_bytes = 0;
-    CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total_bytes));
+    const std::size_t total_bytes = device_vram_info(device_).total_bytes;
     const std::size_t max_alignable = std::numeric_limits<std::size_t>::max() - (gran - 1);
     if (min_bytes > max_alignable) throw std::bad_alloc();
     const std::size_t floor_bytes = math::align_up(std::max(min_bytes, gran), gran);

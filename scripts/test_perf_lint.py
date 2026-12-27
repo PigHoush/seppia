@@ -1093,6 +1093,9 @@ def test_raw_mem_get_info_guardrail() -> None:
             "src/models/muse_glimmer/state.cpp",
             "src/engine/live.cpp",
             "src/tier/host_ram.cpp",
+            "src/core/heap.cpp",
+            "src/core/cuda_check.h",
+            "src/gpu/device.cpp",
             "include/seppia/memory_plan.h",
         ):
             p = write_case(
@@ -1103,14 +1106,13 @@ def test_raw_mem_get_info_guardrail() -> None:
             hits = [f for f in perf_lint.scan_file(p, root=root) if f.rule == "raw-mem-get-info"]
             assert [h.line for h in hits] == [2, 3], f"{rel}: expected raw-mem-get-info on [2, 3], got {hits}"
 
-        for rel in ("src/core/capacity.cpp", "src/core/cuda_check.h", "src/gpu/device.cpp"):
-            p = write_case(
-                root,
-                rel,
-                "void f(std::size_t* a, std::size_t* b) {\n  cudaMemGetInfo(a, b);\n  cuMemGetInfo(a, b);\n}\n",
-            )
-            hits = [f for f in perf_lint.scan_file(p, root=root) if f.rule == "raw-mem-get-info"]
-            assert not hits, f"{rel}: allowed file must not hit raw-mem-get-info, got {hits}"
+        p_ok = write_case(
+            root,
+            "src/core/capacity.cpp",
+            "void f(std::size_t* a, std::size_t* b) {\n  cudaMemGetInfo(a, b);\n  cuMemGetInfo(a, b);\n}\n",
+        )
+        hits_ok = [f for f in perf_lint.scan_file(p_ok, root=root) if f.rule == "raw-mem-get-info"]
+        assert not hits_ok, f"src/core/capacity.cpp must not hit raw-mem-get-info, got {hits_ok}"
 
 
 def test_static_gpu_buffer_rule() -> None:
@@ -1885,6 +1887,104 @@ def test_serve_env_leak() -> None:
         assert not cli_hits, f"src/cli/ must not hit serve-env-leak: {cli_hits}"
 
 
+def test_c2a_device_dma_doorbell_rules() -> None:
+    with tempfile.TemporaryDirectory(prefix="perf_lint_c2a_") as td:
+        root = Path(td)
+        p_set = write_case(root, "src/gpu/bad_dev.cpp", "void f() { cudaSetDevice(0); }\n")
+        assert any(f.rule == "raw-set-device" for f in perf_lint.scan_file(p_set, root=root))
+        p_set_ok = write_case(root, "src/core/cuda_check.h", "void f() { cudaSetDevice(0); }\n")
+        assert not any(f.rule == "raw-set-device" for f in perf_lint.scan_file(p_set_ok, root=root))
+
+        p_stream = write_case(root, "src/models/common/bad_stream.h", "struct X { Stream last_stream_ = nullptr; };\n")
+        assert any(f.rule == "raw-nonowning-stream-member" for f in perf_lint.scan_file(p_stream, root=root))
+
+        p_bell = write_case(
+            root,
+            "src/models/common/spill/bad_bell.cpp",
+            "void f(Bell* b) { b->ring_ticket = 1; b->abort = 1; window_active.store(false); }\n",
+        )
+        bell_hits = [f for f in perf_lint.scan_file(p_bell, root=root) if f.rule == "raw-doorbell-protocol"]
+        assert bell_hits, f"expected raw-doorbell-protocol hit, got {bell_hits}"
+        p_bell_method_ok = write_case(root, "src/models/qwen4/ok_bell.cpp", "void f(Spill* s) { s->abort(); }\n")
+        assert not any(f.rule == "raw-doorbell-protocol" for f in perf_lint.scan_file(p_bell_method_ok, root=root))
+
+        p_304 = write_case(
+            root,
+            "src/core/capacity_host.h",
+            "PinStatus f(int c) { switch(c) { case 304: return PinStatus::exhausted; default: return PinStatus::ok; } }\n",
+        )
+        assert any(f.rule == "driver-error-non-device-error" for f in perf_lint.scan_file(p_304, root=root))
+        p_drv = write_case(
+            root,
+            "src/core/heap.cpp",
+            'void check_driver(CUresult r) { if (r) throw std::runtime_error("bad"); }\n',
+        )
+        assert any(f.rule == "driver-error-non-device-error" for f in perf_lint.scan_file(p_drv, root=root))
+
+        p_drain = write_case(root, "src/tier/dup_drain.cpp", "struct StreamDrain { Stream s; };\n")
+        assert any(f.rule == "local-stream-drain-dup" for f in perf_lint.scan_file(p_drain, root=root))
+
+        p_ring = write_case(
+            root,
+            "src/tier/bad_ring.cpp",
+            "struct R { std::array<cuda::PinnedHost, 2> slots; std::array<cuda::Event, 2> ring_ev; };\n",
+        )
+        assert any(f.rule == "direct-pinned-ring-bypass" for f in perf_lint.scan_file(p_ring, root=root))
+
+        p_verify = write_case(root, "src/models/common/bad_verify.cpp", "void f() { memory_ledger().verify(); }\n")
+        assert any(f.rule == "unscoped-ledger-verify" for f in perf_lint.scan_file(p_verify, root=root))
+
+        p_tl = write_case(
+            root,
+            "src/nn/bad_tl.cpp",
+            "void f() { thread_local cuda::PinnedRing<float> tl_ring; }\n",
+        )
+        assert any(f.rule == "static-gpu-buffer" for f in perf_lint.scan_file(p_tl, root=root))
+
+        p_noexcept = write_case(
+            root,
+            "src/core/memory.cpp",
+            "void DeviceBuffer::reset() noexcept { DeviceGuard g(device_); }\n",
+        )
+        assert any(
+            f.rule == "throwing-device-guard-in-noexcept" for f in perf_lint.scan_file(p_noexcept, root=root)
+        )
+
+
+def test_c2b_capacity_os_mem_rules() -> None:
+    with tempfile.TemporaryDirectory(prefix="perf_lint_c2b_") as td:
+        root = Path(td)
+        p_vram = write_case(root, "src/gpu/memory_plan.cpp", "void f() { (void)cuda::device_vram_info(0); }\n")
+        assert any(f.rule == "raw-vram-info-sizing" for f in perf_lint.scan_file(p_vram, root=root))
+
+        p_probe = write_case(root, "src/models/qwen4/probe.cpp", "void f() { (void)os::host_mem_info(); }\n")
+        assert any(f.rule == "probe-live-os-query" for f in perf_lint.scan_file(p_probe, root=root))
+
+        p_mem = write_case(
+            root,
+            "src/core/os/mem.cpp",
+            'bool f(HostMemInfo mem) { const char* k = "active_file"; (void)k; if (mem.total_bytes == 0) return true; return false; }\n',
+        )
+        mem_rules = {f.rule for f in perf_lint.scan_file(p_mem, root=root)}
+        assert "cgroup-active-file-reclaim" in mem_rules, mem_rules
+        assert "fail-open-ram-headroom" in mem_rules, mem_rules
+
+        p_pair = write_case(
+            root,
+            "src/gpu/bad_pair.cpp",
+            "void f() { auto t = os::ram_total_bytes(); auto a = os::ram_available_bytes(); (void)t; (void)a; }\n",
+        )
+        assert any(f.rule == "raw-os-ram-pair" for f in perf_lint.scan_file(p_pair, root=root))
+
+        write_case(
+            root,
+            "tests/cpu/gpu/bad_slack.cpp",
+            "void f(std::size_t used, std::size_t raw_free) { SEPPIA_TEST_CHECK(used <= raw_free + (std::size_t{64} << 30)); }\n",
+        )
+        findings, _ = perf_lint.scan_tree(root, check_stale_allowlists=False)
+        assert any(f.rule == "conservation-slack-ban" for f in findings), findings
+
+
 def test_live_repo_clean() -> None:
     findings, counts = perf_lint.scan_tree(perf_lint.ROOT)
     assert not findings, f"live repo has perf_lint findings: {findings}"
@@ -1930,8 +2030,10 @@ def main() -> int:
     test_empty_tree_fails_closed()
     test_dynamic_runtime_families_model_leak()
     test_serve_env_leak()
+    test_c2a_device_dma_doorbell_rules()
+    test_c2b_capacity_os_mem_rules()
     test_live_repo_clean()
-    print("PASS test_perf_lint (38/38)")
+    print("PASS test_perf_lint (39/39)")
     return 0
 
 
