@@ -3,11 +3,13 @@
 #include "core/check.h"
 #include "core/cuda_check.h"
 #include "core/math.h"
-#include "seppia/gpu.h"
 #include "models/common/dflash2_config.h"
 #include "models/common/registry.h"
 #include "models/muse_glimmer/internal.h"
 #include "models/muse_glimmer/vision.h"
+#include "seppia/gpu.h"
+
+#include <cuda_runtime.h>
 
 #include <algorithm>
 #include <memory>
@@ -18,8 +20,8 @@
 namespace seppia::models::muse_glimmer {
 namespace {
 
-std::unique_ptr<Model> make_runtime(const RuntimeConfig& cfg, edit::Plan edit_plan) {
-    return std::make_unique<Runtime>(cfg, std::move(edit_plan));
+std::unique_ptr<models::Model> make_model(const RuntimeConfig& cfg, edit::Plan edit_plan) {
+    return std::make_unique<Model>(cfg, std::move(edit_plan));
 }
 
 kv::Format require_kv_format(kv::Format fmt) {
@@ -33,23 +35,23 @@ kv::Format require_kv_format(kv::Format fmt) {
 
 }  // namespace
 
-void register_family() { models::register_factory(ArchFamily::muse_glimmer, &make_runtime); }
+void register_family() { models::register_factory(ArchFamily::muse_glimmer, &make_model); }
 
-Runtime::Runtime(const RuntimeConfig& cfg, edit::Plan edit_plan)
+Model::Model(const RuntimeConfig& cfg, edit::Plan edit_plan)
     : cfg_(cfg),
       model_(cfg.model.hidden > 0 ? cfg.model : default_model_config()),
       edit_plan_(std::move(edit_plan)),
       stream_(cuda::OwnedStream::create(true)),
-      state_(std::make_unique<State>()),
       graphs_enabled_(cfg.use_cuda_graphs) {
     (void)require_kv_format(cfg_.profile.precision.kv);
     cfg_.profile.precision.paths.pdl = gpu::PdlMode::off;
+    CUDA_CHECK(cudaGetDevice(&device_index_));
 
-    weights_ = load_weights_impl();
-    model_ = weights_->arch.to_model_config();
+    load_weights();
+    model_ = arch_.to_model_config();
 
     if (edit_plan_.is_active()) {
-        const int n_layers = weights_->arch.num_layers;
+        const int n_layers = arch_.num_layers;
         if (static_cast<int>(edit_plan_.attn.size()) > n_layers ||
             static_cast<int>(edit_plan_.mlp.size()) > n_layers) {
             throw std::invalid_argument(
@@ -59,8 +61,8 @@ Runtime::Runtime(const RuntimeConfig& cfg, edit::Plan edit_plan)
     }
 
     const int pt = kernels::attn::k_kv_page_tokens;
-    const int native_max = weights_->arch.max_pos_tokens > 0 ? weights_->arch.max_pos_tokens
-                                                             : std::max(cfg_.max_ctx_tokens, pt);
+    const int native_max = arch_.max_pos_tokens > 0 ? arch_.max_pos_tokens
+                                                    : std::max(cfg_.max_ctx_tokens, pt);
     const int max_ctx = std::clamp(cfg_.max_ctx_tokens, pt, std::max(pt, native_max));
     const int res_pages = math::ceil_div(max_ctx, pt);
     const int init_tokens =
@@ -71,79 +73,83 @@ Runtime::Runtime(const RuntimeConfig& cfg, edit::Plan edit_plan)
     if (cfg_.vision_mode != gpu::VisionMode::off && cfg_.vision_path) {
         const VisionConfig vcfg = parse_vision_config(*cfg_.vision_path, cfg_.model_path);
         vision_ = std::make_unique<VisionEncoder>(
-            *cfg_.vision_path, vcfg, model_.hidden, cfg_.facts, paths(),
-            stream_.get(), cfg_.vision_mode == gpu::VisionMode::resident, cfg_.vision_layout);
+            *cfg_.vision_path, vcfg, model_.hidden, cfg_.facts, paths(), stream_.get(),
+            cfg_.vision_mode == gpu::VisionMode::resident, cfg_.vision_layout);
     }
 
     init_perf_gates(cfg_.facts, cfg_.profile.precision.paths, graphs_enabled_, false, false);
 }
 
-image::GridSpec Runtime::vision_grid() const noexcept {
+image::GridSpec Model::vision_grid() const noexcept {
     return vision_ ? vision_grid_spec(vision_->config()) : vision_grid_spec();
 }
 
-Runtime::~Runtime() noexcept {
+Model::~Model() noexcept {
     if (stream_.get() != nullptr) {
         step_graphs_.clear(stream_.get());
+        slots_.drain_uploads();
+        if (flush_h2d_in_flight_ && ev_flush_h2d_done_) {
+            cuda::drain_teardown(ev_flush_h2d_done_);
+            flush_h2d_in_flight_ = false;
+        }
         cuda::drain_teardown(stream_.get());
     }
 }
 
-std::size_t Runtime::kv_bytes_for(int ctx_tokens) const noexcept {
-    const ArchParams& a = weights_->arch;
+std::size_t Model::kv_bytes_for(int ctx_tokens) const noexcept {
     const std::size_t full_b =
-        static_cast<std::size_t>(a.num_full_layers()) *
-        kernels::attn::gqa_visit_bytes(state_->kv_fmt, ctx_tokens, a.kv_heads, a.head_dim);
-    std::size_t total = full_b + swa_ring_slot_bytes(a);
-    if (kv::is_sealed(state_->kv_fmt)) {
-        total += static_cast<std::size_t>(a.num_full_layers()) *
-                 (2u * kernels::attn::gqa_seal_sink_bytes(a.kv_heads, a.head_dim) +
-                  2u * kernels::attn::gqa_seal_win_bytes(a.kv_heads, a.head_dim));
+        static_cast<std::size_t>(arch_.num_full_layers()) *
+        kernels::attn::gqa_visit_bytes(kv_.format, ctx_tokens, arch_.kv_heads, arch_.head_dim);
+    std::size_t total = full_b + swa_ring_slot_bytes(arch_);
+    if (kv::is_sealed(kv_.format)) {
+        total += static_cast<std::size_t>(arch_.num_full_layers()) *
+                 (2u * kernels::attn::gqa_seal_sink_bytes(arch_.kv_heads, arch_.head_dim) +
+                  2u * kernels::attn::gqa_seal_win_bytes(arch_.kv_heads, arch_.head_dim));
     }
     return total;
 }
 
-draft::SharedWeights Runtime::shared_drafter_weights() const noexcept {
+draft::SharedWeights Model::shared_drafter_weights() const noexcept {
     const int32_t img_tok =
-        (weights_->arch.image_token_id >= 0 && weights_->arch.image_token_id < weights_->arch.vocab_size)
-            ? weights_->arch.image_token_id
+        (arch_.image_token_id >= 0 && arch_.image_token_id < arch_.vocab_size)
+            ? arch_.image_token_id
             : 0;
     return draft::SharedWeights{
-        .embed = weights_->embed,
+        .embed = embed_,
         .embed_norm_dev = nullptr,
-        .unembed = weights_->lm_head,
-        .valid_vocab_size = weights_->arch.vocab_size,
+        .unembed = lm_head_,
+        .valid_vocab_size = arch_.vocab_size,
         .image_placeholder_token_id = img_tok,
-        .embed_on_host = weights_->embed_on_host,
-        .q8_workspace_dev = state_ ? state_->q8_workspace.data() : nullptr,
-        .q8_workspace_bytes = state_ ? state_->q8_workspace.bytes() : 0,
+        .embed_on_host = embed_on_host_,
+        .q8_workspace_dev = q8_workspace_.data(),
+        .q8_workspace_bytes = q8_workspace_.bytes(),
     };
 }
 
-void Runtime::bind_drafter(draft::Drafter* drafter) {
+void Model::bind_drafter(draft::Drafter* drafter) {
     drafter_ = drafter;
-    tap_slot_.assign(static_cast<std::size_t>(weights_->arch.num_layers), -1);
+    tap_slot_.assign(static_cast<std::size_t>(arch_.num_layers), -1);
     num_taps_ = 0;
     if (drafter_ == nullptr) {
-        state_->taps_arena = cuda::Arena{};
-        state_->dev_taps = nullptr;
-        state_->dev_taps_max_rows = 0;
-        state_->dev_taps_num_taps = 0;
-        state_->prefill_taps_arena = cuda::Arena{};
-        state_->dev_prefill_taps = nullptr;
-        state_->dev_prefill_taps_cap_rows = 0;
+        taps_arena_ = cuda::Arena{};
+        dev_taps_ = nullptr;
+        dev_taps_max_rows_ = 0;
+        dev_taps_num_taps_ = 0;
+        prefill_taps_arena_ = cuda::Arena{};
+        dev_prefill_taps_ = nullptr;
+        dev_prefill_taps_cap_rows_ = 0;
         invalidate_step_graphs();
         return;
     }
-    if (weights_->embed_on_host && drafter_->kind() == draft::Kind::dflash2) {
-        SEPPIA_CHECK(weights_->embed.format == weights::DenseFormat::bf16,
+    if (embed_on_host_ && drafter_->kind() == draft::Kind::dflash2) {
+        SEPPIA_CHECK(embed_.format == weights::DenseFormat::bf16,
                      "muse_glimmer::bind_drafter: DFlash2 with pinned host-staged embed requires "
                      "BF16 or UVA-mapped embed_tokens");
     }
     const std::span<const int> requested = drafter_->requested_tap_layers();
     for (int i = 0; i < static_cast<int>(requested.size()); ++i) {
         const int lid = requested[static_cast<std::size_t>(i)];
-        SEPPIA_CHECK(lid >= 0 && lid < weights_->arch.num_layers,
+        SEPPIA_CHECK(lid >= 0 && lid < arch_.num_layers,
                      "muse_glimmer::bind_drafter: tap layer index out of range");
         tap_slot_[static_cast<std::size_t>(lid)] = i;
     }
@@ -152,7 +158,7 @@ void Runtime::bind_drafter(draft::Drafter* drafter) {
     invalidate_step_graphs();
 }
 
-int Runtime::effective_prefill_chunk_tokens() const noexcept {
+int Model::effective_prefill_chunk_tokens() const noexcept {
     return std::max(1, cfg_.profile.prefill_chunk_tokens);
 }
 
