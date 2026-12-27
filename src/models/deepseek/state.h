@@ -36,6 +36,10 @@ namespace seppia::draft {
 class Drafter;
 }
 
+namespace seppia::models {
+struct StateBundle;
+}
+
 namespace seppia::models::deepseek {
 
 struct GraphKey {
@@ -63,7 +67,11 @@ struct GraphKey {
 };
 
 inline constexpr int k_step_batch_tokens = 8;
-inline constexpr int32_t k_slot_meta_magic = 0x44534D01;
+inline constexpr uint32_t k_state_bundle_magic = 0x44534D4Cu;
+inline constexpr uint32_t k_state_bundle_schema_version = 1u;
+inline constexpr int32_t k_slot_meta_magic = static_cast<int32_t>(k_state_bundle_magic);
+inline constexpr int32_t k_slot_meta_schema_version =
+    static_cast<int32_t>(k_state_bundle_schema_version);
 
 struct RuntimeStateConfig {
     int max_ctx_tokens = 0;
@@ -253,10 +261,10 @@ struct RuntimeState {
                         draft::Drafter* drafter, Stream stream,
                         std::function<void()> before_remap = {});
 
-    bool describe_page_segments(std::span<const int32_t> page_ids,
-                                std::optional<SlotRef> state_slot, cuda::PackPlan& plan) const;
-    std::vector<int32_t> pack_slot_metadata(SlotRef state_slot) const;
-    void unpack_slot_metadata(SlotRef state_slot, std::span<const int32_t> metadata, Stream stream);
+    bool describe_state_bundle(std::span<const int32_t> page_ids,
+                               std::optional<SlotRef> state_slot, std::size_t host_mirror_bytes,
+                               StateBundle& out_bundle) const;
+    bool apply_slot_metadata(SlotRef state_slot, std::span<const int32_t> metadata, Stream stream);
 
     int32_t* host_top_idx_buf(std::size_t count);
     int32_t* host_slot_idx_buf(std::size_t count);

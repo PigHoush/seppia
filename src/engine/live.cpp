@@ -15,6 +15,7 @@
 #include "core/perf.h"
 #include "core/stream.h"
 #include "edit/edit.h"
+#include "engine/kv_state.h"
 #include "engine/loop.h"
 #include "engine/memory_map.h"
 #include "engine/options.h"
@@ -747,26 +748,29 @@ class LiveEngine final : public Engine {
                                        std::optional<models::SlotRef> state_slot,
                                        std::vector<std::byte>& out_blob) -> bool {
             if (!runtime_) return false;
-            runtime_->prepare_page_transfer(runtime_->stream(), state_slot);
-            cuda::PackPlan pack_plan;
-            const bool has_vram = runtime_->describe_page_segments(page_ids, state_slot, pack_plan);
-            const std::size_t host_bytes = runtime_->host_kv_pages_bytes(page_ids);
-            const std::size_t total_bytes = (has_vram ? pack_plan.total_bytes : 0) + host_bytes;
+            runtime_->prepare_transfer(runtime_->stream(), state_slot);
+            models::StateBundle bundle{};
+            if (!runtime_->describe_state_bundle(page_ids, state_slot, bundle)) return false;
+            SEPPIA_CHECK(bundle.family_magic != 0u && bundle.schema_version >= 1u,
+                         "invalid StateBundle header in snapshot_pages_to_bytes");
+            const std::size_t vram_bytes = bundle.vram_segments.total_bytes;
+            const std::size_t host_bytes = bundle.host_mirror_bytes;
+            const std::size_t total_bytes = bundle.total_bytes();
             if (total_bytes == 0) return false;
-            if (pack_plan.total_bytes == 0) {
+            if (vram_bytes == 0) {
                 out_blob.resize(host_bytes);
                 runtime_->pack_host_kv_pages(page_ids, 0, host_bytes, out_blob.data());
                 return true;
             }
-            return submit_park(pack_plan, [&](Stream aux) {
+            return submit_park(bundle.vram_segments, [&](Stream aux) {
                 out_blob.resize(total_bytes);
-                if (!transfer_pages_d2h(pack_plan, 0, pack_plan.total_bytes, out_blob.data(), false,
+                if (!transfer_pages_d2h(bundle.vram_segments, 0, vram_bytes, out_blob.data(), false,
                                         aux)) {
                     return false;
                 }
                 if (host_bytes > 0) {
                     runtime_->pack_host_kv_pages(page_ids, 0, host_bytes,
-                                                 out_blob.data() + pack_plan.total_bytes);
+                                                 out_blob.data() + vram_bytes);
                 }
                 return true;
             });
@@ -776,19 +780,20 @@ class LiveEngine final : public Engine {
                                   std::optional<models::SlotRef> state_slot, uint64_t protected_id,
                                   uint64_t& out_store_id) -> bool {
             if (!store_ || !runtime_) return false;
-            runtime_->prepare_page_transfer(runtime_->stream(), state_slot);
-            cuda::PackPlan pack_plan;
-            const bool has_vram = runtime_->describe_page_segments(page_ids, state_slot, pack_plan);
-            const std::size_t host_bytes = runtime_->host_kv_pages_bytes(page_ids);
-            const std::size_t vram_bytes = has_vram ? pack_plan.total_bytes : 0;
-            const std::size_t total_bytes = vram_bytes + host_bytes;
+            runtime_->prepare_transfer(runtime_->stream(), state_slot);
+            models::StateBundle bundle{};
+            if (!runtime_->describe_state_bundle(page_ids, state_slot, bundle)) return false;
+            SEPPIA_CHECK(bundle.family_magic != 0u && bundle.schema_version >= 1u,
+                         "invalid StateBundle header in park_pages");
+            const std::size_t vram_bytes = bundle.vram_segments.total_bytes;
+            const std::size_t total_bytes = bundle.total_bytes();
             if (total_bytes == 0) return false;
             auto write_combined = [&](std::size_t offset_bytes, std::size_t chunk_bytes,
                                       std::byte* host_dst, bool host_is_pinned, Stream stream) {
                 std::size_t done = 0;
                 if (offset_bytes < vram_bytes) {
                     const std::size_t take_vram = std::min(chunk_bytes, vram_bytes - offset_bytes);
-                    if (!transfer_pages_d2h(pack_plan, offset_bytes, take_vram, host_dst,
+                    if (!transfer_pages_d2h(bundle.vram_segments, offset_bytes, take_vram, host_dst,
                                             host_is_pinned, stream)) {
                         return false;
                     }
@@ -808,7 +813,7 @@ class LiveEngine final : public Engine {
                 out_store_id = *id;
                 return true;
             }
-            return submit_park(pack_plan, [&](Stream aux) {
+            return submit_park(bundle.vram_segments, [&](Stream aux) {
                 const auto id =
                     store_->park_chunked(entry, total_bytes, write_combined, aux, protected_id);
                 if (!id) return false;
@@ -821,19 +826,21 @@ class LiveEngine final : public Engine {
                                      std::optional<models::SlotRef> state_slot,
                                      CancelToken cancel) -> bool {
             if (!store_ || !runtime_ || cancel.is_requested()) return false;
-            runtime_->prepare_page_transfer(runtime_->stream(), state_slot);
-            cuda::PackPlan pack_plan;
-            const bool has_vram = runtime_->describe_page_segments(page_ids, state_slot, pack_plan);
-            const std::size_t host_bytes = runtime_->host_kv_pages_bytes(page_ids);
-            const std::size_t vram_bytes = has_vram ? pack_plan.total_bytes : 0;
-            const std::size_t total_bytes = vram_bytes + host_bytes;
+            runtime_->prepare_transfer(runtime_->stream(), state_slot);
+            models::StateBundle bundle{};
+            if (!runtime_->describe_state_bundle(page_ids, state_slot, bundle)) return false;
+            SEPPIA_CHECK(bundle.family_magic != 0u && bundle.schema_version >= 1u,
+                         "invalid StateBundle header in restore_pages");
+            const std::size_t vram_bytes = bundle.vram_segments.total_bytes;
+            const std::size_t host_bytes = bundle.host_mirror_bytes;
+            const std::size_t total_bytes = bundle.total_bytes();
             if (total_bytes == 0) return false;
             const std::size_t chunk_cap_bytes = vram_bytes > 0 ? park_capacity(vram_bytes) : 1;
             if (chunk_cap_bytes == 0) return false;
             const Stream aux = aux_park_stream_.get();
-            cuda::SegmentCursor cursor(pack_plan.segments);
+            cuda::SegmentCursor cursor(bundle.vram_segments.segments);
             std::vector<cuda::DmaCopy> dma_ops;
-            dma_ops.reserve(std::min<std::size_t>(pack_plan.segments.size(), 256u));
+            dma_ops.reserve(std::min<std::size_t>(bundle.vram_segments.segments.size(), 256u));
             std::size_t restored_pos = 0;
             bool host_pages_unpacked = false;
             auto read_chunk = [&](std::size_t offset_bytes, std::size_t chunk_bytes,
@@ -878,34 +885,35 @@ class LiveEngine final : public Engine {
             };
             park_src_ready_ev_.record(runtime_->stream());
             park_src_ready_ev_.wait(aux);
-            struct RestoreInvalidateGuard {
+            struct RestoreInvalidateScope {
                 models::ModelRuntime* rt = nullptr;
                 std::span<const int32_t> pages{};
                 Stream sync_stream = nullptr;
                 bool* dirty = nullptr;
-                ~RestoreInvalidateGuard() noexcept {
+                ~RestoreInvalidateScope() noexcept {
                     if (dirty != nullptr && *dirty && rt != nullptr) {
                         if (sync_stream != nullptr) cuda::drain_teardown(sync_stream);
                         try {
-                            rt->invalidate_kv_pages(pages);
+                            engine::invalidate_restored_host_pages(*rt, pages);
                         } catch (...) {
                         }
                     }
                 }
-            } invalidate_guard{runtime_.get(), page_ids, aux, &host_pages_unpacked};
+            } invalidate_scope{runtime_.get(), page_ids, aux, &host_pages_unpacked};
             bool restored = false;
             try {
-                restored = store_->restore_chunked(store_id, total_bytes, read_chunk, aux, cancel);
+                restored = store_->restore_chunked(store_id, total_bytes, read_chunk, aux, cancel,
+                                                   bundle.requires_host_visible_sync);
                 if (restored && !cancel.is_requested()) {
                     SEPPIA_CHECK(restored_pos == total_bytes &&
                                      (vram_bytes == 0 ||
                                       (cursor.done() && cursor.position() == vram_bytes)),
                                  "incomplete KV restore");
                     if (host_bytes > 0) {
-                        runtime_->invalidate_kv_pages(page_ids);
+                        engine::invalidate_restored_host_pages(*runtime_, page_ids);
                         host_pages_unpacked = false;
                     }
-                    runtime_->finalize_page_unpack(aux, state_slot);
+                    runtime_->finalize_unpack(aux, state_slot);
                 }
             } catch (...) {
                 cuda::sync_setup(aux);

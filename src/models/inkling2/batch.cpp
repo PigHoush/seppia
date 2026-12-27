@@ -30,6 +30,15 @@ namespace {
 namespace dense = kernels::dense;
 
 constexpr std::size_t k_align = 256;
+constexpr uint32_t k_state_bundle_magic = 0x494E4B32u;
+constexpr uint32_t k_state_bundle_schema_version = 1u;
+constexpr std::size_t k_slot_metadata_words = 6u;
+
+bool is_valid_slot_ref(const State& st, SlotRef ref) noexcept {
+    if (ref.kind == SlotKind::active) return ref.id >= 0 && ref.id < st.max_slots;
+    if (ref.kind == SlotKind::checkpoint) return ref.id >= 0 && ref.id < st.checkpoint_slots;
+    return false;
+}
 
 int resolve_phys_slot(const State& st, SlotRef ref) {
     if (ref.kind == SlotKind::active) {
@@ -552,10 +561,50 @@ SlotSampleResult Inkling2Runtime::sample_logits_row(int32_t slot_id, const float
                                                       stream_.get());
 }
 
-bool Inkling2Runtime::describe_page_segments(std::span<const int32_t> page_ids,
-                                             std::optional<SlotRef> state_slot,
-                                             cuda::PackPlan& plan) const {
-    describe_inkling2_segments(*state_, page_ids, state_slot, plan);
+void Inkling2Runtime::prepare_transfer(Stream stream, std::optional<SlotRef> state_slot) {
+    (void)stream;
+    (void)state_slot;
+}
+
+bool Inkling2Runtime::describe_state_bundle(std::span<const int32_t> page_ids,
+                                            std::optional<SlotRef> state_slot,
+                                            StateBundle& out_bundle) const {
+    out_bundle = StateBundle{};
+    if (!state_) return false;
+    if (state_slot.has_value() && !is_valid_slot_ref(*state_, *state_slot)) return false;
+    describe_inkling2_segments(*state_, page_ids, state_slot, out_bundle.vram_segments);
+    out_bundle.host_mirror_bytes = host_kv_pages_bytes(page_ids);
+    out_bundle.requires_host_visible_sync = (out_bundle.host_mirror_bytes > 0);
+    out_bundle.family_magic = k_state_bundle_magic;
+    out_bundle.schema_version = k_state_bundle_schema_version;
+    if (state_slot.has_value()) {
+        out_bundle.slot_metadata = {
+            static_cast<int32_t>(k_state_bundle_magic),
+            static_cast<int32_t>(k_state_bundle_schema_version),
+            static_cast<int32_t>(state_->kv_format),
+            static_cast<int32_t>(arch_.full_visits),
+            static_cast<int32_t>(arch_.sliding_visits),
+            static_cast<int32_t>(arch_.window),
+        };
+    }
+    return !out_bundle.empty();
+}
+
+void Inkling2Runtime::finalize_unpack(Stream stream, std::optional<SlotRef> state_slot) {
+    (void)stream;
+    (void)state_slot;
+}
+
+bool Inkling2Runtime::apply_slot_metadata(SlotRef state_slot,
+                                          std::span<const int32_t> metadata) {
+    if (!state_ || !is_valid_slot_ref(*state_, state_slot)) return false;
+    if (metadata.size() != k_slot_metadata_words) return false;
+    if (static_cast<uint32_t>(metadata[0]) != k_state_bundle_magic) return false;
+    if (static_cast<uint32_t>(metadata[1]) != k_state_bundle_schema_version) return false;
+    if (metadata[2] != static_cast<int32_t>(state_->kv_format)) return false;
+    if (metadata[3] != static_cast<int32_t>(arch_.full_visits)) return false;
+    if (metadata[4] != static_cast<int32_t>(arch_.sliding_visits)) return false;
+    if (metadata[5] != static_cast<int32_t>(arch_.window)) return false;
     return true;
 }
 

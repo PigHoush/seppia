@@ -115,57 +115,57 @@ void Loop::invalidate_pending_batch_draft_slot(int32_t slot_id) noexcept {
     }
 }
 
-void Loop::release_idle_slot0() noexcept {
+void Loop::release_idle_warm() noexcept {
     if (grammar_worker_ != nullptr) grammar_worker_->cancel_slot(0);
-    if (!idle_slot0_.active) return;
-    idle_slot0_ = {};
+    if (!kv_state_.has_idle_warm()) return;
+    kv_state_.clear_idle_warm_metadata();
     spec_gate_.release_slot(0);
     try {
-        kv_pool_.release_slot(0);
-        flush_invalidated_kv_pages();
+        kv_state_.release_slot(0);
     } catch (...) {
     }
     reset_slot_and_drafter(0);
 }
 
-bool Loop::try_admit_idle_slot0(const std::shared_ptr<Request>& req,
-                                std::vector<int32_t>& full_tokens) {
-    if (!idle_slot0_.active) return false;
+bool Loop::try_admit_idle_warm(const std::shared_ptr<Request>& req,
+                               std::vector<int32_t>& full_tokens) {
+    if (!kv_state_.has_idle_warm()) return false;
     if (!req->cache_prompt) {
         if (store_ != nullptr && cfg_.cache_isolation != tier::CacheIsolation::off) {
-            (void)park_idle_slot0_to_tier();
+            (void)park_idle_warm_to_tier();
         }
-        release_idle_slot0();
+        release_idle_warm();
         return false;
     }
     if (!active_.empty() || cfg_.cache_isolation == tier::CacheIsolation::off) {
-        release_idle_slot0();
+        release_idle_warm();
         return false;
     }
     if (!req->cache_parkable) {
-        if (store_ != nullptr) (void)park_idle_slot0_to_tier();
-        release_idle_slot0();
+        if (store_ != nullptr) (void)park_idle_warm_to_tier();
+        release_idle_warm();
         return false;
     }
+    const WarmSlot& warm_ref = kv_state_.idle_warm();
     const uint64_t effective_tenant_ns =
         tier::effective_tenant_ns(cfg_.cache_isolation, req->tenant_ns);
-    const std::size_t cached_tokens = idle_slot0_.tokens.size();
-    bool matches = (effective_tenant_ns == idle_slot0_.tenant_ns) &&
+    const std::size_t cached_tokens = warm_ref.tokens.size();
+    bool matches = (effective_tenant_ns == warm_ref.tenant_ns) &&
                    (full_tokens.size() > cached_tokens) &&
-                   std::equal(idle_slot0_.tokens.begin(), idle_slot0_.tokens.end(),
+                   std::equal(warm_ref.tokens.begin(), warm_ref.tokens.end(),
                               full_tokens.begin());
-    if (matches && (!idle_slot0_.image_digests.empty() || !req->image_digests.empty())) {
+    if (matches && (!warm_ref.image_digests.empty() || !req->image_digests.empty())) {
         std::size_t prefix_image_count = 0;
         for (const auto& image : req->image_digests) {
             if (image.start_token >= static_cast<int>(cached_tokens)) break;
             if (image.start_token + image.token_count > static_cast<int>(cached_tokens) ||
-                prefix_image_count >= idle_slot0_.image_digests.size() ||
-                !(idle_slot0_.image_digests[prefix_image_count++] == image)) {
+                prefix_image_count >= warm_ref.image_digests.size() ||
+                !(warm_ref.image_digests[prefix_image_count++] == image)) {
                 matches = false;
                 break;
             }
         }
-        if (prefix_image_count != idle_slot0_.image_digests.size()) matches = false;
+        if (prefix_image_count != warm_ref.image_digests.size()) matches = false;
     }
     if (!matches) {
         if (store_ != nullptr) {
@@ -175,9 +175,9 @@ bool Loop::try_admit_idle_slot0(const std::shared_ptr<Request>& req,
                     full_tokens, min_toks, effective_tenant_ns, req->image_digests)) {
                 protected_id = incoming_hit->id;
             }
-            (void)park_idle_slot0_to_tier(protected_id, true);
+            (void)park_idle_warm_to_tier(protected_id, true);
         }
-        release_idle_slot0();
+        release_idle_warm();
         return false;
     }
 
@@ -203,13 +203,13 @@ bool Loop::try_admit_idle_slot0(const std::shared_ptr<Request>& req,
     if (avail_pages < pref_delta_pages) {
         const int max_possible_avail = avail_pages + (ks.reserved_max_pages - ks.mapped_pages);
         if (max_possible_avail < min_delta_pages) {
-            if (store_ != nullptr) (void)park_idle_slot0_to_tier(0, true);
-            release_idle_slot0();
+            if (store_ != nullptr) (void)park_idle_warm_to_tier(0, true);
+            release_idle_warm();
             if (max_possible_avail + ks.active_pinned_checkpoint_pages >= min_delta_pages) {
                 return false;
             }
             throw std::runtime_error(
-                "engine::Loop::try_admit_idle_slot0: prompt exceeds KV pool capacity");
+                "engine::Loop::try_admit_idle_warm: prompt exceeds KV pool capacity");
         }
         const int min_needed_mapped =
             ks.mapped_pages + std::max(0, min_delta_pages - avail_pages);
@@ -224,20 +224,20 @@ bool Loop::try_admit_idle_slot0(const std::shared_ptr<Request>& req,
         ks = kv_pool_.stats();
         const int post_avail = ks.free_pages + ks.evictable_unpinned_pages();
         if (post_avail < min_delta_pages) {
-            if (store_ != nullptr) (void)park_idle_slot0_to_tier(0, true);
-            release_idle_slot0();
+            if (store_ != nullptr) (void)park_idle_warm_to_tier(0, true);
+            release_idle_warm();
             if (post_avail + ks.active_pinned_checkpoint_pages >= min_delta_pages) return false;
             throw std::runtime_error(
-                "engine::Loop::try_admit_idle_slot0: prompt exceeds KV pool capacity after growth "
+                "engine::Loop::try_admit_idle_warm: prompt exceeds KV pool capacity after growth "
                 "refusal");
         }
     }
 
+    const WarmSlot warm = kv_state_.take_idle_warm();
     const int start_pos_tokens = static_cast<int>(cached_tokens);
-    const int saved_split = idle_slot0_.saved_split;
-    const bool drafter_synced = idle_slot0_.drafter_synced;
-    idle_slot0_ = {};
-    AdmitSlotGuard slot_guard{*this, 0, false};
+    const int saved_split = warm.saved_split;
+    const bool drafter_synced = warm.drafter_synced;
+    auto slot_guard = make_admit_scope(0);
     if (grammar_worker_ != nullptr) grammar_worker_->cancel_slot(0);
 
     kv_pool_.rebind_slot_request(0, req->id);
@@ -284,7 +284,7 @@ bool Loop::try_admit_idle_slot0(const std::shared_ptr<Request>& req,
         req->billing_frozen = true;
     }
     active_.push_back(std::move(active_req));
-    slot_guard.release();
+    slot_guard.commit(SlotState::Prefilling);
     active_request_count_.store(static_cast<int>(active_.size()), std::memory_order_release);
     return true;
 }
@@ -425,7 +425,7 @@ bool Loop::step_solo_spec(ActiveReq& active_req) {
     const int final_pages = static_cast<int>(kv_pool_.slot_pages(active_req.slot_id).size());
     const int keep_pages = math::ceil_div(std::max(1, active_req.seq_tokens), page_tokens);
     if (keep_pages < final_pages) {
-        kv_pool_.trim_tail_pages(active_req.slot_id, keep_pages);
+        kv_state_.trim_tail_pages(active_req.slot_id, keep_pages);
         sync_slot_pages_trimmed(active_req.slot_id, final_pages);
     }
 
@@ -1180,7 +1180,7 @@ void Loop::commit_batch_results(std::span<const std::size_t> decode_indices,
         const int after_pages = static_cast<int>(kv_pool_.slot_pages(active_req.slot_id).size());
         const int keep_pages = math::ceil_div(std::max(1, active_req.seq_tokens), page_tokens);
         if (keep_pages < after_pages) {
-            kv_pool_.trim_tail_pages(active_req.slot_id, keep_pages);
+            kv_state_.trim_tail_pages(active_req.slot_id, keep_pages);
             sync_slot_pages_trimmed(active_req.slot_id, after_pages);
         }
         if (emit.grammar_rejected) {
@@ -1318,7 +1318,7 @@ void Loop::commit_batch_results(std::span<const std::size_t> decode_indices,
         target->slot_id = -1;
         invalidate_pending_batch_draft_slot(old_slot_id);
         spec_gate_.release_slot(old_slot_id);
-        kv_pool_.release_slot(old_slot_id);
+        kv_state_.release_slot(old_slot_id);
         reset_slot_and_drafter(old_slot_id);
 
         const std::shared_ptr<Request>& req = target->req;
@@ -1352,7 +1352,7 @@ void Loop::commit_batch_results(std::span<const std::size_t> decode_indices,
             continue;
         }
 
-        AdmitSlotGuard slot_guard{*this, new_slot_id, false};
+        auto slot_guard = make_admit_scope(new_slot_id);
         if (new_slot_id != old_slot_id) invalidate_pending_batch_draft_slot(new_slot_id);
         const int start_pos_tokens = use_l1_match ? match.reused_tokens : 0;
         if (use_l1_match && match.checkpoint_slot >= 0) {
@@ -1386,7 +1386,7 @@ void Loop::commit_batch_results(std::span<const std::size_t> decode_indices,
         runtime_.set_slot_modifiers(new_slot_id, req->sampling, penalty_history);
 
         target->slot_id = new_slot_id;
-        slot_guard.release();
+        slot_guard.commit(SlotState::Prefilling);
         target->target_prefill_tokens = static_cast<int>(target->all_tokens.size());
         target->prefill_pos = start_pos_tokens;
         target->seq_tokens = start_pos_tokens;

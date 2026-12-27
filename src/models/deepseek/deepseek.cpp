@@ -478,32 +478,27 @@ KvResidentRuntimeStats DeepSeekRuntime::kv_resident_stats() const noexcept {
     };
 }
 
-void DeepSeekRuntime::prepare_page_transfer(Stream stream,
-                                            std::optional<SlotRef> /*state_slot*/) {
+void DeepSeekRuntime::prepare_transfer(Stream stream, std::optional<SlotRef> /*state_slot*/) {
     if (state_ && state_->kv_resident_active()) {
         state_->kv_resident->drain_d2h_host();
         cuda::sync_download(stream != nullptr ? stream : stream_.get());
     }
 }
 
-bool DeepSeekRuntime::describe_page_segments(std::span<const int32_t> page_ids,
-                                             std::optional<SlotRef> state_slot,
-                                             cuda::PackPlan& plan) const {
+bool DeepSeekRuntime::describe_state_bundle(std::span<const int32_t> page_ids,
+                                            std::optional<SlotRef> state_slot,
+                                            StateBundle& out_bundle) const {
+    out_bundle = StateBundle{};
     if (!state_) return false;
-    return state_->describe_page_segments(page_ids, state_slot, plan);
+    return state_->describe_state_bundle(page_ids, state_slot, host_kv_pages_bytes(page_ids),
+                                         out_bundle);
 }
 
-void DeepSeekRuntime::finalize_page_unpack(Stream /*stream*/,
-                                           std::optional<SlotRef> /*state_slot*/) {}
+void DeepSeekRuntime::finalize_unpack(Stream /*stream*/, std::optional<SlotRef> /*state_slot*/) {}
 
-std::vector<int32_t> DeepSeekRuntime::pack_slot_metadata(SlotRef state_slot) const {
-    if (!state_) return {};
-    return state_->pack_slot_metadata(state_slot);
-}
-
-void DeepSeekRuntime::unpack_slot_metadata(SlotRef state_slot, std::span<const int32_t> metadata) {
+bool DeepSeekRuntime::apply_slot_metadata(SlotRef state_slot, std::span<const int32_t> metadata) {
     ensure_state();
-    state_->unpack_slot_metadata(state_slot, metadata, stream_.get());
+    return state_->apply_slot_metadata(state_slot, metadata, stream_.get());
 }
 
 SlotSampleResult DeepSeekRuntime::sample_slot_logits(int32_t slot_id, const SlotSampling& sampling,

@@ -3225,7 +3225,220 @@ def scan_file(
     out.extend(find_model_fastpath_hazards(rel, comment_free, masked, lines))
     out.extend(find_dispatch_monotonicity_hazards(rel, masked, lines, device_ranges=dev_spans))
     out.extend(find_memory_contract_hazards(rel, comment_free, masked, lines))
+    out.extend(find_c3_kv_tier_hazards(rel, comment_free, masked, lines))
     return out
+
+
+C3_UNMANAGED_PAGE_RELEASE_RE = re.compile(
+    r"\bkv_pool_\.(?:release_slot|preempt_slot|trim_tail_pages|evict_cached_above|cow_page)\s*\("
+)
+C3_SCATTERED_INVALIDATE_FENCE_RE = re.compile(
+    r"\b(?:flush_invalidated_kv_pages|invalidate_kv_pages)\s*\(|(?<!kv_state_\.)\bfence_park_reads\s*\("
+)
+C3_UNTRANSACTED_SHRINK_RE = re.compile(r"\bshrink_kv_pages\s*\(")
+C3_LEGACY_PARALLEL_FSM_RE = re.compile(
+    r"\b(?:SealCheckpoint|IdleSlot0|k_spill_id_bit|disk::OpenOptions)\b"
+)
+C3_WRITE_DIRECT_RE = re.compile(r"\bwrite_direct_file\s*\(")
+C3_WRITE_BUFFERED_RE = re.compile(r"\bwrite_buffered_file\s*\(")
+C3_ENOSPC_GUARD_RE = re.compile(r"\b(?:WriteStatus::enospc|IoErrorClass::enospc)\b")
+C3_RAW_RENAME_RE = re.compile(r"(?:\bstd::filesystem|\bfs)::rename\s*\(|\bMoveFileExW\s*\(")
+C3_TIER_DMA_ASYNC_RE = re.compile(
+    r"\b(?:copy_spans_d2h|copy_spans_h2d|copy_spans_d2h_slice|copy_spans_h2d_slice|cudaMemcpy(?:2D)?Async)\s*\("
+)
+C3_DRAIN_GUARD_RE = re.compile(r"\b(?:StreamDrain|DrainGuard|StreamDrainGuard)\b")
+C3_WAIT_SLOT_RE = re.compile(r"\bwait_slot_locked\s*\(")
+C3_HOST_READ_SYNC_RE = re.compile(r"\b(?:restore_chunked|read_chunk|memcpy)\b")
+C3_MAPPED_FILE_RE = re.compile(r"\b(?:os::)?MappedFile\b")
+C3_ATOMIC_REPLACE_DEF_RE = re.compile(r"\batomic_replace\s*\([^)]*\)[^{;]*\{")
+
+
+def _enclosing_func_slice(masked: str, pos: int) -> str:
+    """Return the enclosing brace block around pos (walking out to top/class-level function body)."""
+    n = len(masked)
+    depth = 0
+    best_open = -1
+    i = pos
+    while i >= 0:
+        ch = masked[i]
+        if ch == "}":
+            depth += 1
+        elif ch == "{":
+            if depth == 0:
+                best_open = i
+                # Keep walking if inside an inner block of a function; stop at class/namespace or top-level function.
+                pre = masked[max(0, i - 160) : i].rstrip()
+                if re.search(r"\)\s*(?:const\s*)?(?:noexcept\s*)?(?:override\s*)?(?:final\s*)?$", pre):
+                    break
+            else:
+                depth -= 1
+        i -= 1
+    if best_open < 0:
+        return masked
+    end = _matching_brace_end(masked, best_open)
+    return masked[best_open : end + 1] if end > best_open else masked[best_open:n]
+
+
+def find_c3_kv_tier_hazards(
+    rel: str,
+    comment_free: str,
+    masked: str,
+    raw_lines: list[str],
+) -> list[Finding]:
+    """Enforce Wave C3 KV/tier state machine & crash-consistency invariants."""
+    findings: list[Finding] = []
+    mk_lines = masked.splitlines()
+
+    if rel.startswith("src/engine/") and rel not in ("src/engine/kv_state.cpp", "src/engine/kv_state.h"):
+        if not rel.startswith("src/engine/kv_pool"):
+            for m in C3_UNMANAGED_PAGE_RELEASE_RE.finditer(masked):
+                ln = masked.count("\n", 0, m.start()) + 1
+                if not is_allowed(raw_lines, ln - 1):
+                    findings.append(
+                        Finding(
+                            rel,
+                            ln,
+                            "kv-unmanaged-page-release",
+                            f"direct {m.group(0).strip()} bypasses KvState managed reclaim",
+                        )
+                    )
+        for m in C3_SCATTERED_INVALIDATE_FENCE_RE.finditer(masked):
+            ln = masked.count("\n", 0, m.start()) + 1
+            if not is_allowed(raw_lines, ln - 1):
+                findings.append(
+                    Finding(
+                        rel,
+                        ln,
+                        "kv-scattered-invalidate-or-fence",
+                        f"scattered {m.group(0).strip()} outside src/engine/kv_state.cpp",
+                    )
+                )
+        for m in C3_UNTRANSACTED_SHRINK_RE.finditer(masked):
+            ln = masked.count("\n", 0, m.start()) + 1
+            if not is_allowed(raw_lines, ln - 1):
+                findings.append(
+                    Finding(
+                        rel,
+                        ln,
+                        "kv-untransacted-vmm-shrink",
+                        "direct shrink_kv_pages() call outside KvState::kv_shrink transaction",
+                    )
+                )
+
+    if rel.startswith("src/"):
+        for m in C3_LEGACY_PARALLEL_FSM_RE.finditer(masked):
+            ln = masked.count("\n", 0, m.start()) + 1
+            if not is_allowed(raw_lines, ln - 1):
+                findings.append(
+                    Finding(
+                        rel,
+                        ln,
+                        "kv-legacy-parallel-fsm",
+                        f"deleted legacy identifier '{m.group(0)}' reintroduced",
+                    )
+                )
+
+    if rel.startswith("src/tier/"):
+        for m in C3_WRITE_DIRECT_RE.finditer(masked):
+            ln = masked.count("\n", 0, m.start()) + 1
+            if is_allowed(raw_lines, ln - 1):
+                continue
+            body = _enclosing_func_slice(masked, m.start())
+            rel_start = body.find("write_direct_file")
+            tail = body[rel_start:] if rel_start >= 0 else body
+            mb = C3_WRITE_BUFFERED_RE.search(tail)
+            if mb and not C3_ENOSPC_GUARD_RE.search(tail[: mb.start()]):
+                buf_ln = masked.count("\n", 0, m.start() + mb.start()) + 1
+                findings.append(
+                    Finding(
+                        rel,
+                        buf_ln,
+                        "tier-enospc-buffered-fallback",
+                        "write_buffered_file() follows write_direct_file() without explicit WriteStatus::enospc guard",
+                    )
+                )
+
+    if rel == "src/core/os/fs.cpp":
+        for m in C3_ATOMIC_REPLACE_DEF_RE.finditer(masked):
+            brace = m.end() - 1
+            end = _matching_brace_end(masked, brace)
+            body = masked[brace : end + 1] if end > brace else masked[brace:]
+            ln = masked.count("\n", 0, m.start()) + 1
+            if not is_allowed(raw_lines, ln - 1):
+                if "sync_parent_dir" not in body and "fsync(" not in body:
+                    findings.append(
+                        Finding(
+                            rel,
+                            ln,
+                            "tier-atomic-replace-no-dir-fsync",
+                            "os::atomic_replace() lacks sync_parent_dir()/fsync() parent directory durability",
+                        )
+                    )
+    elif rel.startswith(("src/tier/", "src/models/")):
+        for m in C3_RAW_RENAME_RE.finditer(masked):
+            ln = masked.count("\n", 0, m.start()) + 1
+            if not is_allowed(raw_lines, ln - 1):
+                findings.append(
+                    Finding(
+                        rel,
+                        ln,
+                        "tier-atomic-replace-no-dir-fsync",
+                        f"raw {m.group(0).strip()} in {rel}; route through os::atomic_replace()",
+                    )
+                )
+
+    if rel.startswith("src/tier/") and rel != "src/tier/internal.h":
+        for m in C3_TIER_DMA_ASYNC_RE.finditer(masked):
+            ln = masked.count("\n", 0, m.start()) + 1
+            if is_allowed(raw_lines, ln - 1):
+                continue
+            body = _enclosing_func_slice(masked, m.start())
+            if not C3_DRAIN_GUARD_RE.search(body):
+                findings.append(
+                    Finding(
+                        rel,
+                        ln,
+                        "tier-dma-missing-drain-guard",
+                        f"async DMA {m.group(0).strip()} in {rel} lacks cuda::StreamDrain guard in enclosing function",
+                    )
+                )
+
+    if rel.startswith("src/tier/"):
+        for m in C3_WAIT_SLOT_RE.finditer(masked):
+            prefix = masked[max(0, m.start() - 32) : m.start()].rstrip()
+            if re.search(r"\b(?:virtual|void)\s*$", prefix):
+                continue
+            ln = masked.count("\n", 0, m.start()) + 1
+            if is_allowed(raw_lines, ln - 1):
+                continue
+            body = _enclosing_func_slice(masked, m.start())
+            if C3_HOST_READ_SYNC_RE.search(body):
+                if "requires_host_visible_sync" not in body or "sync_slot_locked" not in body:
+                    findings.append(
+                        Finding(
+                            rel,
+                            ln,
+                            "tier-gpu-wait-before-host-read",
+                            "wait_slot_locked() used on host-read path without requires_host_visible_sync -> sync_slot_locked branch",
+                        )
+                    )
+
+    if rel == "src/tier/disk.cpp":
+        for m in C3_MAPPED_FILE_RE.finditer(masked):
+            ln = masked.count("\n", 0, m.start()) + 1
+            if not is_allowed(raw_lines, ln - 1):
+                findings.append(
+                    Finding(
+                        rel,
+                        ln,
+                        "tier-mmap-mutable-cache",
+                        "os::MappedFile banned in src/tier/disk.cpp (SIGBUS on concurrent truncation); use pread",
+                    )
+                )
+
+    _ = (comment_free, mk_lines)
+    return findings
+
 
 
 SILENT_SKIP_CONTINUE_RE = re.compile(

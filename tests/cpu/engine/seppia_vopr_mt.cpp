@@ -230,6 +230,11 @@ void test_vopr_mt_loop_tier_router_globals() {
     const engine::LoopStats final_stats = loop.stats();
     SEPPIA_TEST_EQ(final_stats.active_slots, 0);
     SEPPIA_TEST_EQ(final_stats.kv.active_pages, 0);
+    SEPPIA_TEST_EQ(final_stats.kv.free_pages, final_stats.kv.mapped_pages);
+    SEPPIA_TEST_EQ(final_stats.kv.radix_nodes, 1);
+    SEPPIA_TEST_CHECK(loop.kv_pool().evict_heap_size() <= std::size_t{66});
+    SEPPIA_TEST_CHECK(loop.kv_pool().nodes_vector_size() <= std::size_t{260});
+    loop.kv_pool().verify_invariants();
     SEPPIA_TEST_CHECK(completed_reqs.load(std::memory_order_relaxed) == 6 * 20);
     SEPPIA_TEST_CHECK(stats_reads.load(std::memory_order_relaxed) == 2 * 24);
     SEPPIA_TEST_CHECK(loop.max_zero_progress_streak() <= 16);

@@ -455,6 +455,7 @@ seppia_static_library(seppia_engine_host
   src/engine/kv_pool.cpp
   src/engine/kv_pool_tier.cpp
   src/engine/kv_pool_vmm.cpp
+  src/engine/kv_state.cpp
   src/engine/loop.cpp
   src/engine/loop_decode.cpp
   src/engine/loop_tier.cpp

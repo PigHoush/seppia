@@ -15,6 +15,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace seppia::tier {
@@ -84,6 +85,7 @@ class ChunkedSlab {
     std::condition_variable& pin_cv() noexcept { return pin_cv_; }
     bool has_pin_in_flight_locked() const noexcept { return pin_in_flight_; }
     std::size_t allocated_bytes_locked() const noexcept { return allocated_bytes_; }
+    std::size_t max_budget_bytes() const noexcept { return initial_budget_bytes_; }
 
     std::size_t allocated_bytes() const noexcept {  // dead-wiring-ok: test-hook
         std::lock_guard lock(mu_);
@@ -139,7 +141,8 @@ class ChunkedHostStore : public Store {
                                          const ChunkWriter& write_chunk, Stream stream,
                                          uint64_t protected_id = 0) override;
     bool restore_chunked(uint64_t id, std::size_t total_bytes, const ChunkReader& read_chunk,
-                         Stream stream, CancelToken cancel = {}) override;
+                         Stream stream, CancelToken cancel = {},
+                         bool requires_host_visible_sync = false) override;
     void remove(uint64_t id) override;
     void clear(TierMask mask = TierMask::all) override;
     Stats stats() const override;
@@ -166,16 +169,35 @@ class ChunkedHostStore : public Store {
     virtual void drain_stream_noexcept(Stream /*stream*/) noexcept {}
 
     std::mutex& store_mutex() const noexcept { return chunks_.mutex(); }
+    const Slab& host_slab_locked() const noexcept { return chunks_.slab(); }
 
   private:
+    struct HandleTarget {
+        Location location = Location::host_ram;
+        uint64_t inner_id = 0;
+        std::shared_ptr<const Meta> inner_meta;
+        std::shared_ptr<const Meta> cached_meta;
+    };
+
+    uint64_t handle_for_host_locked(uint64_t inner_id) const;
+    uint64_t handle_for_disk_locked(uint64_t inner_id) const;
+    std::optional<HandleTarget> resolve_handle_locked(uint64_t ext_id) const noexcept;
+    void forget_host_slot_locked(uint64_t inner_id, bool push_evicted);
+    void forget_disk_slot_locked(uint64_t inner_id, bool push_evicted);
+    void evict_superseded_host_locked(uint64_t keep_inner_id, const Entry& committed_entry,
+                                      uint64_t host_protected);
     std::optional<SlabAllocation> alloc_with_spill_locked(
         std::unique_lock<std::mutex>& lock, Entry& entry, std::size_t total_bytes,
-        uint64_t host_protected, uint64_t disk_protected, bool restorable = true);
+        uint64_t host_protected, uint64_t disk_protected, bool restorable = false);
     void drain_evicted_locked(const std::vector<SlabEvicted>& evicted);
 
     ChunkedSlab chunks_;
     std::unique_ptr<Store> spill_tier_;
     std::vector<uint64_t> evicted_ids_;
+    mutable uint64_t next_handle_id_ = 1;
+    mutable std::unordered_map<uint64_t, HandleTarget> handles_;
+    mutable std::unordered_map<uint64_t, uint64_t> host_handles_;
+    mutable std::unordered_map<uint64_t, uint64_t> disk_handles_;
 };
 
 }  // namespace seppia::tier

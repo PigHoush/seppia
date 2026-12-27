@@ -1,6 +1,7 @@
 #pragma once
 
 #include "seppia/tier.h"
+#include "tier/state.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -40,7 +41,8 @@ class Slab {
                                         uint64_t protected_id = 0, bool restorable = true) {
         return alloc(entry, payload_bytes, evicted_out, protected_id, restorable);
     }
-    void mark_restorable(uint64_t id) noexcept;
+    void commit_resident(uint64_t id) noexcept;
+    bool contains_slot(uint64_t id) const noexcept;
     std::optional<SlabEvicted> free(uint64_t id);
     std::optional<SlabEvicted> evict_lru(uint64_t protected_id = 0);
     std::optional<SlabAllocation> pick_lru_victim(uint64_t protected_id = 0) const;
@@ -77,7 +79,7 @@ class Slab {
         std::size_t aligned_bytes = 0;
         uint64_t last_used_tick = 0;
         uint32_t in_flight_pins = 0;
-        bool is_restorable = true;
+        BlockState state = BlockState::Staging;
         std::shared_ptr<const Meta> meta;
     };
 

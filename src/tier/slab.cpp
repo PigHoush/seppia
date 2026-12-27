@@ -98,7 +98,7 @@ std::optional<SlabAllocation> Slab::alloc(Entry& entry, std::size_t payload_byte
         for (std::size_t i = slots_.size(); i > 0; --i) {
             const std::size_t idx = i - 1;
             if (slots_[idx].id == protected_id || slots_[idx].in_flight_pins > 0 ||
-                !slots_[idx].is_restorable) {
+                slots_[idx].state != BlockState::ResidentL2) {
                 continue;
             }
             if (is_superseded_by(slots_[idx].meta->entry, entry)) {
@@ -109,6 +109,20 @@ std::optional<SlabAllocation> Slab::alloc(Entry& entry, std::size_t payload_byte
     }
 
     std::optional<std::size_t> gap = find_gap(need_bytes);
+    if (!gap && !restorable) {
+        for (std::size_t i = slots_.size(); i > 0 && !gap; --i) {
+            const std::size_t idx = i - 1;
+            if (slots_[idx].id == protected_id || slots_[idx].in_flight_pins > 0 ||
+                slots_[idx].state != BlockState::ResidentL2) {
+                continue;
+            }
+            if (is_superseded_by(slots_[idx].meta->entry, entry)) {
+                SlabEvicted ev = erase_at(idx, true);
+                if (evicted_out) evicted_out->push_back(std::move(ev));
+                gap = find_gap(need_bytes);
+            }
+        }
+    }
     while (!gap) {
         auto ev = evict_lru(protected_id);
         if (!ev) return std::nullopt;
@@ -123,19 +137,27 @@ std::optional<SlabAllocation> Slab::alloc(Entry& entry, std::size_t payload_byte
         payload_bytes,
         Location::host_ram,
     });
-    slots_.push_back(Slot{id, *gap, need_bytes, ++clock_, 0, restorable, meta});
+    const BlockState init_state = restorable ? BlockState::ResidentL2 : BlockState::Staging;
+    slots_.push_back(Slot{id, *gap, need_bytes, ++clock_, 0, init_state, meta});
     used_bytes_ += need_bytes;
     return SlabAllocation{id, *gap, payload_bytes, need_bytes, std::move(meta)};
 }
 
-void Slab::mark_restorable(uint64_t id) noexcept {
+void Slab::commit_resident(uint64_t id) noexcept {
     for (Slot& s : slots_) {
         if (s.id == id) {
-            s.is_restorable = true;
+            s.state = BlockState::ResidentL2;
             s.last_used_tick = ++clock_;
             return;
         }
     }
+}
+
+bool Slab::contains_slot(uint64_t id) const noexcept {
+    for (const Slot& s : slots_) {
+        if (s.id == id) return true;
+    }
+    return false;
 }
 
 std::optional<SlabEvicted> Slab::free(uint64_t id) {
@@ -164,7 +186,7 @@ std::optional<SlabAllocation> Slab::pick_lru_victim(uint64_t protected_id) const
     std::size_t best = slots_.size();
     for (std::size_t i = 0; i < slots_.size(); ++i) {
         if (slots_[i].id == protected_id || slots_[i].in_flight_pins > 0 ||
-            !slots_[i].is_restorable) {
+            slots_[i].state != BlockState::ResidentL2) {
             continue;
         }
         if (best == slots_.size() || slots_[i].last_used_tick < slots_[best].last_used_tick) {
@@ -253,7 +275,7 @@ std::optional<PrefixMatch> Slab::find_prefix(std::span<const int32_t> prompt, in
 
 std::optional<SlabAllocation> Slab::lookup(uint64_t id) const {
     for (const Slot& s : slots_) {
-        if (s.id == id && s.is_restorable) {
+        if (s.id == id && s.state == BlockState::ResidentL2) {
             return SlabAllocation{
                 s.id,
                 s.offset_bytes,
@@ -270,7 +292,7 @@ std::vector<SlabAllocation> Slab::list_mru() const {
     std::vector<const Slot*> ordered;
     ordered.reserve(slots_.size());
     for (const Slot& s : slots_) {
-        if (s.is_restorable) ordered.push_back(&s);
+        if (s.state == BlockState::ResidentL2) ordered.push_back(&s);
     }
     std::sort(ordered.begin(), ordered.end(), [](const Slot* a, const Slot* b) noexcept {
         return a->last_used_tick > b->last_used_tick;
@@ -291,7 +313,7 @@ std::vector<SlabAllocation> Slab::list_mru() const {
 
 std::shared_ptr<const Meta> Slab::meta(uint64_t id) const {
     for (const Slot& s : slots_) {
-        if (s.id == id && s.is_restorable) return s.meta;
+        if (s.id == id && s.state == BlockState::ResidentL2) return s.meta;
     }
     return nullptr;
 }
@@ -341,16 +363,19 @@ std::optional<std::size_t> Slab::plan_alloc_end_bytes(const Entry& entry, std::s
         std::size_t aligned_bytes = 0;
         uint64_t last_used_tick = 0;
         bool immobile = false;
+        bool superseded = false;
     };
     std::vector<SimSlot> sim;
     sim.reserve(slots_.size());
     for (const Slot& s : slots_) {
         const bool immobile = (s.id == protected_id || s.in_flight_pins > 0);
-        if (restorable && !immobile && s.is_restorable && s.meta &&
-            is_superseded_by(s.meta->entry, entry)) {
+        const bool superseded = !immobile && s.state == BlockState::ResidentL2 && s.meta &&
+                                is_superseded_by(s.meta->entry, entry);
+        if (restorable && superseded) {
             continue;
         }
-        sim.push_back(SimSlot{s.offset_bytes, s.aligned_bytes, s.last_used_tick, immobile});
+        sim.push_back(
+            SimSlot{s.offset_bytes, s.aligned_bytes, s.last_used_tick, immobile, superseded});
     }
 
     std::vector<std::pair<std::size_t, std::size_t>> spans;
@@ -366,7 +391,9 @@ std::optional<std::size_t> Slab::plan_alloc_end_bytes(const Entry& entry, std::s
         std::size_t best = sim.size();
         for (std::size_t i = 0; i < sim.size(); ++i) {
             if (sim[i].immobile) continue;
-            if (best == sim.size() || sim[i].last_used_tick < sim[best].last_used_tick) {
+            if (best == sim.size() || (sim[i].superseded != sim[best].superseded
+                                           ? sim[i].superseded
+                                           : sim[i].last_used_tick < sim[best].last_used_tick)) {
                 best = i;
             }
         }

@@ -108,7 +108,8 @@ class Loop {
         const std::function<void(std::span<const TokenLogprob>)>& on_token_logprobs = {},
         const std::function<void(int done, int total)>& on_prefill_progress = {});
 
-    WarmStats warm_prefix(std::span<const int32_t> prefix, uint64_t tenant_ns = 0);
+    WarmStats warm_prefix(std::span<const int32_t> prefix, uint64_t tenant_ns = 0,
+                          CancelToken cancel = {});
 
     void clear_caches(tier::TierMask mask = tier::TierMask::all);
     std::size_t force_park_to_disk();
@@ -224,42 +225,10 @@ class Loop {
         std::vector<std::byte> blob;
         uint64_t key_hash = 0;
         uint64_t protected_id = 0;
+        uint64_t submit_generation = 0;
     };
 
-    struct AdmitSlotGuard {
-        Loop& loop;
-        int32_t slot_id = -1;
-        bool spec_bound = false;
-        uint64_t restore_order = 0;
-        void release() noexcept { slot_id = -1; }
-        ~AdmitSlotGuard() noexcept { discard(); }
-        void discard() noexcept {
-            if (slot_id < 0) return;
-            try {
-                if (restore_order && !loop.kv_pool_.release_admission(slot_id, restore_order)) {
-                    release();
-                    return;
-                }
-                loop.invalidate_pending_batch_draft_slot(slot_id);
-                if (spec_bound) loop.spec_gate_.release_slot(slot_id);
-                if (!restore_order) loop.kv_pool_.release_slot(slot_id);
-                loop.flush_invalidated_kv_pages();
-            } catch (...) {
-            }
-            loop.reset_slot_and_drafter(slot_id);
-            release();
-        }
-    };
-
-    struct IdleSlot0 {
-        bool active = false;
-        uint64_t tenant_ns = 0;
-        int prompt_tokens = 0;
-        int saved_split = 0;
-        std::vector<int32_t> tokens;
-        std::vector<tier::ImageDigest> image_digests;
-        bool drafter_synced = false;
-    };
+    KvState::AdmitScope make_admit_scope(int32_t slot_id);
 
     struct PendingBatchDraft {
         draft::BatchProposeHandle handle{};
@@ -293,13 +262,12 @@ class Loop {
     void discard_pending_batch_draft() noexcept;
     void invalidate_pending_batch_draft_slot(int32_t slot_id) noexcept;
     GrammarAsyncWorker& ensure_grammar_worker();
-    void release_idle_slot0() noexcept;
-    int park_idle_slot0_to_tier(uint64_t protected_id = 0, bool skip_live_checkpoint = false,
-                                uint64_t* out_store_id = nullptr, bool force_sync = false);
+    void release_idle_warm() noexcept;
+    int park_idle_warm_to_tier(uint64_t protected_id = 0, bool skip_live_checkpoint = false,
+                               uint64_t* out_store_id = nullptr, bool force_sync = false);
     bool park_cached_branches_above(int page_limit, uint64_t protected_id = 0);
-    bool try_admit_idle_slot0(const std::shared_ptr<Request>& req,
-                              std::vector<int32_t>& full_tokens);
-    void flush_invalidated_kv_pages();
+    bool try_admit_idle_warm(const std::shared_ptr<Request>& req,
+                             std::vector<int32_t>& full_tokens);
     int sync_shrink_kv_pages(int desired_pages, bool park_before_evict = false,
                              uint64_t protected_id = 0, bool force_evict_unparked = false,
                              bool release_to_driver = false);
@@ -439,9 +407,6 @@ class Loop {
                        std::span<const TokenLogprob> logprobs, FinishReason& out_reason);
     void reload_tier_index();
     void drain_store_evictions();
-    void fence_park_reads() noexcept;
-    void fence_park_slot(models::SlotRef dst_slot) noexcept;
-    void record_park_read(std::optional<models::SlotRef> state_slot) noexcept;
     bool park_snapshot_to_tier(tier::Entry entry, std::span<const int32_t> page_ids,
                                std::optional<models::SlotRef> state_slot, bool sync_disk,
                                uint64_t protected_id = 0, uint64_t* out_store_id = nullptr);
@@ -454,7 +419,8 @@ class Loop {
     void park_evicted_checkpoint(const KvEvictedCheckpoint& evicted);
     bool park_active_to_tier(const ActiveReq& ar, bool warmed_prefix);
     std::size_t run_force_park_on_worker();
-    void enqueue_bg_park(tier::Entry entry, std::vector<std::byte> blob, uint64_t protected_id = 0);
+    void enqueue_bg_park(tier::Entry entry, std::vector<std::byte> blob, uint64_t protected_id = 0,
+                         uint64_t submit_generation = 0);
     bool bg_park_has_matching_prefix(std::span<const int32_t> tokens,
                                      std::span<const tier::ImageDigest> image_digests,
                                      uint64_t eff_tenant, int min_tokens = 1,
@@ -478,6 +444,7 @@ class Loop {
     std::chrono::steady_clock::time_point batch_prev_step_end_{};
     bool has_batch_prev_step_end_ = false;
     KvPool kv_pool_;
+    KvState kv_state_;
     int init_mapped_pages_ = 0;
     PendingBatchDraft pending_batch_draft_{};
     std::unique_ptr<GrammarAsyncWorker> grammar_worker_;
@@ -493,11 +460,6 @@ class Loop {
     std::deque<std::shared_ptr<ControlCmd>> control_cmds_;
     std::vector<std::unique_ptr<ActiveReq>> active_;
 
-    IdleSlot0 idle_slot0_{};
-    uint64_t park_read_active_mask_ = 0;
-    uint64_t park_read_ckpt_mask_ = 0;
-    bool park_read_pending_ = false;
-    bool park_read_overflow_ = false;
     std::chrono::steady_clock::time_point idle_since_{};
     bool has_idle_since_ = false;
     bool idle_reclaim_blocked_ = false;

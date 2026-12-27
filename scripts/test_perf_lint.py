@@ -2127,6 +2127,114 @@ def test_c4b_numerics_quant_switch_rules() -> None:
         assert not good_rules, f"good_c4b.cu must pass cleanly, got {good_rules}"
 
 
+def test_c3_kv_tier_rules() -> None:
+    with tempfile.TemporaryDirectory(prefix="perf_lint_c3_") as td:
+        root = Path(td)
+
+        # 1. kv-unmanaged-page-release
+        p1_bad = write_case(root, "src/engine/loop.cpp", "void f() { kv_pool_.release_slot(0); }\n")
+        assert any(f.rule == "kv-unmanaged-page-release" for f in perf_lint.scan_file(p1_bad, root=root))
+        p1_ok = write_case(root, "src/engine/kv_state.cpp", "void f() { kv_pool_.release_slot(0); }\n")
+        assert not any(f.rule == "kv-unmanaged-page-release" for f in perf_lint.scan_file(p1_ok, root=root))
+
+        # 2. kv-scattered-invalidate-or-fence
+        p2_bad = write_case(
+            root,
+            "src/engine/live.cpp",
+            "void f() { flush_invalidated_kv_pages(); runtime_->invalidate_kv_pages(p); ops_.fence_park_reads(); }\n",
+        )
+        r2 = [f for f in perf_lint.scan_file(p2_bad, root=root) if f.rule == "kv-scattered-invalidate-or-fence"]
+        assert len(r2) == 3, r2
+        p2_ok = write_case(root, "src/engine/loop_tier.cpp", "void f() { kv_state_.fence_park_reads(); }\n")
+        assert not any(f.rule == "kv-scattered-invalidate-or-fence" for f in perf_lint.scan_file(p2_ok, root=root))
+
+        # 3. kv-untransacted-vmm-shrink
+        p3_bad = write_case(root, "src/engine/loop.cpp", "void f() { runtime_.shrink_kv_pages(4); }\n")
+        assert any(f.rule == "kv-untransacted-vmm-shrink" for f in perf_lint.scan_file(p3_bad, root=root))
+        p3_ok = write_case(root, "src/engine/loop.cpp", "void f() { sync_shrink_kv_pages(4); }\n")
+        assert not any(f.rule == "kv-untransacted-vmm-shrink" for f in perf_lint.scan_file(p3_ok, root=root))
+
+        # 4. kv-legacy-parallel-fsm
+        p4_bad = write_case(
+            root,
+            "src/engine/old.cpp",
+            "struct SealCheckpoint {}; struct IdleSlot0 {}; int k_spill_id_bit = 1; void g(disk::OpenOptions o);\n",
+        )
+        r4 = [f for f in perf_lint.scan_file(p4_bad, root=root) if f.rule == "kv-legacy-parallel-fsm"]
+        assert len(r4) == 4, r4
+
+        # 5. tier-enospc-buffered-fallback
+        p5_bad = write_case(
+            root,
+            "src/tier/disk.cpp",
+            "bool stage() { if (write_direct_file()) return true; return write_buffered_file(); }\n",
+        )
+        assert any(f.rule == "tier-enospc-buffered-fallback" for f in perf_lint.scan_file(p5_bad, root=root))
+        p5_ok = write_case(
+            root,
+            "src/tier/disk_ok.cpp",
+            "WriteStatus stage() { auto s = write_direct_file(); if (s == WriteStatus::enospc) return s; return write_buffered_file(); }\n",
+        )
+        assert not any(f.rule == "tier-enospc-buffered-fallback" for f in perf_lint.scan_file(p5_ok, root=root))
+
+        # 6. tier-atomic-replace-no-dir-fsync
+        p6_bad_fs = write_case(
+            root,
+            "src/core/os/fs.cpp",
+            "void atomic_replace(const Path& a, const Path& b) { std::rename(a, b); }\n",
+        )
+        assert any(
+            f.rule == "tier-atomic-replace-no-dir-fsync" for f in perf_lint.scan_file(p6_bad_fs, root=root)
+        )
+        p6_bad_tier = write_case(
+            root,
+            "src/tier/bad_rename.cpp",
+            "void f() { std::filesystem::rename(a, b); }\n",
+        )
+        assert any(
+            f.rule == "tier-atomic-replace-no-dir-fsync" for f in perf_lint.scan_file(p6_bad_tier, root=root)
+        )
+
+        # 7. tier-dma-missing-drain-guard
+        p7_bad = write_case(
+            root,
+            "src/tier/bad_dma.cpp",
+            "void f(Stream s) { copy_spans_d2h(dst, src, s); }\n",
+        )
+        assert any(f.rule == "tier-dma-missing-drain-guard" for f in perf_lint.scan_file(p7_bad, root=root))
+        p7_ok = write_case(
+            root,
+            "src/tier/ok_dma.cpp",
+            "void f(Stream s) { cuda::StreamDrain drain(s); copy_spans_d2h(dst, src, s); drain.disarm(); }\n",
+        )
+        assert not any(f.rule == "tier-dma-missing-drain-guard" for f in perf_lint.scan_file(p7_ok, root=root))
+
+        # 8. tier-gpu-wait-before-host-read
+        p8_bad = write_case(
+            root,
+            "src/tier/bad_wait.cpp",
+            "bool restore_chunked(uint64_t id, Stream s) { wait_slot_locked(id, s); read_chunk(); return true; }\n",
+        )
+        assert any(f.rule == "tier-gpu-wait-before-host-read" for f in perf_lint.scan_file(p8_bad, root=root))
+        p8_ok = write_case(
+            root,
+            "src/tier/ok_wait.cpp",
+            "bool restore_chunked(uint64_t id, Stream s, bool requires_host_visible_sync) {\n"
+            "  if (requires_host_visible_sync) sync_slot_locked(id); else wait_slot_locked(id, s);\n"
+            "  read_chunk(); return true;\n"
+            "}\n",
+        )
+        assert not any(f.rule == "tier-gpu-wait-before-host-read" for f in perf_lint.scan_file(p8_ok, root=root))
+
+        # 9. tier-mmap-mutable-cache
+        p9_bad = write_case(
+            root,
+            "src/tier/disk.cpp",
+            "void f() { os::MappedFile m(p); (void)m; }\n",
+        )
+        assert any(f.rule == "tier-mmap-mutable-cache" for f in perf_lint.scan_file(p9_bad, root=root))
+
+
 def test_live_repo_clean() -> None:
     findings, counts = perf_lint.scan_tree(perf_lint.ROOT)
     assert not findings, f"live repo has perf_lint findings: {findings}"
@@ -2176,8 +2284,9 @@ def main() -> int:
     test_c2b_capacity_os_mem_rules()
     test_c4a_sync_pdl_l2_rules()
     test_c4b_numerics_quant_switch_rules()
+    test_c3_kv_tier_rules()
     test_live_repo_clean()
-    print("PASS test_perf_lint (41/41)")
+    print("PASS test_perf_lint (42/42)")
     return 0
 
 

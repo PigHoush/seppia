@@ -52,8 +52,10 @@ class HostRam final : public ChunkedHostStore {
             std::move(entry), total_bytes,
             [&src](std::size_t offset_bytes, std::size_t chunk_bytes, std::byte* host_dst,
                    bool host_is_pinned, Stream s) {
+                cuda::StreamDrain drain(s);
                 copy_spans_d2h_slice(host_dst, offset_bytes, chunk_bytes, src, s);
                 if (!host_is_pinned) cuda::sync_download(s);
+                drain.disarm();
                 return true;
             },
             stream, protected_id);
@@ -65,8 +67,10 @@ class HostRam final : public ChunkedHostStore {
             id, dst_bytes,
             [&dst](std::size_t offset_bytes, std::size_t chunk_bytes, const std::byte* host_src,
                    bool host_is_pinned, Stream s) {
+                cuda::StreamDrain drain(s);
                 copy_spans_h2d_slice(host_src, offset_bytes, chunk_bytes, dst, s);
                 if (!host_is_pinned) cuda::sync_setup(s);
+                drain.disarm();
                 return true;
             },
             stream);
@@ -89,6 +93,18 @@ class HostRam final : public ChunkedHostStore {
         cuda::Event ev = cuda::Event::create(cudaEventDisableTiming);
         ev.record(stream);
         evs.push_back(std::move(ev));
+        const std::size_t max_event_slots =
+            static_cast<std::size_t>(std::max(0, host_slab_locked().usage().slots_used)) + 16u;
+        if (events_.size() > max_event_slots) {
+            for (auto it = events_.begin(); it != events_.end();) {
+                if (it->first != id && !host_slab_locked().contains_slot(it->first)) {
+                    for (auto& stale_ev : it->second) cuda::drain_teardown(stale_ev);
+                    it = events_.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+        }
     }
 
     void sync_slot_locked(uint64_t id) override {

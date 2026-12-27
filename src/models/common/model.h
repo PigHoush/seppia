@@ -233,6 +233,22 @@ struct KvMemoryStats {
 static_assert(std::is_trivially_copyable_v<KvMemoryStats> &&
               !std::is_polymorphic_v<KvMemoryStats>);
 
+struct StateBundle {
+    cuda::PackPlan vram_segments;
+    std::size_t host_mirror_bytes = 0;
+    bool requires_host_visible_sync = false;
+    uint32_t family_magic = 0;
+    uint32_t schema_version = 1;
+    std::vector<int32_t> slot_metadata;
+
+    std::size_t total_bytes() const noexcept {
+        return vram_segments.total_bytes + host_mirror_bytes;
+    }
+    bool empty() const noexcept { return total_bytes() == 0; }
+};
+
+static_assert(!std::is_polymorphic_v<StateBundle>);
+
 struct ElasticCacheState {
     int live_slots = 0;
     int max_slots = 0;
@@ -391,16 +407,18 @@ class ModelRuntime {
         return {};
     }
     virtual BatchResult step_batch(const BatchRequest& req) = 0;
-    virtual void prepare_page_transfer(Stream /*stream*/, std::optional<SlotRef> /*state_slot*/) {}
-    virtual bool describe_page_segments(std::span<const int32_t> /*page_ids*/,
-                                        std::optional<SlotRef> /*state_slot*/,
-                                        cuda::PackPlan& /*plan*/) const {
+    virtual void prepare_transfer(Stream /*stream*/, std::optional<SlotRef> /*state_slot*/) {}
+    virtual bool describe_state_bundle(std::span<const int32_t> /*page_ids*/,
+                                       std::optional<SlotRef> /*state_slot*/,
+                                       StateBundle& out_bundle) const {
+        out_bundle = StateBundle{};
         return false;
     }
-    virtual void finalize_page_unpack(Stream /*stream*/, std::optional<SlotRef> /*state_slot*/) {}
-    virtual std::vector<int32_t> pack_slot_metadata(SlotRef /*state_slot*/) const { return {}; }
-    virtual void unpack_slot_metadata(SlotRef /*state_slot*/,
-                                      std::span<const int32_t> /*metadata*/) {}
+    virtual void finalize_unpack(Stream /*stream*/, std::optional<SlotRef> /*state_slot*/) {}
+    virtual bool apply_slot_metadata(SlotRef /*state_slot*/,
+                                     std::span<const int32_t> metadata) {
+        return metadata.empty();
+    }
 
     virtual void set_inputs(std::span<const int32_t> tokens, int position) = 0;
     virtual const float* run_step(int m) = 0;
