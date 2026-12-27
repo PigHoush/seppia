@@ -23,8 +23,8 @@
 namespace seppia::models::nemochonk {
 namespace {
 
-std::unique_ptr<Model> make_runtime(const RuntimeConfig& cfg, edit::Plan edit_plan) {
-    return std::make_unique<NemochonkRuntime>(cfg, std::move(edit_plan));
+std::unique_ptr<models::Model> make_runtime(const RuntimeConfig& cfg, edit::Plan edit_plan) {
+    return std::make_unique<Model>(cfg, std::move(edit_plan));
 }
 
 void report_moe_cache_stats(const Weights& w, Stream stream) noexcept {
@@ -61,7 +61,7 @@ void report_moe_cache_stats(const Weights& w, Stream stream) noexcept {
 
 void register_family() { models::register_factory(ArchFamily::nemochonk, &make_runtime); }
 
-NemochonkRuntime::NemochonkRuntime(const RuntimeConfig& cfg, edit::Plan edit_plan)
+Model::Model(const RuntimeConfig& cfg, edit::Plan edit_plan)
     : cfg_(cfg),
       model_(cfg.model.hidden > 0 ? cfg.model : default_nano_model_config()),
       edit_plan_(std::move(edit_plan)),
@@ -123,7 +123,7 @@ NemochonkRuntime::NemochonkRuntime(const RuntimeConfig& cfg, edit::Plan edit_pla
     weights_->moe_cache.bind_dispatch_change(
         [this](bool direct, bool trim_inactive) { bind_expert_dispatch(direct, trim_inactive); });
     if (weights_->spill_moe != nullptr) {
-        weights_->spill_moe->set_reservoir(&state_->kv_reservoir);
+        weights_->spill_moe->set_reservoir(&kv_.reservoir);
     }
 
     const bool has_s8tc_moe = std::any_of(
@@ -134,7 +134,7 @@ NemochonkRuntime::NemochonkRuntime(const RuntimeConfig& cfg, edit::Plan edit_pla
     init_perf_gates(cfg_.facts, cfg_.profile.precision.paths, graphs_enabled_, has_s8tc_moe, true);
 }
 
-NemochonkRuntime::~NemochonkRuntime() noexcept {
+Model::~Model() noexcept {
     if (weights_ != nullptr && weights_->spill_moe != nullptr) {
         weights_->spill_moe->abort();
     }
@@ -145,6 +145,10 @@ NemochonkRuntime::~NemochonkRuntime() noexcept {
         if (state_->shared_stream_.get() != nullptr) {
             cuda::drain_teardown(state_->shared_stream_.get());
         }
+        if (state_->flush_h2d_in_flight && state_->ev_flush_h2d_done) {
+            cuda::drain_teardown(state_->ev_flush_h2d_done);
+            state_->flush_h2d_in_flight = false;
+        }
         if (stream_.get() != nullptr) {
             cuda::clear_l2_access_window(stream_.get());
         }
@@ -152,19 +156,21 @@ NemochonkRuntime::~NemochonkRuntime() noexcept {
     }
     if (stream_.get() != nullptr) {
         step_graphs_.clear(stream_.get());
+        mtp_graphs_.clear(stream_.get());
         if (weights_ != nullptr) {
             report_moe_cache_stats(*weights_, stream_.get());
         }
         cuda::drain_teardown(stream_.get());
     }
-    if (state_ != nullptr) state_->kv_resident.release();
+    slots_.drain_uploads();
+    kv_.resident.release();
 }
 
-std::size_t NemochonkRuntime::kv_bytes_for(int ctx_tokens) const noexcept {
+std::size_t Model::kv_bytes_for(int ctx_tokens) const noexcept {
     const ArchConfig& arch = weights_->arch;
-    const KvLayerBytes lb = single_layer_kv_bytes(state_->kv_fmt, ctx_tokens, model_);
+    const KvLayerBytes lb = single_layer_kv_bytes(kv_.format, ctx_tokens, model_);
     std::size_t total = static_cast<std::size_t>(arch.schedule.num_dsa) * lb.sum();
-    if (kv::is_sealed(state_->kv_fmt)) {
+    if (kv::is_sealed(kv_.format)) {
         total += static_cast<std::size_t>(arch.schedule.num_dsa) *
                  (2u * kernels::attn::gqa_seal_sink_bytes(model_.kv_heads, model_.head_dim) +
                   2u * kernels::attn::gqa_seal_win_bytes(model_.kv_heads, model_.head_dim));
@@ -173,7 +179,7 @@ std::size_t NemochonkRuntime::kv_bytes_for(int ctx_tokens) const noexcept {
     return total;
 }
 
-draft::SharedWeights NemochonkRuntime::shared_drafter_weights() const noexcept {
+draft::SharedWeights Model::shared_drafter_weights() const noexcept {
     return draft::SharedWeights{
         .embed = weights_->embed,
         .embed_norm_dev = nullptr,
@@ -186,7 +192,7 @@ draft::SharedWeights NemochonkRuntime::shared_drafter_weights() const noexcept {
     };
 }
 
-SpillStats NemochonkRuntime::spill_stats() const noexcept {
+SpillStats Model::spill_stats() const noexcept {
     if (weights_ == nullptr) return {};
     return model::summarize_spill_stats(weights_->moe_cache, weights_->spill_moe.get(),
                                         cfg_.memory_plan);

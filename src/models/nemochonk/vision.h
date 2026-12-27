@@ -38,6 +38,7 @@ class VisionEncoder {
     bool is_resident() const noexcept { return storage_.is_resident(); }
     const VisionConfig& config() const noexcept { return cfg_; }
     std::size_t host_bytes() const noexcept { return storage_.is_resident() ? 0 : layout_.total_bytes; }
+    void release_scratch() noexcept { streamer_.drain(); }
 
   private:
     vision_host::ImageMemory measure_grid(const vision_host::EncodeGrid& grid) const;
