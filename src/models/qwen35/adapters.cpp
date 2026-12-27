@@ -2,6 +2,7 @@
 
 #include "core/checked.h"
 #include "models/common/adapter_stage.h"
+#include "models/common/footprint.h"
 #include "models/common/weight_layout.h"
 #include "models/qwen35/arch.h"
 
@@ -17,18 +18,6 @@ namespace {
 
 constexpr std::uint32_t k_layer_bit_full = 1u << 0;
 constexpr std::uint32_t k_layer_bit_gdn = 1u << 1;
-
-std::string detect_hf_prefix_host(const checkpoint::Bundle& b) {
-    if (model::has_dense_weight(b, "model.language_model.embed_tokens.weight") ||
-        b.contains("model.language_model.layers.0.input_layernorm.weight")) {
-        return "model.language_model.";
-    }
-    if (model::has_dense_weight(b, "model.embed_tokens.weight") ||
-        b.contains("model.layers.0.input_layernorm.weight")) {
-        return "model.";
-    }
-    return {};
-}
 
 std::optional<lora::Alias> resolve_qwen35_alias(const void* ctx, std::string_view raw_key) {
     const auto& table = *static_cast<const lora::AliasTable*>(ctx);
@@ -217,7 +206,7 @@ std::vector<lora::Linear> collect_dense_linears(const checkpoint::Bundle& bundle
 lora::Stack open_adapters(const checkpoint::Bundle& bundle, const ModelConfig& model,
                           lora::AdapterFiles files, bool embed_host) {
     const bool gguf = bundle.container() == weights::Container::gguf;
-    const std::string prefix = gguf ? std::string{} : detect_hf_prefix_host(bundle);
+    const std::string prefix = gguf ? std::string{} : models::detect_hf_prefix(bundle);
     const std::string embed = gguf ? std::string("token_embd.weight") : prefix + "embed_tokens.weight";
     const std::string head = model::output_weight_name(
         gguf, prefix, embed,

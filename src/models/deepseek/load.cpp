@@ -446,8 +446,10 @@ std::unique_ptr<LoadedWeights> load_weights(const RuntimeConfig& cfg, const Sche
         facts.has_block_scaled_mma && kernels::blas::supports_nvfp4_gemm();
 
     std::vector<std::filesystem::path> extras = cfg.extra_weights;
-    if (cfg.ple_path.has_value() && !cfg.ple_path->empty()) extras.push_back(*cfg.ple_path);
-    out->backing_bundle = std::make_unique<checkpoint::Bundle>(cfg.model_path, extras);
+    const bool has_ple_override = cfg.ple_path.has_value() && !cfg.ple_path->empty();
+    if (has_ple_override) extras.push_back(*cfg.ple_path);
+    out->backing_bundle = std::make_unique<checkpoint::Bundle>(
+        cfg.model_path, extras, checkpoint::BundleOptions{.allow_override = has_ple_override});
     const checkpoint::Bundle& bundle = *out->backing_bundle;
 
     const GlobalTensorMap gm = resolve_global_tensors(bundle);

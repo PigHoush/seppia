@@ -3226,7 +3226,158 @@ def scan_file(
     out.extend(find_dispatch_monotonicity_hazards(rel, masked, lines, device_ranges=dev_spans))
     out.extend(find_memory_contract_hazards(rel, comment_free, masked, lines))
     out.extend(find_c3_kv_tier_hazards(rel, comment_free, masked, lines))
+    out.extend(find_c1a_family_collapse_hazards(rel, comment_free, masked, lines))
     return out
+
+
+C1A_STEP_KEY_MANDATORY_FIELDS: tuple[str, ...] = (
+    "bucket_rows",
+    "bucket_slots",
+    "head_kind",
+    "step_kind",
+    "kv_format",
+    "flags",
+    "kv_generation",
+    "active_lora_hash",
+    "edit_plan_hash",
+    "device_index",
+    "family_bits",
+)
+C1A_GRAPH_CACHE_TEMPLATE_RE = re.compile(r"\b(?:Basic)?GraphCache\s*<\s*([^,>]+)")
+C1A_STEP_KEY_STRUCT_RE = re.compile(r"\bstruct\s+StepKey\b[^{;]*\{")
+C1A_SPILL_WINDOW_RAW_RE = re.compile(
+    r"\bspill_moe\s*(?:->|\.)\s*(?:begin_window|after_graph_launch)\s*\("
+)
+C1A_PAGEABLE_SLOT_PAGES_RE = re.compile(
+    r"\bcudaMemcpyAsync\s*\([^;\n]*\bpage_ids\s*\.\s*data\s*\("
+)
+C1A_LOADER_DEVBUF_RE = re.compile(r"\b(?:cuda::)?DeviceBuffer\b")
+C1A_SLEEP_BACKUP_RE = re.compile(r"\b(?:sleep_backup|remap_weight_pointers)\b")
+C1A_CACHE_PREPARE_RE = re.compile(
+    r"\b(?:step_graphs_|batch_graphs_|draft_graphs_|batch_draft_graphs_|batch_commit_graphs_|cache)\s*\.\s*prepare\s*\("
+)
+C1A_PREPARE_ALLOWED_FILES: frozenset[str] = frozenset({
+    "src/models/common/graph_host.h",
+    "src/models/common/step_graph.h",
+    "src/models/common/step_graph.cpp",
+    "src/models/common/dflash2/slots.cpp",
+    "src/models/common/spec/mtp_pool.h",
+})
+
+
+def find_c1a_family_collapse_hazards(
+    rel: str,
+    comment_free: str,
+    masked: str,
+    raw_lines: list[str],
+) -> list[Finding]:
+    """Enforce Wave C1-A family-collapse & graph-seal invariants."""
+    _ = comment_free
+    findings: list[Finding] = []
+    parts = PurePosixPath(rel).parts
+    is_family_file = len(parts) >= 4 and parts[0:2] == ("src", "models") and parts[2] != "common"
+    is_drafter_file = is_family_file and (
+        parts[3] in ("mtp", "dspark") or parts[-1] in ("mtp.h", "dspark.h")
+    )
+
+    for m in C1A_STEP_KEY_STRUCT_RE.finditer(masked):
+        close = _matching_brace_end(masked, m.end() - 1)
+        if close <= m.end():
+            continue
+        body = masked[m.end() : close]
+        missing = [f for f in C1A_STEP_KEY_MANDATORY_FIELDS if not re.search(rf"\b{f}\b", body)]
+        if missing:
+            ln = masked.count("\n", 0, m.start()) + 1
+            if not is_allowed(raw_lines, ln - 1):
+                findings.append(
+                    Finding(
+                        rel,
+                        ln,
+                        "step-key-incomplete",
+                        f"struct StepKey missing mandatory field(s): {', '.join(missing)}",
+                    )
+                )
+
+    if is_family_file and not is_drafter_file:
+        for m in C1A_GRAPH_CACHE_TEMPLATE_RE.finditer(masked):
+            key_ty = m.group(1).strip()
+            if key_ty not in ("StepKey", "model::StepKey", "seppia::model::StepKey"):
+                ln = masked.count("\n", 0, m.start()) + 1
+                if not is_allowed(raw_lines, ln - 1):
+                    findings.append(
+                        Finding(
+                            rel,
+                            ln,
+                            "step-key-incomplete",
+                            f"GraphCache key '{key_ty}' bypasses canonical model::StepKey / model::StepGraphCache",
+                        )
+                    )
+
+    if not rel.startswith(("src/models/common/step_graph.", "src/models/common/spill")):
+        for m in C1A_SPILL_WINDOW_RAW_RE.finditer(masked):
+            ln = masked.count("\n", 0, m.start()) + 1
+            if not is_allowed(raw_lines, ln - 1):
+                findings.append(
+                    Finding(
+                        rel,
+                        ln,
+                        "spill-window-unguarded",
+                        f"raw {m.group(0).strip()} outside spill::Window / src/models/common/step_graph.*",
+                    )
+                )
+
+    if rel.startswith("src/models/") and rel != "src/models/common/kv_lifecycle.cpp":
+        for m in C1A_PAGEABLE_SLOT_PAGES_RE.finditer(masked):
+            ln = masked.count("\n", 0, m.start()) + 1
+            if not is_allowed(raw_lines, ln - 1):
+                findings.append(
+                    Finding(
+                        rel,
+                        ln,
+                        "family-pageable-slot-pages",
+                        "pageable cudaMemcpyAsync(..., page_ids.data(), ...); route through model::KvSlots::set_slot_pages()",
+                    )
+                )
+
+    if is_family_file:
+        if len(parts) == 4 and parts[3] == "load.cpp":
+            for m in C1A_LOADER_DEVBUF_RE.finditer(masked):
+                ln = masked.count("\n", 0, m.start()) + 1
+                if not is_allowed(raw_lines, ln - 1):
+                    findings.append(
+                        Finding(
+                            rel,
+                            ln,
+                            "loader-missing-drain",
+                            "raw DeviceBuffer staging in family load.cpp; route through models::Loader RAII staging",
+                        )
+                    )
+        for m in C1A_SLEEP_BACKUP_RE.finditer(masked):
+            ln = masked.count("\n", 0, m.start()) + 1
+            if not is_allowed(raw_lines, ln - 1):
+                findings.append(
+                    Finding(
+                        rel,
+                        ln,
+                        "loader-missing-drain",
+                        f"legacy '{m.group(0)}' sleep/pointer-remap path; use VA-invariant cuda::Heap park/wake",
+                    )
+                )
+
+    if rel.startswith("src/models/") and rel not in C1A_PREPARE_ALLOWED_FILES:
+        for m in C1A_CACHE_PREPARE_RE.finditer(masked):
+            ln = masked.count("\n", 0, m.start()) + 1
+            if not is_allowed(raw_lines, ln - 1):
+                findings.append(
+                    Finding(
+                        rel,
+                        ln,
+                        "graph-live-capture-post-seal",
+                        "direct GraphCache::prepare() outside model::warm_runtime_graphs() / step_graph helpers",
+                    )
+                )
+
+    return findings
 
 
 C3_UNMANAGED_PAGE_RELEASE_RE = re.compile(

@@ -541,8 +541,8 @@ void test_mixed_modelopt_fp8_pb_wo_and_nvfp4() {
                 return cfg;
             };
 
-            mg::Runtime rt_mixed(make_cfg(mixed_dir), edit::Plan{});
-            mg::Runtime rt_ref(make_cfg(ref_dir), edit::Plan{});
+            mg::Model rt_mixed(make_cfg(mixed_dir), edit::Plan{});
+            mg::Model rt_ref(make_cfg(ref_dir), edit::Plan{});
 
             const weights::Policy pol = rt_mixed.resolved_policy();
             SEPPIA_TEST_EQ(static_cast<int>(pol.wproj.size()), k_layers);

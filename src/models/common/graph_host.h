@@ -173,6 +173,7 @@ struct BasicGraphCache {
         });
         entries.clear();
         clock_ = 0;
+        sealed_ = false;
     }
 
     Entry* find(const Key& key) {

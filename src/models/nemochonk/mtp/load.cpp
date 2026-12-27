@@ -16,7 +16,7 @@
 #include "kernels/dense/dense.h"
 #include "models/common/exl3_load.h"
 #include "models/common/nvfp4_reorder.h"
-#include "models/common/stage.h"
+#include "models/common/loader.h"
 #include "models/common/weight_layout.h"
 #include "models/nemochonk/load.h"
 #include "models/nemochonk/load_host.h"

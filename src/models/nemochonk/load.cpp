@@ -378,8 +378,12 @@ std::shared_ptr<RepackedMxfp4Owner> open_or_build_repacked_mxfp4_mmap(
     hdr.experts = static_cast<uint32_t>(num_experts);
     hdr.w2_layout = static_cast<uint32_t>(
         use_w2_col_g32 ? weights::ExpertLayout::mxfp4_col_g32 : weights::ExpertLayout::row_major);
-    hdr.fingerprint = hash_mix(qcache::fingerprint(cfg.model_path, cfg.extra_weights),
-                               static_cast<uint64_t>(hdr.w2_layout));
+    std::vector<std::filesystem::path> fp_extras = cfg.extra_weights;
+    const bool has_ple_override = cfg.ple_path.has_value() && !cfg.ple_path->empty();
+    if (has_ple_override) fp_extras.push_back(*cfg.ple_path);
+    hdr.fingerprint =
+        hash_mix(qcache::fingerprint(cfg.model_path, fp_extras, has_ple_override),
+                 static_cast<uint64_t>(hdr.w2_layout));
     hdr.blocks_hash = bhash;
     hdr.w1_stride_bytes = w1_exp_bytes;
     hdr.w2_stride_bytes = w2_exp_bytes;
@@ -2590,8 +2594,11 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
             return f;
         });
     w->active_lora_hash = lora::hash_files(k_fnv_offset, cfg.loras);
-    w->hash = models::compute_model_hash(bundle, w->resolved_policy, cfg.loras, cfg.extra_weights,
-                                         h);
+    std::vector<std::filesystem::path> hash_extras = cfg.extra_weights;
+    const bool has_ple_override = cfg.ple_path.has_value() && !cfg.ple_path->empty();
+    if (has_ple_override) hash_extras.push_back(*cfg.ple_path);
+    w->hash = models::compute_model_hash(bundle, w->resolved_policy, cfg.loras, hash_extras, h,
+                                         has_ple_override);
 
     if (spill_experts && w->spill_moe == nullptr) {
         perf::state().note("moe_cache",

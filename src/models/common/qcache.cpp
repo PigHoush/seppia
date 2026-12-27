@@ -157,7 +157,8 @@ void configure(Config cfg) {
 }
 
 uint64_t fingerprint(const std::filesystem::path& model_path,
-                     std::span<const std::filesystem::path> extra_weights) {
+                     std::span<const std::filesystem::path> extra_weights,
+                     bool allow_partial_trailing) {
     namespace fs = std::filesystem;
     const fs::path normalized = checkpoint::try_resolve_model_path(model_path);
     std::error_code ec;
@@ -179,7 +180,7 @@ uint64_t fingerprint(const std::filesystem::path& model_path,
             h = math::fnv1a64(pid.data(), pid.size(), h);
         }
     };
-    hash_sources(checkpoint::collect_fingerprint_sources(normalized));
+    hash_sources(checkpoint::collect_fingerprint_sources(normalized, allow_partial_trailing));
     for (const fs::path& extra : extra_weights) {
         if (extra.empty()) continue;
         hash_sources(checkpoint::collect_fingerprint_sources(checkpoint::try_resolve_model_path(extra)));

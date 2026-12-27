@@ -901,13 +901,13 @@ void test_padded_c8_bucket_and_l20_mask_isolation(GpuContext& ctx) {
 }
 
 void test_deepseek_runtime_paged_batch_park_rollback_and_i9_r02(GpuContext& ctx) {
-    models::deepseek::GraphKey k0{};
-    models::deepseek::GraphKey k1 = k0;
-    k1.is_paged = true;
-    models::deepseek::GraphKey k2 = k1;
-    k2.kv_resident_active = true;
-    models::deepseek::GraphKey k3 = k1;
-    k3.batch_bucket_slots = 4;
+    model::StepKey k0{};
+    model::StepKey k1 = k0;
+    k1.flags |= 4u;
+    model::StepKey k2 = k1;
+    k2.flags |= 8u;
+    model::StepKey k3 = k1;
+    k3.bucket_slots = 4;
     SEPPIA_TEST_CHECK(!(k0 == k1));
     SEPPIA_TEST_CHECK(!(k1 == k2));
     SEPPIA_TEST_CHECK(!(k1 == k3));
@@ -928,7 +928,7 @@ void test_deepseek_runtime_paged_batch_park_rollback_and_i9_r02(GpuContext& ctx)
     rcfg.cap_ctx_tokens = 512;
     rcfg.use_cuda_graphs = true;
 
-    models::deepseek::DeepSeekRuntime rt(rcfg, edit::Plan{});
+    models::deepseek::Model rt(rcfg, edit::Plan{});
     const models::BatchSpec bs0 = rt.batch_spec();
     SEPPIA_TEST_EQ(bs0.branch_mode, models::BranchMode::checkpointed);
     SEPPIA_TEST_EQ(bs0.page_tokens, 16);

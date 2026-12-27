@@ -355,10 +355,13 @@ gpu::ModelFootprint probe_nemochonk_footprint(const FootprintProbeInput& in) {
     finalize_family_footprint(
         fp,
         FamilyFootprintSpec{
-            .is_mla = false,
+            .kv_layout = KvLayoutKind::gqa_qsa,
             .supported_kv_mask = k_supported_kv_mask,
             .prefer_default_kv = true,
             .full_layers = static_cast<int>(dsa_layers),
+            .page_tokens = kernels::attn::k_kv_page_tokens,
+            .extra_kv_bytes_per_page =
+                single_layer_kv_bytes(kv::Format::bf16, kernels::attn::k_kv_page_tokens, cfg).pool,
             .base_slot_state_bytes = gdp_bytes,
             .family_checkpoint_bytes = gdp_bytes,
             .family_has_checkpoints = true,
@@ -367,21 +370,6 @@ gpu::ModelFootprint probe_nemochonk_footprint(const FootprintProbeInput& in) {
             .min_prefill_chunk_tokens = std::min(fp.max_prefill_chunk_tokens, 512),
         },
         probe_in);
-
-    for (std::size_t i = 0; i < kv::k_format_count; ++i) {
-        const auto fmt = static_cast<kv::Format>(i);
-        if (!is_supported_kv_format(fmt)) continue;
-        const int page_tokens = kernels::attn::k_kv_page_tokens;
-        const KvLayerBytes page_lb = single_layer_kv_bytes(fmt, page_tokens, cfg);
-        const auto paged = gpu::KvFormatFootprint::layered(
-            page_tokens, dsa_layers, page_lb.k, page_lb.v, page_lb.aux, page_lb.pool);
-        auto& kv_fp = fp.kv_by_format[i];
-        kv_fp.page_tokens = paged.page_tokens;
-        kv_fp.keys = paged.keys;
-        kv_fp.values = paged.values;
-        kv_fp.auxiliary = paged.auxiliary;
-        kv_fp.index = paged.index;
-    }
 
     const kv::Format probe_kv_fmt = is_supported_kv_format(in.profile.precision.kv)
                                         ? in.profile.precision.kv

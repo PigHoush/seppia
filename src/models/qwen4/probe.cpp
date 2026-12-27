@@ -305,11 +305,13 @@ gpu::ModelFootprint probe_qwen4_footprint(const FootprintProbeInput& in) {
     finalize_family_footprint(
         fp,
         FamilyFootprintSpec{
-            .is_mla = false,
+            .kv_layout = KvLayoutKind::gqa_qsa,
             .supported_kv_mask = static_cast<std::uint32_t>(k_gqa_kv_mask),
             .prefer_default_kv = true,
             .full_layers = num_full_layers(cfg),
-            .extra_kv_bytes_per_token = qsa_pool_bytes_per_token(cfg),
+            .page_tokens = kernels::attn::k_kv_page_tokens,
+            .extra_kv_bytes_per_page =
+                single_layer_kv_bytes(kv::Format::bf16, kernels::attn::k_kv_page_tokens, cfg).pool,
             .family_checkpoint_bytes = base_ckpt_bytes,
             .family_has_checkpoints = num_gdn_layers(cfg) > 0 || has_ple,
             .family_verify_row_bytes = base_verify_row,
@@ -319,18 +321,6 @@ gpu::ModelFootprint probe_qwen4_footprint(const FootprintProbeInput& in) {
             .min_verify_rows = in.has_drafter ? k_tight_gdn_stash_rows : 0,
         },
         eff);
-    for (std::size_t i = 0; i < kv::k_format_count; ++i) {
-        const auto fmt = static_cast<kv::Format>(i);
-        if (!is_supported_kv_format(fmt)) continue;
-        const int page_tokens = kernels::attn::k_kv_page_tokens;
-        const KvLayerBytes lb = single_layer_kv_bytes(fmt, page_tokens, cfg);
-        auto& kv_fp = fp.kv_by_format[i];
-        kv_fp.page_tokens = page_tokens;
-        kv_fp.keys = {lb.k, full_layers};
-        kv_fp.values = {lb.v, full_layers};
-        kv_fp.auxiliary = {lb.aux, full_layers};
-        kv_fp.index = {lb.pool, full_layers};
-    }
     const kv::Format probe_kv_fmt = is_supported_kv_format(in.profile.precision.kv)
                                         ? in.profile.precision.kv
                                         : fp.default_kv_format;

@@ -1274,7 +1274,7 @@ void Model::forward_step(nn::Ctx& c, const model::StepKey& key, const BatchStepS
         head_path = models::select_head_path(models::HeadQuery{
             .m = tokens,
             .top_k = want_k,
-            .pruned_max_m = kernels::head::pruned::k_max_batch_rows,
+            .pruned_max_m = std::max(tokens, kernels::head::pruned::k_max_batch_rows),
             .pruned_max_k = k_graph_top_k,
             .has_pruned = pruned_head_.ready ||
                           (c.is_measuring() && pruned_unembed_reserve_bytes() > 0),

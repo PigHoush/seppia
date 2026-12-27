@@ -7,6 +7,7 @@
 #include "core/math.h"
 #include "core/os.h"
 #include "core/parse.h"
+#include "kernels/attn/gqa_qsa.h"
 #include "kernels/dense/dense.h"
 #include "kernels/head/head.h"
 #include "kernels/head/pruned_unembed.h"
@@ -39,6 +40,8 @@
 #include <vector>
 
 namespace seppia::models {
+
+std::string detect_hf_prefix(const checkpoint::Bundle& bundle);
 
 constexpr std::size_t sampler_per_slot_state_bytes(int vocab_size) noexcept {
     if (vocab_size <= 0) return 0;
@@ -97,7 +100,10 @@ inline void fill_gqa_kv_footprints(const ModelConfig& cfg, gpu::ModelFootprint& 
                                    bool allow_low_bit = true,
                                    std::size_t extra_bytes_per_token = 0,
                                    std::uint32_t supported_kv_mask = k_all_kv_formats_mask,
-                                   int full_layers_override = -1) noexcept {
+                                   int full_layers_override = -1,
+                                   int page_tokens_override = kernels::attn::k_kv_page_tokens,
+                                   std::size_t extra_bytes_per_page = 0,
+                                   bool use_gqa_qsa_bytes = false) noexcept {
     fp.default_kv_format = default_fmt;
     if (cfg.max_position_embeddings > 0 && fp.max_position_embeddings == 0) {
         fp.max_position_embeddings = cfg.max_position_embeddings;
@@ -116,13 +122,31 @@ inline void fill_gqa_kv_footprints(const ModelConfig& cfg, gpu::ModelFootprint& 
             fp.kv_by_format[i] = gpu::KvFormatFootprint{};
             continue;
         }
-        const int page_tokens = std::max(1, sp.block_tokens);
-        const auto heads = static_cast<std::size_t>(cfg.kv_heads);
+        const int block_tokens = std::max(1, sp.block_tokens);
+        const int page_tokens =
+            std::max(block_tokens, page_tokens_override > 0 ? page_tokens_override : block_tokens);
+        const std::size_t pool_bytes =
+            extra_bytes_per_page > 0
+                ? extra_bytes_per_page
+                : extra_bytes_per_token * static_cast<std::size_t>(page_tokens);
+        std::size_t k_bytes = 0;
+        std::size_t v_bytes = 0;
+        std::size_t aux_bytes = 0;
+        if (use_gqa_qsa_bytes) {
+            k_bytes = kernels::attn::gqa_k_bytes(fmt, page_tokens, cfg.kv_heads, cfg.head_dim);
+            v_bytes = kernels::attn::gqa_v_bytes(fmt, page_tokens, cfg.kv_heads, cfg.head_dim);
+            aux_bytes = kernels::attn::gqa_aux_bytes(fmt, page_tokens, cfg.kv_heads, cfg.head_dim);
+        } else {
+            const auto blocks_per_page =
+                static_cast<std::size_t>(math::ceil_div(page_tokens, block_tokens));
+            const auto heads = static_cast<std::size_t>(cfg.kv_heads);
+            k_bytes = blocks_per_page * heads * sp.k_block_bytes;
+            v_bytes = blocks_per_page * heads * sp.v_block_bytes;
+            aux_bytes = blocks_per_page * heads * sp.aux_block_bytes;
+        }
         auto& layout = fp.kv_by_format[i];
-        layout = gpu::KvFormatFootprint::layered(
-            page_tokens, layers, heads * sp.k_block_bytes, heads * sp.v_block_bytes,
-            heads * sp.aux_block_bytes);
-        layout.index = {extra_bytes_per_token * static_cast<std::size_t>(page_tokens), 1};
+        layout = gpu::KvFormatFootprint::layered(page_tokens, layers, k_bytes, v_bytes, aux_bytes,
+                                                 pool_bytes);
         const bool sealed = kv::is_sealed(fmt);
         const std::size_t seal_ckpt = sealed ? seal_slot_state_bytes(cfg, layers) : std::size_t{0};
         layout.has_slot_checkpoints = sealed;
@@ -176,13 +200,17 @@ inline void fill_mla_kv_footprints(const ModelConfig& cfg, gpu::ModelFootprint& 
     }
 }
 
+enum class KvLayoutKind : std::uint8_t { gqa_qsa, gqa_spec, mla };
+
 struct FamilyFootprintSpec {
-    bool is_mla = false;
+    KvLayoutKind kv_layout = KvLayoutKind::gqa_qsa;
     std::uint32_t supported_kv_mask = k_all_kv_formats_mask;
     std::optional<kv::Format> force_default_kv = std::nullopt;
     bool prefer_default_kv = true;
     int full_layers = -1;
+    int page_tokens = kernels::attn::k_kv_page_tokens;
     std::size_t extra_kv_bytes_per_token = 0;
+    std::size_t extra_kv_bytes_per_page = 0;
     std::size_t base_slot_state_bytes = 0;
     std::size_t family_checkpoint_bytes = 0;
     bool family_has_checkpoints = false;

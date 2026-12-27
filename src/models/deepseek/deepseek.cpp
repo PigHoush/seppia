@@ -84,8 +84,11 @@ Model::Model(const RuntimeConfig& cfg, edit::Plan edit_plan)
     mapped_kv_pages_ = 0;
     batch_sampler_.init(weights_->cfg.vocab_size, 1, k_step_batch_tokens, stream_.get());
 
+    std::vector<std::filesystem::path> hash_extras = cfg_.extra_weights;
+    const bool has_ple_override = cfg_.ple_path.has_value() && !cfg_.ple_path->empty();
+    if (has_ple_override) hash_extras.push_back(*cfg_.ple_path);
     model_hash_ = compute_model_hash(*weights_->backing_bundle, weights_->resolved_policy,
-                                     cfg_.loras, cfg_.extra_weights);
+                                     cfg_.loras, hash_extras, 0, has_ple_override);
 
     init_perf_gates(cfg_.facts, cfg_.profile.precision.paths, cfg_.use_cuda_graphs, false, true);
 }

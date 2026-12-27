@@ -3436,7 +3436,7 @@ void Model::forward_step(nn::Ctx& c, const model::StepKey& key,
             ? models::select_head_path(HeadQuery{
                   .m = rows,
                   .top_k = fast_top_k,
-                  .pruned_max_m = kernels::head::pruned::k_max_batch_rows,
+                  .pruned_max_m = std::max(rows, kernels::head::pruned::k_max_batch_rows),
                   .pruned_max_k = k_graph_top_k,
                   .has_pruned =
                       c.is_measuring() ? can_use_pruned_unembed() : state_->pruned_unembed.ready,

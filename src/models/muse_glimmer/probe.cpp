@@ -176,10 +176,11 @@ gpu::ModelFootprint compute_footprint(const FootprintProbeInput& in) {
 
     const std::size_t swa_bytes = swa_ring_slot_bytes(arch);
     const FamilyFootprintSpec spec{
-        .is_mla = false,
+        .kv_layout = KvLayoutKind::gqa_qsa,
         .supported_kv_mask = static_cast<std::uint32_t>(k_gqa_kv_mask),
         .prefer_default_kv = true,
         .full_layers = arch.num_full_layers(),
+        .page_tokens = kernels::attn::k_kv_page_tokens,
         .family_checkpoint_bytes = swa_bytes,
         .family_has_checkpoints = (swa_bytes > 0),
         .seal_fixed_extra_bytes = estimate_seal_stash_arena_bytes(arch, kv::Format::seal4),
@@ -187,22 +188,6 @@ gpu::ModelFootprint compute_footprint(const FootprintProbeInput& in) {
         .min_verify_rows = k_max_decode_m,
     };
     finalize_family_footprint(fp, spec, eff);
-
-    const int page_tokens = kernels::attn::k_kv_page_tokens;
-    const std::size_t full_layers = static_cast<std::size_t>(arch.num_full_layers());
-    for (const kv::Format fmt : {kv::Format::bf16, kv::Format::fp8, kv::Format::int8,
-                                 kv::Format::seal4, kv::Format::seal42, kv::Format::seal3,
-                                 kv::Format::seal2}) {
-        auto& kv_fp = fp.kv_by_format[static_cast<std::size_t>(fmt)];
-        kv_fp.page_tokens = page_tokens;
-        kv_fp.keys = {kernels::attn::gqa_k_bytes(fmt, page_tokens, arch.kv_heads, arch.head_dim),
-                      full_layers};
-        kv_fp.values = {kernels::attn::gqa_v_bytes(fmt, page_tokens, arch.kv_heads, arch.head_dim),
-                        full_layers};
-        kv_fp.auxiliary = {
-            kernels::attn::gqa_aux_bytes(fmt, page_tokens, arch.kv_heads, arch.head_dim),
-            full_layers};
-    }
 
     fp.aliases_prefill_decode_scratch = true;
     const int eff_chunk = std::max(1, in.profile.prefill_chunk_tokens);

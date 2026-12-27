@@ -71,11 +71,6 @@ struct AliasTable {
         }
         return std::nullopt;
     }
-
-    static std::optional<Alias> resolve_cb(const void* ctx, std::string_view raw_key) {
-        if (ctx == nullptr) return std::nullopt;
-        return static_cast<const AliasTable*>(ctx)->resolve(raw_key);
-    }
 };
 static_assert(!std::is_polymorphic_v<AliasTable>);
 

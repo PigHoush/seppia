@@ -232,6 +232,7 @@ constexpr int unpack_step_solo_slot(std::uint64_t bits) noexcept {
 
 struct State {
     ArchParams arch = ArchParams::production();
+    cuda::Heap fixed_heap;
     model::PagedKv kv;
     model::KvSlots slots{};
     int length = 0;
@@ -244,7 +245,6 @@ struct State {
     float* conv_attn = nullptr;
     float* conv_mlp = nullptr;
 
-    cuda::Heap fixed_heap;
     cuda::DeviceBuffer q8_workspace;
 
     int fitted_spec_verify_rows = 0;

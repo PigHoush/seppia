@@ -103,13 +103,6 @@ void force_nvfp4_a16(weights::Dense& w) noexcept {
     }
 }
 
-struct HostEmbedView {
-    cuda::MappedHost& embed_mapped;
-    cuda::PinnedHost& embed_pinned;
-    weights::Dense& embed;
-    bool& embed_on_host;
-};
-
 }  // namespace
 
 void Model::load_weights() {
@@ -228,10 +221,9 @@ void Model::load_weights() {
         if (!loaded_host_embed) {
             const checkpoint::TensorInfo& ti = bundle.require(embed_name);
             if (model::host_embedding_layout(ti, rows, cols).has_value()) {
-                HostEmbedView view{embed_mapped_, embed_pinned_, embed_, embed_on_host_};
                 model::upload_host_embedding(
-                    view, bundle, embed_name, rows, cols,
-                    [&](const checkpoint::TensorInfo& src, void* dst) {
+                    embed_mapped_, embed_pinned_, embed_, embed_on_host_, bundle, embed_name, rows,
+                    cols, [&](const checkpoint::TensorInfo& src, void* dst) {
                         ld.queue_host_slice(src, dst);
                     });
                 embed_uva_mapped_ = !embed_on_host_;

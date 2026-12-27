@@ -201,10 +201,11 @@ gpu::ModelFootprint probe_footprint(const FootprintProbeInput& in) {
     models::finalize_family_footprint(
         fp,
         models::FamilyFootprintSpec{
-            .is_mla = false,
+            .kv_layout = models::KvLayoutKind::gqa_qsa,
             .supported_kv_mask = static_cast<std::uint32_t>(k_gqa_kv_mask),
             .prefer_default_kv = true,
             .full_layers = full_layers,
+            .page_tokens = kernels::attn::k_kv_page_tokens,
             .family_checkpoint_bytes = gdn_ckpt_bytes,
             .family_has_checkpoints = gdn_layer_count(cfg) > 0,
             .family_verify_row_bytes =
@@ -214,18 +215,6 @@ gpu::ModelFootprint probe_footprint(const FootprintProbeInput& in) {
             .min_prefill_chunk_tokens = min_prefill_chunk,
         },
         eff);
-    const auto full_layers_u = static_cast<std::size_t>(std::max(0, full_layers));
-    for (std::size_t i = 0; i < fp.kv_by_format.size(); ++i) {
-        auto& kv_fp = fp.kv_by_format[i];
-        if (kv_fp.page_tokens <= 0) continue;
-        const KvPlaneBytes pb =
-            layer_kv_bytes(static_cast<kv::Format>(i), kernels::attn::k_kv_page_tokens, cfg);
-        kv_fp.page_tokens = kernels::attn::k_kv_page_tokens;
-        kv_fp.keys = {pb.k, full_layers_u};
-        kv_fp.values = {pb.v, full_layers_u};
-        kv_fp.auxiliary = {pb.aux, full_layers_u};
-        kv_fp.index = {0, full_layers_u};
-    }
     const kv::Format probe_kv_fmt =
         supports_kv_format(in.profile.precision.kv) ? in.profile.precision.kv : fp.default_kv_format;
     if (cfg.has_mtp && in.has_drafter && fp.drafter.native == draft::Kind::mtp) {

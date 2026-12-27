@@ -849,7 +849,7 @@ gpu::ModelFootprint probe_deepseek_footprint(const FootprintProbeInput& in) {
     constexpr std::size_t k_engram_recent_bytes = 8u * sizeof(int32_t);
 
     const FamilyFootprintSpec fspec{
-        .is_mla = true,
+        .kv_layout = KvLayoutKind::mla,
         .supported_kv_mask = kv_mask(kv::Format::bf16, kv::Format::fp8),
         .force_default_kv = kv::Format::fp8,
         .prefer_default_kv = false,

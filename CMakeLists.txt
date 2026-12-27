@@ -795,7 +795,6 @@ if(SEPPIA_ENABLE_CUDA)
     src/models/common/loader.cpp
     src/models/common/logprob_capture.cpp
     src/models/common/sampler.cpp
-    src/models/common/stage.cpp
     src/models/common/step_graph.cpp
     src/models/common/spec/make.cpp
     src/models/common/spec/mtp_pool.cpp
@@ -811,6 +810,7 @@ if(SEPPIA_ENABLE_CUDA)
     seppia_models_common_host
     seppia_gpu_cuda
     seppia_edit
+    seppia_lora
     seppia_nn
   )
 

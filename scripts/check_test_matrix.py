@@ -49,6 +49,7 @@ _PERF_NOTE_FORWARDERS: frozenset[tuple[str, str]] = frozenset(
     {
         ("src/core/memory.cpp", "perf_key"),
         ("src/models/common/graph_host.h", "fallback_note_tag"),
+        ("src/models/common/step_graph.h", "cfg.fallback_note_tag"),
         ("src/models/common/host_table.cpp", "clamp_note_key"),
         ("src/models/common/host_table.cpp", "alloc_fail_note"),
         ("src/models/inkling2/forward.cpp", "fallback_note"),

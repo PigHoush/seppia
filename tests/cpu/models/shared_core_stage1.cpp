@@ -123,6 +123,15 @@ void test_step_key_and_seal() {
     });
     SEPPIA_TEST_CHECK(cache.contains(unseen));
 
+    cache.seal();
+    SEPPIA_TEST_CHECK(cache.is_sealed());
+    cache.clear(nullptr);
+    SEPPIA_TEST_CHECK(!cache.is_sealed());
+    SEPPIA_TEST_CHECK(cache.entries.empty());
+
+    const auto post_clear = model::capture_or_replay(cache, a, nullptr, [&] { ++body_runs; });
+    SEPPIA_TEST_CHECK(post_clear.status == model::GraphReplay::captured);
+
     cache.unseal();
     SEPPIA_TEST_CHECK(!cache.is_sealed());
     model::StepKey third = a;
@@ -154,7 +163,7 @@ void test_lora_alias_table() {
         .layer_kind_bit = [](int il) noexcept -> std::uint32_t { return (il % 2 == 0) ? 1u : 2u; },
     };
 
-    const auto head = lora::AliasTable::resolve_cb(&tbl, "output.weight");
+    const auto head = tbl.resolve("output.weight");
     SEPPIA_TEST_CHECK(head.has_value() && head->target_key == "lm_head.weight");
 
     const auto q0 = tbl.resolve("model.layers.0.self_attn.q_proj.weight");
@@ -204,9 +213,10 @@ void test_footprint_finalizer_and_kv_mask() {
                                models::kv_format_bit(kv::Format::seal4) |
                                models::kv_format_bit(kv::Format::bf16);
     const models::FamilyFootprintSpec spec{
-        .is_mla = false,
+        .kv_layout = models::KvLayoutKind::gqa_qsa,
         .supported_kv_mask = mask,
         .full_layers = 4,
+        .page_tokens = kernels::attn::k_kv_page_tokens,
         .extra_kv_bytes_per_token = 64,
         .base_slot_state_bytes = 4096,
         .family_checkpoint_bytes = 2048,
@@ -226,8 +236,10 @@ void test_footprint_finalizer_and_kv_mask() {
     SEPPIA_TEST_EQ(fp.kv_by_format[static_cast<std::size_t>(kv::Format::int4)].page_tokens, 0);
     const auto& fp8_kv = fp.kv_by_format[static_cast<std::size_t>(kv::Format::fp8)];
     const auto& seal_kv = fp.kv_by_format[static_cast<std::size_t>(kv::Format::seal4)];
-    SEPPIA_TEST_CHECK(fp8_kv.page_tokens > 0 && fp8_kv.keys.stride_bytes > 0u);
+    SEPPIA_TEST_EQ(fp8_kv.page_tokens, kernels::attn::k_kv_page_tokens);
+    SEPPIA_TEST_CHECK(fp8_kv.keys.stride_bytes > 0u);
     SEPPIA_TEST_EQ(fp8_kv.index.stride_bytes, 64u * static_cast<std::size_t>(fp8_kv.page_tokens));
+    SEPPIA_TEST_EQ(fp8_kv.index.copies, 4u);
     const std::size_t sampler_slot = models::sampler_per_slot_state_bytes(in.config.vocab_size);
     const std::size_t sampler_verify = models::sampler_per_verify_row_bytes(in.config.vocab_size);
     SEPPIA_TEST_EQ(fp8_kv.bytes_per_slot_state, 4096u + sampler_slot);

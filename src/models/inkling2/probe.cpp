@@ -349,11 +349,12 @@ gpu::ModelFootprint probe_inkling2_footprint(const FootprintProbeInput& in) {
             sizeof(float);
 
     const FamilyFootprintSpec spec{
-        .is_mla = false,
+        .kv_layout = KvLayoutKind::gqa_spec,
         .supported_kv_mask = k_all_kv_formats_mask,
         .force_default_kv = kv::Format::k8v4,
         .prefer_default_kv = true,
         .full_layers = full_visits,
+        .page_tokens = k_page_tokens,
         .base_slot_state_bytes = base_slot_bytes,
         .family_checkpoint_bytes = base_slot_bytes,
         .family_has_checkpoints = true,
@@ -362,16 +363,6 @@ gpu::ModelFootprint probe_inkling2_footprint(const FootprintProbeInput& in) {
         .min_prefill_chunk_tokens = std::min(eff_chunk_tokens, 256),
     };
     finalize_family_footprint(fp, spec, eff);
-    for (auto& kv_fp : fp.kv_by_format) {
-        if (kv_fp.page_tokens > 0 && kv_fp.page_tokens < k_page_tokens) {
-            const auto scale = static_cast<std::size_t>(k_page_tokens / kv_fp.page_tokens);
-            kv_fp.page_tokens = k_page_tokens;
-            kv_fp.keys.stride_bytes *= scale;
-            kv_fp.values.stride_bytes *= scale;
-            kv_fp.auxiliary.stride_bytes *= scale;
-            kv_fp.index.stride_bytes *= scale;
-        }
-    }
 
     fp.prefill = gpu::WorkingSet{min_prefill_bytes, prefill_bytes};
     fp.max_prefill_chunk_tokens = eff_chunk_tokens;

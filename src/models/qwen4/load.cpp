@@ -615,8 +615,8 @@ std::unique_ptr<Weights> load_checkpoint_weights(const RuntimeConfig& cfg, const
         seed = math::hash_combine(seed, static_cast<std::uint64_t>(w->hc_head.down.format));
         seed = math::hash_combine(seed, static_cast<std::uint64_t>(w->hc_head.up.format));
     }
-    w->hash = models::compute_model_hash(bundle, w->resolved_policy, cfg.loras, cfg.extra_weights,
-                                         seed);
+    w->hash = models::compute_model_hash(bundle, w->resolved_policy, cfg.loras, extra, seed,
+                                         has_ple_override);
     return w;
 }
 
@@ -745,7 +745,11 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
 std::unique_ptr<MtpWeights> load_mtp_weights(const RuntimeConfig& cfg, const ModelConfig& model,
                                              Stream stream) {
     log::progress("load", "done=0 total=0 label=mtp drafter");
-    checkpoint::Bundle bundle(cfg.model_path, cfg.extra_weights);
+    std::vector<std::filesystem::path> extra = cfg.extra_weights;
+    const bool has_ple_override = cfg.ple_path.has_value() && !cfg.ple_path->empty();
+    if (has_ple_override) extra.push_back(*cfg.ple_path);
+    checkpoint::Bundle bundle(cfg.model_path, extra,
+                              checkpoint::BundleOptions{.allow_override = has_ple_override});
     if (cfg.verify_pack && !bundle.verify_all_packs()) {
         throw std::runtime_error("qwen4 mtp load: Pack v3 SHA-256 verification failed");
     }
@@ -893,7 +897,8 @@ std::unique_ptr<MtpWeights> load_mtp_weights(const RuntimeConfig& cfg, const Mod
 
     const std::uint64_t seed =
         math::hash_combine(math::fnv1a64(&model, sizeof(model)), static_cast<std::uint64_t>(mtp_idx));
-    w->hash = models::compute_model_hash(bundle, weights::Policy{}, {}, cfg.extra_weights, seed);
+    w->hash =
+        models::compute_model_hash(bundle, weights::Policy{}, {}, extra, seed, has_ple_override);
     return w;
 }
 

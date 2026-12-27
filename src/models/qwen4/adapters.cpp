@@ -3,6 +3,7 @@
 #include "core/checked.h"
 #include "models/common/adapter_stage.h"
 #include "models/common/exl3_host.h"
+#include "models/common/footprint.h"
 #include "models/common/weight_layout.h"
 #include "models/qwen4/arch.h"
 
@@ -16,13 +17,6 @@ namespace seppia::models::qwen4 {
 bool has_hf_linear(const checkpoint::Bundle& bundle, std::string_view weight_name) {
     return model::has_dense_weight(bundle, weight_name) ||
            model::has_exl3_module(bundle, lora::strip_weight_suffix(weight_name));
-}
-
-std::string detect_hf_prefix(const checkpoint::Bundle& bundle) {
-    if (bundle.container() == weights::Container::gguf) return {};
-    return has_hf_linear(bundle, "model.language_model.embed_tokens.weight")
-               ? "model.language_model."
-               : "model.";
 }
 
 namespace {
@@ -302,7 +296,11 @@ std::vector<lora::Linear> collect_dense_linears(const checkpoint::Bundle& bundle
 lora::Stack open_adapters(const checkpoint::Bundle& bundle, const ModelConfig& model,
                           lora::AdapterFiles files, bool embed_host) {
     const bool gguf = bundle.container() == weights::Container::gguf;
-    const auto prefix = gguf ? std::string{} : detect_hf_prefix(bundle);
+    std::string prefix = gguf ? std::string{} : models::detect_hf_prefix(bundle);
+    if (!gguf && prefix.empty() && !has_hf_linear(bundle, "embed_tokens.weight") &&
+        !bundle.contains("layers.0.input_layernorm.weight")) {
+        prefix = "model.";
+    }
     const auto embed = gguf ? std::string("token_embd.weight") : prefix + "embed_tokens.weight";
     const auto head = model::output_weight_name(
         gguf, prefix, embed, [&](std::string_view name) { return has_hf_linear(bundle, name); });

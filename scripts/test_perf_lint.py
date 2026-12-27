@@ -2235,6 +2235,98 @@ def test_c3_kv_tier_rules() -> None:
         assert any(f.rule == "tier-mmap-mutable-cache" for f in perf_lint.scan_file(p9_bad, root=root))
 
 
+def test_c1a_family_collapse_rules() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+
+        # 1. step-key-incomplete (custom GraphCache key + incomplete StepKey struct)
+        p1_bad = write_case(
+            root,
+            "src/models/alpha/internal.h",
+            "struct CustomKey { int rows; };\n"
+            "model::GraphCache<CustomKey, std::monostate, 8> step_graphs_;\n",
+        )
+        assert any(f.rule == "step-key-incomplete" for f in perf_lint.scan_file(p1_bad, root=root))
+        p1_bad2 = write_case(
+            root,
+            "src/models/common/bad_key.h",
+            "struct StepKey { uint16_t bucket_rows = 0; };\n",
+        )
+        assert any(f.rule == "step-key-incomplete" for f in perf_lint.scan_file(p1_bad2, root=root))
+        p1_ok = write_case(
+            root,
+            "src/models/alpha/ok_key.h",
+            "model::GraphCache<model::StepKey, std::monostate, 8> step_graphs_;\n",
+        )
+        assert not any(f.rule == "step-key-incomplete" for f in perf_lint.scan_file(p1_ok, root=root))
+
+        # 2. spill-window-unguarded
+        p2_bad = write_case(
+            root,
+            "src/models/alpha/forward.cpp",
+            "void f(SpillMoe* spill_moe, Stream s) { spill_moe->begin_window(s); spill_moe->after_graph_launch(s); }\n",
+        )
+        assert any(f.rule == "spill-window-unguarded" for f in perf_lint.scan_file(p2_bad, root=root))
+        p2_ok = write_case(
+            root,
+            "src/models/common/step_graph.cpp",
+            "void f(SpillMoe* spill_moe, Stream s) { spill_moe->begin_window(s); spill_moe->after_graph_launch(s); }\n",
+        )
+        assert not any(f.rule == "spill-window-unguarded" for f in perf_lint.scan_file(p2_ok, root=root))
+
+        # 3. family-pageable-slot-pages
+        p3_bad = write_case(
+            root,
+            "src/models/alpha/batch.cpp",
+            "void set_slot_pages(void* dst, std::span<const int32_t> page_ids, Stream s) {\n"
+            "    CUDA_CHECK(cudaMemcpyAsync(dst, page_ids.data(), 16, cudaMemcpyHostToDevice, s));\n"
+            "}\n",
+        )
+        assert any(f.rule == "family-pageable-slot-pages" for f in perf_lint.scan_file(p3_bad, root=root))
+        p3_ok = write_case(
+            root,
+            "src/models/common/kv_lifecycle.cpp",
+            "void set_slot_pages(void* dst, std::span<const int32_t> page_ids, Stream s) {\n"
+            "    CUDA_CHECK(cudaMemcpyAsync(dst, page_ids.data(), 16, cudaMemcpyHostToDevice, s));\n"
+            "}\n",
+        )
+        assert not any(f.rule == "family-pageable-slot-pages" for f in perf_lint.scan_file(p3_ok, root=root))
+
+        # 4. loader-missing-drain
+        p4_bad = write_case(
+            root,
+            "src/models/alpha/load.cpp",
+            "void load() { cuda::DeviceBuffer tmp(1024); (void)tmp; }\n",
+        )
+        assert any(f.rule == "loader-missing-drain" for f in perf_lint.scan_file(p4_bad, root=root))
+        p4_bad2 = write_case(
+            root,
+            "src/models/alpha/state.cpp",
+            "struct SleepState { std::vector<int> sleep_backup; };\n",
+        )
+        assert any(f.rule == "loader-missing-drain" for f in perf_lint.scan_file(p4_bad2, root=root))
+        p4_ok = write_case(
+            root,
+            "src/models/alpha/ok_load.cpp",
+            "void load(models::Loader& ld) { ld.flush(); }\n",
+        )
+        assert not any(f.rule == "loader-missing-drain" for f in perf_lint.scan_file(p4_ok, root=root))
+
+        # 5. graph-live-capture-post-seal
+        p5_bad = write_case(
+            root,
+            "src/models/alpha/forward.cpp",
+            "void step() { step_graphs_.prepare(0, [&] {}); }\n",
+        )
+        assert any(f.rule == "graph-live-capture-post-seal" for f in perf_lint.scan_file(p5_bad, root=root))
+        p5_ok = write_case(
+            root,
+            "src/models/common/step_graph.h",
+            "void warm() { cache.prepare(0, [&] {}); }\n",
+        )
+        assert not any(f.rule == "graph-live-capture-post-seal" for f in perf_lint.scan_file(p5_ok, root=root))
+
+
 def test_live_repo_clean() -> None:
     findings, counts = perf_lint.scan_tree(perf_lint.ROOT)
     assert not findings, f"live repo has perf_lint findings: {findings}"
@@ -2285,8 +2377,9 @@ def main() -> int:
     test_c4a_sync_pdl_l2_rules()
     test_c4b_numerics_quant_switch_rules()
     test_c3_kv_tier_rules()
+    test_c1a_family_collapse_rules()
     test_live_repo_clean()
-    print("PASS test_perf_lint (42/42)")
+    print("PASS test_perf_lint (43/43)")
     return 0
 
 

@@ -511,19 +511,19 @@ void test_inkling2_state_vmm_grow_and_shrink(const GpuContext& ctx, bool skip_oo
     if (!cuda::vmm_supported()) return;
     auto st = models::inkling2::State::create(512000, kv::Format::int8, ctx.stream.get());
     st->map_ctx(2048, ctx.stream.get());
-    SEPPIA_TEST_EQ(st->max_ctx_tokens, 2048);
-    const std::size_t mapped_init = st->k_heaps[0].mapped_bytes();
+    SEPPIA_TEST_EQ(st->kv.mapped_ctx, 2048);
+    const std::size_t mapped_init = st->kv.k_heaps[0].mapped_bytes();
     SEPPIA_TEST_CHECK(mapped_init > 0);
-    SEPPIA_TEST_EQ(st->k_heaps[0].used_bytes(), std::size_t{0});
+    SEPPIA_TEST_EQ(st->kv.k_heaps[0].used_bytes(), std::size_t{0});
 
     st->map_ctx(65536, ctx.stream.get());
-    SEPPIA_TEST_EQ(st->max_ctx_tokens, 65536);
-    const std::size_t mapped_grown = st->k_heaps[0].mapped_bytes();
+    SEPPIA_TEST_EQ(st->kv.mapped_ctx, 65536);
+    const std::size_t mapped_grown = st->kv.k_heaps[0].mapped_bytes();
     SEPPIA_TEST_CHECK(mapped_grown > mapped_init);
 
     st->shrink_ctx(2048, ctx.stream.get());
-    SEPPIA_TEST_EQ(st->max_ctx_tokens, 2048);
-    SEPPIA_TEST_EQ(st->k_heaps[0].mapped_bytes(), mapped_init);
+    SEPPIA_TEST_EQ(st->kv.mapped_ctx, 2048);
+    SEPPIA_TEST_EQ(st->kv.k_heaps[0].mapped_bytes(), mapped_init);
 
     if (!skip_oom_inject) {
         std::size_t free_vram = 0;
@@ -542,8 +542,8 @@ void test_inkling2_state_vmm_grow_and_shrink(const GpuContext& ctx, bool skip_oo
         std::array<std::size_t, models::inkling2::k_full_visits> prev_v{};
         for (int i = 0; i < models::inkling2::k_full_visits; ++i) {
             const auto idx = static_cast<std::size_t>(i);
-            prev_k[idx] = oom_st->k_heaps[idx].mapped_bytes();
-            prev_v[idx] = oom_st->v_heaps[idx].mapped_bytes();
+            prev_k[idx] = oom_st->kv.k_heaps[idx].mapped_bytes();
+            prev_v[idx] = oom_st->kv.v_heaps[idx].mapped_bytes();
         }
         bool threw = false;
         try {
@@ -553,11 +553,11 @@ void test_inkling2_state_vmm_grow_and_shrink(const GpuContext& ctx, bool skip_oo
             threw = true;
         }
         SEPPIA_TEST_CHECK(threw);
-        SEPPIA_TEST_EQ(oom_st->max_ctx_tokens, 2048);
+        SEPPIA_TEST_EQ(oom_st->kv.mapped_ctx, 2048);
         for (int i = 0; i < models::inkling2::k_full_visits; ++i) {
             const auto idx = static_cast<std::size_t>(i);
-            SEPPIA_TEST_EQ(oom_st->k_heaps[idx].mapped_bytes(), prev_k[idx]);
-            SEPPIA_TEST_EQ(oom_st->v_heaps[idx].mapped_bytes(), prev_v[idx]);
+            SEPPIA_TEST_EQ(oom_st->kv.k_heaps[idx].mapped_bytes(), prev_k[idx]);
+            SEPPIA_TEST_EQ(oom_st->kv.v_heaps[idx].mapped_bytes(), prev_v[idx]);
         }
     }
 }
@@ -1112,22 +1112,24 @@ void test_park_async_followed_by_overwrite_and_vmm_shrink(const GpuContext& ctx)
 
     auto st = models::inkling2::State::create(k_grown_ctx, kv::Format::int8, ctx.stream.get());
     st->map_ctx(k_grown_ctx, ctx.stream.get());
-    st->mapped_kv_pages = k_grown_pages;
+    st->kv.mapped_pages = k_grown_pages;
 
     std::vector<int32_t> pids(k_grown_pages);
     for (int i = 0; i < k_grown_pages; ++i) pids[static_cast<std::size_t>(i)] = i;
 
-    const std::size_t kp = static_cast<std::size_t>(st->k_page_stride_bytes);
-    const std::size_t vp = static_cast<std::size_t>(st->v_page_stride_bytes);
-    const std::size_t ap = static_cast<std::size_t>(st->aux_page_stride_bytes);
+    const std::size_t kp = st->kv.k_page_bytes;
+    const std::size_t vp = st->kv.v_page_bytes;
+    const std::size_t ap = st->kv.aux_page_bytes;
     cuda::PackPlan plan;
     for (int f = 0; f < models::inkling2::k_full_visits; ++f) {
         const auto fi = static_cast<std::size_t>(f);
-        cuda::append_coalesced_plane_segments(plan, st->k_full[fi], kp, pids, st->mapped_kv_pages);
-        cuda::append_coalesced_plane_segments(plan, st->v_full[fi], vp, pids, st->mapped_kv_pages);
-        if (ap > 0 && st->aux_full[fi] != nullptr) {
-            cuda::append_coalesced_plane_segments(plan, st->aux_full[fi], ap, pids,
-                                                  st->mapped_kv_pages);
+        cuda::append_coalesced_plane_segments(plan, st->kv.k_ptrs[fi], kp, pids,
+                                              st->kv.mapped_pages);
+        cuda::append_coalesced_plane_segments(plan, st->kv.v_ptrs[fi], vp, pids,
+                                              st->kv.mapped_pages);
+        if (ap > 0 && st->kv.aux_ptrs[fi] != nullptr) {
+            cuda::append_coalesced_plane_segments(plan, st->kv.aux_ptrs[fi], ap, pids,
+                                                  st->kv.mapped_pages);
         }
     }
     const std::size_t ring_b =
@@ -1187,7 +1189,7 @@ void test_park_async_followed_by_overwrite_and_vmm_shrink(const GpuContext& ctx)
     }
     st->shrink_ctx(k_init_ctx, ctx.stream.get());
     st->map_ctx(k_grown_ctx, ctx.stream.get());
-    st->mapped_kv_pages = k_grown_pages;
+    st->kv.mapped_pages = k_grown_pages;
 
     park_src_ready.record(ctx.stream.get());
     park_src_ready.wait(aux_stream.get());

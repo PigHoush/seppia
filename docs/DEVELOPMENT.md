@@ -89,7 +89,9 @@ nn::Ctx ctx = nn::Ctx::over(arena.at(0), arena.capacity_bytes(), stream);
 run_block(ctx, live_blk, h);
 ```
 
-3. **Reuse `src/models/common/`** for CUDA Graph capture and LRU replay via `model::GraphCache` and `model::capture_or_replay` (`src/models/common/graph.h`), and register the family in `SEPPIA_RUNTIME_FAMILIES`.
+3. **Reuse `src/models/common/` and `src/nn/`** for all shared family plumbing:
+   - `models::Model` (`src/models/common/model.h`) with flat concrete `<family>::Model final : public models::Model` holding `model::PagedKv` + `model::KvSlots` (`kv_lifecycle.{h,cpp}`), `model::StepGraphCache` + `model::StepKey` + `model::warm_runtime_graphs` (`.seal()`) + `spill::Window` (`step_graph.{h,cpp}`), `models::Loader` (`loader.{h,cpp}`, RAII teardown drain), `models::finalize_family_footprint` (`footprint.{h,cpp}`), `nn::LmHead` + `model::PrunedHead::try_init` (`nn/head.{h,cpp}`, `head_policy.h`, `pruned_head.h`), and `checkpoint::read_meta`/`try_read_meta` (`core/checkpoint.{h,cpp}`).
+   - Register the family once in `SEPPIA_RUNTIME_FAMILIES`.
 4. **Register explicit CMake targets** (`seppia_model_<family>_host`, `seppia_model_<family>`) in [CMakeLists.txt](../CMakeLists.txt) and add CPU tests in `tests/cpu/` plus L0 GPU parity tests in `tests/l0/`.
 
 ## Build and Verification Commands (`CMakePresets.json`)
