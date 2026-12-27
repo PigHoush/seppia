@@ -5,7 +5,31 @@ project(seppia VERSION 0.8.6 LANGUAGES C CXX)
 option(SEPPIA_ENABLE_CUDA "Build CUDA backend, kernels, and GPU tests" ON)
 option(SEPPIA_BUILD_TESTS "Build Seppia test targets" ON)
 option(SEPPIA_BUILD_CLI "Build Seppia CLI binary" ON)
+option(SEPPIA_STATIC_CRT "Link Windows standalone CLI with static MSVC CRT (/MT) and static cudart (disables COMPONENT sdk)" OFF)
 option(SEPPIA_WARNINGS_AS_ERRORS "Treat compiler warnings as errors on Seppia targets" OFF)
+
+if(SEPPIA_STATIC_CRT)
+  if(NOT SEPPIA_BUILD_CLI)
+    message(FATAL_ERROR "SEPPIA_STATIC_CRT=ON is strictly for standalone COMPONENT cli builds (requires SEPPIA_BUILD_CLI=ON)")
+  endif()
+  if(MSVC)
+    set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+  endif()
+  if(SEPPIA_ENABLE_CUDA)
+    set(CMAKE_CUDA_RUNTIME_LIBRARY Static)
+  endif()
+else()
+  if(MSVC)
+    if(DEFINED CMAKE_MSVC_RUNTIME_LIBRARY AND NOT CMAKE_MSVC_RUNTIME_LIBRARY MATCHES "DLL")
+      message(FATAL_ERROR "SEPPIA_STATIC_CRT=OFF requires dynamic MSVC CRT (MultiThreaded*DLL), got CMAKE_MSVC_RUNTIME_LIBRARY='${CMAKE_MSVC_RUNTIME_LIBRARY}'")
+    elseif(NOT DEFINED CMAKE_MSVC_RUNTIME_LIBRARY)
+      set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>DLL")
+    endif()
+  endif()
+  if(SEPPIA_ENABLE_CUDA)
+    set(CMAKE_CUDA_RUNTIME_LIBRARY Shared)
+  endif()
+endif()
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -46,7 +70,10 @@ endif()
 
 if(MSVC)
   add_compile_options("$<$<COMPILE_LANGUAGE:CXX>:/utf-8;/Zc:__cplusplus;/bigobj>")
-  add_compile_definitions(_CRT_SECURE_NO_WARNINGS _DISABLE_CONSTEXPR_MUTEX_CONSTRUCTOR NOMINMAX WIN32_LEAN_AND_MEAN)
+  add_compile_definitions(_CRT_SECURE_NO_WARNINGS NOMINMAX WIN32_LEAN_AND_MEAN)
+  if(SEPPIA_STATIC_CRT)
+    add_compile_definitions(_DISABLE_CONSTEXPR_MUTEX_CONSTRUCTOR)
+  endif()
 endif()
 
 if(MSVC AND NOT DEFINED CMAKE_MSVC_DEBUG_INFORMATION_FORMAT)
@@ -521,6 +548,12 @@ seppia_link(seppia_cli_args_host PUBLIC
 )
 
 if(SEPPIA_ENABLE_CUDA)
+  if(SEPPIA_STATIC_CRT)
+    set(_seppia_cudart_target CUDA::cudart_static)
+  else()
+    set(_seppia_cudart_target CUDA::cudart)
+  endif()
+
   seppia_static_library(seppia_core_cuda
     src/core/capacity.cpp
     src/core/dma_batch.cpp
@@ -530,7 +563,7 @@ if(SEPPIA_ENABLE_CUDA)
     src/core/uploader.cpp
     src/core/vmm.cpp
   )
-  seppia_link(seppia_core_cuda PUBLIC seppia_core_host CUDA::cudart)
+  seppia_link(seppia_core_cuda PUBLIC seppia_core_host ${_seppia_cudart_target})
   target_compile_definitions(seppia_core_cuda PUBLIC SEPPIA_HAS_CUDA=1)
   if(SEPPIA_HAS_SM120A_ENABLED)
     get_target_property(_core_cuda_type seppia_core_cuda TYPE)
@@ -1011,44 +1044,52 @@ target_link_libraries(seppia_sdk INTERFACE
 )
 add_library(seppia::sdk ALIAS seppia_sdk)
 
-install(DIRECTORY include/seppia DESTINATION ${CMAKE_INSTALL_INCLUDEDIR} COMPONENT sdk)
-install(TARGETS
-  seppia_headers
-  seppia_sdk
-  seppia_core_host
-  seppia_weights
-  seppia_gpu_host
-  seppia_edit_host
-  seppia_tier_host
-  seppia_third_party_spdlog
-  EXPORT SeppiaTargets
-  COMPONENT sdk
-  ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
-  LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
-  RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
-  INCLUDES DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
-)
-install(EXPORT SeppiaTargets
-  FILE SeppiaTargets.cmake
-  NAMESPACE seppia::
-  DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/Seppia
-  COMPONENT sdk
-)
-configure_package_config_file(
-  cmake/SeppiaConfig.cmake.in
-  "${CMAKE_CURRENT_BINARY_DIR}/SeppiaConfig.cmake"
-  INSTALL_DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/Seppia
-)
-write_basic_package_version_file(
-  "${CMAKE_CURRENT_BINARY_DIR}/SeppiaConfigVersion.cmake"
-  VERSION ${PROJECT_VERSION}
-  COMPATIBILITY ExactVersion
-)
-install(FILES "${CMAKE_CURRENT_BINARY_DIR}/SeppiaConfig.cmake"
-              "${CMAKE_CURRENT_BINARY_DIR}/SeppiaConfigVersion.cmake"
-  DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/Seppia
-  COMPONENT sdk
-)
+if(NOT SEPPIA_STATIC_CRT)
+  install(DIRECTORY include/seppia DESTINATION ${CMAKE_INSTALL_INCLUDEDIR} COMPONENT sdk)
+  install(TARGETS
+    seppia_headers
+    seppia_sdk
+    seppia_core_host
+    seppia_weights
+    seppia_gpu_host
+    seppia_edit_host
+    seppia_tier_host
+    seppia_third_party_spdlog
+    EXPORT SeppiaTargets
+    COMPONENT sdk
+    ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
+    LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
+    RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
+    INCLUDES DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
+  )
+  install(EXPORT SeppiaTargets
+    FILE SeppiaTargets.cmake
+    NAMESPACE seppia::
+    DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/Seppia
+    COMPONENT sdk
+  )
+  configure_package_config_file(
+    cmake/SeppiaConfig.cmake.in
+    "${CMAKE_CURRENT_BINARY_DIR}/SeppiaConfig.cmake"
+    INSTALL_DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/Seppia
+  )
+  write_basic_package_version_file(
+    "${CMAKE_CURRENT_BINARY_DIR}/SeppiaConfigVersion.cmake"
+    VERSION ${PROJECT_VERSION}
+    COMPATIBILITY ExactVersion
+  )
+  install(FILES "${CMAKE_CURRENT_BINARY_DIR}/SeppiaConfig.cmake"
+                "${CMAKE_CURRENT_BINARY_DIR}/SeppiaConfigVersion.cmake"
+    DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/Seppia
+    COMPONENT sdk
+  )
+else()
+  install(CODE "
+    if(CMAKE_INSTALL_COMPONENT STREQUAL \"sdk\")
+      message(FATAL_ERROR \"COMPONENT sdk cannot be installed from a SEPPIA_STATIC_CRT=ON (/MT) build; rebuild with -DSEPPIA_STATIC_CRT=OFF (/MD).\")
+    endif()
+  " COMPONENT sdk)
+endif()
 install(FILES LICENSE THIRD_PARTY_NOTICES.txt DESTINATION . COMPONENT cli)
 
 if(SEPPIA_BUILD_TESTS)
@@ -1090,6 +1131,7 @@ if(SEPPIA_BUILD_TESTS)
   include("${CMAKE_CURRENT_LIST_DIR}/cmake/SeppiaTargets.cmake")
 
   seppia_add_test(cpu core_admission tests/cpu/core/admission.cpp seppia_core_host MT)
+  seppia_add_test(cpu sdk_headers_abi tests/cpu/core/sdk_headers_abi.cpp seppia::sdk)
   seppia_add_test(cpu core_dma_batch_alias tests/cpu/core/dma_batch_alias.cpp seppia_core_host MT)
   seppia_add_test(cpu core_nvml_fault tests/cpu/core/nvml_fault.cpp seppia_core_host MT)
   seppia_add_test(cpu core_parse_math tests/cpu/core/parse_math.cpp seppia_core_host)
@@ -1337,7 +1379,7 @@ if(SEPPIA_BUILD_TESTS)
   if(SEPPIA_ENABLE_CUDA)
     if(NOT WIN32)
       add_executable(vram_balloon tools/vram_balloon.cu)
-      target_link_libraries(vram_balloon PRIVATE CUDA::cudart)
+      target_link_libraries(vram_balloon PRIVATE ${_seppia_cudart_target})
       seppia_apply_warnings(vram_balloon)
     endif()
 

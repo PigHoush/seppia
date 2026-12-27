@@ -598,10 +598,44 @@ def check_m8_static(repo_root: Path) -> list[str]:
     gate_contract_py = repo_root / "scripts" / "gate_contract.py"
     if not gate_contract_py.is_file():
         errors.append("M8: scripts/gate_contract.py missing")
-    for consumer in ("scripts/premerge_gate.py", "scripts/check_cuda_sanitizers.py"):
+    for consumer in ("scripts/premerge_gate.py", "scripts/check_cuda_sanitizers.py", "scripts/check_sdk_install.py"):
         cp = repo_root / consumer
         if not cp.is_file() or "gate_contract" not in cp.read_text(encoding="utf-8", errors="replace"):
             errors.append(f"M8: {consumer} must import shared scripts/gate_contract.py")
+
+    for hdr_err in gc.scan_public_headers(repo_root / "include" / "seppia"):
+        errors.append(f"M8: {hdr_err}")
+    for cfg_err in gc.verify_sdk_config_crt_guard(repo_root / "cmake" / "SeppiaConfig.cmake.in"):
+        errors.append(f"M8: {cfg_err}")
+    for token in (
+        "SEPPIA_STATIC_CRT",
+        "CMAKE_MSVC_RUNTIME_LIBRARY",
+        "CMAKE_CUDA_RUNTIME_LIBRARY",
+        "CUDA::cudart_static",
+        "_DISABLE_CONSTEXPR_MUTEX_CONSTRUCTOR",
+    ):
+        if token not in cmake_clean:
+            errors.append(f"M8: CMakeLists.txt missing Windows/SDK ABI token '{token}'")
+    if not re.search(
+        r"if\s*\(\s*SEPPIA_STATIC_CRT\s*\)\s*add_compile_definitions\s*\(\s*_DISABLE_CONSTEXPR_MUTEX_CONSTRUCTOR\s*\)",
+        cmake_clean,
+    ):
+        errors.append(
+            "M8: CMakeLists.txt must gate _DISABLE_CONSTEXPR_MUTEX_CONSTRUCTOR strictly under if(SEPPIA_STATIC_CRT)"
+        )
+    sdk_abi_info = tests.get("sdk_headers_abi")
+    if not sdk_abi_info or "cpu" not in sdk_abi_info["labels"]:
+        errors.append("M8: test 'sdk_headers_abi' must be registered via seppia_add_test(cpu ...)")
+    cuda_wf = repo_root / ".github" / "workflows" / "cuda-compile.yml"
+    if not cuda_wf.is_file():
+        errors.append("M8: .github/workflows/cuda-compile.yml missing")
+    else:
+        wf_text = cuda_wf.read_text(encoding="utf-8", errors="replace")
+        for token in ("windows-cuda:", "cu134", "SEPPIA_STATIC_CRT", "dumpbin"):
+            if token not in wf_text:
+                errors.append(
+                    f"M8: .github/workflows/cuda-compile.yml missing Windows CUDA CI coverage token '{token}'"
+                )
 
     return errors
 

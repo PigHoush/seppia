@@ -22,12 +22,30 @@ def _make_minimal_valid_repo(root: Path) -> None:
         "endfunction()\n",
         encoding="utf-8",
     )
+    (root / "cmake" / "SeppiaConfig.cmake.in").write_text(
+        'set(SEPPIA_STATIC_CRT "@SEPPIA_STATIC_CRT@")\n'
+        'set(SEPPIA_SDK_MSVC_CRT "MD")\n'
+        "if(MSVC AND DEFINED CMAKE_MSVC_RUNTIME_LIBRARY)\n"
+        '  message(FATAL_ERROR "LNK2038")\n'
+        "endif()\n"
+        "foreach(_v IN ITEMS CMAKE_CXX_FLAGS)\n"
+        "endforeach()\n",
+        encoding="utf-8",
+    )
     (root / "CMakeLists.txt").write_text(
+        "option(SEPPIA_STATIC_CRT \"\" OFF)\n"
+        "set(CMAKE_MSVC_RUNTIME_LIBRARY \"MultiThreadedDLL\")\n"
+        "set(CMAKE_CUDA_RUNTIME_LIBRARY Static)\n"
+        "set(_cudart CUDA::cudart_static)\n"
+        "if(SEPPIA_STATIC_CRT)\n"
+        "  add_compile_definitions(_DISABLE_CONSTEXPR_MUTEX_CONSTRUCTOR)\n"
+        "endif()\n"
         "set(SEPPIA_RUNTIME_FAMILIES alpha)\n"
         "set(_msvc_flags /W4 /we4062)\n"
         "set(_cxx_flags -Wall -Werror=switch)\n"
         "\"-Xcompiler=/utf-8,/we4062\"\n"
         "seppia_static_library(seppia_cli_args_host src/cli/args.cpp)\n"
+        "seppia_add_test(cpu sdk_headers_abi tests/cpu/core/sdk_headers_abi.cpp seppia::sdk)\n"
         "seppia_add_test(cpu nn_ctx tests/cpu/nn/ctx.cpp seppia_core_host MT)\n"
         "seppia_add_test(cpu nn_ctx_exactness_invariants tests/cpu/nn/ctx_exactness_invariants.cpp seppia_core_host MT)\n"
         "seppia_add_test(cpu serve_route_contract tests/cpu/serve/route_contract.cpp seppia_serve MT)\n"
@@ -41,6 +59,19 @@ def _make_minimal_valid_repo(root: Path) -> None:
         "struct Options {\n"
         "    int device_index = 0;\n"
         "};\n",
+        encoding="utf-8",
+    )
+    (root / "include" / "seppia" / "types.h").write_text(
+        "#pragma once\n"
+        "namespace seppia { constexpr int clamp_lo(int a, int b) { return (std::min)(a, b); } }\n",
+        encoding="utf-8",
+    )
+    (root / ".github" / "workflows").mkdir(parents=True, exist_ok=True)
+    (root / ".github" / "workflows" / "cuda-compile.yml").write_text(
+        "jobs:\n"
+        "  windows-cuda:\n"
+        "    runs-on: windows-2022\n"
+        "    # cu134 SEPPIA_STATIC_CRT dumpbin\n",
         encoding="utf-8",
     )
     (root / "src" / "serve").mkdir(parents=True, exist_ok=True)
@@ -103,6 +134,7 @@ def _make_minimal_valid_repo(root: Path) -> None:
     (root / "scripts" / "gate_contract.py").write_text("# contract\n", encoding="utf-8")
     (root / "scripts" / "premerge_gate.py").write_text("import gate_contract\n", encoding="utf-8")
     (root / "scripts" / "check_cuda_sanitizers.py").write_text("import gate_contract\n", encoding="utf-8")
+    (root / "scripts" / "check_sdk_install.py").write_text("import gate_contract\n", encoding="utf-8")
 
 
 class CheckTestMatrixTest(unittest.TestCase):
@@ -139,10 +171,31 @@ class CheckTestMatrixTest(unittest.TestCase):
             cm.write_text(orig.replace("/we4062", ""), encoding="utf-8")
             self.assertNotEqual(mod.main(["--repo", str(root), "--static", "--strict", "--axes", "M8"]), 0)
 
+            cm.write_text(
+                orig.replace(
+                    "if(SEPPIA_STATIC_CRT)\n  add_compile_definitions(_DISABLE_CONSTEXPR_MUTEX_CONSTRUCTOR)\nendif()\n",
+                    "add_compile_definitions(_CRT_SECURE_NO_WARNINGS _DISABLE_CONSTEXPR_MUTEX_CONSTRUCTOR)\n",
+                ),
+                encoding="utf-8",
+            )
+            self.assertNotEqual(mod.main(["--repo", str(root), "--static", "--strict", "--axes", "M8"]), 0)
+
             cm.write_text(orig, encoding="utf-8")
             (root / "tests" / "l0").mkdir(parents=True, exist_ok=True)
             (root / "tests" / "l0" / "l0_common.h").write_text("// legacy\n", encoding="utf-8")
             self.assertNotEqual(mod.main(["--repo", str(root), "--static", "--strict", "--axes", "M8"]), 0)
+            (root / "tests" / "l0" / "l0_common.h").unlink()
+
+            hdr = root / "include" / "seppia" / "types.h"
+            hdr_orig = hdr.read_text(encoding="utf-8")
+            hdr.write_text("int f(int a, int b) { return std::min(a, b); }\n", encoding="utf-8")
+            self.assertNotEqual(mod.main(["--repo", str(root), "--static", "--strict", "--axes", "M8"]), 0)
+            hdr.write_text("#ifdef SEPPIA_HAS_SM120A\ninline bool f() { return true; }\n#endif\n", encoding="utf-8")
+            self.assertNotEqual(mod.main(["--repo", str(root), "--static", "--strict", "--axes", "M8"]), 0)
+            hdr.write_text("struct S {\n#if defined(SEPPIA_HAS_CUDA)\n  void* p;\n#endif\n};\n", encoding="utf-8")
+            self.assertNotEqual(mod.main(["--repo", str(root), "--static", "--strict", "--axes", "M8"]), 0)
+            hdr.write_text(hdr_orig, encoding="utf-8")
+            self.assertEqual(mod.main(["--repo", str(root), "--static", "--strict", "--axes", "M8"]), 0)
 
     def test_static_m3_and_m7_fail_on_raw_route_missing_option_or_unauthed_admin_route(self) -> None:
         with tempfile.TemporaryDirectory() as td:
