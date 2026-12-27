@@ -64,22 +64,20 @@ dense::Mix make_msg_mix(const ArchParams& arch, int rows, int l, int p, const Re
 
 void bind_full_decode_paged(attn::DecodePaged& dp, const State& st, int fi, bool is_spec) noexcept {
     const auto fiu = static_cast<std::size_t>(fi);
-    dp.k_cache = st.k_full[fiu];
-    dp.v_cache = st.v_full[fiu];
-    dp.aux_cache = st.aux_full[fiu];
-    dp.k_page_stride_bytes = st.k_page_stride_bytes;
-    dp.v_page_stride_bytes = st.v_page_stride_bytes;
-    dp.aux_page_stride_bytes = st.aux_page_stride_bytes;
+    dp.k_cache = st.kv.k_ptrs[fiu];
+    dp.v_cache = st.kv.v_ptrs[fiu];
+    dp.aux_cache = st.kv.aux_ptrs[fiu];
+    dp.k_page_stride_bytes = static_cast<int64_t>(st.kv.k_page_bytes);
+    dp.v_page_stride_bytes = static_cast<int64_t>(st.kv.v_page_bytes);
+    dp.aux_page_stride_bytes = static_cast<int64_t>(st.kv.aux_page_bytes);
     dp.k_sink_base = st.k_sink_at(fi, 0);
     dp.v_sink_base = st.v_sink_at(fi, 0);
-    dp.sink_slot_stride_bytes =
-        st.seal_sink_slot_stride_elems * static_cast<int64_t>(sizeof(uint16_t));
+    dp.sink_slot_stride_bytes = static_cast<int64_t>(st.kv.sink_slot_stride_bytes);
     dp.k_win_base = st.k_win_at(fi, 0);
     dp.v_win_base = st.v_win_at(fi, 0);
-    dp.win_slot_stride_bytes =
-        st.seal_win_slot_stride_elems * static_cast<int64_t>(sizeof(uint16_t));
+    dp.win_slot_stride_bytes = static_cast<int64_t>(st.kv.win_slot_stride_bytes);
     dp.kv_stash = is_spec ? st.full_kv_stash_at(fi) : nullptr;
-    dp.format = st.kv_format;
+    dp.format = st.kv.format;
     dp.window = 0;
     dp.log_scaling = true;
 }
@@ -215,138 +213,84 @@ std::size_t blas_ws_bytes(const ArchParams& arch) noexcept {
 
 }  // namespace
 
-void Inkling2Runtime::emit_dyn_head(nn::Ctx& c, const uint16_t* xf_bf16, int rows,
-                                    float* logits_dst) {
-    auto h_scope = c.scope();
-    auto blas_ws = c.alloc_ws(blas_ws_bytes(arch_));
-    const weights::Dense& w = weights_->unembed;
-    auto w_tmp = (w.format != weights::DenseFormat::bf16) ? c.alloc<uint16_t>(w.rows, w.cols)
-                                                          : nn::Tensor<uint16_t>{};
-    if (c.is_measuring()) return;
-    const void* w_bf16 = w.data;
-    if (w.format != weights::DenseFormat::bf16) {
-        dense::dequant_rows(w, w_tmp.data, c.stream);
-        w_bf16 = w_tmp.data;
-    }
-    blas::bf16_gemm(xf_bf16, arch_.hidden, w_bf16, arch_.hidden, logits_dst, arch_.logits_stride,
-                    true, rows, arch_.logits_stride, arch_.hidden, blas_ws.data, blas_ws.bytes,
-                    c.stream, cfg_.profile.precision.paths.prefill_gemm, cfg_.facts.sms);
-    dyn::softcap_inplace(logits_dst,
-                         static_cast<std::size_t>(rows) * static_cast<std::size_t>(arch_.logits_stride),
-                         k_logit_softcap, c.stream);
-}
-
-const float* Inkling2Runtime::run_step(int m) {
-    if (state_->max_ctx_tokens == 0) bind_single_stream(cfg_.max_ctx_tokens, cfg_.max_ctx_tokens);
+const float* Model::run_step(int m) {
+    if (state_->kv.mapped_ctx == 0) bind_single_stream(cfg_.max_ctx_tokens, cfg_.max_ctx_tokens);
     if (!cfg_.use_cuda_graphs) return run_step_eager(m);
     const int slot = width_slot(m);
     SEPPIA_CHECK(slot >= 0 && width_enabled_[static_cast<std::size_t>(slot)],
-                 "Inkling2Runtime::run_step: width not enabled");
+                 "inkling2::Model::run_step: width not enabled");
     const auto su = static_cast<std::size_t>(slot);
     const bool record_taps = (drafter_ != nullptr && drafter_->has_taps());
-    const StepGraphKey key{
-        .kind = StepKind::solo_decode,
-        .head = StepHeadKind::dense_logits,
-        .kv_format = state_->kv_format,
-        .bucket_slots = 1,
-        .rows = m,
-        .max_ctx_tokens = cfg_.max_ctx_tokens,
-        .history = step_has_history_[su],
-        .record_taps = record_taps,
-    };
-    (void)run_step_graph(key, true, nullptr, nullptr, &perf::state().decode_graph);
+    const std::uint8_t flags = static_cast<std::uint8_t>(
+        (step_has_history_[su] ? k_step_flag_history : 0u) |
+        (record_taps ? k_step_flag_record_taps : 0u));
+    const model::StepKey key =
+        make_step_key(k_step_solo_decode, HeadPath::dense_logits, 1, m, flags);
+    (void)dispatch_step_graph(key, true, false);
     return scratch_->out(m).logits;
 }
 
-const float* Inkling2Runtime::run_step_eager(int m) {
-    if (state_->max_ctx_tokens == 0) bind_single_stream(cfg_.max_ctx_tokens, cfg_.max_ctx_tokens);
+const float* Model::run_step_eager(int m) {
+    if (state_->kv.mapped_ctx == 0) bind_single_stream(cfg_.max_ctx_tokens, cfg_.max_ctx_tokens);
     const int slot = width_slot(m);
     SEPPIA_CHECK(slot >= 0 && width_enabled_[static_cast<std::size_t>(slot)],
-                 "Inkling2Runtime::run_step_eager: width not enabled");
+                 "inkling2::Model::run_step_eager: width not enabled");
     const auto su = static_cast<std::size_t>(slot);
     const bool record_taps = (drafter_ != nullptr && drafter_->has_taps());
     run_decode(m, scratch_->pos_dev, step_has_history_[su], record_taps, stream_.get());
     return scratch_->out(m).logits;
 }
 
-void Inkling2Runtime::run_greedy_step1() {
-    if (state_->max_ctx_tokens == 0) bind_single_stream(cfg_.max_ctx_tokens, cfg_.max_ctx_tokens);
+void Model::run_greedy_step1() {
+    if (state_->kv.mapped_ctx == 0) bind_single_stream(cfg_.max_ctx_tokens, cfg_.max_ctx_tokens);
     const bool record_taps = (drafter_ != nullptr && drafter_->has_taps());
-    const StepGraphKey key{
-        .kind = StepKind::solo_decode,
-        .head = StepHeadKind::pruned_argmax,
-        .kv_format = state_->kv_format,
-        .bucket_slots = 1,
-        .rows = 1,
-        .max_ctx_tokens = cfg_.max_ctx_tokens,
-        .history = false,
-        .record_taps = record_taps,
-        .pruned_ws = pruned_unembed_.ws.scratch,
-    };
-    (void)run_step_graph(key, cfg_.use_cuda_graphs && pruned_unembed_.ready, nullptr, nullptr,
-                         &perf::state().decode_graph);
+    const std::uint8_t flags =
+        static_cast<std::uint8_t>(record_taps ? k_step_flag_record_taps : 0u);
+    const model::StepKey key =
+        make_step_key(k_step_solo_decode, HeadPath::pruned_argmax, 1, 1, flags);
+    (void)dispatch_step_graph(key, cfg_.use_cuda_graphs && pruned_unembed_.ready, false);
 }
 
-void Inkling2Runtime::emit_topk_head1(nn::Ctx& c, int top_k, bool use_pruned, int32_t*& ids_out,
-                                      float*& vals_out) {
-    auto ids = c.alloc<int32_t>(1, top_k);
-    auto vals = c.alloc<float>(1, top_k);
-    ids_out = ids.data;
-    vals_out = vals.data;
-    if (use_pruned) {
-        if (!c.is_measuring()) {
-            head::pruned::topk(scratch_->out(1).xf, 1, top_k, pruned_unembed_.weights,
-                               pruned_unembed_.index, ids.data, vals.data, pruned_unembed_.ws,
-                               c.stream, nullptr, true);
-        }
-        return;
-    }
-    const int n_blocks = dense::gemv_topk_blocks(arch_.vocab_unpadded);
-    auto stage_vals = c.alloc<float>(1, n_blocks * top_k);
-    auto stage_ids = c.alloc<int32_t>(1, n_blocks * top_k);
-    if (!c.is_measuring()) {
-        dense::gemv_topk(scratch_->out(1).xf, 1, arch_.hidden, weights_->unembed,
-                         arch_.vocab_unpadded, top_k, stage_vals.data, stage_ids.data, cfg_.facts,
-                         cfg_.profile.precision.paths, c.stream);
-        head::topk_merge(stage_vals.data, stage_ids.data, 1, n_blocks, top_k, 1.0f,
-                         0.0f, ids.data, vals.data, c.stream,
-                         weights_->unembed.row_map);
-    }
+void Model::emit_topk_head1(nn::Ctx& c, int top_k, bool use_pruned) {
+    const auto h = pruned_unembed_.handle();
+    const uint16_t* const xf = c.is_measuring() ? nullptr : scratch_->out(1).xf;
+    make_lm_head().topk(
+        c, {reinterpret_cast<const __nv_bfloat16*>(xf), 1, arch_.hidden},
+        nn::HeadTopkArgs{
+            .mode = use_pruned ? nn::FastHeadMode::pruned_topk : nn::FastHeadMode::gemv_topk,
+            .top_k = top_k,
+            .ids_out = c.is_measuring() ? nullptr : scratch_->topk_ids_dev,
+            .vals_out = c.is_measuring() ? nullptr : scratch_->topk_vals_dev,
+            .pruned = use_pruned ? &h : nullptr,
+            .round_bf16_out = true,
+        });
 }
 
-void Inkling2Runtime::run_topk_step1(int top_k, bool use_pruned, const head::SamplingParams& params,
-                                     head::SamplerRng& rng) {
-    if (state_->max_ctx_tokens == 0) bind_single_stream(cfg_.max_ctx_tokens, cfg_.max_ctx_tokens);
+void Model::run_topk_step1(int top_k, bool use_pruned, const head::SamplingParams& params,
+                           head::SamplerRng& rng) {
+    if (state_->kv.mapped_ctx == 0) bind_single_stream(cfg_.max_ctx_tokens, cfg_.max_ctx_tokens);
     const Stream s = stream_.get();
     const bool record_taps = (drafter_ != nullptr && drafter_->has_taps());
-    const StepGraphKey key{
-        .kind = StepKind::solo_decode,
-        .head = use_pruned ? StepHeadKind::pruned_topk : StepHeadKind::gemv_topk,
-        .kv_format = state_->kv_format,
-        .bucket_slots = 1,
-        .rows = 1,
-        .top_k = top_k,
-        .max_ctx_tokens = cfg_.max_ctx_tokens,
-        .history = false,
-        .record_taps = record_taps,
-        .pruned_ws = use_pruned ? pruned_unembed_.ws.scratch : nullptr,
-    };
-    StepGraphPayload payload{};
-    (void)run_step_graph(key, cfg_.use_cuda_graphs, nullptr, &payload,
-                         &perf::state().decode_graph, "topk_graph_fallback");
+    const std::uint8_t flags =
+        static_cast<std::uint8_t>(record_taps ? k_step_flag_record_taps : 0u);
+    const model::StepKey key = make_step_key(
+        k_step_solo_decode, use_pruned ? HeadPath::pruned_topk : HeadPath::gemv_topk, 1, 1, flags,
+        top_k);
+    (void)dispatch_step_graph(key, cfg_.use_cuda_graphs, false, nullptr, nullptr,
+                              "topk_graph_fallback");
     head::SamplingParams sp_topk = params;
-    sp_topk.softcap = k_logit_softcap;
-    head::sample_topk(payload.topk_ids_dev, payload.topk_vals_dev, 1, top_k, sp_topk, rng,
+    sp_topk.softcap = 0.0f;
+    head::sample_topk(scratch_->topk_ids_dev, scratch_->topk_vals_dev, 1, top_k, sp_topk, rng,
                       scratch_->sampled_dev, s);
 }
 
-const float* Inkling2Runtime::decode_logits(int32_t token, int position) {
+const float* Model::decode_logits(int32_t token, int position) {
     const int32_t tok[1] = {token};
     set_inputs(tok, position);
     return run_step(1);
 }
 
-void Inkling2Runtime::decode_visit_attn(
+void Model::decode_visit_attn(
     nn::Ctx& c, int v, int l, int p, int m, const Layer& layer, const ResidualBlocks& rb,
     const DecodeOut* out, const BlockTables* bt, const float* part, const float* y2, float* hid,
     const float* base, const float* write, const edit::Visit& prev_mlp_edit, bool msgs,
@@ -441,19 +385,19 @@ void Inkling2Runtime::decode_visit_attn(
                 dp.conv_k_state_base = state_->conv_k_at(v, 0);
                 dp.conv_v_state_base = state_->conv_v_at(v, 0);
                 dp.conv_slot_stride_elems = state_->conv_kv_slot_stride_elems;
-                dp.k_cache = state_->k_full[fiu];
-                dp.v_cache = state_->v_full[fiu];
-                dp.k_page_stride_bytes = state_->k_page_stride_bytes;
-                dp.v_page_stride_bytes = state_->v_page_stride_bytes;
+                dp.k_cache = state_->kv.k_ptrs[fiu];
+                dp.v_cache = state_->kv.v_ptrs[fiu];
+                dp.k_page_stride_bytes = static_cast<int64_t>(state_->kv.k_page_bytes);
+                dp.v_page_stride_bytes = static_cast<int64_t>(state_->kv.v_page_bytes);
                 dp.k_sink_base = state_->k_sink_at(fi, 0);
                 dp.v_sink_base = state_->v_sink_at(fi, 0);
                 dp.sink_slot_stride_elems = state_->seal_sink_slot_stride_elems;
                 dp.k_win_base = state_->k_win_at(fi, 0);
                 dp.v_win_base = state_->v_win_at(fi, 0);
                 dp.win_slot_stride_elems = state_->seal_win_slot_stride_elems;
-                dp.block_tables = state_->dev_block_tables;
-                dp.max_pages_per_slot = state_->max_pages_per_slot;
-                dp.format = state_->kv_format;
+                dp.block_tables = state_->slots.dev_block_tables;
+                dp.max_pages_per_slot = state_->slots.max_pages_per_slot;
+                dp.format = state_->kv.format;
                 dp.full = true;
                 dp.log_scaling = true;
                 dp.read_only_verify = false;
@@ -506,14 +450,14 @@ void Inkling2Runtime::decode_visit_attn(
                 if (layer.full) {
                     const int fi = arch_.full_index[vu];
                     const auto fiu = static_cast<std::size_t>(fi);
-                    dyn::attn_pack_kv(state_->kv_format, tmp_k.data, tmp_v.data, m, 0, pos_dev,
-                                      state_->k_full[fiu], state_->v_full[fiu],
+                    dyn::attn_pack_kv(state_->kv.format, tmp_k.data, tmp_v.data, m, 0, pos_dev,
+                                      state_->kv.k_ptrs[fiu], state_->kv.v_ptrs[fiu],
                                       state_->k_sink_at(fi, slot_id), state_->v_sink_at(fi, slot_id),
                                       state_->k_win_at(fi, slot_id), state_->v_win_at(fi, slot_id),
                                       arch_, c.stream);
-                    ea.format = state_->kv_format;
-                    ea.k_cache = state_->k_full[fiu];
-                    ea.v_cache = state_->v_full[fiu];
+                    ea.format = state_->kv.format;
+                    ea.k_cache = state_->kv.k_ptrs[fiu];
+                    ea.v_cache = state_->kv.v_ptrs[fiu];
                     ea.k_sink = state_->k_sink_at(fi, slot_id);
                     ea.v_sink = state_->v_sink_at(fi, slot_id);
                     ea.k_win = state_->k_win_at(fi, slot_id);
@@ -616,8 +560,8 @@ void Inkling2Runtime::decode_visit_attn(
             dp.conv_k_state_base = state_->conv_k_at(v, 0);
             dp.conv_v_state_base = state_->conv_v_at(v, 0);
             dp.conv_slot_stride_elems = state_->conv_kv_slot_stride_elems;
-            dp.block_tables = state_->dev_block_tables;
-            dp.max_pages_per_slot = state_->max_pages_per_slot;
+            dp.block_tables = state_->slots.dev_block_tables;
+            dp.max_pages_per_slot = state_->slots.max_pages_per_slot;
             dp.read_only_verify = false;
             dp.out = attn_out.data;
             bind_full_decode_paged(dp, *state_, k_full_index[vu], false);
@@ -628,7 +572,7 @@ void Inkling2Runtime::decode_visit_attn(
         attn_mod.facts = &cfg_.facts;
         attn_mod.paths = &p_cfg;
         attn_mod.max_ctx_tokens =
-            layer.full ? (cfg_.max_ctx_tokens > 0 ? cfg_.max_ctx_tokens : state_->cap_ctx_tokens)
+            layer.full ? (cfg_.max_ctx_tokens > 0 ? cfg_.max_ctx_tokens : state_->kv.max_ctx)
                        : k_window;
         attn_mod.window = layer.full ? 0 : k_window;
         attn_mod.log_scaling = layer.full;
@@ -685,7 +629,7 @@ void Inkling2Runtime::decode_visit_attn(
     }
 }
 
-void Inkling2Runtime::decode_visit_moe(nn::Ctx& c, int v, int m, int r_rows, const Layer& layer,
+void Model::decode_visit_moe(nn::Ctx& c, int v, int m, int r_rows, const Layer& layer,
                                        const DecodeOut* out, const BlockTables* bt,
                                        const float* hid, bool boundary, bool msgs, bool history,
                                        const uint64_t* tree_mask_dev,
@@ -827,7 +771,7 @@ void Inkling2Runtime::decode_visit_moe(nn::Ctx& c, int v, int m, int r_rows, con
                    tree_mask_dev, mws);
 }
 
-void Inkling2Runtime::decode_pass(nn::Ctx& c, int m, const DecodeOut* out, const BlockTables* bt,
+void Model::decode_pass(nn::Ctx& c, int m, const DecodeOut* out, const BlockTables* bt,
                                   const int64_t* pos_dev, bool history, bool record_taps,
                                   const uint64_t* tree_mask_dev, const int8_t* pos_delta_dev,
                                   bool emit_logits, const PagedSlotBind* paged_slot) {
@@ -843,18 +787,18 @@ void Inkling2Runtime::decode_pass(nn::Ctx& c, int m, const DecodeOut* out, const
 
     if (!c.is_measuring()) {
         if (paged_slot != nullptr) {
-            attn::patch_block_tables(state_->dev_block_tables, state_->max_pages_per_slot,
+            attn::patch_block_tables(state_->slots.dev_block_tables, state_->slots.max_pages_per_slot,
                                      paged_slot->slots_dev, 1, c.stream);
-        } else if (kv::is_sealed(state_->kv_format) && arch_.is_prod()) {
+        } else if (kv::is_sealed(state_->kv.format) && arch_.is_prod()) {
             attn::SealStep ss{};
-            ss.format = state_->kv_format;
+            ss.format = state_->kv.format;
             ss.pos = pos_dev;
             ss.m = m;
             for (int fi = 0; fi < k_full_visits; ++fi) {
                 const auto fiu = static_cast<std::size_t>(fi);
-                ss.k_cache[fi] = state_->k_full[fiu];
-                ss.v_cache[fi] = state_->v_full[fiu];
-                ss.aux_cache[fi] = state_->aux_full[fiu];
+                ss.k_cache[fi] = state_->kv.k_ptrs[fiu];
+                ss.v_cache[fi] = state_->kv.v_ptrs[fiu];
+                ss.aux_cache[fi] = state_->kv.aux_ptrs[fiu];
                 ss.k_win[fi] = state_->k_win_at(fi);
                 ss.v_win[fi] = state_->v_win_at(fi);
             }
@@ -911,107 +855,41 @@ void Inkling2Runtime::decode_pass(nn::Ctx& c, int m, const DecodeOut* out, const
         }
     }
     if (emit_logits) {
-        if (arch_.is_prod()) {
-            if (!c.is_measuring()) {
-                dense::head(out->xf, m, weights_->unembed, out->logits, cfg_.facts, p_cfg,
-                            c.stream);
-            }
-        } else {
-            emit_dyn_head(c, c.is_measuring() ? nullptr : out->xf, m,
-                          c.is_measuring() ? nullptr : out->logits);
-        }
+        const auto* const x_ptr =
+            c.is_measuring() ? nullptr : reinterpret_cast<const __nv_bfloat16*>(out->xf);
+        float* const l_ptr = c.is_measuring() ? nullptr : out->logits;
+        make_lm_head().forward(c, {x_ptr, m, h}, {l_ptr, m, arch_.logits_stride});
     }
 }
 
-void Inkling2Runtime::emit_batch_head_and_commit(nn::Ctx& c, const BatchRequest& req,
-                                                 const StepGraphKey& key,
-                                                 const uint16_t* xf_dev) {
-    const int B = key.bucket_slots;
-    const int R = key.rows;
-    const bool is_spec = key.is_spec;
-    const bool sealed = kv::is_sealed(state_->kv_format);
-    const gpu::Paths& paths = cfg_.profile.precision.paths;
-    gpu::Paths head_paths = paths;
-    if (key.kind == StepKind::batch_multi) head_paths.pdl = gpu::PdlMode::off;
+void Model::emit_batch_head_and_commit(nn::Ctx& c, const BatchRequest& req,
+                                       const model::StepKey& key, const uint16_t* xf_dev) {
+    const int B = static_cast<int>(key.bucket_slots);
+    const int R = static_cast<int>(key.bucket_rows);
+    const bool is_spec = (key.flags & k_step_flag_is_spec) != 0u;
+    const bool sealed = kv::is_sealed(state_->kv.format);
+    gpu::Paths head_paths = cfg_.profile.precision.paths;
+    if (key.step_kind == k_step_batch_multi) head_paths.pdl = gpu::PdlMode::off;
 
-    const int requested_top_k = key.top_k;
     const int h = arch_.hidden;
-    if (key.head == StepHeadKind::pruned_argmax) {
-        auto head_scope = c.scope();
-        auto argmax_ids = c.alloc<int32_t>(R, 1);
-        if (!c.is_measuring()) {
-            constexpr int k_strip_rows = head::pruned::k_max_rows;
-            for (int row = 0; row < R; row += k_strip_rows) {
-                const int chunk_rows = std::min(k_strip_rows, R - row);
-                head::pruned::argmax(
-                    xf_dev + static_cast<std::size_t>(row) * static_cast<std::size_t>(h),
-                    chunk_rows, pruned_unembed_.weights, pruned_unembed_.index,
-                    argmax_ids.data + row, pruned_unembed_.ws, c.stream, nullptr, k_logit_softcap);
-            }
-            state_->batch_sampler.emit_sample_argmax(argmax_ids.data, req, c.stream);
-        }
-    } else if (key.head == StepHeadKind::pruned_topk) {
-        auto head_scope = c.scope();
-        auto topk_ids = c.alloc<int32_t>(R, requested_top_k);
-        auto topk_vals = c.alloc<float>(R, requested_top_k);
-        if (!c.is_measuring()) {
-            constexpr int k_strip_rows = head::pruned::k_max_rows;
-            for (int row = 0; row < R; row += k_strip_rows) {
-                const int chunk_rows = std::min(k_strip_rows, R - row);
-                const std::size_t topk_offset =
-                    static_cast<std::size_t>(row) * static_cast<std::size_t>(requested_top_k);
-                head::pruned::topk(
-                    xf_dev + static_cast<std::size_t>(row) * static_cast<std::size_t>(h),
-                    chunk_rows, requested_top_k, pruned_unembed_.weights, pruned_unembed_.index,
-                    topk_ids.data + topk_offset, topk_vals.data + topk_offset, pruned_unembed_.ws,
-                    c.stream, nullptr, true);
-            }
-            state_->batch_sampler.emit_sample_topk(topk_ids.data, topk_vals.data, requested_top_k,
-                                                   req, c.stream);
-        }
-    } else if (key.head == StepHeadKind::s8tc_q6k_topk) {
-        auto head_scope = c.scope();
-        auto topk_ws = c.alloc_ws(dense::s8tc_q6k_topk_scratch_bytes(
-            R, weights_->unembed.cols, arch_.vocab_unpadded, requested_top_k));
-        if (requested_top_k == 1) {
-            auto argmax_ids = c.alloc<int32_t>(R, 1);
-            if (!c.is_measuring()) {
-                dense::s8tc_q6k_topk(xf_dev, R, weights_->unembed, arch_.vocab_unpadded, 1,
-                                     argmax_ids.data, nullptr, topk_ws.data, topk_ws.bytes,
-                                     cfg_.facts, head_paths, c.stream);
-                state_->batch_sampler.emit_sample_argmax(argmax_ids.data, req, c.stream);
-            }
-        } else {
-            auto topk_ids = c.alloc<int32_t>(R, requested_top_k);
-            auto topk_vals = c.alloc<float>(R, requested_top_k);
-            if (!c.is_measuring()) {
-                dense::s8tc_q6k_topk(xf_dev, R, weights_->unembed, arch_.vocab_unpadded,
-                                     requested_top_k, topk_ids.data, topk_vals.data, topk_ws.data,
-                                     topk_ws.bytes, cfg_.facts, head_paths, c.stream);
-                state_->batch_sampler.emit_sample_topk(topk_ids.data, topk_vals.data,
-                                                       requested_top_k, req, c.stream);
-            }
-        }
-    } else if (!arch_.is_prod()) {
-        emit_dyn_head(c, xf_dev, R, state_->dev_batch_logits);
-        if (!c.is_measuring()) {
-            state_->batch_sampler.emit_apply_and_sample(state_->dev_batch_logits,
-                                                        arch_.logits_stride, req, c.stream,
-                                                        key.has_modifiers);
-        }
-    } else if (!c.is_measuring()) {
-        for (int row = 0; row < R; row += dense::k_max_decode_m) {
-            const int chunk_rows = std::min(dense::k_max_decode_m, R - row);
-            dense::head(xf_dev + static_cast<std::size_t>(row) * static_cast<std::size_t>(h),
-                        chunk_rows, weights_->unembed,
-                        state_->dev_batch_logits +
-                            static_cast<std::size_t>(row) *
-                                static_cast<std::size_t>(arch_.logits_stride),
-                        cfg_.facts, head_paths, c.stream);
-        }
-        state_->batch_sampler.emit_apply_and_sample(state_->dev_batch_logits, arch_.logits_stride,
-                                                    req, c.stream, key.has_modifiers);
-    }
+    const HeadPath head_path = static_cast<HeadPath>(key.head_kind);
+    const int requested_top_k = std::max(1, unpack_step_top_k(key.family_bits));
+    const models::LmHeadEmitArgs head_args{
+        .path = head_path,
+        .prefill_last = false,
+        .top_k = requested_top_k,
+        .slots_dev = state_->batch_sampler.slot_inputs_dev(),
+        .capture_slots = B,
+        .pruned = pruned_unembed_.ready ? &pruned_unembed_ : nullptr,
+        .round_bf16_out = true,
+        .logits_dev = state_->dev_batch_logits,
+        .sampler = &state_->batch_sampler,
+        .batch_req = &req,
+        .apply_logit_modifiers = true,
+    };
+    models::emit_lm_head(
+        c, make_lm_head(&head_paths),
+        {reinterpret_cast<__nv_bfloat16*>(const_cast<uint16_t*>(xf_dev)), R, h}, head_args);
 
     if (c.is_measuring()) return;
 
@@ -1048,18 +926,18 @@ void Inkling2Runtime::emit_batch_head_and_commit(nn::Ctx& c, const BatchRequest&
             std::array<void*, k_max_visits> vwn{};
             for (int f = 0; f < arch_.full_visits; ++f) {
                 const auto fi = static_cast<std::size_t>(f);
-                ks[fi] = state_->k_full[fi];
-                vs[fi] = state_->v_full[fi];
+                ks[fi] = state_->kv.k_ptrs[fi];
+                vs[fi] = state_->kv.v_ptrs[fi];
                 ksn[fi] = state_->k_sink_at(f, 0);
                 vsn[fi] = state_->v_sink_at(f, 0);
                 kwn[fi] = state_->k_win_at(f, 0);
                 vwn[fi] = state_->v_win_at(f, 0);
             }
-            dyn::commit_full_kv_slots(state_->kv_format, arch_.full_visits,
+            dyn::commit_full_kv_slots(state_->kv.format, arch_.full_visits,
                                       state_->batch_stash_max_rows, slots_dev, accepted_dev, B,
-                                      state_->dev_block_tables, state_->max_pages_per_slot,
+                                      state_->slots.dev_block_tables, state_->slots.max_pages_per_slot,
                                       state_->batch_full_kv_stash, ks.data(), vs.data(),
-                                      state_->k_page_stride_bytes, state_->v_page_stride_bytes,
+                                      static_cast<int64_t>(state_->kv.k_page_bytes), static_cast<int64_t>(state_->kv.v_page_bytes),
                                       ksn.data(), vsn.data(), state_->seal_sink_slot_stride_elems,
                                       kwn.data(), vwn.data(), state_->seal_win_slot_stride_elems,
                                       arch_, c.stream);
@@ -1093,25 +971,25 @@ void Inkling2Runtime::emit_batch_head_and_commit(nn::Ctx& c, const BatchRequest&
         attn::commit_sliding_slots(cs, c.stream);
 
         attn::CommitFullKvSlots cf{};
-        cf.format = state_->kv_format;
+        cf.format = state_->kv.format;
         cf.full_visits = k_full_visits;
         cf.max_rows = state_->batch_stash_max_rows;
         cf.slots_dev = slots_dev;
         cf.slot_accepted_dev = accepted_dev;
         cf.bucket_slots = B;
-        cf.block_tables = state_->dev_block_tables;
-        cf.max_pages_per_slot = state_->max_pages_per_slot;
+        cf.block_tables = state_->slots.dev_block_tables;
+        cf.max_pages_per_slot = state_->slots.max_pages_per_slot;
         cf.kv_stash_base = state_->batch_full_kv_stash;
-        cf.k_page_stride_bytes = state_->k_page_stride_bytes;
-        cf.v_page_stride_bytes = state_->v_page_stride_bytes;
+        cf.k_page_stride_bytes = static_cast<int64_t>(state_->kv.k_page_bytes);
+        cf.v_page_stride_bytes = static_cast<int64_t>(state_->kv.v_page_bytes);
         cf.sink_slot_stride_bytes =
             state_->seal_sink_slot_stride_elems * static_cast<int64_t>(sizeof(uint16_t));
         cf.win_slot_stride_bytes =
             state_->seal_win_slot_stride_elems * static_cast<int64_t>(sizeof(uint16_t));
         for (int f = 0; f < k_full_visits; ++f) {
             const auto fi = static_cast<std::size_t>(f);
-            cf.k_cache[f] = state_->k_full[fi];
-            cf.v_cache[f] = state_->v_full[fi];
+            cf.k_cache[f] = state_->kv.k_ptrs[fi];
+            cf.v_cache[f] = state_->kv.v_ptrs[fi];
             cf.k_sink_base[f] = state_->k_sink_at(f, 0);
             cf.v_sink_base[f] = state_->v_sink_at(f, 0);
             cf.k_win_base[f] = state_->k_win_at(f, 0);
@@ -1121,23 +999,23 @@ void Inkling2Runtime::emit_batch_head_and_commit(nn::Ctx& c, const BatchRequest&
     }
     if (sealed && arch_.is_prod()) {
         attn::SealStepSlots ss{};
-        ss.format = state_->kv_format;
+        ss.format = state_->kv.format;
         ss.full_visits = k_full_visits;
         ss.slots_dev = slots_dev;
         ss.slot_accepted_dev = accepted_dev;
         ss.bucket_slots = B;
-        ss.block_tables = state_->dev_block_tables;
-        ss.max_pages_per_slot = state_->max_pages_per_slot;
-        ss.k_page_stride_bytes = state_->k_page_stride_bytes;
-        ss.v_page_stride_bytes = state_->v_page_stride_bytes;
-        ss.aux_page_stride_bytes = state_->aux_page_stride_bytes;
+        ss.block_tables = state_->slots.dev_block_tables;
+        ss.max_pages_per_slot = state_->slots.max_pages_per_slot;
+        ss.k_page_stride_bytes = static_cast<int64_t>(state_->kv.k_page_bytes);
+        ss.v_page_stride_bytes = static_cast<int64_t>(state_->kv.v_page_bytes);
+        ss.aux_page_stride_bytes = static_cast<int64_t>(state_->kv.aux_page_bytes);
         ss.win_slot_stride_bytes =
             state_->seal_win_slot_stride_elems * static_cast<int64_t>(sizeof(uint16_t));
         for (int f = 0; f < k_full_visits; ++f) {
             const auto fi = static_cast<std::size_t>(f);
-            ss.k_cache[f] = state_->k_full[fi];
-            ss.v_cache[f] = state_->v_full[fi];
-            ss.aux_cache[f] = state_->aux_full[fi];
+            ss.k_cache[f] = state_->kv.k_ptrs[fi];
+            ss.v_cache[f] = state_->kv.v_ptrs[fi];
+            ss.aux_cache[f] = state_->kv.aux_ptrs[fi];
             ss.k_win_base[f] = state_->k_win_at(f, 0);
             ss.v_win_base[f] = state_->v_win_at(f, 0);
         }
@@ -1145,17 +1023,17 @@ void Inkling2Runtime::emit_batch_head_and_commit(nn::Ctx& c, const BatchRequest&
     }
 }
 
-void Inkling2Runtime::emit_batch_multi(nn::Ctx& c, const BatchRequest& req,
-                                       const StepGraphKey& key) {
-    const int B = key.bucket_slots;
-    const int R = key.rows;
-    const bool is_spec = key.is_spec;
+void Model::emit_batch_multi(nn::Ctx& c, const BatchRequest& req, const model::StepKey& key) {
+    const int B = static_cast<int>(key.bucket_slots);
+    const int R = static_cast<int>(key.bucket_rows);
+    const bool is_spec = (key.flags & k_step_flag_is_spec) != 0u;
+    const bool record_taps = (key.flags & k_step_flag_record_taps) != 0u;
     const int h = arch_.hidden;
     const int q_dim = arch_.q_dim();
     const int kv_dim = arch_.kv_dim();
     const int blk = std::max(1, arch_.block_layers);
     const auto wproj_parts = make_wproj_parts(arch_);
-    const int max_rows = std::max(state_->max_slots, state_->fitted_spec_verify_rows);
+    const int max_rows = std::max(state_->slots.max_slots, state_->fitted_spec_verify_rows);
     const SlotInput* const slots_dev = state_->batch_sampler.slot_inputs_dev();
     const BlockTables* const bt = c.is_measuring() ? nullptr : &state_->batch_tables;
     const gpu::Paths& paths = cfg_.profile.precision.paths;
@@ -1167,7 +1045,7 @@ void Inkling2Runtime::emit_batch_multi(nn::Ctx& c, const BatchRequest& req,
                              : dense::WorkspaceBytes{};
 
     if (!c.is_measuring()) {
-        attn::patch_block_tables(state_->dev_block_tables, state_->max_pages_per_slot, slots_dev, B,
+        attn::patch_block_tables(state_->slots.dev_block_tables, state_->slots.max_pages_per_slot, slots_dev, B,
                                  c.stream);
     }
 
@@ -1222,7 +1100,7 @@ void Inkling2Runtime::emit_batch_multi(nn::Ctx& c, const BatchRequest& req,
                             R, bt->attn_blocks_dev[vu], bt->attn_nblocks[vu], base, write,
                             prev_mlp_edit, partial_out, attn_q, attn_nq, nullptr, nullptr,
                             mixf.data);
-                        if (is_tap && key.record_taps && state_->dev_batch_taps != nullptr) {
+                        if (is_tap && record_taps && state_->dev_batch_taps != nullptr) {
                             ap.new_bf16 =
                                 state_->dev_batch_taps + static_cast<std::size_t>(tap) * h;
                             ap.new_bf16_stride = static_cast<int64_t>(k_num_taps) * h;
@@ -1278,7 +1156,7 @@ void Inkling2Runtime::emit_batch_multi(nn::Ctx& c, const BatchRequest& req,
                             prev_mlp_edit, partial_out, attn_q, attn_nq, layer.attn_norm3, xin.data,
                             nullptr);
                         if (use_fused_decode_ops) {
-                            if (is_tap && key.record_taps && state_->dev_batch_taps != nullptr) {
+                            if (is_tap && record_taps && state_->dev_batch_taps != nullptr) {
                                 ap.new_bf16 = state_->dev_batch_taps +
                                               static_cast<std::size_t>(tap) * h;
                                 ap.new_bf16_stride = static_cast<int64_t>(k_num_taps) * h;
@@ -1292,7 +1170,7 @@ void Inkling2Runtime::emit_batch_multi(nn::Ctx& c, const BatchRequest& req,
                     }
 
                     if (is_tap) {
-                        if (!use_fused_decode_ops && key.record_taps && !c.is_measuring() &&
+                        if (!use_fused_decode_ops && record_taps && !c.is_measuring() &&
                             state_->dev_batch_taps != nullptr) {
                             if (arch_.is_prod()) {
                                 dense::store_tap(
@@ -1353,8 +1231,8 @@ void Inkling2Runtime::emit_batch_multi(nn::Ctx& c, const BatchRequest& req,
                     dp.conv_slot_stride_elems = state_->conv_kv_slot_stride_elems;
                     dp.conv_k_stash = is_spec ? state_->conv_k_stash_at(v) : nullptr;
                     dp.conv_v_stash = is_spec ? state_->conv_v_stash_at(v) : nullptr;
-                    dp.block_tables = state_->dev_block_tables;
-                    dp.max_pages_per_slot = state_->max_pages_per_slot;
+                    dp.block_tables = state_->slots.dev_block_tables;
+                    dp.max_pages_per_slot = state_->slots.max_pages_per_slot;
                     dp.read_only_verify = is_spec;
                     dp.tmp_k = tmp_k.data;
                     dp.tmp_v = tmp_v.data;
@@ -1363,10 +1241,10 @@ void Inkling2Runtime::emit_batch_multi(nn::Ctx& c, const BatchRequest& req,
                     if (layer.full) {
                         const int fi = arch_.full_index[vu];
                         const auto fiu = static_cast<std::size_t>(fi);
-                        dp.k_cache = state_->k_full[fiu];
-                        dp.v_cache = state_->v_full[fiu];
-                        dp.k_page_stride_bytes = state_->k_page_stride_bytes;
-                        dp.v_page_stride_bytes = state_->v_page_stride_bytes;
+                        dp.k_cache = state_->kv.k_ptrs[fiu];
+                        dp.v_cache = state_->kv.v_ptrs[fiu];
+                        dp.k_page_stride_bytes = static_cast<int64_t>(state_->kv.k_page_bytes);
+                        dp.v_page_stride_bytes = static_cast<int64_t>(state_->kv.v_page_bytes);
                         dp.k_sink_base = state_->k_sink_at(fi, 0);
                         dp.v_sink_base = state_->v_sink_at(fi, 0);
                         dp.sink_slot_stride_elems = state_->seal_sink_slot_stride_elems;
@@ -1374,7 +1252,7 @@ void Inkling2Runtime::emit_batch_multi(nn::Ctx& c, const BatchRequest& req,
                         dp.v_win_base = state_->v_win_at(fi, 0);
                         dp.win_slot_stride_elems = state_->seal_win_slot_stride_elems;
                         dp.kv_stash = is_spec ? state_->full_kv_stash_at(fi) : nullptr;
-                        dp.format = state_->kv_format;
+                        dp.format = state_->kv.format;
                         dp.full = true;
                         dp.log_scaling = true;
                     } else {
@@ -1407,8 +1285,8 @@ void Inkling2Runtime::emit_batch_multi(nn::Ctx& c, const BatchRequest& req,
                 dp.conv_slot_stride_elems = state_->conv_kv_slot_stride_elems;
                 dp.conv_k_stash = is_spec ? state_->conv_k_stash_at(v) : nullptr;
                 dp.conv_v_stash = is_spec ? state_->conv_v_stash_at(v) : nullptr;
-                dp.block_tables = state_->dev_block_tables;
-                dp.max_pages_per_slot = state_->max_pages_per_slot;
+                dp.block_tables = state_->slots.dev_block_tables;
+                dp.max_pages_per_slot = state_->slots.max_pages_per_slot;
                 dp.read_only_verify = is_spec;
                 dp.out = attn_out.data;
                 if (layer.full) {
@@ -1524,7 +1402,7 @@ void Inkling2Runtime::emit_batch_multi(nn::Ctx& c, const BatchRequest& req,
         } else {
             dyn::mix(fp, h, c.stream);
         }
-        if (key.record_taps && state_->dev_batch_taps != nullptr) {
+        if (record_taps && state_->dev_batch_taps != nullptr) {
             CUDA_CHECK(cudaMemcpy2DAsync(
                 state_->dev_batch_taps + static_cast<std::size_t>(k_num_taps - 1) * h,
                 static_cast<std::size_t>(k_num_taps) * h * sizeof(uint16_t), xf.data,
@@ -1537,38 +1415,44 @@ void Inkling2Runtime::emit_batch_multi(nn::Ctx& c, const BatchRequest& req,
     emit_batch_head_and_commit(c, req, key, xf.data);
 }
 
-void Inkling2Runtime::forward_step(nn::Ctx& c, const StepGraphKey& key,
-                                   const BatchRequest* batch_req, StepGraphPayload* payload_out) {
-    if (key.kind == StepKind::solo_decode) {
-        const DecodeOut* const out = c.is_measuring() ? nullptr : &scratch_->out(key.rows);
-        const BlockTables* const bt = c.is_measuring() ? nullptr : &scratch_->tables(key.rows);
-        const bool emit_logits = (key.head == StepHeadKind::dense_logits);
-        decode_pass(c, key.rows, out, bt, scratch_->pos_dev, key.history, key.record_taps, nullptr,
-                    nullptr, emit_logits);
-        if (key.head == StepHeadKind::pruned_argmax) {
-            if (!c.is_measuring()) {
-                head::pruned::argmax(out->xf, key.rows, pruned_unembed_.weights,
-                                     pruned_unembed_.index, scratch_->sampled_dev,
-                                     pruned_unembed_.ws, c.stream);
-            }
-        } else if (key.head == StepHeadKind::pruned_topk || key.head == StepHeadKind::gemv_topk) {
-            int32_t* ids_dev = nullptr;
-            float* vals_dev = nullptr;
-            emit_topk_head1(c, key.top_k, key.head == StepHeadKind::pruned_topk, ids_dev, vals_dev);
-            if (payload_out != nullptr) {
-                payload_out->topk_ids_dev = ids_dev;
-                payload_out->topk_vals_dev = vals_dev;
-            }
+void Model::forward_step(nn::Ctx& c, const model::StepKey& key, const BatchRequest* batch_req,
+                         const kernels::TreeSpec* tree_spec_dev) {
+    const HeadPath head_path = static_cast<HeadPath>(key.head_kind);
+    const bool history = (key.flags & k_step_flag_history) != 0u;
+    const bool record_taps = (key.flags & k_step_flag_record_taps) != 0u;
+    const bool copy_in_graph = (key.flags & k_step_flag_copy_in_graph) != 0u;
+    const bool use_pruned = (key.flags & k_step_flag_pruned_ready) != 0u;
+    const int rows = static_cast<int>(key.bucket_rows);
+    const int top_k = unpack_step_top_k(key.family_bits);
+
+    if (key.step_kind == k_step_solo_decode) {
+        const DecodeOut* const out = c.is_measuring() ? nullptr : &scratch_->out(rows);
+        const BlockTables* const bt = c.is_measuring() ? nullptr : &scratch_->tables(rows);
+        const bool emit_logits = (head_path == HeadPath::dense_logits);
+        decode_pass(c, rows, out, bt, scratch_->pos_dev, history, record_taps, nullptr, nullptr,
+                    emit_logits);
+        if (head_path == HeadPath::pruned_argmax) {
+            const auto ph = pruned_unembed_.handle();
+            const uint16_t* const xf = c.is_measuring() ? nullptr : out->xf;
+            make_lm_head().topk(
+                c, {reinterpret_cast<const __nv_bfloat16*>(xf), rows, arch_.hidden},
+                nn::HeadTopkArgs{
+                    .mode = nn::FastHeadMode::pruned_argmax,
+                    .top_k = 1,
+                    .ids_out = c.is_measuring() ? nullptr : scratch_->sampled_dev,
+                    .pruned = &ph,
+                });
+        } else if (head_path == HeadPath::pruned_topk || head_path == HeadPath::gemv_topk) {
+            emit_topk_head1(c, top_k, head_path == HeadPath::pruned_topk);
         }
         return;
     }
 
-    if (key.kind == StepKind::dflash_tree) {
+    if (key.step_kind == k_step_dflash_tree) {
         constexpr int k_m = k_inkling2_max_tree_nodes;
-        const auto* const tree_spec_dev = static_cast<const kernels::TreeSpec*>(key.tree_spec_dev);
-        const bool use_pruned = (key.pruned_ws != nullptr);
-        const bool is_greedy = (key.head == StepHeadKind::pruned_argmax ||
-                                key.head == StepHeadKind::dense_logits);
+        SEPPIA_CHECK(tree_spec_dev != nullptr, "inkling2::forward_step: tree_spec_dev required");
+        const bool is_greedy =
+            (head_path == HeadPath::pruned_argmax || head_path == HeadPath::dense_logits);
         const bool emit_logits = !use_pruned;
         const DecodeOut& out8 = scratch_->out(k_m);
         if (!c.is_measuring()) {
@@ -1582,13 +1466,20 @@ void Inkling2Runtime::forward_step(nn::Ctx& c, const StepGraphKey& key,
                                  k_m, arch_, c.stream);
             }
         }
-        decode_pass(c, k_m, &out8, &scratch_->tables(k_m), scratch_->pos_dev, true, key.record_taps,
+        decode_pass(c, k_m, &out8, &scratch_->tables(k_m), scratch_->pos_dev, true, record_taps,
                     tree_spec_dev->attn_mask, tree_spec_dev->depth, emit_logits);
         if (c.is_measuring()) return;
+        const auto ph = pruned_unembed_.handle();
         if (is_greedy) {
             if (use_pruned) {
-                head::pruned::argmax(out8.xf, k_m, pruned_unembed_.weights, pruned_unembed_.index,
-                                     dflash_tree_.argmax_dev, pruned_unembed_.ws, c.stream);
+                make_lm_head().topk(
+                    c, {reinterpret_cast<const __nv_bfloat16*>(out8.xf), k_m, arch_.hidden},
+                    nn::HeadTopkArgs{
+                        .mode = nn::FastHeadMode::pruned_argmax,
+                        .top_k = 1,
+                        .ids_out = dflash_tree_.argmax_dev,
+                        .pruned = &ph,
+                    });
             } else {
                 argmax_logits(out8.logits, k_m, dflash_tree_.argmax_dev, c.stream);
             }
@@ -1596,33 +1487,42 @@ void Inkling2Runtime::forward_step(nn::Ctx& c, const StepGraphKey& key,
                                             &dflash_tree_.out_dev->accept,
                                             &dflash_tree_.out_dev->commit,
                                             dflash_tree_.out_dev->emitted, c.stream);
-            if (key.copy_in_graph) {
+            if (copy_in_graph) {
                 CUDA_CHECK(cudaMemcpyAsync(dflash_tree_.out_host, dflash_tree_.out_dev,
                                            sizeof(DFlashTreeOut), cudaMemcpyDeviceToHost,
                                            c.stream));
             }
         } else {
-            head::pruned::topk(out8.xf, k_m, key.top_k, pruned_unembed_.weights,
-                               pruned_unembed_.index, dflash_tree_.topk_ids_dev,
-                               dflash_tree_.topk_vals_dev, pruned_unembed_.ws, c.stream, nullptr,
-                               true);
+            make_lm_head().topk(
+                c, {reinterpret_cast<const __nv_bfloat16*>(out8.xf), k_m, arch_.hidden},
+                nn::HeadTopkArgs{
+                    .mode = nn::FastHeadMode::pruned_topk,
+                    .top_k = top_k,
+                    .ids_out = dflash_tree_.topk_ids_dev,
+                    .vals_out = dflash_tree_.topk_vals_dev,
+                    .pruned = &ph,
+                    .round_bf16_out = true,
+                });
         }
         return;
     }
 
     SEPPIA_CHECK(batch_req != nullptr, "inkling2::forward_step: batch_req required");
-    if (key.kind == StepKind::batch_solo) {
+    if (!c.is_measuring()) {
+        step_io_.emit_mapped_in(state_->dev_batch_in, c.stream);
+    }
+    if (key.step_kind == k_step_batch_solo) {
         DecodeOut solo_out{};
         solo_out.m = 1;
         solo_out.xf = state_->dev_batch_solo_xf;
         solo_out.taps = state_->dev_batch_taps;
         PagedSlotBind paged_slot{
-            key.solo_slot_id,
+            unpack_step_solo_slot(key.family_bits),
             state_->batch_sampler.slot_inputs_dev(),
             state_->dev_batch_tokens,
         };
         const BlockTables* const bt = c.is_measuring() ? nullptr : &state_->batch_solo_tables;
-        decode_pass(c, 1, &solo_out, bt, state_->dev_batch_pos, false, key.record_taps, nullptr,
+        decode_pass(c, 1, &solo_out, bt, state_->dev_batch_pos, false, record_taps, nullptr,
                     nullptr, false, &paged_slot);
         emit_batch_head_and_commit(c, *batch_req, key, solo_out.xf);
         return;
@@ -1631,60 +1531,40 @@ void Inkling2Runtime::forward_step(nn::Ctx& c, const StepGraphKey& key,
     emit_batch_multi(c, *batch_req, key);
 }
 
-model::GraphCaptureResult Inkling2Runtime::run_step_graph(const StepGraphKey& key, bool allow_graph,
-                                                          const BatchRequest* batch_req,
-                                                          StepGraphPayload* payload_out,
-                                                          perf::GraphStats* gate,
-                                                          const char* fallback_note) {
+model::GraphCaptureResult Model::dispatch_step_graph(const model::StepKey& key, bool allow_graph,
+                                                     bool is_spec_metric,
+                                                     const BatchRequest* batch_req,
+                                                     const kernels::TreeSpec* tree_spec_dev,
+                                                     const char* fallback_note) {
     const Stream s = stream_.get();
     const bool use_batch_arena =
-        (key.kind == StepKind::batch_solo || key.kind == StepKind::batch_multi);
+        (key.step_kind == k_step_batch_solo || key.step_kind == k_step_batch_multi);
     void* const arena_base =
         use_batch_arena ? state_->batch_scratch_arena.data() : scratch_->decode_base;
     const std::size_t arena_bytes =
         use_batch_arena ? state_->batch_scratch_arena.capacity_bytes() : scratch_->decode_bytes;
 
-    StepGraphPayload local_payload{};
-    auto emit = [&] {
-        kernels::dense::Q8WorkspaceScope q8_scope(state_->q8_workspace.data(),
-                                                  state_->q8_workspace.bytes());
-        nn::Ctx c = nn::Ctx::over(arena_base, arena_bytes, s);
-        forward_step(c, key, batch_req, &local_payload);
+    const model::StepRunConfig run_cfg{
+        .stream = s,
+        .allow_graph = allow_graph,
+        .graphs_enabled = cfg_.use_cuda_graphs,
+        .is_spec_metric = is_spec_metric,
+        .q8_workspace = state_->q8_workspace.data(),
+        .q8_workspace_bytes = state_->q8_workspace.bytes(),
+        .fallback_note_tag = fallback_note ? fallback_note : "decode_graph_fallback",
     };
-
-    if (!allow_graph || !cfg_.use_cuda_graphs) {
-        if (gate != nullptr && !cfg_.use_cuda_graphs) {
-            gate->hit(false, "disabled by config", false);
-        }
-        emit();
-        if (payload_out != nullptr) *payload_out = local_payload;
-        return model::GraphCaptureResult{model::GraphReplay::hit, nullptr};
+    auto emit = [&] {
+        nn::Ctx c = nn::Ctx::over(arena_base, arena_bytes, s);
+        forward_step(c, key, batch_req, tree_spec_dev);
+    };
+    if (use_batch_arena) {
+        return model::run_step_graph(step_graphs_, key, run_cfg, step_io_, state_->dev_batch_in,
+                                     state_->dev_batch_out, emit);
     }
-
-    model::GraphCacheEntry<StepGraphKey, StepGraphPayload>* entry = nullptr;
-    const model::GraphCaptureResult res = model::capture_or_replay(
-        step_graphs_, key, s, emit, [&] { return local_payload; }, &entry);
-    if (gate != nullptr) {
-        model::record_graph_result(*gate, res,
-                                   fallback_note ? fallback_note : "step graph capture failed");
-    }
-    if (res.status == model::GraphReplay::fallback) {
-        if (fallback_note != nullptr) {
-            perf::state().note(fallback_note,
-                               res.error ? res.error : "step graph capture failed");
-        }
-        emit();
-        if (payload_out != nullptr) *payload_out = local_payload;
-    } else if (res.status == model::GraphReplay::hit && payload_out != nullptr &&
-               entry != nullptr) {
-        *payload_out = entry->payload;
-    } else if (res.status == model::GraphReplay::captured && payload_out != nullptr) {
-        *payload_out = local_payload;
-    }
-    return res;
+    return model::run_step_graph(step_graphs_, key, run_cfg, emit);
 }
 
-void Inkling2Runtime::run_decode(int m, const int64_t* pos_dev, bool history, bool record_taps,
+void Model::run_decode(int m, const int64_t* pos_dev, bool history, bool record_taps,
                                  Stream s, const uint64_t* tree_mask_dev,
                                  const int8_t* pos_delta_dev, bool emit_logits) {
     kernels::dense::Q8WorkspaceScope q8_scope(state_->q8_workspace.data(),
@@ -1694,7 +1574,7 @@ void Inkling2Runtime::run_decode(int m, const int64_t* pos_dev, bool history, bo
                 tree_mask_dev, pos_delta_dev, emit_logits);
 }
 
-std::size_t Inkling2Runtime::measure_decode_scratch(int max_m) {
+std::size_t Model::measure_decode_scratch(int max_m) {
     std::size_t peak = 0;
     for (int wm : k_decode_widths) {
         if (wm > max_m) continue;
@@ -1718,20 +1598,18 @@ std::size_t Inkling2Runtime::measure_decode_scratch(int max_m) {
     for (const auto& [max_k, use_pruned] : std::array<std::pair<int, bool>, 2>{
              {{head::pruned::k_max_top_k, true}, {dense::k_gemv_topk_max_k, false}}}) {
         nn::Ctx m = nn::Ctx::measure();
-        int32_t* dummy_ids = nullptr;
-        float* dummy_vals = nullptr;
-        emit_topk_head1(m, max_k, use_pruned, dummy_ids, dummy_vals);
+        emit_topk_head1(m, max_k, use_pruned);
         peak = std::max(peak, m.total_bytes());
     }
     return peak;
 }
 
-PrefillResult Inkling2Runtime::prefill(const PrefillRequest& req, draft::Drafter* drafter) {
-    if (state_->max_ctx_tokens == 0) bind_single_stream(cfg_.max_ctx_tokens, cfg_.max_ctx_tokens);
+PrefillResult Model::prefill(const PrefillRequest& req, draft::Drafter* drafter) {
+    if (state_->kv.mapped_ctx == 0) bind_single_stream(cfg_.max_ctx_tokens, cfg_.max_ctx_tokens);
     draft::Drafter* active_drafter = drafter;
     const int total = static_cast<int>(req.tokens.size());
     const int slot_id = req.slot_id;
-    SEPPIA_CHECK(slot_id >= 0 && slot_id < state_->max_slots,
+    SEPPIA_CHECK(slot_id >= 0 && slot_id < state_->slots.max_slots,
                  "inkling2::prefill: slot_id out of range");
     float* const logits_dst =
         (state_->dev_batch_logits != nullptr && slot_id < state_->batch_logits_rows)
@@ -1742,11 +1620,11 @@ PrefillResult Inkling2Runtime::prefill(const PrefillRequest& req, draft::Drafter
 
     const bool paged = !req.page_ids.empty();
     if (!paged) {
-        if (req.start_pos >= 0 && req.start_pos + total > state_->max_ctx_tokens &&
+        if (req.start_pos >= 0 && req.start_pos + total > state_->kv.mapped_ctx &&
             req.start_pos + total <= cfg_.max_ctx_tokens) {
             (void)grow_kv_pages(math::ceil_div(req.start_pos + total, k_page_tokens));
         }
-        SEPPIA_CHECK(req.start_pos >= 0 && req.start_pos + total <= state_->max_ctx_tokens,
+        SEPPIA_CHECK(req.start_pos >= 0 && req.start_pos + total <= state_->kv.mapped_ctx,
                      "inkling2::prefill: token range exceeds max_ctx_tokens");
     } else {
         SEPPIA_CHECK(req.start_pos >= 0 &&
@@ -1755,10 +1633,10 @@ PrefillResult Inkling2Runtime::prefill(const PrefillRequest& req, draft::Drafter
         set_slot_pages(slot_id, req.page_ids);
     }
     const int32_t* const block_table =
-        (paged && state_->dev_block_tables != nullptr && state_->max_pages_per_slot > 0)
-            ? (state_->dev_block_tables +
+        (paged && state_->slots.dev_block_tables != nullptr && state_->slots.max_pages_per_slot > 0)
+            ? (state_->slots.dev_block_tables +
                static_cast<std::size_t>(slot_id) *
-                   static_cast<std::size_t>(state_->max_pages_per_slot))
+                   static_cast<std::size_t>(state_->slots.max_pages_per_slot))
             : nullptr;
 
     SEPPIA_CHECK(req.images.empty() || vision_ != nullptr,
@@ -1802,7 +1680,7 @@ PrefillResult Inkling2Runtime::prefill(const PrefillRequest& req, draft::Drafter
     return PrefillResult{req.wants_logits ? logits_dst : nullptr, processed, false};
 }
 
-void Inkling2Runtime::run_dense_prefill(nn::Ctx& c, const weights::Dense& w, const uint16_t* x_bf16,
+void Model::run_dense_prefill(nn::Ctx& c, const weights::Dense& w, const uint16_t* x_bf16,
                                         int x_slots, uint16_t* y_bf16, int ldy, int m,
                                         const DensePart* parts, int nparts, bool multi_wproj_scale,
                                         void* blas_ws, std::size_t blas_ws_bytes) {
@@ -1951,7 +1829,7 @@ void Inkling2Runtime::run_dense_prefill(nn::Ctx& c, const weights::Dense& w, con
     }
 }
 
-bool Inkling2Runtime::prefill_embed_chunk(nn::Ctx& c, int t_len, const ResidualBlocks& rb,
+bool Model::prefill_embed_chunk(nn::Ctx& c, int t_len, const ResidualBlocks& rb,
                                           const std::vector<ChunkImageSpan>& chunk_imgs,
                                           std::span<const int32_t> chunk_tokens,
                                           const gpu::Paths& no_pdl_paths, CancelToken cancel) {
@@ -1998,7 +1876,7 @@ bool Inkling2Runtime::prefill_embed_chunk(nn::Ctx& c, int t_len, const ResidualB
         targets.stream = c.stream;
         targets.vram_floor_bytes = cfg_.inference_vram_floor_bytes();
         targets.required_floor = cfg_.inference_required_floor();
-        targets.reservoir = &state_->kv_reservoir;
+        targets.reservoir = &state_->kv.reservoir;
         targets.clear_caches = [this] { clear_caches(); };
         vis_loan = reclaim_vram(targets, vision_encode_scratch_bytes(active));
         VisionScratchGuard vis_guard(
@@ -2036,7 +1914,7 @@ bool Inkling2Runtime::prefill_embed_chunk(nn::Ctx& c, int t_len, const ResidualB
     return true;
 }
 
-void Inkling2Runtime::prefill_visit_attn(
+void Model::prefill_visit_attn(
     nn::Ctx& c, int v, int l, int p, int t_len, int pos0, int kpos_rows, const Layer& layer,
     const ResidualBlocks& rb, const BlockTables* bt, const float* part, const float* y2, float* hid,
     const float* base, const float* write, const edit::Visit& prev_mlp_edit, bool msgs,
@@ -2177,7 +2055,7 @@ void Inkling2Runtime::prefill_visit_attn(
             if (layer.full) {
                 const int fi = arch_.full_index[vu];
                 const auto fiu = static_cast<std::size_t>(fi);
-                if (wide != nullptr && kv::is_sealed(state_->kv_format)) {
+                if (wide != nullptr && kv::is_sealed(state_->kv.format)) {
                     const std::size_t full_bytes =
                         static_cast<std::size_t>(t_len) * static_cast<std::size_t>(kv_dim) *
                         sizeof(uint16_t);
@@ -2187,28 +2065,28 @@ void Inkling2Runtime::prefill_visit_attn(
                                                cudaMemcpyDeviceToDevice, c.stream));
                 }
                 if (block_table != nullptr) {
-                    dyn::attn_pack_kv_paged(state_->kv_format, krows.data, vrows.data, t_len, pos0,
-                                            block_table, state_->max_pages_per_slot,
-                                            state_->k_full[fiu], state_->v_full[fiu],
-                                            state_->k_page_stride_bytes,
-                                            state_->v_page_stride_bytes,
+                    dyn::attn_pack_kv_paged(state_->kv.format, krows.data, vrows.data, t_len, pos0,
+                                            block_table, state_->slots.max_pages_per_slot,
+                                            state_->kv.k_ptrs[fiu], state_->kv.v_ptrs[fiu],
+                                            static_cast<int64_t>(state_->kv.k_page_bytes),
+                                            static_cast<int64_t>(state_->kv.v_page_bytes),
                                             state_->k_sink_at(fi, slot_id),
                                             state_->v_sink_at(fi, slot_id),
                                             state_->k_win_at(fi, slot_id),
                                             state_->v_win_at(fi, slot_id), arch_, c.stream);
                     ea.block_table = block_table;
-                    ea.k_page_stride_bytes = state_->k_page_stride_bytes;
-                    ea.v_page_stride_bytes = state_->v_page_stride_bytes;
+                    ea.k_page_stride_bytes = static_cast<int64_t>(state_->kv.k_page_bytes);
+                    ea.v_page_stride_bytes = static_cast<int64_t>(state_->kv.v_page_bytes);
                 } else {
-                    dyn::attn_pack_kv(state_->kv_format, krows.data, vrows.data, t_len, pos0,
-                                      nullptr, state_->k_full[fiu], state_->v_full[fiu],
+                    dyn::attn_pack_kv(state_->kv.format, krows.data, vrows.data, t_len, pos0,
+                                      nullptr, state_->kv.k_ptrs[fiu], state_->kv.v_ptrs[fiu],
                                       state_->k_sink_at(fi, slot_id), state_->v_sink_at(fi, slot_id),
                                       state_->k_win_at(fi, slot_id), state_->v_win_at(fi, slot_id),
                                       arch_, c.stream);
                 }
-                ea.format = state_->kv_format;
-                ea.k_cache = state_->k_full[fiu];
-                ea.v_cache = state_->v_full[fiu];
+                ea.format = state_->kv.format;
+                ea.k_cache = state_->kv.k_ptrs[fiu];
+                ea.v_cache = state_->kv.v_ptrs[fiu];
                 ea.k_sink = state_->k_sink_at(fi, slot_id);
                 ea.v_sink = state_->v_sink_at(fi, slot_id);
                 ea.k_win = state_->k_win_at(fi, slot_id);
@@ -2255,7 +2133,7 @@ void Inkling2Runtime::prefill_visit_attn(
         auto fa_scope = c.scope();
         auto q = c.alloc<uint16_t>(t_len, k_q_heads * k_head_dim);
         auto rel16 = c.alloc<uint16_t>(t_len, k_q_heads * k_d_rel);
-        const bool packed_lb = layer.full && kv::is_low_bit(state_->kv_format);
+        const bool packed_lb = layer.full && kv::is_low_bit(state_->kv.format);
         const bool paged_full = layer.full && block_table != nullptr;
         const bool need_kv_rows = !layer.full || packed_lb || paged_full;
         const int kv_rows = !layer.full ? kpos_rows : t_len;
@@ -2328,19 +2206,19 @@ void Inkling2Runtime::prefill_visit_attn(
                 attn::prep(ap, c.stream);
 
                 attn::PackKvPaged pkp{};
-                pkp.format = state_->kv_format;
+                pkp.format = state_->kv.format;
                 pkp.k = krows.data;
                 pkp.v = vrows.data;
                 pkp.tokens = t_len;
                 pkp.pos0 = pos0;
                 pkp.block_table = block_table;
-                pkp.max_pages = state_->max_pages_per_slot;
-                pkp.k_cache = state_->k_full[fiu];
-                pkp.v_cache = state_->v_full[fiu];
-                pkp.aux_cache = state_->aux_full[fiu];
-                pkp.k_page_stride_bytes = state_->k_page_stride_bytes;
-                pkp.v_page_stride_bytes = state_->v_page_stride_bytes;
-                pkp.aux_page_stride_bytes = state_->aux_page_stride_bytes;
+                pkp.max_pages = state_->slots.max_pages_per_slot;
+                pkp.k_cache = state_->kv.k_ptrs[fiu];
+                pkp.v_cache = state_->kv.v_ptrs[fiu];
+                pkp.aux_cache = state_->kv.aux_ptrs[fiu];
+                pkp.k_page_stride_bytes = static_cast<int64_t>(state_->kv.k_page_bytes);
+                pkp.v_page_stride_bytes = static_cast<int64_t>(state_->kv.v_page_bytes);
+                pkp.aux_page_stride_bytes = static_cast<int64_t>(state_->kv.aux_page_bytes);
                 pkp.k_sink = state_->k_sink_at(fi, slot_id);
                 pkp.v_sink = state_->v_sink_at(fi, slot_id);
                 pkp.k_win = state_->k_win_at(fi, slot_id);
@@ -2355,20 +2233,20 @@ void Inkling2Runtime::prefill_visit_attn(
                     at.kv_len = t_len;
                     at.window = 0;
                 } else {
-                    const auto& hp = state_->host_slot_pages[static_cast<std::size_t>(slot_id)];
+                    const auto& hp = state_->slots.host_slot_pages[static_cast<std::size_t>(slot_id)];
                     const int n_pages = math::ceil_div(pos0 + t_len, k_page_tokens);
                     bool identity_pages = static_cast<int>(hp.size()) >= n_pages;
                     for (int pi = 0; pi < n_pages && identity_pages; ++pi) {
                         if (hp[static_cast<std::size_t>(pi)] != pi) identity_pages = false;
                     }
                     if (identity_pages) {
-                        at.k = state_->k_full[fiu];
-                        at.v = state_->v_full[fiu];
-                        at.aux = state_->aux_full[fiu];
+                        at.k = state_->kv.k_ptrs[fiu];
+                        at.v = state_->kv.v_ptrs[fiu];
+                        at.aux = state_->kv.aux_ptrs[fiu];
                     } else {
-                        const auto kp = static_cast<std::size_t>(state_->k_page_stride_bytes);
-                        const auto vp = static_cast<std::size_t>(state_->v_page_stride_bytes);
-                        const auto apb = static_cast<std::size_t>(state_->aux_page_stride_bytes);
+                        const auto kp = static_cast<std::size_t>(static_cast<int64_t>(state_->kv.k_page_bytes));
+                        const auto vp = static_cast<std::size_t>(static_cast<int64_t>(state_->kv.v_page_bytes));
+                        const auto apb = static_cast<std::size_t>(static_cast<int64_t>(state_->kv.aux_page_bytes));
                         auto gk = c.alloc_ws(static_cast<std::size_t>(n_pages) * kp);
                         auto gv = c.alloc_ws(static_cast<std::size_t>(n_pages) * vp);
                         auto ga = apb > 0 ? c.alloc_ws(static_cast<std::size_t>(n_pages) * apb)
@@ -2378,20 +2256,20 @@ void Inkling2Runtime::prefill_visit_attn(
                             CUDA_CHECK(cudaMemcpyAsync(
                                 static_cast<std::byte*>(gk.data) +
                                     static_cast<std::size_t>(pi) * kp,
-                                static_cast<const std::byte*>(state_->k_full[fiu]) +
+                                static_cast<const std::byte*>(state_->kv.k_ptrs[fiu]) +
                                     static_cast<std::size_t>(phys) * kp,
                                 kp, cudaMemcpyDeviceToDevice, c.stream));
                             CUDA_CHECK(cudaMemcpyAsync(
                                 static_cast<std::byte*>(gv.data) +
                                     static_cast<std::size_t>(pi) * vp,
-                                static_cast<const std::byte*>(state_->v_full[fiu]) +
+                                static_cast<const std::byte*>(state_->kv.v_ptrs[fiu]) +
                                     static_cast<std::size_t>(phys) * vp,
                                 vp, cudaMemcpyDeviceToDevice, c.stream));
-                            if (apb > 0 && state_->aux_full[fiu] != nullptr) {
+                            if (apb > 0 && state_->kv.aux_ptrs[fiu] != nullptr) {
                                 CUDA_CHECK(cudaMemcpyAsync(
                                     static_cast<std::byte*>(ga.data) +
                                         static_cast<std::size_t>(pi) * apb,
-                                    static_cast<const std::byte*>(state_->aux_full[fiu]) +
+                                    static_cast<const std::byte*>(state_->kv.aux_ptrs[fiu]) +
                                         static_cast<std::size_t>(phys) * apb,
                                     apb, cudaMemcpyDeviceToDevice, c.stream));
                             }
@@ -2400,13 +2278,13 @@ void Inkling2Runtime::prefill_visit_attn(
                         at.v = gv.data;
                         at.aux = apb > 0 ? ga.data : nullptr;
                     }
-                    if (kv::is_sealed(state_->kv_format)) {
+                    if (kv::is_sealed(state_->kv.format)) {
                         at.k_sink = state_->k_sink_at(fi, slot_id);
                         at.v_sink = state_->v_sink_at(fi, slot_id);
                         at.k_win = state_->k_win_at(fi, slot_id);
                         at.v_win = state_->v_win_at(fi, slot_id);
                     }
-                    at.format = state_->kv_format;
+                    at.format = state_->kv.format;
                     at.kv_len = pos0 + t_len;
                     at.window = 0;
                 }
@@ -2417,7 +2295,7 @@ void Inkling2Runtime::prefill_visit_attn(
                 ap.v_out = vrows.data;
                 ap.out_fp8 = false;
                 attn::prep(ap, c.stream);
-                if (wide != nullptr && kv::is_sealed(state_->kv_format)) {
+                if (wide != nullptr && kv::is_sealed(state_->kv.format)) {
                     const std::size_t full_bytes =
                         static_cast<std::size_t>(t_len) * k_kv_dim * sizeof(uint16_t);
                     CUDA_CHECK(cudaMemcpyAsync(wide->full_k(fi), krows.data, full_bytes,
@@ -2427,7 +2305,7 @@ void Inkling2Runtime::prefill_visit_attn(
                 }
                 attn::pack_kv(state_->kv_cache_view(), fi, krows.data, vrows.data, t_len, pos0,
                               c.stream);
-                if (wide == nullptr && kv::is_sealed(state_->kv_format) && pos0 == 0) {
+                if (wide == nullptr && kv::is_sealed(state_->kv.format) && pos0 == 0) {
                     at.k = krows.data;
                     at.v = vrows.data;
                     at.aux = nullptr;
@@ -2435,30 +2313,30 @@ void Inkling2Runtime::prefill_visit_attn(
                     at.kv_len = t_len;
                     at.window = 0;
                 } else {
-                    at.k = state_->k_full[fiu];
-                    at.v = state_->v_full[fiu];
-                    at.aux = state_->aux_full[fiu];
-                    if (kv::is_sealed(state_->kv_format)) {
+                    at.k = state_->kv.k_ptrs[fiu];
+                    at.v = state_->kv.v_ptrs[fiu];
+                    at.aux = state_->kv.aux_ptrs[fiu];
+                    if (kv::is_sealed(state_->kv.format)) {
                         at.k_sink = state_->k_sink_at(fi);
                         at.v_sink = state_->v_sink_at(fi);
                         at.k_win = state_->k_win_at(fi);
                         at.v_win = state_->v_win_at(fi);
                     }
-                    at.format = state_->kv_format;
+                    at.format = state_->kv.format;
                     at.kv_len = pos0 + t_len;
                     at.window = 0;
                 }
             } else if (layer.full) {
                 const auto fi = static_cast<std::size_t>(k_full_index[vu]);
-                const bool fp8 = state_->kv_format == kv::Format::fp8;
+                const bool fp8 = state_->kv.format == kv::Format::fp8;
                 const std::size_t off = static_cast<std::size_t>(pos0) * k_kv_dim * (fp8 ? 1u : 2u);
-                ap.k_out = static_cast<std::byte*>(state_->k_full[fi]) + off;
-                ap.v_out = static_cast<std::byte*>(state_->v_full[fi]) + off;
+                ap.k_out = static_cast<std::byte*>(state_->kv.k_ptrs[fi]) + off;
+                ap.v_out = static_cast<std::byte*>(state_->kv.v_ptrs[fi]) + off;
                 ap.out_fp8 = fp8;
                 attn::prep(ap, c.stream);
-                at.k = state_->k_full[fi];
-                at.v = state_->v_full[fi];
-                at.format = state_->kv_format;
+                at.k = state_->kv.k_ptrs[fi];
+                at.v = state_->kv.v_ptrs[fi];
+                at.format = state_->kv.format;
                 at.kv_len = pos0 + t_len;
                 at.window = 0;
             } else {
@@ -2530,7 +2408,7 @@ void Inkling2Runtime::prefill_visit_attn(
     }
 }
 
-void Inkling2Runtime::prefill_visit_moe(nn::Ctx& c, int v, int t_len, const Layer& layer,
+void Model::prefill_visit_moe(nn::Ctx& c, int v, int t_len, const Layer& layer,
                                         const BlockTables* bt, const float* hid, bool boundary,
                                         bool msgs, const float* msgs_buf, const float* y,
                                         float* part, float* y2, const nn::Workspace& blas_ws,
@@ -2603,7 +2481,7 @@ void Inkling2Runtime::prefill_visit_moe(nn::Ctx& c, int v, int t_len, const Laye
     }
 }
 
-bool Inkling2Runtime::run_chunk_pass(nn::Ctx& c, int max_chunk, int t_len, int pos0,
+bool Model::run_chunk_pass(nn::Ctx& c, int max_chunk, int t_len, int pos0,
                                      bool record_taps, const std::vector<ChunkImageSpan>& chunk_imgs,
                                      std::span<const int32_t> chunk_tokens, const BlockTables* bt,
                                      const WideVerifyRuntime* wide, uint16_t*& taps_io,
@@ -2633,11 +2511,18 @@ bool Inkling2Runtime::run_chunk_pass(nn::Ctx& c, int max_chunk, int t_len, int p
                  "inkling2: chunk length exceeds attention key-tile limit");
 
     if (!c.is_measuring() && wide != nullptr && wide->is_sealed) {
-        const std::size_t win_bytes = state_->seal_win_bytes();
-        CUDA_CHECK(cudaMemcpyAsync(wide->seal_win_k_base, state_->k_win_full, win_bytes,
-                                   cudaMemcpyDeviceToDevice, c.stream));
-        CUDA_CHECK(cudaMemcpyAsync(wide->seal_win_v_base, state_->v_win_full, win_bytes,
-                                   cudaMemcpyDeviceToDevice, c.stream));
+        const std::size_t win_visit_bytes = state_->kv.win_slot_stride_bytes;
+        const std::size_t win_visit_elems =
+            static_cast<std::size_t>(state_->seal_win_slot_stride_elems);
+        for (int f = 0; f < arch_.full_visits; ++f) {
+            const auto fu = static_cast<std::size_t>(f);
+            CUDA_CHECK(cudaMemcpyAsync(wide->seal_win_k_base + fu * win_visit_elems,
+                                       state_->k_win_at(f, 0), win_visit_bytes,
+                                       cudaMemcpyDeviceToDevice, c.stream));
+            CUDA_CHECK(cudaMemcpyAsync(wide->seal_win_v_base + fu * win_visit_elems,
+                                       state_->v_win_at(f, 0), win_visit_bytes,
+                                       cudaMemcpyDeviceToDevice, c.stream));
+        }
     }
 
     int prev_v = -1;
@@ -2690,7 +2575,7 @@ bool Inkling2Runtime::run_chunk_pass(nn::Ctx& c, int max_chunk, int t_len, int p
     return true;
 }
 
-bool Inkling2Runtime::prefill_chunk(nn::Ctx& c, int max_chunk, int t_len, int pos0,
+bool Model::prefill_chunk(nn::Ctx& c, int max_chunk, int t_len, int pos0,
                                     bool record_taps, const std::vector<ChunkImageSpan>& chunk_imgs,
                                     std::span<const int32_t> chunk_tokens, draft::Drafter* drafter,
                                     bool emit_last_logits, int slot_id, const int32_t* block_table,
@@ -2719,24 +2604,22 @@ bool Inkling2Runtime::prefill_chunk(nn::Ctx& c, int max_chunk, int t_len, int po
     }
 
     if (emit_last_logits) {
-        if (arch_.is_prod()) {
-            if (!c.is_measuring()) {
-                gpu::Paths no_pdl_paths = cfg_.profile.precision.paths;
-                no_pdl_paths.pdl = gpu::PdlMode::off;
-                dense::head(xf_ptr + static_cast<std::size_t>(t_len - 1) * arch_.hidden, 1,
-                            weights_->unembed, logits_dst ? logits_dst : scratch_->last_logits_dev,
-                            cfg_.facts, no_pdl_paths, c.stream);
-            }
-        } else {
-            emit_dyn_head(
-                c, c.is_measuring() ? nullptr : (xf_ptr + static_cast<std::size_t>(t_len - 1) * arch_.hidden),
-                1, c.is_measuring() ? nullptr : (logits_dst ? logits_dst : scratch_->last_logits_dev));
-        }
+        gpu::Paths no_pdl_paths = cfg_.profile.precision.paths;
+        no_pdl_paths.pdl = gpu::PdlMode::off;
+        const auto* const last_xf =
+            c.is_measuring()
+                ? nullptr
+                : reinterpret_cast<const __nv_bfloat16*>(
+                      xf_ptr + static_cast<std::size_t>(t_len - 1) * arch_.hidden);
+        float* const out_logits =
+            c.is_measuring() ? nullptr : (logits_dst ? logits_dst : scratch_->last_logits_dev);
+        make_lm_head(&no_pdl_paths)
+            .forward(c, {last_xf, 1, arch_.hidden}, {out_logits, 1, arch_.logits_stride});
     }
     return true;
 }
 
-std::size_t Inkling2Runtime::measure_prefill_scratch(int max_chunk) {
+std::size_t Model::measure_prefill_scratch(int max_chunk) {
     const std::vector<ChunkImageSpan> empty_imgs;
     std::size_t peak = 0;
     for (int g : nn::prefill_measure_grid(max_chunk)) {

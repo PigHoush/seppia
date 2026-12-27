@@ -133,24 +133,28 @@ void compact_tree_taps(uint16_t* taps_dev, std::span<const uint8_t> path, int pa
 
 }  // namespace
 
-void Inkling2Runtime::emit_greedy_verify_branch(Stream cs, int m,
-                                                const draft::Proposal& branch_prop,
-                                                int32_t* argmax_dst, bool is_forced,
-                                                MappedControlBlock* dev_blk) {
+void Model::emit_greedy_verify_branch(Stream cs, int m, const draft::Proposal& branch_prop,
+                                      int32_t* argmax_dst, bool is_forced,
+                                      MappedControlBlock* dev_blk) {
     const DecodeOut& out = scratch_->out(m);
     if (pruned_unembed_.ready && !is_forced) {
-        head::pruned::argmax(out.xf, m, pruned_unembed_.weights, pruned_unembed_.index,
-                             argmax_dst, pruned_unembed_.ws, cs);
+        nn::Ctx hc = nn::Ctx::over(scratch_->decode_base, scratch_->decode_bytes, cs);
+        const auto ph = pruned_unembed_.handle();
+        make_lm_head().topk(
+            hc, {reinterpret_cast<const __nv_bfloat16*>(out.xf), m, arch_.hidden},
+            nn::HeadTopkArgs{
+                .mode = nn::FastHeadMode::pruned_argmax,
+                .top_k = 1,
+                .ids_out = argmax_dst,
+                .pruned = &ph,
+            });
         head::verify_accept_greedy(argmax_dst, m, branch_prop, scratch_->accept_result_dev, cs);
     } else {
         if (!is_forced) {
-            if (arch_.is_prod()) {
-                dense::head(out.xf, m, weights_->unembed, out.logits, cfg_.facts,
-                            cfg_.profile.precision.paths, cs);
-            } else {
-                nn::Ctx hc = nn::Ctx::over(scratch_->decode_base, scratch_->decode_bytes, cs);
-                emit_dyn_head(hc, out.xf, m, out.logits);
-            }
+            nn::Ctx hc = nn::Ctx::over(scratch_->decode_base, scratch_->decode_bytes, cs);
+            make_lm_head().forward(
+                hc, {reinterpret_cast<const __nv_bfloat16*>(out.xf), m, arch_.hidden},
+                {out.logits, m, arch_.logits_stride});
         }
         const head::SamplingParams greedy_sp{0.0f, 0, 1.0f, 0.0f};
         head::SamplerRng dummy_rng{};
@@ -169,7 +173,7 @@ void Inkling2Runtime::emit_greedy_verify_branch(Stream cs, int m,
     }
 }
 
-void Inkling2Runtime::prepare_spec_graphs(bool use_greedy_switch, bool use_tree_spec,
+void Model::prepare_spec_graphs(bool use_greedy_switch, bool use_tree_spec,
                                           bool use_device_overlap, bool forced,
                                           const ctrl::Widths& widths,
                                           const draft::Proposal& fixed_prop,
@@ -222,18 +226,23 @@ void Inkling2Runtime::prepare_spec_graphs(bool use_greedy_switch, bool use_tree_
                         cs);
                 } else {
                     if (pruned_unembed_.ready) {
-                        head::pruned::argmax(out.xf, bm, pruned_unembed_.weights,
-                                             pruned_unembed_.index, tree_spec_.argmax_dev(),
-                                             pruned_unembed_.ws, cs);
+                        nn::Ctx hc =
+                            nn::Ctx::over(scratch_->decode_base, scratch_->decode_bytes, cs);
+                        const auto ph = pruned_unembed_.handle();
+                        make_lm_head().topk(
+                            hc, {reinterpret_cast<const __nv_bfloat16*>(out.xf), bm, arch_.hidden},
+                            nn::HeadTopkArgs{
+                                .mode = nn::FastHeadMode::pruned_argmax,
+                                .top_k = 1,
+                                .ids_out = tree_spec_.argmax_dev(),
+                                .pruned = &ph,
+                            });
                     } else {
-                        if (arch_.is_prod()) {
-                            dense::head(out.xf, bm, weights_->unembed, out.logits, cfg_.facts,
-                                        cfg_.profile.precision.paths, cs);
-                        } else {
-                            nn::Ctx hc =
-                                nn::Ctx::over(scratch_->decode_base, scratch_->decode_bytes, cs);
-                            emit_dyn_head(hc, out.xf, bm, out.logits);
-                        }
+                        nn::Ctx hc =
+                            nn::Ctx::over(scratch_->decode_base, scratch_->decode_bytes, cs);
+                        make_lm_head().forward(
+                            hc, {reinterpret_cast<const __nv_bfloat16*>(out.xf), bm, arch_.hidden},
+                            {out.logits, bm, arch_.logits_stride});
                         argmax_logits(out.logits, bm, tree_spec_.argmax_dev(), cs);
                     }
                     kernels::draft::tree_greedy_accept(
@@ -270,7 +279,7 @@ void Inkling2Runtime::prepare_spec_graphs(bool use_greedy_switch, bool use_tree_
     }
 }
 
-void Inkling2Runtime::ensure_dflash_tree(Stream s) {
+void Model::ensure_dflash_tree(Stream s) {
     if (dflash_tree_.ready) return;
     Bump b = Bump::measure();
     DFlashTreeRuntime probe{};
@@ -296,46 +305,44 @@ void Inkling2Runtime::ensure_dflash_tree(Stream s) {
     dflash_tree_.ready = true;
 }
 
-void Inkling2Runtime::verify_dflash_tree_round(const kernels::TreeSpec* tree_spec_dev,
-                                               bool is_greedy, bool record_taps,
-                                               const head::SamplingParams& sp,
-                                               head::SamplerRng& rng, Stream s, int& acc_out,
-                                               std::span<int32_t> round_tokens,
-                                               std::array<uint8_t, 8>& round_path) {
+void Model::verify_dflash_tree_round(const kernels::TreeSpec* tree_spec_dev, bool is_greedy,
+                                     bool record_taps, const head::SamplingParams& sp,
+                                     head::SamplerRng& rng, Stream s, int& acc_out,
+                                     std::span<int32_t> round_tokens,
+                                     std::array<uint8_t, 8>& round_path) {
     ensure_dflash_tree(s);
     constexpr int k_m = k_inkling2_max_tree_nodes;
     const bool use_pruned = pruned_unembed_.ready;
     const bool copy_in_graph = is_greedy && dflash_tree_.host_pinned;
-    const StepGraphKey key{
-        .kind = StepKind::dflash_tree,
-        .head = is_greedy ? (use_pruned ? StepHeadKind::pruned_argmax : StepHeadKind::dense_logits)
-                          : StepHeadKind::pruned_topk,
-        .kv_format = state_->kv_format,
-        .bucket_slots = 1,
-        .rows = k_m,
-        .top_k = is_greedy ? 0 : sp.top_k,
-        .max_ctx_tokens = cfg_.max_ctx_tokens,
-        .history = true,
-        .record_taps = record_taps,
-        .copy_in_graph = copy_in_graph,
-        .tree_spec_dev = tree_spec_dev,
-        .pruned_ws = use_pruned ? pruned_unembed_.ws.scratch : nullptr,
-    };
+    if (dflash_tree_.bound_tree_spec != nullptr && dflash_tree_.bound_tree_spec != tree_spec_dev) {
+        step_graphs_.trim_where(
+            [](const auto& entry) { return entry.key.step_kind == k_step_dflash_tree; }, s);
+        dflash_tree_.warmed = false;
+    }
+    dflash_tree_.bound_tree_spec = tree_spec_dev;
+    const std::uint8_t flags = static_cast<std::uint8_t>(
+        k_step_flag_history | (record_taps ? k_step_flag_record_taps : 0u) |
+        (copy_in_graph ? k_step_flag_copy_in_graph : 0u));
+    const HeadPath hp =
+        is_greedy ? (use_pruned ? HeadPath::pruned_argmax : HeadPath::dense_logits)
+                  : HeadPath::pruned_topk;
+    const model::StepKey key =
+        make_step_key(k_step_dflash_tree, hp, 1, k_m, flags, is_greedy ? 0 : sp.top_k);
 
-    const bool warmed_ok = dflash_tree_.warmed && (dflash_tree_.warmed_kv == state_->kv_format);
+    const bool warmed_ok = dflash_tree_.warmed && (dflash_tree_.warmed_kv == state_->kv.format);
     if (cfg_.use_cuda_graphs && warmed_ok) {
-        (void)run_step_graph(key, true, nullptr, nullptr, &perf::state().spec_graph,
-                             "dflash_tree_graph_fallback");
+        (void)dispatch_step_graph(key, true, true, nullptr, tree_spec_dev,
+                                  "dflash_tree_graph_fallback");
     } else {
         nn::Ctx c = nn::Ctx::over(scratch_->decode_base, scratch_->decode_bytes, s);
-        forward_step(c, key);
+        forward_step(c, key, nullptr, tree_spec_dev);
         dflash_tree_.warmed = true;
-        dflash_tree_.warmed_kv = state_->kv_format;
+        dflash_tree_.warmed_kv = state_->kv.format;
     }
 
     if (!is_greedy) {
         head::SamplingParams sp_topk = sp;
-        sp_topk.softcap = k_logit_softcap;
+        sp_topk.softcap = 0.0f;
         head::verify_accept_tree_topk(dflash_tree_.topk_ids_dev, dflash_tree_.topk_vals_dev,
                                       sp.top_k, tree_spec_dev, sp_topk, rng.seed, rng.counter,
                                       &dflash_tree_.out_dev->accept, &dflash_tree_.out_dev->commit,
@@ -360,7 +367,7 @@ void Inkling2Runtime::verify_dflash_tree_round(const kernels::TreeSpec* tree_spe
     }
 }
 
-std::size_t Inkling2Runtime::measure_wide_scratch(int max_t, const WideVerifyRuntime& probe) {
+std::size_t Model::measure_wide_scratch(int max_t, const WideVerifyRuntime& probe) {
     nn::Ctx m = nn::Ctx::measure();
     const std::vector<ChunkImageSpan> empty_imgs;
     uint16_t* taps_ptr = nullptr;
@@ -432,11 +439,11 @@ bool init_wide_verify_runtime(
     return false;
 }
 
-bool Inkling2Runtime::ensure_wide_verify(Stream s) {
+bool Model::ensure_wide_verify(Stream s) {
     wide_.arch = arch_;
     const int chunk_cap =
         std::min(draft::k_suffix_wide_max_tokens + 1, scratch_->max_prefill_chunk);
-    const bool is_sealed = kv::is_sealed(state_->kv_format);
+    const bool is_sealed = kv::is_sealed(state_->kv.format);
     return init_wide_verify_runtime(
         wide_, chunk_cap, is_sealed, cfg_.vram_floor_bytes, s,
         [this](int cand, const WideVerifyRuntime& probe) {
@@ -460,7 +467,7 @@ bool Inkling2Runtime::ensure_wide_verify(Stream s) {
         });
 }
 
-void Inkling2Runtime::verify_wide_round(std::span<const int32_t> batch_tokens, int pos0,
+void Model::verify_wide_round(std::span<const int32_t> batch_tokens, int pos0,
                                         bool record_taps, bool is_greedy, bool use_pruned_topk,
                                         const head::SamplingParams& sp, head::SamplerRng& rng,
                                         const LogitModifier& modifier, TokenConstraint* constraint,
@@ -490,19 +497,34 @@ void Inkling2Runtime::verify_wide_round(std::span<const int32_t> batch_tokens, i
 
     if (fast_greedy || fast_topk) {
         head::SamplingParams sp_topk = sp;
-        sp_topk.softcap = k_logit_softcap;
+        sp_topk.softcap = 0.0f;
+        const auto ph = pruned_unembed_.handle();
         for (int off = 0; off < m; off += 8) {
             const int slice_m = std::min(8, m - off);
-            const uint16_t* const xf_slice =
-                wide_.xf_dev + static_cast<std::size_t>(off) * static_cast<std::size_t>(arch_.hidden);
+            const auto* const xf_slice = reinterpret_cast<const __nv_bfloat16*>(
+                wide_.xf_dev +
+                static_cast<std::size_t>(off) * static_cast<std::size_t>(arch_.hidden));
+            nn::Ctx hc = nn::Ctx::over(scratch_->decode_base, scratch_->decode_bytes, s);
             if (fast_greedy) {
-                head::pruned::argmax(xf_slice, slice_m, pruned_unembed_.weights,
-                                     pruned_unembed_.index, wide_.argmax_dev + off,
-                                     pruned_unembed_.ws, s);
+                make_lm_head().topk(
+                    hc, {xf_slice, slice_m, arch_.hidden},
+                    nn::HeadTopkArgs{
+                        .mode = nn::FastHeadMode::pruned_argmax,
+                        .top_k = 1,
+                        .ids_out = wide_.argmax_dev + off,
+                        .pruned = &ph,
+                    });
             } else {
-                head::pruned::topk(xf_slice, slice_m, sp.top_k, pruned_unembed_.weights,
-                                   pruned_unembed_.index, wide_.topk_ids_dev, wide_.topk_vals_dev,
-                                   pruned_unembed_.ws, s, nullptr, true);
+                make_lm_head().topk(
+                    hc, {xf_slice, slice_m, arch_.hidden},
+                    nn::HeadTopkArgs{
+                        .mode = nn::FastHeadMode::pruned_topk,
+                        .top_k = sp.top_k,
+                        .ids_out = wide_.topk_ids_dev,
+                        .vals_out = wide_.topk_vals_dev,
+                        .pruned = &ph,
+                        .round_bf16_out = true,
+                    });
                 head::SamplerRng slice_rng{rng.seed, rng_start + static_cast<uint64_t>(off)};
                 head::sample_topk(wide_.topk_ids_dev, wide_.topk_vals_dev, slice_m, sp.top_k,
                                   sp_topk, slice_rng, wide_.argmax_dev + off, s);
@@ -528,12 +550,11 @@ void Inkling2Runtime::verify_wide_round(std::span<const int32_t> batch_tokens, i
             const int slice_m = std::min(8, m - off);
             const uint16_t* const xf_slice =
                 wide_.xf_dev + static_cast<std::size_t>(off) * static_cast<std::size_t>(arch_.hidden);
-            if (arch_.is_prod()) {
-                dense::head(xf_slice, slice_m, weights_->unembed, out8.logits, cfg_.facts,
-                            cfg_.profile.precision.paths, s);
-            } else {
+            {
                 nn::Ctx hc = nn::Ctx::over(scratch_->decode_base, scratch_->decode_bytes, s);
-                emit_dyn_head(hc, xf_slice, slice_m, out8.logits);
+                make_lm_head().forward(
+                    hc, {reinterpret_cast<const __nv_bfloat16*>(xf_slice), slice_m, arch_.hidden},
+                    {out8.logits, slice_m, arch_.logits_stride});
             }
             const float* slice_logits =
                 modifier.apply(out8.logits, out8.logits, nullptr, slice_m, arch_.logits_stride, s);
@@ -580,7 +601,7 @@ void Inkling2Runtime::verify_wide_round(std::span<const int32_t> batch_tokens, i
     drafter.on_wide_round(k_draft, acc_out);
 }
 
-void Inkling2Runtime::commit_wide_state(int pos0, int t_len, int commit_len, Stream s) {
+void Model::commit_wide_state(int pos0, int t_len, int commit_len, Stream s) {
     SEPPIA_CHECK(commit_len >= 1 && commit_len <= t_len,
                  "inkling2::commit_wide_state: commit_len out of range");
     const int kv_dim = arch_.kv_dim();
@@ -612,19 +633,26 @@ void Inkling2Runtime::commit_wide_state(int pos0, int t_len, int commit_len, Str
     }
 
     if (wide_.is_sealed && commit_len < t_len) {
-        const std::size_t win_bytes = state_->seal_win_bytes();
-        CUDA_CHECK(cudaMemcpyAsync(state_->k_win_full, wide_.seal_win_k_base, win_bytes,
-                                   cudaMemcpyDeviceToDevice, s));
-        CUDA_CHECK(cudaMemcpyAsync(state_->v_win_full, wide_.seal_win_v_base, win_bytes,
-                                   cudaMemcpyDeviceToDevice, s));
+        const std::size_t win_visit_bytes = state_->kv.win_slot_stride_bytes;
+        const std::size_t win_visit_elems =
+            static_cast<std::size_t>(state_->seal_win_slot_stride_elems);
+        for (int fi = 0; fi < arch_.full_visits; ++fi) {
+            const auto fiu = static_cast<std::size_t>(fi);
+            CUDA_CHECK(cudaMemcpyAsync(state_->k_win_at(fi, 0),
+                                       wide_.seal_win_k_base + fiu * win_visit_elems,
+                                       win_visit_bytes, cudaMemcpyDeviceToDevice, s));
+            CUDA_CHECK(cudaMemcpyAsync(state_->v_win_at(fi, 0),
+                                       wide_.seal_win_v_base + fiu * win_visit_elems,
+                                       win_visit_bytes, cudaMemcpyDeviceToDevice, s));
+        }
         const kv::CacheView kv_view = state_->kv_cache_view();
         for (int fi = 0; fi < arch_.full_visits; ++fi) {
             if (arch_.is_prod()) {
                 attn::pack_kv(kv_view, fi, wide_.full_k(fi), wide_.full_v(fi), commit_len, pos0, s);
             } else {
                 const auto fiu = static_cast<std::size_t>(fi);
-                dyn::attn_pack_kv(state_->kv_format, wide_.full_k(fi), wide_.full_v(fi), commit_len,
-                                  pos0, nullptr, state_->k_full[fiu], state_->v_full[fiu],
+                dyn::attn_pack_kv(state_->kv.format, wide_.full_k(fi), wide_.full_v(fi), commit_len,
+                                  pos0, nullptr, state_->kv.k_ptrs[fiu], state_->kv.v_ptrs[fiu],
                                   state_->k_sink_at(fi), state_->v_sink_at(fi),
                                   state_->k_win_at(fi), state_->v_win_at(fi), arch_, s);
             }
@@ -632,7 +660,7 @@ void Inkling2Runtime::commit_wide_state(int pos0, int t_len, int commit_len, Str
     }
 }
 
-int Inkling2Runtime::finish_linear_verify(int m, MappedControlBlock* host_blk,
+int Model::finish_linear_verify(int m, MappedControlBlock* host_blk,
                                           MappedControlBlock* dev_blk,
                                           std::span<int32_t> round_tokens, Stream s) {
     const float* hist[4]{};
@@ -652,7 +680,7 @@ int Inkling2Runtime::finish_linear_verify(int m, MappedControlBlock* host_blk,
     return unpack_verify_record(host_blk, round_tokens).accepted;
 }
 
-void Inkling2Runtime::verify_constrained_round(
+void Model::verify_constrained_round(
     int32_t anchor, int pos, int rem_ctx, const draft::Proposal& prop,
     const head::SamplingParams& sp, head::SamplerRng& rng, const LogitModifier& modifier,
     TokenConstraint* constraint, MappedControlBlock* host_blk, MappedControlBlock* dev_blk,
@@ -712,7 +740,7 @@ void Inkling2Runtime::verify_constrained_round(
     acc_out = std::clamp(finish_linear_verify(m, host_blk, dev_blk, round_tokens, s), 0, k_valid);
 }
 
-void Inkling2Runtime::verify_linear_round(
+void Model::verify_linear_round(
     int rem_ctx, bool can_switch, bool greedy, bool forced, bool has_modifiers,
     bool use_pruned_topk, int generated_tokens, const Sampling& sampling,
     const ctrl::Widths& widths, const draft::Proposal& prop, const head::SamplingParams& sp,
@@ -731,9 +759,17 @@ void Inkling2Runtime::verify_linear_round(
         auto vals = c.alloc<float>(width, sp.top_k);
         topk_ids_dev = ids.data;
         topk_vals_dev = vals.data;
-        head::pruned::topk(scratch_->out(width).xf, width, sp.top_k,
-                           pruned_unembed_.weights, pruned_unembed_.index, topk_ids_dev,
-                           topk_vals_dev, pruned_unembed_.ws, s, nullptr, true);
+        const auto ph = pruned_unembed_.handle();
+        make_lm_head().topk(
+            c, {reinterpret_cast<const __nv_bfloat16*>(scratch_->out(width).xf), width, arch_.hidden},
+            nn::HeadTopkArgs{
+                .mode = nn::FastHeadMode::pruned_topk,
+                .top_k = sp.top_k,
+                .ids_out = topk_ids_dev,
+                .vals_out = topk_vals_dev,
+                .pruned = &ph,
+                .round_bf16_out = true,
+            });
         used_pruned_topk = true;
     };
 
@@ -747,13 +783,10 @@ void Inkling2Runtime::verify_linear_round(
             run_pruned_topk_head(m);
         } else {
             const DecodeOut& out_m = scratch_->out(m);
-            if (arch_.is_prod()) {
-                dense::head(out_m.xf, m, weights_->unembed, out_m.logits, cfg_.facts,
-                            cfg_.profile.precision.paths, s);
-            } else {
-                nn::Ctx hc = nn::Ctx::over(scratch_->decode_base, scratch_->decode_bytes, s);
-                emit_dyn_head(hc, out_m.xf, m, out_m.logits);
-            }
+            nn::Ctx hc = nn::Ctx::over(scratch_->decode_base, scratch_->decode_bytes, s);
+            make_lm_head().forward(
+                hc, {reinterpret_cast<const __nv_bfloat16*>(out_m.xf), m, arch_.hidden},
+                {out_m.logits, m, arch_.logits_stride});
         }
     } else {
         if (prop.host_count >= 0) {
@@ -803,9 +836,16 @@ void Inkling2Runtime::verify_linear_round(
 
         if (want_pruned_greedy && !cfg_.use_cuda_graphs) {
             run_eager_no_head(m);
-            head::pruned::argmax(scratch_->out(m).xf, m, pruned_unembed_.weights,
-                                 pruned_unembed_.index, scratch_->sampled_dev, pruned_unembed_.ws,
-                                 s);
+            nn::Ctx hc = nn::Ctx::over(scratch_->decode_base, scratch_->decode_bytes, s);
+            const auto ph = pruned_unembed_.handle();
+            make_lm_head().topk(
+                hc, {reinterpret_cast<const __nv_bfloat16*>(scratch_->out(m).xf), m, arch_.hidden},
+                nn::HeadTopkArgs{
+                    .mode = nn::FastHeadMode::pruned_argmax,
+                    .top_k = 1,
+                    .ids_out = scratch_->sampled_dev,
+                    .pruned = &ph,
+                });
             used_pruned = true;
         } else if (want_pruned_greedy && m == 1) {
             run_greedy_step1();
@@ -859,7 +899,7 @@ void Inkling2Runtime::verify_linear_round(
     acc_out = finish_linear_verify(m, host_blk, dev_blk, round_tokens, s);
 }
 
-void Inkling2Runtime::commit_round_state(int pos, int m, int acc, int commit_len, bool is_wide,
+void Model::commit_round_state(int pos, int m, int acc, int commit_len, bool is_wide,
                                          bool round_is_tree, bool round_is_dflash_tree,
                                          bool allow_async_tree, uint16_t* taps_m,
                                          const std::array<uint8_t, 8>& round_path,
@@ -899,13 +939,13 @@ void Inkling2Runtime::commit_round_state(int pos, int m, int acc, int commit_len
     }
 }
 
-SpecStats Inkling2Runtime::run_spec_decode(
+SpecStats Model::run_spec_decode(
     const float* first_logits_dev, int start_pos, int max_new_tokens, const Sampling& sampling,
     std::span<const int32_t> stop_ids, draft::Drafter& drafter,
     const std::function<bool(std::span<const int32_t>)>& on_tokens, CancelToken cancel,
     std::span<const int32_t> prompt_ids, const SpecRoundHook* hook) {
     SEPPIA_CHECK(first_logits_dev != nullptr, "inkling2::run_spec_decode: null logits");
-    if (state_->max_ctx_tokens == 0) bind_single_stream(cfg_.max_ctx_tokens, cfg_.max_ctx_tokens);
+    if (state_->kv.mapped_ctx == 0) bind_single_stream(cfg_.max_ctx_tokens, cfg_.max_ctx_tokens);
     SEPPIA_CHECK(cfg_.enable_spec && !verify_widths_.empty(),
                  "inkling2::run_spec_decode: speculation not enabled");
 
@@ -943,7 +983,7 @@ SpecStats Inkling2Runtime::run_spec_decode(
                                       pruned_unembed_.ready && sp.top_k >= 1 &&
                                       sp.top_k <= pruned_topk_limit;
     head::SamplingParams sp_topk = sp;
-    sp_topk.softcap = k_logit_softcap;
+    sp_topk.softcap = 0.0f;
 
     TokenConstraint* constraint = sampling.constraint.get();
     int32_t anchor = 0;
@@ -972,7 +1012,7 @@ SpecStats Inkling2Runtime::run_spec_decode(
     const bool go_initial = !on_tokens || on_tokens(std::span<const int32_t>(&anchor, 1));
     const bool hit_stop0 = is_stop_token(anchor, stop_ids);
     const bool hit_len0 = stats.generated_tokens >= max_new_tokens;
-    const bool hit_ctx0 = start_pos >= state_->max_ctx_tokens;
+    const bool hit_ctx0 = start_pos >= state_->kv.mapped_ctx;
     const bool hit_cancel0 = !go_initial || cancel.is_requested();
     if (hit_stop0 || hit_len0 || hit_ctx0 || hit_cancel0) {
         stats.finish = finish_reason_of(hit_cancel0, hit_stop0, hit_len0, hit_ctx0);
@@ -1004,7 +1044,7 @@ SpecStats Inkling2Runtime::run_spec_decode(
     const TreeModeGuard tree_guard{drafter};
     bool dflash_tree_enabled = false;
     auto sync_tree_mode = [&](int cur_pos, int cur_gen) noexcept {
-        const int rem_ctx_now = state_->max_ctx_tokens - cur_pos;
+        const int rem_ctx_now = state_->kv.mapped_ctx - cur_pos;
         const int rem_gen_now = max_new_tokens - cur_gen;
         const SoloConstraintGate gate_now = eval_solo_constraint_gate(
             constraint, rem_gen_now, k_inkling2_max_tree_nodes, 15, max_verify_w);
@@ -1072,11 +1112,11 @@ SpecStats Inkling2Runtime::run_spec_decode(
         } else {
             const int want_toks =
                 std::min(cfg_.max_ctx_tokens, pos + draft::k_suffix_wide_max_tokens + 1);
-            if (want_toks > state_->max_ctx_tokens) {
+            if (want_toks > state_->kv.mapped_ctx) {
                 (void)grow_kv_pages(math::ceil_div(want_toks, k_page_tokens));
             }
         }
-        const int rem_ctx = state_->max_ctx_tokens - pos;
+        const int rem_ctx = state_->kv.mapped_ctx - pos;
         if (rem_ctx <= 0) {
             stats.finish = FinishReason::ctx_limit;
             break;
@@ -1097,8 +1137,8 @@ SpecStats Inkling2Runtime::run_spec_decode(
             if (!pf.emitted.empty()) {
                 const int n_f = static_cast<int>(pf.emitted.size());
                 std::vector<int32_t> pages_copy;
-                if (state_->batch_pool_initialized && !state_->host_slot_pages.empty()) {
-                    pages_copy = state_->host_slot_pages[0];
+                if (state_->batch_pool_initialized && !state_->slots.host_slot_pages.empty()) {
+                    pages_copy = state_->slots.host_slot_pages[0];
                 }
                 (void)prefill(PrefillRequest{.tokens = pf.feed,
                                              .start_pos = pos,
@@ -1116,7 +1156,7 @@ SpecStats Inkling2Runtime::run_spec_decode(
                 stats.generated_tokens += n_f;
                 ++stats.rounds;
                 const bool hit_len_f = stats.generated_tokens >= max_new_tokens;
-                const bool hit_ctx_f = pos >= state_->max_ctx_tokens;
+                const bool hit_ctx_f = pos >= state_->kv.mapped_ctx;
                 const bool hit_cancel_f =
                     cancel.is_requested() || (on_tokens && !on_tokens(pf.emitted));
                 if (pf.hit_stop || hit_len_f || hit_ctx_f || hit_cancel_f) {
@@ -1286,7 +1326,7 @@ SpecStats Inkling2Runtime::run_spec_decode(
         const std::span<const int32_t> emit_span(round_tokens.data(),
                                                  static_cast<std::size_t>(emit_n));
         const bool pre_cancel = cancel.is_requested();
-        const bool hit_ctx = (pos + emit_n >= state_->max_ctx_tokens);
+        const bool hit_ctx = (pos + emit_n >= state_->kv.mapped_ctx);
         const bool pre_terminal = hit_stop || hit_len || pre_cancel || hit_ctx;
 
         uint16_t* taps_m = drafter.has_taps()

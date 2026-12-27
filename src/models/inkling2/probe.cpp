@@ -319,8 +319,6 @@ gpu::ModelFootprint probe_inkling2_footprint(const FootprintProbeInput& in) {
     const std::size_t base_slot_bytes =
         math::align_up(ring_b, k_align) * 2u + math::align_up(pos_b, k_align) +
         math::align_up(conv_kv_b, k_align) * 2u + math::align_up(conv_h_b, k_align) * 2u;
-    const std::size_t sampler_per_slot_bytes =
-        math::align_up(static_cast<std::size_t>(unpadded_vocab) * sizeof(uint32_t), k_align);
 
     const int eff_chunk_tokens =
         resolve_prefill_chunk_tokens(in.profile.prefill_chunk_tokens, window);
@@ -350,37 +348,33 @@ gpu::ModelFootprint probe_inkling2_footprint(const FootprintProbeInput& in) {
          static_cast<std::size_t>(arch.top_k) * static_cast<std::size_t>(arch.inter) * 8u) *
             sizeof(float);
 
-    fp.default_kv_format = kv::Format::k8v4;
-    for (std::size_t i = 0; i < kv::k_format_count; ++i) {
-        const auto format = static_cast<kv::Format>(i);
-        fp.kv_fallback[i] = fp.default_kv_format;
-        const std::size_t fmt_seal_b =
-            kv::is_sealed(format)
-                ? (math::align_up(static_cast<std::size_t>(full_visits) *
-                                      kv::seal_sink_visit_bytes(cfg),
-                                  k_align) *
-                       2u +
-                   math::align_up(static_cast<std::size_t>(full_visits) *
-                                      kv::seal_win_visit_bytes(cfg),
-                                  k_align) *
-                       2u)
-                : std::size_t{0};
-        const std::size_t fmt_slot_b = base_slot_bytes + fmt_seal_b;
-        auto& kv_fp = fp.kv_by_format[i];
-        kv_fp = gpu::KvFormatFootprint::layered(
-            k_page_tokens, full_visits, kv::k_bytes(format, k_page_tokens, cfg),
-            kv::v_bytes(format, k_page_tokens, cfg), kv::aux_bytes(format, k_page_tokens, cfg));
-        kv_fp.has_slot_checkpoints = true;
-        kv_fp.bytes_per_checkpoint = fmt_slot_b;
-        kv_fp.bytes_per_slot_state = fmt_slot_b + sampler_per_slot_bytes;
-        kv_fp.bytes_per_verify_row = verify_row_bytes;
-        kv_fp.vmm_grow_chunk_bytes = std::size_t{2} << 20;
+    const FamilyFootprintSpec spec{
+        .is_mla = false,
+        .supported_kv_mask = k_all_kv_formats_mask,
+        .force_default_kv = kv::Format::k8v4,
+        .prefer_default_kv = true,
+        .full_layers = full_visits,
+        .base_slot_state_bytes = base_slot_bytes,
+        .family_checkpoint_bytes = base_slot_bytes,
+        .family_has_checkpoints = true,
+        .family_verify_row_bytes = verify_row_bytes,
+        .vmm_grow_chunk_bytes = std::size_t{2} << 20,
+        .min_prefill_chunk_tokens = std::min(eff_chunk_tokens, 256),
+    };
+    finalize_family_footprint(fp, spec, eff);
+    for (auto& kv_fp : fp.kv_by_format) {
+        if (kv_fp.page_tokens > 0 && kv_fp.page_tokens < k_page_tokens) {
+            const auto scale = static_cast<std::size_t>(k_page_tokens / kv_fp.page_tokens);
+            kv_fp.page_tokens = k_page_tokens;
+            kv_fp.keys.stride_bytes *= scale;
+            kv_fp.values.stride_bytes *= scale;
+            kv_fp.auxiliary.stride_bytes *= scale;
+            kv_fp.index.stride_bytes *= scale;
+        }
     }
 
-    const auto& probe_kv = fp.kv_by_format[static_cast<std::size_t>(in.profile.precision.kv)];
     fp.prefill = gpu::WorkingSet{min_prefill_bytes, prefill_bytes};
     fp.max_prefill_chunk_tokens = eff_chunk_tokens;
-    fp.min_prefill_chunk_tokens = std::min(eff_chunk_tokens, 256);
     const std::size_t decode_base_est =
         arch.is_prod()
             ? (static_cast<std::size_t>(k_visits) * (std::size_t{26} << 20))
@@ -389,10 +383,6 @@ gpu::ModelFootprint probe_inkling2_footprint(const FootprintProbeInput& in) {
     fp.decode_scratch_bytes = std::max<std::size_t>(
         fp.decode_scratch_bytes,
         vram::sat_add(decode_base_est, kernels::dense::q8_workspace_bytes()));
-    fp.bytes_per_verify_row = verify_row_bytes;
-    fp.has_slot_checkpoints = true;
-    fp.bytes_per_slot_state = probe_kv.bytes_per_slot_state;
-    fp.bytes_per_checkpoint = probe_kv.bytes_per_checkpoint;
     return fp;
 }
 
