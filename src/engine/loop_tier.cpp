@@ -1,6 +1,7 @@
 #include "engine/loop.h"
 
 #include "core/admission.h"
+#include "core/fault.h"
 #include "core/math.h"
 #include "core/os.h"
 #include "core/perf.h"
@@ -72,12 +73,17 @@ std::size_t Loop::force_park_to_disk() {
     {
         std::lock_guard lock(mu_);
         if (stopping_) return 0;
+        if (fatal_device_error_.load(std::memory_order_acquire)) {
+            throw DeviceError(0, true, "engine::Loop: fatal device error");
+        }
         control_cmds_.push_back(cmd);
     }
     cv_.notify_one();
     std::unique_lock lk(cmd->mu);
     cmd->cv.wait(lk, [&] { return cmd->done; });
-    if (cmd->error) std::rethrow_exception(cmd->error);
+    std::exception_ptr err = std::move(cmd->error);
+    lk.unlock();
+    if (err) std::rethrow_exception(std::move(err));
     return cmd->parked_count;
 }
 
@@ -124,6 +130,9 @@ bool Loop::park_snapshot_to_tier(tier::Entry entry, std::span<const int32_t> pag
     auto transfer = [&](auto&& submit) {
         bool ok = false;
         try {
+            if (fault::should_fail(fault::Point::dma_stream_throw)) {
+                throw std::runtime_error("fault: dma_stream_throw");
+            }
             ok = submit();
         } catch (const admission::Exhausted& e) {
             perf::state().note("tier_park_pressure", e.what());

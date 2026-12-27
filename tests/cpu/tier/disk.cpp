@@ -1,5 +1,7 @@
 #include "core/os.h"
 #include "tier/disk.h"
+
+#include "core/fault.h"
 #include "test_support.h"
 
 #include <atomic>
@@ -362,11 +364,13 @@ void test_failed_warm_replacement_keeps_snapshot() {
         SEPPIA_TEST_CHECK(first.has_value());
     }
 
-    auto failing =
-        disk::open(tmp.path(), original.size(), fp, disk::OpenOptions{.fail_open_temp = true});
+    auto failing = disk::open(tmp.path(), original.size(), fp);
     const auto loaded = failing->find_prefix(entry.tokens, 1);
     SEPPIA_TEST_CHECK(loaded.has_value());
-    SEPPIA_TEST_CHECK(!disk::put(*failing, entry, replacement));
+    {
+        fault::Scope inject(fault::Point::disk_eio);
+        SEPPIA_TEST_CHECK(!disk::put(*failing, entry, replacement));
+    }
     SEPPIA_TEST_EQ(failing->stats().disk->used_bytes, original.size());
     expect_blob(*failing, loaded->id, original);
 
@@ -923,10 +927,13 @@ void test_seam4_enospc_atomic_direct_and_buffered_and_tsan() {
             SEPPIA_TEST_EQ(seed->stats().disk->slots_used, 2);
         }
 
-        const disk::OpenOptions fault_opts{.fail_write_after_bytes = blob_bytes / 2};
-        auto faulty = disk::open(tmp.path(), budget, fp, fault_opts);
+        auto faulty = disk::open(tmp.path(), budget, fp);
         SEPPIA_TEST_EQ(faulty->stats().disk->slots_used, 2);
-        SEPPIA_TEST_CHECK(!disk::put(*faulty, make_entry({7, 8, 9}), b3).has_value());
+        {
+            fault::Scope inject(
+                fault::Rule{.point = fault::Point::disk_enospc, .byte_limit = blob_bytes / 2});
+            SEPPIA_TEST_CHECK(!disk::put(*faulty, make_entry({7, 8, 9}), b3).has_value());
+        }
         SEPPIA_TEST_EQ(count_tmp(tmp.path()), std::size_t{0});
         SEPPIA_TEST_EQ(faulty->stats().disk->slots_used, 2);
         SEPPIA_TEST_EQ(faulty->stats().disk->used_bytes, budget);
@@ -943,10 +950,10 @@ void test_seam4_enospc_atomic_direct_and_buffered_and_tsan() {
         const Fingerprint fp = make_fp(0x8899AABBULL);
         const auto seed_blob = make_blob(2048, 5);
         const auto big_blob = make_blob(8192, 9);
-        auto store = disk::open(tmp.path(), std::size_t{64} << 10, fp,
-                                disk::OpenOptions{.fail_write_after_bytes = 4096});
+        auto store = disk::open(tmp.path(), std::size_t{64} << 10, fp);
         const auto id0 = disk::put(*store, make_entry({100, 101, 102}), seed_blob);
         SEPPIA_TEST_CHECK(id0.has_value());
+        fault::Scope inject(fault::Rule{.point = fault::Point::disk_enospc, .byte_limit = 4096});
 
         constexpr int k_threads = 8;
         std::barrier gate(k_threads);
@@ -1503,6 +1510,107 @@ void test_m2_disk_slot_id_concurrent_read_realloc_and_evicted_ids_tsan() {
     SEPPIA_TEST_EQ(store->stats().disk->used_bytes, used_while_reading);
 }
 
+void test_eacces_unlink_path_aliasing_and_budget_cap() {
+    {
+        test::TempDir tmp("disk_eacces_alias");
+        const Fingerprint fp = make_fp(0x91000001ULL);
+        const auto b1 = make_blob(256, 0x11);
+        const auto b2 = make_blob(256, 0x22);
+        const auto b3 = make_blob(256, 0x33);
+        auto store = disk::open(tmp.path(), 1024, fp);
+        const Entry e1 = make_entry({10, 20, 30});
+        const Entry e_other = make_entry({90, 91, 92});
+
+        const auto id1 = disk::put(*store, e1, b1);
+        SEPPIA_TEST_CHECK(id1.has_value());
+
+        std::optional<uint64_t> id2;
+        {
+            fault::Scope inject(fault::Point::disk_eacces_unlink);
+            disk::evict(*store, *id1);
+            SEPPIA_TEST_CHECK(!store->find_prefix(e1.tokens, 1).has_value());
+            id2 = disk::put(*store, e1, b2);
+            SEPPIA_TEST_CHECK(id2.has_value());
+        }
+        SEPPIA_TEST_CHECK(disk::put(*store, e_other, b3).has_value());
+        std::vector<std::byte> got(b2.size());
+        SEPPIA_TEST_CHECK(disk::get(*store, *id2, got));
+        SEPPIA_TEST_CHECK(got == b2);
+        SEPPIA_TEST_EQ(store->stats().disk->used_bytes, b2.size() + b3.size());
+    }
+
+    {
+        test::TempDir tmp("disk_eacces_inflight_alias");
+        const Fingerprint fp = make_fp(0x91000002ULL);
+        const auto b1 = make_blob(64 * 1024, 0x41);
+        const auto b2 = make_blob(64 * 1024, 0x52);
+        auto store = disk::open(tmp.path(), std::size_t{4} << 20, fp);
+        const Entry e1 = make_entry({11, 22, 33, 44});
+        const auto id1 = store->park_bytes(e1, b1);
+        SEPPIA_TEST_CHECK(id1.has_value());
+
+        std::binary_semaphore read_started{0};
+        std::binary_semaphore allow_finish{0};
+        std::atomic<bool> reader_ok{false};
+        std::thread reader([&] {
+            std::vector<std::byte> out(b1.size());
+            bool first = true;
+            const bool ok = store->restore_chunked(
+                *id1, b1.size(),
+                [&](std::size_t off, std::size_t len, const std::byte* src, bool, Stream) {
+                    std::memcpy(out.data() + off, src, len);
+                    if (first) {
+                        first = false;
+                        read_started.release();
+                        allow_finish.acquire();
+                    }
+                    return true;
+                },
+                nullptr);
+            reader_ok.store(ok && out == b1, std::memory_order_release);
+        });
+
+        read_started.acquire();
+        store->remove(*id1);
+        const auto id2 = store->park_bytes(e1, b2);
+        SEPPIA_TEST_CHECK(id2.has_value());
+        allow_finish.release();
+        reader.join();
+        SEPPIA_TEST_CHECK(reader_ok.load(std::memory_order_acquire));
+
+        std::vector<std::byte> got2(b2.size());
+        SEPPIA_TEST_CHECK(disk::get(*store, *id2, got2));
+        SEPPIA_TEST_CHECK(got2 == b2);
+    }
+
+    {
+        test::TempDir tmp("disk_eacces_budget_cap");
+        const Fingerprint fp = make_fp(0x91000003ULL);
+        const auto b1 = make_blob(256, 0x61);
+        const auto b2 = make_blob(256, 0x72);
+        auto store = disk::open(tmp.path(), 256, fp);
+
+        const auto id1 = disk::put(*store, make_entry({1, 2, 3}), b1);
+        SEPPIA_TEST_CHECK(id1.has_value());
+        SEPPIA_TEST_EQ(store->stats().disk->used_bytes, std::size_t{256});
+
+        {
+            fault::Scope inject(fault::Point::disk_eacces_unlink);
+            SEPPIA_TEST_CHECK(!disk::put(*store, make_entry({4, 5, 6}), b2).has_value());
+            SEPPIA_TEST_CHECK(store->stats().disk->used_bytes <= std::size_t{256});
+            for (const auto& entry : std::filesystem::directory_iterator(tmp.path())) {
+                SEPPIA_TEST_CHECK(os::path_utf8(entry.path().filename()).find(".tmp.") ==
+                                  std::string::npos);
+            }
+        }
+
+        const auto id2 = disk::put(*store, make_entry({4, 5, 6}), b2);
+        SEPPIA_TEST_CHECK(id2.has_value());
+        SEPPIA_TEST_EQ(store->stats().disk->used_bytes, std::size_t{256});
+        expect_blob(*store, *id2, b2);
+    }
+}
+
 }
 
 int main() {
@@ -1532,5 +1640,6 @@ int main() {
         test_issue544_stale_namespace_startup_sweep_and_user_file_safety();
         test_unremovable_zombie_eviction_no_loop_and_symlink_safety();
         test_m2_disk_slot_id_concurrent_read_realloc_and_evicted_ids_tsan();
+        test_eacces_unlink_path_aliasing_and_budget_cap();
     });
 }
