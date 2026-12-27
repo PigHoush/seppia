@@ -258,7 +258,7 @@ if(UNIX AND NOT APPLE)
   seppia_link(seppia_core_host PRIVATE ${CMAKE_DL_LIBS})
 endif()
 if(WIN32)
-  seppia_link(seppia_core_host PRIVATE ws2_32 secur32 crypt32)
+  seppia_link(seppia_core_host PRIVATE ws2_32 secur32 crypt32 bcrypt)
 endif()
 if(SEPPIA_HAS_SM120A_ENABLED)
   target_compile_definitions(seppia_core_host PRIVATE ${_seppia_120_defs})
@@ -477,6 +477,7 @@ seppia_static_library(seppia_serve
   src/serve/metrics.cpp
   src/serve/openai.cpp
   src/serve/openapi.cpp
+  src/serve/pipeline.cpp
   src/serve/protocol.cpp
   src/serve/responses.cpp
   src/serve/router.cpp
