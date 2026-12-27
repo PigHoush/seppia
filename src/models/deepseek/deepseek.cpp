@@ -14,6 +14,7 @@
 #include "kernels/head/head.h"
 #include "kernels/norm/mhc.h"
 #include "kernels/norm/norm.h"
+#include "models/common/loader.h"
 #include "models/common/qcache.h"
 #include "models/common/registry.h"
 #include "models/common/spec/draft_io.h"
@@ -41,8 +42,8 @@
 namespace seppia::models::deepseek {
 namespace {
 
-std::unique_ptr<Model> make_runtime(const RuntimeConfig& cfg, edit::Plan edit_plan) {
-    return std::make_unique<DeepSeekRuntime>(cfg, std::move(edit_plan));
+std::unique_ptr<models::Model> make_runtime(const RuntimeConfig& cfg, edit::Plan edit_plan) {
+    return std::make_unique<Model>(cfg, std::move(edit_plan));
 }
 
 int max_page_id_in(std::span<const int32_t> page_ids) noexcept {
@@ -55,7 +56,7 @@ int max_page_id_in(std::span<const int32_t> page_ids) noexcept {
 
 }  // namespace
 
-DeepSeekRuntime::DeepSeekRuntime(const RuntimeConfig& cfg, edit::Plan edit_plan)
+Model::Model(const RuntimeConfig& cfg, edit::Plan edit_plan)
     : cfg_(cfg),
       edit_plan_(std::move(edit_plan)),
       kv_format_(validate_runtime_contract(cfg.profile.precision.kv, edit_plan_)),
@@ -83,62 +84,28 @@ DeepSeekRuntime::DeepSeekRuntime(const RuntimeConfig& cfg, edit::Plan edit_plan)
     mapped_kv_pages_ = 0;
     batch_sampler_.init(weights_->cfg.vocab_size, 1, k_step_batch_tokens, stream_.get());
 
-    uint64_t h = 14695981039346656037ULL;
-    const ModelConfig& mc = weights_->cfg;
-    const auto mix_i = [&](int v) noexcept {
-        h = math::hash_combine(h, static_cast<uint64_t>(static_cast<uint32_t>(v)));
-    };
-    mix_i(mc.num_layers);
-    mix_i(mc.hidden);
-    mix_i(mc.vocab_size);
-    mix_i(mc.experts);
-    mix_i(mc.top_k);
-    mix_i(mc.q_heads);
-    mix_i(mc.kv_heads);
-    mix_i(mc.head_dim);
-    mix_i(mc.inter_size);
-    mix_i(mc.shared_inter_size);
-    mix_i(mc.q_lora_rank);
-    mix_i(mc.o_lora_rank);
-    mix_i(mc.o_groups);
-    mix_i(mc.kv_lora_rank);
-    mix_i(mc.qk_rope_head_dim);
-    mix_i(mc.rotary_dim);
-    mix_i(mc.hc_count);
-    mix_i(mc.ple_layer_idx);
-    mix_i(mc.ple_embed_dim);
-    mix_i(mc.num_nextn_predict_layers);
-    mix_i(mc.kv_bytes_per_token_fp8);
-    mix_i(mc.kv_bytes_per_token_fp16);
-    mix_i(mc.has_vision ? 1 : 0);
-    mix_i(mc.has_mtp ? 1 : 0);
-    h = math::fnv1a64(os::path_utf8(cfg_.model_path), h);
-    h = math::hash_combine(h, qcache::fingerprint(cfg_.model_path, cfg_.extra_weights));
-    for (const auto& extra : cfg_.extra_weights) {
-        h = math::fnv1a64(os::path_utf8(extra), h);
-    }
-    h = math::hash_combine(h, weights_->active_lora_hash);
-    model_hash_ = h;
+    model_hash_ = compute_model_hash(*weights_->backing_bundle, weights_->resolved_policy,
+                                     cfg_.loras, cfg_.extra_weights);
 
     init_perf_gates(cfg_.facts, cfg_.profile.precision.paths, cfg_.use_cuda_graphs, false, true);
 }
 
-DeepSeekRuntime::~DeepSeekRuntime() noexcept {
+Model::~Model() noexcept {
     if (state_) state_->clear_graphs(stream_.get());
     if (stream_.get() != nullptr) cuda::drain_teardown(stream_.get());
 }
 
-std::size_t DeepSeekRuntime::kv_bytes_for(int ctx_tokens) const noexcept {
+std::size_t Model::kv_bytes_for(int ctx_tokens) const noexcept {
     if (ctx_tokens <= 0) return 0;
     return static_cast<std::size_t>(ctx_tokens) *
            static_cast<std::size_t>(schedule_.kv_bytes_per_token(kv_format_ == kv::Format::bf16));
 }
 
-bool DeepSeekRuntime::has_width(int m) const noexcept {
+bool Model::has_width(int m) const noexcept {
     return std::find(verify_widths_.begin(), verify_widths_.end(), m) != verify_widths_.end();
 }
 
-int DeepSeekRuntime::max_compress_ratio() const noexcept {
+int Model::max_compress_ratio() const noexcept {
     int max_r = 1;
     for (int r : schedule_.compress_ratios) {
         if (r > max_r) max_r = r;
@@ -146,7 +113,7 @@ int DeepSeekRuntime::max_compress_ratio() const noexcept {
     return max_r;
 }
 
-std::size_t DeepSeekRuntime::estimate_checkpoint_slot_bytes(bool bf16_kv) const noexcept {
+std::size_t Model::estimate_checkpoint_slot_bytes(bool bf16_kv) const noexcept {
     if (!weights_) return 0;
     const ModelConfig& mc = weights_->cfg;
     const auto mla_fmt = bf16_kv ? kernels::attn::mla::LatentKvFormat::fp16
@@ -166,14 +133,14 @@ std::size_t DeepSeekRuntime::estimate_checkpoint_slot_bytes(bool bf16_kv) const 
     return vram::sat_add(vram::sat_add(win_slot_b, comp_state_b), logits_b);
 }
 
-std::size_t DeepSeekRuntime::estimate_slot_state_bytes(bool bf16_kv) const noexcept {
+std::size_t Model::estimate_slot_state_bytes(bool bf16_kv) const noexcept {
     if (!weights_) return 0;
     const std::size_t ckpt_b = estimate_checkpoint_slot_bytes(bf16_kv);
     const std::size_t sampler_b = models::Sampler::per_slot_state_bytes(weights_->cfg.vocab_size);
     return vram::sat_add(ckpt_b, sampler_b);
 }
 
-draft::SharedWeights DeepSeekRuntime::shared_drafter_weights() const noexcept {
+draft::SharedWeights Model::shared_drafter_weights() const noexcept {
     return draft::SharedWeights{
         .embed = weights_->embed,
         .embed_norm_dev = nullptr,
@@ -186,8 +153,9 @@ draft::SharedWeights DeepSeekRuntime::shared_drafter_weights() const noexcept {
     };
 }
 
-std::unique_ptr<draft::Drafter> DeepSeekRuntime::make_native_drafter(
-    draft::Kind kind, const draft::Settings& settings, int max_ctx_tokens) {
+std::unique_ptr<draft::Drafter> Model::make_native_drafter(draft::Kind kind,
+                                                           const draft::Settings& settings,
+                                                           int max_ctx_tokens) {
     if (kind != draft::Kind::dspark && kind != draft::Kind::hybrid) return nullptr;
     const auto path = settings.weights_path.value_or(cfg_.model_path);
     auto dw = load_dspark_weights(path, weights_->cfg, settings, cfg_.facts, stream_.get());
@@ -199,7 +167,7 @@ std::unique_ptr<draft::Drafter> DeepSeekRuntime::make_native_drafter(
                                             cfg_.facts, cfg_.profile.precision.paths, stream_.get());
 }
 
-void DeepSeekRuntime::ensure_state() {
+void Model::ensure_state() {
     if (state_ != nullptr) return;
     const int page_tokens = schedule_.page_tokens();
     const int chunk_tokens = resolve_prefill_chunk_tokens(cfg_.profile.prefill_chunk_tokens);
@@ -229,10 +197,13 @@ void DeepSeekRuntime::ensure_state() {
     };
     state_ = std::make_unique<RuntimeState>(weights_->cfg, schedule_, kv_format_, sc, stream_.get());
     reserve_state_engram_stages();
+    (void)state_->pruned_head.try_init(cfg_.use_pruned_unembed, weights_->lm_head,
+                                       weights_->cfg.vocab_size, cfg_.facts, stream_.get(),
+                                       cfg_.vram_floor_bytes);
     mapped_kv_pages_ = state_->mapped_kv_pages;
 }
 
-BatchSpec DeepSeekRuntime::batch_spec() const noexcept {
+BatchSpec Model::batch_spec() const noexcept {
     const int pt = schedule_.page_tokens();
     const int max_pages =
         state_ ? state_->max_kv_pages
@@ -262,7 +233,7 @@ BatchSpec DeepSeekRuntime::batch_spec() const noexcept {
     return s;
 }
 
-void DeepSeekRuntime::init_batch_pool(const PoolConfig& cfg) {
+void Model::init_batch_pool(const PoolConfig& cfg) {
     const int pt = schedule_.page_tokens();
     const ElasticCtxBounds bounds = resolve_elastic_ctx_bounds(cfg, pt);
     const int req_slots = std::clamp(cfg.max_slots > 0 ? cfg.max_slots : 1, 1, k_max_active_slots);
@@ -299,9 +270,9 @@ void DeepSeekRuntime::init_batch_pool(const PoolConfig& cfg) {
     state_->clear_graphs(stream_.get());
 }
 
-void DeepSeekRuntime::warm_batch_graphs(std::span<const int> slot_buckets,
-                                        std::span<const int> verify_row_buckets,
-                                        std::size_t vram_floor_bytes) {
+void Model::warm_batch_graphs(std::span<const int> slot_buckets,
+                              std::span<const int> verify_row_buckets,
+                              std::size_t vram_floor_bytes) {
     if (!cfg_.use_cuda_graphs || !batch_pool_initialized_) return;
     ensure_state();
     std::vector<int> valid_buckets;
@@ -320,31 +291,43 @@ void DeepSeekRuntime::warm_batch_graphs(std::span<const int> slot_buckets,
         return;
     }
 
-    try {
-        state_->graphs.prepare(vram_floor_bytes, [&] {
-            for (int bucket : valid_buckets) {
-                prepare_batch(*this, {.slots = bucket, .rows = bucket});
-            }
-            const int max_r = max_compress_ratio();
-            for (int width : verify_widths_) {
-                const bool requested =
-                    std::ranges::find(verify_row_buckets, width) != verify_row_buckets.end();
-                if (width == 1 ? !decode1 : !requested && !bound_drafter_) continue;
+    const model::WarmGraphPlan warm_plan{
+        .graphs_enabled = cfg_.use_cuda_graphs,
+        .pool_initialized = batch_pool_initialized_,
+        .fast_head = false,
+        .record_taps = false,
+        .supports_batch_trees = false,
+        .warm_second_slot_decode = true,
+        .warm_topk_verify = false,
+        .max_slots = std::min(state_->max_slots, state_->mapped_kv_pages),
+        .max_verify_rows = 0,
+        .vram_floor_bytes = vram_floor_bytes,
+        .seal_after_warm = true,
+    };
 
-                const int pos_start = (width == 1) ? 1 : 0;
-                for (int pos = pos_start; pos < max_r; ++pos) {
-                    prepare_solo(*this, pos + width, [&](std::span<const int32_t> tokens) {
-                        if (pos > 0) {
-                            set_inputs(tokens.first(static_cast<std::size_t>(pos)), 0);
-                            (void)run_step_eager(pos);
-                            cuda::sync_setup(stream_.get());
-                        }
-                        set_inputs(tokens.subspan(static_cast<std::size_t>(pos)), pos);
-                        (void)run_step_impl(width, true, width > 1);
-                    });
+    try {
+        model::warm_runtime_graphs(
+            *this, state_->graphs, warm_plan, valid_buckets, verify_row_buckets, [&] {
+                const int max_r = max_compress_ratio();
+                for (int width : verify_widths_) {
+                    const bool requested =
+                        std::ranges::find(verify_row_buckets, width) != verify_row_buckets.end();
+                    if (width == 1 ? !decode1 : !requested && !bound_drafter_) continue;
+
+                    const int pos_start = (width == 1) ? 1 : 0;
+                    for (int pos = pos_start; pos < max_r; ++pos) {
+                        prepare_solo(*this, pos + width, [&](std::span<const int32_t> tokens) {
+                            if (pos > 0) {
+                                set_inputs(tokens.first(static_cast<std::size_t>(pos)), 0);
+                                (void)run_step_eager(pos);
+                                cuda::sync_setup(stream_.get());
+                            }
+                            set_inputs(tokens.subspan(static_cast<std::size_t>(pos)), pos);
+                            (void)run_step_impl(width, true, width > 1);
+                        });
+                    }
                 }
-            }
-        });
+            });
     } catch (...) {
         state_->engram_worker.cancel_noexcept();
         if (state_->engram_copy_stream) cuda::drain_teardown(state_->engram_copy_stream.get());
@@ -352,7 +335,7 @@ void DeepSeekRuntime::warm_batch_graphs(std::span<const int> slot_buckets,
     }
 }
 
-int DeepSeekRuntime::grow_kv_pages(int target_pages, int min_target_pages) {
+int Model::grow_kv_pages(int target_pages, int min_target_pages) {
     ensure_state();
     const int mapped = state_->grow_kv_pages(
         target_pages, min_target_pages, cfg_.vram_floor_bytes, cfg_.required_vram_floor(),
@@ -364,7 +347,7 @@ int DeepSeekRuntime::grow_kv_pages(int target_pages, int min_target_pages) {
     return mapped;
 }
 
-int DeepSeekRuntime::shrink_kv_pages(int target_pages, bool release_to_driver) {
+int Model::shrink_kv_pages(int target_pages, bool release_to_driver) {
     if (!state_) return mapped_kv_pages_;
     const int mapped = state_->shrink_kv_pages(
         target_pages, release_to_driver, cfg_.vram_floor_bytes, cfg_.required_vram_floor(),
@@ -376,13 +359,13 @@ int DeepSeekRuntime::shrink_kv_pages(int target_pages, bool release_to_driver) {
     return mapped;
 }
 
-void DeepSeekRuntime::reset_state() {
+void Model::reset_state() {
     if (state_) state_->reset(stream_.get());
     pending_tokens_.clear();
     pending_pos_ = 0;
 }
 
-void DeepSeekRuntime::reset_slot(int32_t slot_id) {
+void Model::reset_slot(int32_t slot_id) {
     if (!state_) {
         if (slot_id == 0) {
             pending_tokens_.clear();
@@ -392,15 +375,16 @@ void DeepSeekRuntime::reset_slot(int32_t slot_id) {
         return;
     }
     if (slot_id < 0 || slot_id >= state_->max_slots) return;
-    state_->reset_slot(slot_id, stream_.get());
+    model::reset_slot_lifecycle(
+        state_->paged_kv, state_->slots, batch_sampler_, slot_id, stream_.get(), [](Stream) {},
+        [this](int32_t sid, Stream s) { state_->reset_slot_family(sid, s); });
     if (slot_id == 0) {
         pending_tokens_.clear();
         pending_pos_ = 0;
     }
-    if (batch_sampler_.is_initialized()) batch_sampler_.reset_slot(slot_id, stream_.get());
 }
 
-void DeepSeekRuntime::set_slot_pages(int32_t slot_id, std::span<const int32_t> page_ids) {
+void Model::set_slot_pages(int32_t slot_id, std::span<const int32_t> page_ids) {
     ensure_state();
     if (!page_ids.empty()) {
         const int need = max_page_id_in(page_ids) + 1;
@@ -411,15 +395,12 @@ void DeepSeekRuntime::set_slot_pages(int32_t slot_id, std::span<const int32_t> p
     state_->set_slot_pages(slot_id, page_ids, stream_.get());
 }
 
-void DeepSeekRuntime::set_slot_modifiers(int32_t slot_id, const Sampling& sampling,
-                                         std::span<const int32_t> history_tokens) {
-    if (!batch_sampler_.is_initialized() || slot_id < 0 || slot_id >= batch_sampler_.max_slots()) {
-        return;
-    }
-    batch_sampler_.set_slot_modifiers(slot_id, sampling, history_tokens, stream_.get());
+void Model::set_slot_modifiers(int32_t slot_id, const Sampling& sampling,
+                               std::span<const int32_t> history_tokens) {
+    model::set_slot_modifiers(batch_sampler_, slot_id, sampling, history_tokens, stream_.get());
 }
 
-void DeepSeekRuntime::copy_slot(SlotRef dst, SlotRef src) {
+void Model::copy_slot(SlotRef dst, SlotRef src) {
     ensure_state();
     state_->copy_slot(dst, src, stream_.get());
     if (dst.kind == SlotKind::active && src.kind == SlotKind::active &&
@@ -428,8 +409,8 @@ void DeepSeekRuntime::copy_slot(SlotRef dst, SlotRef src) {
     }
 }
 
-void DeepSeekRuntime::copy_kv_pages(std::span<const int32_t> dst_pages,
-                                    std::span<const int32_t> src_pages) {
+void Model::copy_kv_pages(std::span<const int32_t> dst_pages,
+                          std::span<const int32_t> src_pages) {
     ensure_state();
     const int need = std::max(max_page_id_in(dst_pages), max_page_id_in(src_pages)) + 1;
     if (need > state_->mapped_kv_pages) {
@@ -438,35 +419,33 @@ void DeepSeekRuntime::copy_kv_pages(std::span<const int32_t> dst_pages,
     state_->copy_kv_pages(dst_pages, src_pages, stream_.get());
 }
 
-void DeepSeekRuntime::invalidate_kv_pages(std::span<const int32_t> page_ids) {
+void Model::invalidate_kv_pages(std::span<const int32_t> page_ids) {
     if (state_ && state_->kv_resident_active()) {
         state_->kv_resident->invalidate_pages(page_ids, stream_.get());
     }
 }
 
-std::size_t DeepSeekRuntime::host_kv_pages_bytes(std::span<const int32_t> page_ids) const {
+std::size_t Model::host_kv_pages_bytes(std::span<const int32_t> page_ids) const {
     return (state_ && state_->kv_resident_active()) ? state_->kv_resident->host_pages_bytes(page_ids)
                                                     : 0u;
 }
 
-void DeepSeekRuntime::pack_host_kv_pages(std::span<const int32_t> page_ids,
-                                         std::size_t offset_bytes, std::size_t len_bytes,
-                                         std::byte* dst) const {
+void Model::pack_host_kv_pages(std::span<const int32_t> page_ids, std::size_t offset_bytes,
+                               std::size_t len_bytes, std::byte* dst) const {
     if (state_ && state_->kv_resident_active()) {
         state_->kv_resident->pack_host_pages(page_ids, offset_bytes, len_bytes, dst);
     }
 }
 
-void DeepSeekRuntime::unpack_host_kv_pages(std::span<const int32_t> page_ids,
-                                           std::size_t offset_bytes, std::size_t len_bytes,
-                                           const std::byte* src) {
+void Model::unpack_host_kv_pages(std::span<const int32_t> page_ids, std::size_t offset_bytes,
+                                 std::size_t len_bytes, const std::byte* src) {
     if (state_ && state_->kv_resident_active()) {
         state_->kv_resident->unpack_host_pages(page_ids, offset_bytes, len_bytes, src,
                                                stream_.get());
     }
 }
 
-KvResidentRuntimeStats DeepSeekRuntime::kv_resident_stats() const noexcept {
+KvResidentRuntimeStats Model::kv_resident_stats() const noexcept {
     if (!state_ || !state_->kv_resident_active()) return {};
     const model::KvResidentStats st = state_->kv_resident->cached_stats();
     return KvResidentRuntimeStats{
@@ -478,58 +457,50 @@ KvResidentRuntimeStats DeepSeekRuntime::kv_resident_stats() const noexcept {
     };
 }
 
-void DeepSeekRuntime::prepare_transfer(Stream stream, std::optional<SlotRef> /*state_slot*/) {
+void Model::prepare_transfer(Stream stream, std::optional<SlotRef> /*state_slot*/) {
     if (state_ && state_->kv_resident_active()) {
         state_->kv_resident->drain_d2h_host();
         cuda::sync_download(stream != nullptr ? stream : stream_.get());
     }
 }
 
-bool DeepSeekRuntime::describe_state_bundle(std::span<const int32_t> page_ids,
-                                            std::optional<SlotRef> state_slot,
-                                            StateBundle& out_bundle) const {
+bool Model::describe_state_bundle(std::span<const int32_t> page_ids,
+                                  std::optional<SlotRef> state_slot,
+                                  StateBundle& out_bundle) const {
     out_bundle = StateBundle{};
     if (!state_) return false;
     return state_->describe_state_bundle(page_ids, state_slot, host_kv_pages_bytes(page_ids),
                                          out_bundle);
 }
 
-void DeepSeekRuntime::finalize_unpack(Stream /*stream*/, std::optional<SlotRef> /*state_slot*/) {}
+void Model::finalize_unpack(Stream /*stream*/, std::optional<SlotRef> /*state_slot*/) {}
 
-bool DeepSeekRuntime::apply_slot_metadata(SlotRef state_slot, std::span<const int32_t> metadata) {
+bool Model::apply_slot_metadata(SlotRef state_slot, std::span<const int32_t> metadata) {
     ensure_state();
     return state_->apply_slot_metadata(state_slot, metadata, stream_.get());
 }
 
-SlotSampleResult DeepSeekRuntime::sample_slot_logits(int32_t slot_id, const SlotSampling& sampling,
-                                                     const uint32_t* bitmask_host,
-                                                     int bitmask_stride_words) {
+SlotSampleResult Model::sample_slot_logits(int32_t slot_id, const SlotSampling& sampling,
+                                           const uint32_t* bitmask_host,
+                                           int bitmask_stride_words) {
     ensure_state();
-    SEPPIA_CHECK(slot_id >= 0 && slot_id < state_->max_slots && batch_sampler_.is_initialized(),
-                 "deepseek::sample_slot_logits: invalid slot");
-    const float* logits_ptr = static_cast<const float*>(state_->logits_dev.data()) +
-                              static_cast<std::size_t>(slot_id) *
-                                  static_cast<std::size_t>(weights_->cfg.vocab_size);
-    return batch_sampler_.sample_single_logits(slot_id, logits_ptr, weights_->cfg.vocab_size,
-                                               sampling, bitmask_host, bitmask_stride_words,
-                                               stream_.get());
+    const auto* logits = static_cast<const float*>(state_->logits_dev.data());
+    return model::sample_slot_logits(batch_sampler_, slot_id, state_->max_slots, logits,
+                                     state_->step_rows_cap, logits, weights_->cfg.vocab_size,
+                                     sampling, bitmask_host, bitmask_stride_words, stream_.get());
 }
 
-SlotSampleResult DeepSeekRuntime::sample_logits_row(int32_t slot_id, const float* logits_dev,
-                                                    int64_t logits_stride_elems, int row_idx,
-                                                    const SlotSampling& sampling,
-                                                    const uint32_t* bitmask_host,
-                                                    int bitmask_stride_words) {
+SlotSampleResult Model::sample_logits_row(int32_t slot_id, const float* logits_dev,
+                                          int64_t logits_stride_elems, int row_idx,
+                                          const SlotSampling& sampling,
+                                          const uint32_t* bitmask_host, int bitmask_stride_words) {
     ensure_state();
-    SEPPIA_CHECK(slot_id >= 0 && slot_id < state_->max_slots && batch_sampler_.is_initialized() &&
-                     logits_dev != nullptr && row_idx >= 0,
-                 "deepseek::sample_logits_row: invalid arguments");
-    return batch_sampler_.sample_single_logits(
-        slot_id, logits_dev + static_cast<int64_t>(row_idx) * logits_stride_elems,
-        logits_stride_elems, sampling, bitmask_host, bitmask_stride_words, stream_.get());
+    return model::sample_logits_row(batch_sampler_, slot_id, state_->max_slots, logits_dev, nullptr,
+                                    logits_stride_elems, weights_->cfg.vocab_size, row_idx,
+                                    sampling, bitmask_host, bitmask_stride_words, stream_.get());
 }
 
-BatchResult DeepSeekRuntime::step_batch(const BatchRequest& req) {
+BatchResult Model::step_batch(const BatchRequest& req) {
     ensure_state();
     if (req.active_slots <= 0) return BatchResult{};
     SEPPIA_CHECK(batch_sampler_.is_initialized() && !req.slots.empty(),
@@ -537,7 +508,8 @@ BatchResult DeepSeekRuntime::step_batch(const BatchRequest& req) {
     SEPPIA_CHECK(!req.is_spec_verify(),
                  "deepseek::step_batch: multi-slot spec verify is not supported");
     const int bucket = std::max(1, req.bucket_slots);
-    SEPPIA_CHECK(bucket <= state_->max_slots && bucket <= state_->max_batch,
+    SEPPIA_CHECK(bucket <= state_->max_slots && bucket <= state_->max_batch &&
+                     bucket <= k_max_step_rows,
                  "deepseek::step_batch: bucket_slots exceeds pool capacity");
     SEPPIA_CHECK(req.active_slots <= bucket && static_cast<int>(req.slots.size()) <= bucket,
                  "deepseek::step_batch: active slots exceed bucket_slots");
@@ -566,19 +538,18 @@ BatchResult DeepSeekRuntime::step_batch(const BatchRequest& req) {
                                                   weights_->cfg.vocab_size);
     }
 
-    kernels::dense::Q8WorkspaceScope q8_scope(q8_workspace_.data(), q8_workspace_.bytes());
     batch_sampler_.stage_request(req, stream_.get());
-
+    state_->step_io.wait_in_consumed();
+    StepIn& h_in = *state_->step_io.in_host();
     const auto bu = static_cast<std::size_t>(bucket);
-    h_step_tokens_.assign(bu, k_pad_token_id);
-    h_step_image_mask_.assign(bu, 0u);
-    h_step_pos_.assign(bu, 0);
-    h_step_pos64_.assign(bu, 0);
-    h_step_batch_slot_ids_.assign(bu, -1);
-    h_step_slots_.assign(bu, kernels::SlotInput{});
 
     for (int i = 0; i < bucket; ++i) {
         const auto iu = static_cast<std::size_t>(i);
+        h_in.tokens[iu] = k_pad_token_id;
+        h_in.image_mask[iu] = 0u;
+        h_in.pos[iu] = 0;
+        h_in.pos64[iu] = 0;
+        h_in.batch_slot_ids[iu] = -1;
         if (iu < req.slots.size() && req.slots[iu].slot_id >= 0) {
             const SlotInput& si = req.slots[iu];
             SEPPIA_CHECK(si.slot_id < state_->max_slots,
@@ -588,7 +559,7 @@ BatchResult DeepSeekRuntime::step_batch(const BatchRequest& req) {
             const int needed = si.seq_tokens + 1;
             const int needed_pages = math::ceil_div(needed, state_->page_tokens);
             if (static_cast<int>(
-                    state_->host_slot_pages[static_cast<std::size_t>(si.slot_id)].size()) <
+                    state_->slots.host_slot_pages[static_cast<std::size_t>(si.slot_id)].size()) <
                 needed_pages) {
                 if (needed_pages > state_->mapped_kv_pages) {
                     (void)grow_kv_pages(needed_pages, needed_pages);
@@ -597,17 +568,17 @@ BatchResult DeepSeekRuntime::step_batch(const BatchRequest& req) {
             }
             const int32_t tok = si.token_id;
             if (tok < 0 || tok == k_image_token_id) {
-                h_step_image_mask_[iu] = 1u;
-                h_step_tokens_[iu] = k_pad_token_id;
+                h_in.image_mask[iu] = 1u;
+                h_in.tokens[iu] = k_pad_token_id;
             } else {
-                h_step_tokens_[iu] = tok;
+                h_in.tokens[iu] = tok;
             }
-            h_step_pos_[iu] = si.seq_tokens;
-            h_step_pos64_[iu] = static_cast<int64_t>(si.seq_tokens);
-            h_step_batch_slot_ids_[iu] = si.slot_id;
-            h_step_slots_[iu] = si;
+            h_in.pos[iu] = si.seq_tokens;
+            h_in.pos64[iu] = static_cast<int64_t>(si.seq_tokens);
+            h_in.batch_slot_ids[iu] = si.slot_id;
+            h_in.slots[iu] = si;
         } else {
-            h_step_slots_[iu] = kernels::SlotInput{
+            h_in.slots[iu] = kernels::SlotInput{
                 .slot_id = -1,
                 .token_id = k_pad_token_id,
                 .seq_tokens = 0,
@@ -618,19 +589,6 @@ BatchResult DeepSeekRuntime::step_batch(const BatchRequest& req) {
     }
 
     Stream s = stream_.get();
-    CUDA_CHECK(cudaMemcpyAsync(state_->tok_dev.data(), h_step_tokens_.data(),
-                               bu * sizeof(int32_t), cudaMemcpyHostToDevice, s));
-    CUDA_CHECK(cudaMemcpyAsync(state_->image_mask_dev.data(), h_step_image_mask_.data(), bu,
-                               cudaMemcpyHostToDevice, s));
-    CUDA_CHECK(cudaMemcpyAsync(state_->pos_dev.data(), h_step_pos_.data(), bu * sizeof(int32_t),
-                               cudaMemcpyHostToDevice, s));
-    CUDA_CHECK(cudaMemcpyAsync(state_->pos_i64_dev.data(), h_step_pos64_.data(),
-                               bu * sizeof(int64_t), cudaMemcpyHostToDevice, s));
-    CUDA_CHECK(cudaMemcpyAsync(state_->batch_slot_ids_dev.data(), h_step_batch_slot_ids_.data(),
-                               bu * sizeof(int32_t), cudaMemcpyHostToDevice, s));
-    CUDA_CHECK(cudaMemcpyAsync(state_->step_slots_dev.data(), h_step_slots_.data(),
-                               bu * sizeof(kernels::SlotInput), cudaMemcpyHostToDevice, s));
-
     const auto slot_count = static_cast<std::size_t>(state_->max_slots);
     h_comp_len_stage_.resize(state_->kv_sources.size() * slot_count);
     for (std::size_t k = 0; k < state_->kv_sources.size(); ++k) {
@@ -687,9 +645,22 @@ BatchResult DeepSeekRuntime::step_batch(const BatchRequest& req) {
         }
     }
 
+    StepIn* const step_in_dev = state_->step_in_ptr();
     const bool can_graph = req.allow_graph && cfg_.use_cuda_graphs &&
                            weights_->supports_in_graph_experts && !use_preuploaded_engram;
+    const model::StepKey key = make_step_key(bucket, false, false, -1, bucket, true, true);
+    const model::StepRunConfig run_cfg{
+        .stream = s,
+        .allow_graph = can_graph,
+        .graphs_enabled = cfg_.use_cuda_graphs,
+        .q8_workspace = q8_workspace_.data(),
+        .q8_workspace_bytes = q8_workspace_.bytes(),
+        .kv_resident = state_->kv_resident.get(),
+        .fallback_note_tag = "decode_graph_fallback",
+        .fallback_reason = "deepseek: batch step graph capture failed",
+    };
     auto launch = [&]() {
+        state_->step_io.emit_mapped_in(step_in_dev, s);
         nn::Ctx c = nn::Ctx::over(state_->scratch.data(), state_->scratch.capacity_bytes(), s);
         ForwardArgs fargs{};
         fargs.tokens = bucket;
@@ -698,12 +669,12 @@ BatchResult DeepSeekRuntime::step_batch(const BatchRequest& req) {
         fargs.batch_bucket_slots = bucket;
         fargs.use_preuploaded_engram = use_preuploaded_engram;
         fargs.use_paged_block_table = true;
-        fargs.pos_dev = static_cast<const int32_t*>(state_->pos_dev.data());
-        fargs.pos_i64_dev = static_cast<const int64_t*>(state_->pos_i64_dev.data());
-        fargs.tok_dev = static_cast<const int32_t*>(state_->tok_dev.data());
-        fargs.batch_slot_ids_dev = static_cast<const int32_t*>(state_->batch_slot_ids_dev.data());
-        fargs.step_slots_dev = static_cast<const kernels::SlotInput*>(state_->step_slots_dev.data());
-        fargs.image_mask_dev = static_cast<const uint8_t*>(state_->image_mask_dev.data());
+        fargs.pos_dev = step_in_dev->pos.data();
+        fargs.pos_i64_dev = step_in_dev->pos64.data();
+        fargs.tok_dev = step_in_dev->tokens.data();
+        fargs.batch_slot_ids_dev = step_in_dev->batch_slot_ids.data();
+        fargs.step_slots_dev = step_in_dev->slots.data();
+        fargs.image_mask_dev = step_in_dev->image_mask.data();
         fargs.record_taps = false;
         fargs.compute_logits = true;
         fargs.allow_prompt_skip = false;
@@ -712,15 +683,8 @@ BatchResult DeepSeekRuntime::step_batch(const BatchRequest& req) {
         run_forward(c, *weights_, *state_, edit_plan_, cfg_.facts, cfg_.profile.precision.paths,
                     fargs);
     };
-
-    if (can_graph) {
-        const GraphKey key = make_graph_key(bucket, false, false, -1, bucket, true, true);
-        model::replay_or_emit(state_->graphs, key, s, perf::state().decode_graph,
-                              "decode_graph_fallback",
-                              "deepseek: batch step graph capture failed", launch);
-    } else {
-        launch();
-    }
+    (void)model::run_step_graph(state_->graphs, key, run_cfg, state_->step_io, step_in_dev,
+                                state_->step_out_ptr(), launch);
 
     for (const SlotInput& si : req.slots) {
         if (si.slot_id < 0) continue;
@@ -730,7 +694,7 @@ BatchResult DeepSeekRuntime::step_batch(const BatchRequest& req) {
             const int delta = (si.seq_tokens + 1) / r - si.seq_tokens / r;
             src.compress_lens[su] += delta;
         }
-        state_->slot_pos[su] = si.seq_tokens + 1;
+        state_->slots.host_slot_pos[su] = si.seq_tokens + 1;
         auto& recent = state_->slot_recent_tokens[su];
         recent.push_back(si.token_id);
         if (recent.size() > 8u) recent.erase(recent.begin());
@@ -743,14 +707,15 @@ BatchResult DeepSeekRuntime::step_batch(const BatchRequest& req) {
     return batch_sampler_.download_and_commit(req, s, logits, weights_->cfg.vocab_size);
 }
 
-void DeepSeekRuntime::set_inputs(std::span<const int32_t> tokens, int position) {
+void Model::set_inputs(std::span<const int32_t> tokens, int position) {
     ensure_state();
     pending_tokens_.assign(tokens.begin(), tokens.end());
     pending_pos_ = position;
     const int n_tok = static_cast<int>(tokens.size());
+    SEPPIA_CHECK(n_tok <= k_max_step_rows, "deepseek::set_inputs: tokens exceed k_max_step_rows");
     const int needed = position + std::max(1, n_tok);
     const int needed_pages = math::ceil_div(needed, state_->page_tokens);
-    if (static_cast<int>(state_->host_slot_pages[0].size()) < needed_pages) {
+    if (static_cast<int>(state_->slots.host_slot_pages[0].size()) < needed_pages) {
         if (needed_pages > state_->mapped_kv_pages) {
             (void)grow_kv_pages(needed_pages, needed_pages);
         }
@@ -758,42 +723,29 @@ void DeepSeekRuntime::set_inputs(std::span<const int32_t> tokens, int position) 
     }
 
     Stream s = stream_.get();
+    state_->step_io.wait_in_consumed();
+    StepIn& h_in = *state_->step_io.in_host();
     if (!tokens.empty()) {
         const std::size_t nt = tokens.size();
-        h_step_image_mask_.assign(nt, 0u);
-        h_step_pos_.resize(nt);
-        h_step_pos64_.resize(nt);
         for (std::size_t i = 0; i < nt; ++i) {
-            if (tokens[i] < 0 || tokens[i] == k_image_token_id) h_step_image_mask_[i] = 1u;
-            h_step_pos_[i] = position + static_cast<int32_t>(i);
-            h_step_pos64_[i] = static_cast<int64_t>(position) + static_cast<int64_t>(i);
+            h_in.tokens[i] = tokens[i];
+            h_in.image_mask[i] =
+                (tokens[i] < 0 || tokens[i] == k_image_token_id) ? uint8_t{1} : uint8_t{0};
+            h_in.pos[i] = position + static_cast<int32_t>(i);
+            h_in.pos64[i] = static_cast<int64_t>(position) + static_cast<int64_t>(i);
         }
-        CUDA_CHECK(cudaMemcpyAsync(state_->tok_dev.data(), pending_tokens_.data(),
-                                   nt * sizeof(int32_t), cudaMemcpyHostToDevice, s));
-        CUDA_CHECK(cudaMemcpyAsync(state_->image_mask_dev.data(), h_step_image_mask_.data(), nt,
-                                   cudaMemcpyHostToDevice, s));
-        CUDA_CHECK(cudaMemcpyAsync(state_->pos_dev.data(), h_step_pos_.data(),
-                                   nt * sizeof(int32_t), cudaMemcpyHostToDevice, s));
-        CUDA_CHECK(cudaMemcpyAsync(state_->pos_i64_dev.data(), h_step_pos64_.data(),
-                                   nt * sizeof(int64_t), cudaMemcpyHostToDevice, s));
     } else {
-        h_step_pos_.assign(1u, position);
-        h_step_pos64_.assign(1u, static_cast<int64_t>(position));
-        CUDA_CHECK(cudaMemcpyAsync(state_->pos_dev.data(), h_step_pos_.data(), sizeof(int32_t),
-                                   cudaMemcpyHostToDevice, s));
-        CUDA_CHECK(cudaMemcpyAsync(state_->pos_i64_dev.data(), h_step_pos64_.data(),
-                                   sizeof(int64_t), cudaMemcpyHostToDevice, s));
+        h_in.pos[0] = position;
+        h_in.pos64[0] = static_cast<int64_t>(position);
     }
 
-    h_step_slots_.assign(1u, kernels::SlotInput{
-                                 .slot_id = 0,
-                                 .token_id = tokens.empty() ? k_pad_token_id : tokens[0],
-                                 .seq_tokens = position,
-                                 .draft_tokens = std::max(0, n_tok - 1),
-                                 .offset_rows = 0,
-                             });
-    CUDA_CHECK(cudaMemcpyAsync(state_->step_slots_dev.data(), h_step_slots_.data(),
-                               sizeof(kernels::SlotInput), cudaMemcpyHostToDevice, s));
+    h_in.slots[0] = kernels::SlotInput{
+        .slot_id = 0,
+        .token_id = tokens.empty() ? k_pad_token_id : tokens[0],
+        .seq_tokens = position,
+        .draft_tokens = std::max(0, n_tok - 1),
+        .offset_rows = 0,
+    };
 
     const std::size_t n_src = state_->kv_sources.size();
     h_comp_len_stage_.resize(n_src);
@@ -821,7 +773,7 @@ void DeepSeekRuntime::set_inputs(std::span<const int32_t> tokens, int position) 
     }
 }
 
-void DeepSeekRuntime::reserve_state_engram_stages() {
+void Model::reserve_state_engram_stages() {
     if (!state_ || !weights_) return;
     std::vector<std::size_t> rbytes(schedule_.engram_layer_ids.size(), 0u);
     for (std::size_t i = 0; i < schedule_.engram_layer_ids.size(); ++i) {
@@ -834,59 +786,57 @@ void DeepSeekRuntime::reserve_state_engram_stages() {
     state_->reserve_engram_stages(rbytes);
 }
 
-GraphKey DeepSeekRuntime::make_graph_key(int m, bool record_taps, bool record_verify_history,
-                                         int island, int batch_bucket_slots, bool is_paged,
-                                         bool is_multi_slot) const noexcept {
-    const int idx_topk =
-        weights_->cfg.indexer_budget > 0 ? weights_->cfg.indexer_budget : k_indexer_topk;
+model::StepKey Model::make_step_key(int m, bool record_taps, bool record_verify_history, int island,
+                                    int batch_bucket_slots, bool is_paged,
+                                    bool is_multi_slot) const noexcept {
     const int l2_thresh =
         (weights_->cfg.candidate_topk_blocks > 0 ? weights_->cfg.candidate_topk_blocks
                                                  : k_candidate_topk_blocks) *
         (weights_->cfg.candidate_block_size > 0 ? weights_->cfg.candidate_block_size
                                                 : k_candidate_block_size);
     uint32_t source_mode_mask = 0u;
-    int pos_mode = 0;
+    uint16_t pos_mode = 0u;
     if (!is_multi_slot && batch_bucket_slots <= 1) {
         const int max_r = max_compress_ratio();
-        pos_mode = pending_pos_ % max_r;
+        pos_mode = static_cast<uint16_t>(pending_pos_ % max_r);
         for (std::size_t si = 0; si < state_->kv_sources.size() && si < 16u; ++si) {
             const auto& kv = state_->kv_sources[si];
             const int r = std::max(1, kv.ratio);
             const int delta = (pending_pos_ + m) / r - pending_pos_ / r;
             const int post_comp = kv.compress_lens[0] + delta;
-            const uint32_t mode =
-                (post_comp > l2_thresh) ? 2u : ((post_comp > idx_topk) ? 1u : 0u);
+            const uint32_t mode = (post_comp > l2_thresh) ? 1u : 0u;
             source_mode_mask |= (mode << (static_cast<unsigned>(si) * 2u));
         }
     }
-    return GraphKey{
-        .width = m,
-        .pos_mode = pos_mode,
-        .kv_format = static_cast<int>(state_->kv_fmt),
-        .head_mode = 0,
-        .pruned_top_k = 0,
-        .source_mode_mask = source_mode_mask,
-        .record_taps = record_taps,
-        .record_verify_history = record_verify_history,
-        .spec_mode = (!is_multi_slot && batch_bucket_slots <= 1 && m > 1) ? 1 : 0,
+    const uint8_t flags = static_cast<uint8_t>(
+        (record_taps ? 1u : 0u) | (record_verify_history ? 2u : 0u) | (is_paged ? 4u : 0u) |
+        ((state_ != nullptr && state_->kv_resident_active()) ? 8u : 0u) |
+        (is_multi_slot ? 16u : 0u));
+    const uint8_t step_kind =
+        static_cast<uint8_t>((!is_multi_slot && batch_bucket_slots <= 1 && m > 1)
+                                 ? model::StepKind::solo_verify_only
+                                 : model::StepKind::linear_decode);
+    const uint64_t family_bits =
+        static_cast<uint64_t>(source_mode_mask) | (static_cast<uint64_t>(pos_mode) << 32u) |
+        (static_cast<uint64_t>(static_cast<uint16_t>(island + 1)) << 48u);
+    return model::StepKey{
+        .bucket_rows = static_cast<uint16_t>(m),
+        .bucket_slots = static_cast<uint16_t>(batch_bucket_slots),
+        .head_kind = static_cast<uint8_t>(model::StepHeadKind::dense_logits),
+        .step_kind = step_kind,
+        .kv_format = static_cast<uint8_t>(state_->kv_fmt),
+        .flags = flags,
+        .kv_generation = state_ ? state_->kv_generation : 0u,
+        .device_index = device_index_,
         .active_lora_hash = weights_->active_lora_hash,
         .edit_plan_hash = edit_plan_.hash,
-        .max_active_experts = 0,
-        .has_images = false,
-        .is_paged = is_paged,
-        .kv_resident_active = state_ != nullptr && state_->kv_resident_active(),
-        .is_multi_slot = is_multi_slot,
-        .batch_bucket_slots = batch_bucket_slots,
-        .device_index = device_index_,
-        .island = island,
+        .family_bits = family_bits,
     };
 }
 
-const float* DeepSeekRuntime::run_step_impl(int m, bool allow_graph, bool record_verify_history) {
+const float* Model::run_step_impl(int m, bool allow_graph, bool record_verify_history) {
     ensure_state();
-    kernels::dense::Q8WorkspaceScope q8_scope(q8_workspace_.data(), q8_workspace_.bytes());
-    SEPPIA_CHECK(m > 0 && m <= state_->max_batch,
-                 "deepseek::DeepSeekRuntime::run_step: m out of range");
+    SEPPIA_CHECK(m > 0 && m <= state_->max_batch, "deepseek::Model::run_step: m out of range");
     const bool record_taps = bound_drafter_ != nullptr && bound_drafter_->has_taps();
 
     struct LoadedEngram {
@@ -934,7 +884,7 @@ const float* DeepSeekRuntime::run_step_impl(int m, bool allow_graph, bool record
             const int delta = (pending_pos_ + m) / r - pending_pos_ / r;
             kv.compress_lens[0] = prev_comp_lens[i] + delta;
         }
-        state_->slot_pos[0] = pending_pos_ + m;
+        state_->slots.host_slot_pos[0] = pending_pos_ + m;
         auto& recent = state_->slot_recent_tokens[0];
         for (int32_t tok : pending_tokens_) {
             recent.push_back(tok);
@@ -944,29 +894,38 @@ const float* DeepSeekRuntime::run_step_impl(int m, bool allow_graph, bool record
         }
     };
 
-    auto run_graph = [&](const GraphKey& key, const char* fallback_msg, auto&& launch) {
-        auto& metric = (m > 1) ? perf::state().spec_graph : perf::state().decode_graph;
-        model::replay_or_emit(state_->graphs, key, stream_.get(), metric, "decode_graph_fallback",
-                              fallback_msg, launch);
+    Stream s = stream_.get();
+    StepIn* const step_in_dev = state_->step_in_ptr();
+    const auto make_run_cfg = [&](bool use_graph, const char* fb_reason) {
+        return model::StepRunConfig{
+            .stream = s,
+            .allow_graph = use_graph,
+            .graphs_enabled = cfg_.use_cuda_graphs,
+            .is_spec_metric = (m > 1),
+            .q8_workspace = q8_workspace_.data(),
+            .q8_workspace_bytes = q8_workspace_.bytes(),
+            .kv_resident = state_->kv_resident.get(),
+            .fallback_note_tag = "decode_graph_fallback",
+            .fallback_reason = fb_reason,
+        };
     };
 
     if (can_graph && active_engrams.empty()) {
-        const GraphKey key = make_graph_key(m, record_taps, record_verify_history, -1, 1, true);
+        const model::StepKey key = make_step_key(m, record_taps, record_verify_history, -1, 1, true);
         auto launch = [&]() {
-            nn::Ctx c = nn::Ctx::over(state_->scratch.data(), state_->scratch.capacity_bytes(),
-                                      stream_.get());
+            state_->step_io.emit_mapped_in(step_in_dev, s);
+            nn::Ctx c = nn::Ctx::over(state_->scratch.data(), state_->scratch.capacity_bytes(), s);
             ForwardArgs fargs{};
             fargs.tokens = m;
             fargs.pos_base = pending_pos_;
             fargs.slot_id = 0;
             fargs.batch_bucket_slots = 1;
             fargs.use_paged_block_table = true;
-            fargs.pos_dev = static_cast<const int32_t*>(state_->pos_dev.data());
-            fargs.pos_i64_dev = static_cast<const int64_t*>(state_->pos_i64_dev.data());
-            fargs.tok_dev = static_cast<const int32_t*>(state_->tok_dev.data());
-            fargs.step_slots_dev =
-                static_cast<const kernels::SlotInput*>(state_->step_slots_dev.data());
-            fargs.image_mask_dev = static_cast<const uint8_t*>(state_->image_mask_dev.data());
+            fargs.pos_dev = step_in_dev->pos.data();
+            fargs.pos_i64_dev = step_in_dev->pos64.data();
+            fargs.tok_dev = step_in_dev->tokens.data();
+            fargs.step_slots_dev = step_in_dev->slots.data();
+            fargs.image_mask_dev = step_in_dev->image_mask.data();
             fargs.record_taps = record_taps;
             fargs.record_verify_history = record_verify_history;
             fargs.compute_logits = true;
@@ -977,7 +936,9 @@ const float* DeepSeekRuntime::run_step_impl(int m, bool allow_graph, bool record
             run_forward(c, *weights_, *state_, edit_plan_, cfg_.facts, cfg_.profile.precision.paths,
                         fargs);
         };
-        run_graph(key, "deepseek: step graph capture failed", launch);
+        (void)model::run_step_graph(state_->graphs, key,
+                                    make_run_cfg(true, "deepseek: step graph capture failed"),
+                                    state_->step_io, step_in_dev, state_->step_out_ptr(), launch);
         advance_state_after_graph();
         return static_cast<const float*>(state_->logits_dev.data());
     } else if (can_graph && !active_engrams.empty() && islands_clean()) {
@@ -1003,11 +964,12 @@ const float* DeepSeekRuntime::run_step_impl(int m, bool allow_graph, bool record
 
         auto run_island = [&](int island_id, int l0, int l1, bool do_embed, bool do_head,
                               bool use_preuploaded) {
-            const GraphKey key =
-                make_graph_key(m, record_taps, record_verify_history, island_id, 1, true);
+            const model::StepKey key =
+                make_step_key(m, record_taps, record_verify_history, island_id, 1, true);
             auto launch = [&]() {
-                nn::Ctx c = nn::Ctx::over(state_->scratch.data(), state_->scratch.capacity_bytes(),
-                                          stream_.get());
+                if (island_id == 0) state_->step_io.emit_mapped_in(step_in_dev, s);
+                nn::Ctx c =
+                    nn::Ctx::over(state_->scratch.data(), state_->scratch.capacity_bytes(), s);
                 ForwardArgs fargs{};
                 fargs.tokens = m;
                 fargs.pos_base = pending_pos_;
@@ -1020,12 +982,11 @@ const float* DeepSeekRuntime::run_step_impl(int m, bool allow_graph, bool record
                 fargs.use_preuploaded_engram = use_preuploaded;
                 fargs.record_verify_history = record_verify_history;
                 fargs.use_paged_block_table = true;
-                fargs.pos_dev = static_cast<const int32_t*>(state_->pos_dev.data());
-                fargs.pos_i64_dev = static_cast<const int64_t*>(state_->pos_i64_dev.data());
-                fargs.tok_dev = static_cast<const int32_t*>(state_->tok_dev.data());
-                fargs.step_slots_dev =
-                    static_cast<const kernels::SlotInput*>(state_->step_slots_dev.data());
-                fargs.image_mask_dev = static_cast<const uint8_t*>(state_->image_mask_dev.data());
+                fargs.pos_dev = step_in_dev->pos.data();
+                fargs.pos_i64_dev = step_in_dev->pos64.data();
+                fargs.tok_dev = step_in_dev->tokens.data();
+                fargs.step_slots_dev = step_in_dev->slots.data();
+                fargs.image_mask_dev = step_in_dev->image_mask.data();
                 fargs.carry_x_dev = static_cast<__nv_bfloat16*>(state_->carry_x_dev.data());
                 fargs.carry_pre_dev = static_cast<float*>(state_->carry_pre_dev.data());
                 fargs.record_taps = record_taps;
@@ -1038,7 +999,13 @@ const float* DeepSeekRuntime::run_step_impl(int m, bool allow_graph, bool record
                 run_forward(c, *weights_, *state_, edit_plan_, cfg_.facts,
                             cfg_.profile.precision.paths, fargs);
             };
-            run_graph(key, "deepseek: island graph capture failed", launch);
+            const auto rcfg = make_run_cfg(true, "deepseek: island graph capture failed");
+            if (island_id == 0) {
+                (void)model::run_step_graph(state_->graphs, key, rcfg, state_->step_io, step_in_dev,
+                                            state_->step_out_ptr(), launch);
+            } else {
+                (void)model::run_step_graph(state_->graphs, key, rcfg, launch);
+            }
         };
 
         run_island(0, 0, active_engrams[0].layer_id, true, false, false);
@@ -1055,12 +1022,12 @@ const float* DeepSeekRuntime::run_step_impl(int m, bool allow_graph, bool record
             state_->engram_stages[static_cast<std::size_t>(eng.stage_idx)].upload_async(
                 upload_bytes, state_->engram_copy_stream.get());
             state_->engram_ready_ev[i].record(state_->engram_copy_stream.get());
-            CUDA_CHECK(cudaStreamWaitEvent(stream_.get(), state_->engram_ready_ev[i].get(), 0));
+            CUDA_CHECK(cudaStreamWaitEvent(s, state_->engram_ready_ev[i].get(), 0));
             const int l_end = (i + 1u < active_engrams.size()) ? active_engrams[i + 1u].layer_id
                                                                : weights_->cfg.num_layers;
             const bool is_last = (i + 1u == active_engrams.size());
             run_island(static_cast<int>(i + 1u), eng.layer_id, l_end, false, is_last, true);
-            state_->engram_consumed_ev[i].record(stream_.get());
+            state_->engram_consumed_ev[i].record(s);
             state_->engram_consumed_armed[i] = true;
         }
 
@@ -1068,31 +1035,37 @@ const float* DeepSeekRuntime::run_step_impl(int m, bool allow_graph, bool record
         return static_cast<const float*>(state_->logits_dev.data());
     }
 
-    nn::Ctx c =
-        nn::Ctx::over(state_->scratch.data(), state_->scratch.capacity_bytes(), stream_.get());
-    ForwardArgs fargs{};
-    fargs.tokens = m;
-    fargs.pos_base = pending_pos_;
-    fargs.slot_id = 0;
-    fargs.batch_bucket_slots = 1;
-    fargs.use_paged_block_table = true;
-    fargs.pos_dev = static_cast<const int32_t*>(state_->pos_dev.data());
-    fargs.pos_i64_dev = static_cast<const int64_t*>(state_->pos_i64_dev.data());
-    fargs.tok_dev = static_cast<const int32_t*>(state_->tok_dev.data());
-    fargs.step_slots_dev = static_cast<const kernels::SlotInput*>(state_->step_slots_dev.data());
-    fargs.image_mask_dev = static_cast<const uint8_t*>(state_->image_mask_dev.data());
-    fargs.host_tokens = pending_tokens_;
-    fargs.prev_tokens = state_->slot_recent_tokens[0];
-    fargs.record_taps = record_taps;
-    fargs.record_verify_history = record_verify_history;
-    fargs.compute_logits = true;
-    fargs.allow_prompt_skip = false;
-    fargs.update_cache = true;
-    fargs.taps_out_dev = static_cast<__nv_bfloat16*>(state_->taps_dev.data());
-    fargs.logits_out_dev = static_cast<float*>(state_->logits_dev.data());
-    run_forward(c, *weights_, *state_, edit_plan_, cfg_.facts, cfg_.profile.precision.paths, fargs);
+    const model::StepKey eager_key = make_step_key(m, record_taps, record_verify_history, -1, 1, true);
+    auto eager_launch = [&]() {
+        state_->step_io.emit_mapped_in(step_in_dev, s);
+        nn::Ctx c = nn::Ctx::over(state_->scratch.data(), state_->scratch.capacity_bytes(), s);
+        ForwardArgs fargs{};
+        fargs.tokens = m;
+        fargs.pos_base = pending_pos_;
+        fargs.slot_id = 0;
+        fargs.batch_bucket_slots = 1;
+        fargs.use_paged_block_table = true;
+        fargs.pos_dev = step_in_dev->pos.data();
+        fargs.pos_i64_dev = step_in_dev->pos64.data();
+        fargs.tok_dev = step_in_dev->tokens.data();
+        fargs.step_slots_dev = step_in_dev->slots.data();
+        fargs.image_mask_dev = step_in_dev->image_mask.data();
+        fargs.host_tokens = pending_tokens_;
+        fargs.prev_tokens = state_->slot_recent_tokens[0];
+        fargs.record_taps = record_taps;
+        fargs.record_verify_history = record_verify_history;
+        fargs.compute_logits = true;
+        fargs.allow_prompt_skip = false;
+        fargs.update_cache = true;
+        fargs.taps_out_dev = static_cast<__nv_bfloat16*>(state_->taps_dev.data());
+        fargs.logits_out_dev = static_cast<float*>(state_->logits_dev.data());
+        run_forward(c, *weights_, *state_, edit_plan_, cfg_.facts, cfg_.profile.precision.paths,
+                    fargs);
+    };
+    (void)model::run_step_graph(state_->graphs, eager_key, make_run_cfg(false, "eager"),
+                                state_->step_io, step_in_dev, state_->step_out_ptr(), eager_launch);
 
-    state_->slot_pos[0] = pending_pos_ + m;
+    state_->slots.host_slot_pos[0] = pending_pos_ + m;
     auto& recent = state_->slot_recent_tokens[0];
     for (int32_t tok : pending_tokens_) {
         recent.push_back(tok);
@@ -1101,11 +1074,11 @@ const float* DeepSeekRuntime::run_step_impl(int m, bool allow_graph, bool record
     return static_cast<const float*>(state_->logits_dev.data());
 }
 
-const float* DeepSeekRuntime::run_step(int m) { return run_step_impl(m, true); }
+const float* Model::run_step(int m) { return run_step_impl(m, true); }
 
-const float* DeepSeekRuntime::run_step_eager(int m) { return run_step_impl(m, false); }
+const float* Model::run_step_eager(int m) { return run_step_impl(m, false); }
 
-void DeepSeekRuntime::run_greedy_step1() {
+void Model::run_greedy_step1() {
     const float* logits = run_step(1);
     nn::Sampler sampler{};
     nn::Ctx c =
@@ -1114,15 +1087,15 @@ void DeepSeekRuntime::run_greedy_step1() {
                                  static_cast<uint32_t*>(sampler_cnt_dev_.data()),
                                  sampler_cnt_dev_.bytes()};
     sampler.argmax(c, nn::Tensor<const float>{logits, 1, weights_->cfg.vocab_size},
-                   static_cast<int32_t*>(state_->argmax_dev.data()), weights_->cfg.vocab_size, hws);
+                   &state_->step_out_ptr()->argmax_token, weights_->cfg.vocab_size, hws);
 }
 
-const float* DeepSeekRuntime::decode_logits(int32_t token, int position) {
+const float* Model::decode_logits(int32_t token, int position) {
     set_inputs(std::span<const int32_t>(&token, 1), position);
     return run_step(1);
 }
 
-PrefillResult DeepSeekRuntime::prefill_layer_major(
+PrefillResult Model::prefill_layer_major(
     const PrefillRequest& req, const std::vector<EncodedImageSlice>& img_embs) {
     PrefillResult res{};
     const int total = static_cast<int>(req.tokens.size());
@@ -1401,17 +1374,16 @@ PrefillResult DeepSeekRuntime::prefill_layer_major(
             recent.erase(recent.begin());
         }
     }
-    state_->slot_pos[su] = req.start_pos + total;
+    state_->slots.host_slot_pos[su] = req.start_pos + total;
     res.last_logits_dev = req.wants_logits ? slot_logits_dev : nullptr;
     return res;
 }
 
-std::size_t DeepSeekRuntime::vision_encode_scratch_bytes(
-    std::span<const PromptImage> images) const {
+std::size_t Model::vision_encode_scratch_bytes(std::span<const PromptImage> images) const {
     return measure_vision_request(images, vision_.get());
 }
 
-PrefillResult DeepSeekRuntime::prefill(const PrefillRequest& req, draft::Drafter* drafter) {
+PrefillResult Model::prefill(const PrefillRequest& req, draft::Drafter* drafter) {
     ensure_state();
     PrefillResult res{};
     const int total = static_cast<int>(req.tokens.size());
@@ -1622,7 +1594,7 @@ PrefillResult DeepSeekRuntime::prefill(const PrefillRequest& req, draft::Drafter
                 recent.erase(recent.begin());
             }
         }
-        state_->slot_pos[su] = req.start_pos + off + n;
+        state_->slots.host_slot_pos[su] = req.start_pos + off + n;
         res.processed_tokens = off + n;
     }
 
@@ -1630,7 +1602,7 @@ PrefillResult DeepSeekRuntime::prefill(const PrefillRequest& req, draft::Drafter
     return res;
 }
 
-void DeepSeekRuntime::ensure_spec_buffers() {
+void Model::ensure_spec_buffers() {
     if (spec_logits_scratch_dev_ != nullptr) return;
     const int vocab = weights_->cfg.vocab_size;
     constexpr int k_max_rows = 8;
@@ -1702,7 +1674,7 @@ void DeepSeekRuntime::ensure_spec_buffers() {
     spec_out_token_host_ = reinterpret_cast<int32_t*>(hbase + h_tok);
 }
 
-SpecStats DeepSeekRuntime::run_spec_decode(
+SpecStats Model::run_spec_decode(
     const float* first_logits_dev, int start_pos, int max_new_tokens, const Sampling& sampling,
     std::span<const int32_t> stop_ids, draft::Drafter& drafter,
     const std::function<bool(std::span<const int32_t>)>& on_tokens, CancelToken cancel,
@@ -2016,35 +1988,36 @@ SpecStats DeepSeekRuntime::run_spec_decode(
     return stats;
 }
 
-void DeepSeekRuntime::copy_logits_to_host(const float* logits_dev,
-                                          std::span<float> out_host) const {
-    if (out_host.empty()) return;
-    CUDA_CHECK(cudaMemcpyAsync(out_host.data(), logits_dev, out_host.size() * sizeof(float),
-                               cudaMemcpyDeviceToHost, stream_.get()));
-    cuda::sync_download(stream_.get());
+void Model::copy_logits_to_host(const float* logits_dev, std::span<float> out_host) const {
+    model::copy_logits_to_host(logits_dev, out_host, weights_->cfg.vocab_size, stream_.get());
 }
 
-bool DeepSeekRuntime::sleep_to_ram(std::size_t /*ram_floor_bytes*/) {
-    if (state_) state_->clear_graphs(stream_.get());
-    weights_->sleep_to_ram(stream_.get());
-    return true;
+bool Model::sleep_to_ram(std::size_t ram_floor_bytes) {
+    if (!weights_) return false;
+    return model::sleep_heap_to_ram(
+        weights_->weight_heap, ram_floor_bytes, stream_.get(), [](Stream) {},
+        [this] { clear_caches(); });
 }
 
-bool DeepSeekRuntime::wake_from_ram() {
-    weights_->wake_from_ram(stream_.get());
+bool Model::wake_from_ram() {
+    if (!weights_) return false;
+    if (!model::wake_heap_from_ram(weights_->weight_heap, stream_.get())) return false;
     if (state_) state_->clear_graphs(stream_.get());
     return true;
 }
 
-void DeepSeekRuntime::clear_caches() {
-    if (state_) {
-        state_->clear_graphs(stream_.get());
-        state_->prefill_io_arena.resize(0, stream_.get());
-    }
-    if (bound_drafter_) bound_drafter_->clear_caches();
+void Model::clear_caches() {
+    model::clear_runtime_caches(
+        [this] {
+            if (state_) {
+                state_->clear_graphs(stream_.get());
+                state_->prefill_io_arena.resize(0, stream_.get());
+            }
+        },
+        [] {}, bound_drafter_);
 }
 
-void DeepSeekRuntime::clamp_max_ctx_tokens(int new_max_ctx_tokens) {
+void Model::clamp_max_ctx_tokens(int new_max_ctx_tokens) {
     if (new_max_ctx_tokens <= 0 || new_max_ctx_tokens >= max_ctx_) return;
     max_ctx_ = new_max_ctx_tokens;
     const int pt = std::max(1, schedule_.page_tokens());
@@ -2064,7 +2037,7 @@ void DeepSeekRuntime::clamp_max_ctx_tokens(int new_max_ctx_tokens) {
     }
 }
 
-KvMemoryStats DeepSeekRuntime::kv_memory_stats() const noexcept {
+KvMemoryStats Model::kv_memory_stats() const noexcept {
     std::size_t committed = 0;
     std::size_t reserved = 0;
     if (state_) {

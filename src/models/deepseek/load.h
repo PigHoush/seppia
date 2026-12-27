@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/checkpoint.h"
+#include "core/heap.h"
 #include "core/memory.h"
 #include "kernels/moe/cache.h"
 #include "kernels/moe/moe.h"
@@ -77,22 +78,17 @@ struct LoadedWeights {
     const float* final_norm = nullptr;
     weights::Dense lm_head{};
     std::vector<LayerWeights> layers;
-    std::vector<cuda::DeviceBuffer> gpu_bufs;
+    cuda::Heap weight_heap;
     std::vector<cuda::PinnedHost> host_pinned_bufs;
     std::unique_ptr<checkpoint::Bundle> backing_bundle;
     std::unique_ptr<ExpertTier> expert_tier;
-    std::vector<std::vector<std::byte>> sleep_backup;
-    std::vector<const void*> sleep_old_ptrs;
-    bool sleeping = false;
     bool has_offloaded_experts = false;
     bool supports_in_graph_experts = true;
     bool has_dspark_weights = false;
     uint64_t active_lora_hash = 0;
     weights::Policy resolved_policy{};
 
-    void sleep_to_ram(Stream stream);
-    void wake_from_ram(Stream stream);
-    std::size_t resident_vram_bytes() const noexcept;
+    std::size_t resident_vram_bytes() const noexcept { return weight_heap.mapped_bytes(); }
 };
 
 std::unique_ptr<LoadedWeights> load_weights(const RuntimeConfig& cfg, const Schedule& sched,
