@@ -1,0 +1,1273 @@
+#include "models/common/loader.h"
+
+#include "core/check.h"
+#include "core/convert.h"
+#include "core/cuda_check.h"
+#include "core/math.h"
+#include "core/os.h"
+#include "kernels/common/s8tc_moe_layout.h"
+#include "kernels/dense/dense.h"
+#include "models/common/adapter_stage.h"
+#include "models/common/exl3_host.h"
+#include "models/common/exl3_load.h"
+#include "models/common/moe_lora.h"
+#include "models/common/qcache.h"
+
+#include <cuda_runtime.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+
+namespace seppia::models {
+
+namespace {
+
+constexpr double k_mib_bytes = 1048576.0;
+
+std::size_t float_storage_elem_bytes(weights::Storage st) noexcept {
+    if (st == weights::Storage::f32) return sizeof(float);
+    if (st == weights::Storage::bf16 || st == weights::Storage::f16) return sizeof(std::uint16_t);
+    return 0;
+}
+
+struct Fp8BlockPlanes {
+    std::size_t gate_w_bytes = 0;
+    std::size_t gate_sc_bytes = 0;
+    std::size_t down_w_bytes = 0;
+    std::size_t down_sc_bytes = 0;
+    std::size_t w13_total_bytes = 0;
+    std::size_t w13_scale_total_bytes = 0;
+    std::size_t w2_total_bytes = 0;
+    std::size_t w2_scale_total_bytes = 0;
+};
+
+constexpr Fp8BlockPlanes measure_fp8_block_planes(int num_experts, int inter, int hidden) noexcept {
+    Fp8BlockPlanes p{};
+    if (num_experts <= 0 || inter <= 0 || hidden <= 0 || (inter % 128) != 0 ||
+        (hidden % 128) != 0) {
+        return p;
+    }
+    const auto e = static_cast<std::size_t>(num_experts);
+    const auto i = static_cast<std::size_t>(inter);
+    const auto h = static_cast<std::size_t>(hidden);
+    p.gate_w_bytes = i * h;
+    p.gate_sc_bytes = (i / 128u) * (h / 128u) * sizeof(float);
+    p.down_w_bytes = h * i;
+    p.down_sc_bytes = (h / 128u) * (i / 128u) * sizeof(float);
+    p.w13_total_bytes = e * 2u * p.gate_w_bytes;
+    p.w13_scale_total_bytes = e * 2u * p.gate_sc_bytes;
+    p.w2_total_bytes = e * p.down_w_bytes;
+    p.w2_scale_total_bytes = e * p.down_sc_bytes;
+    return p;
+}
+
+bool has_hf_weight_or_exl3(const checkpoint::Bundle& bundle, std::string_view weight_name) {
+    return model::has_dense_weight(bundle, weight_name) ||
+           model::has_exl3_module(bundle, lora::strip_weight_suffix(weight_name));
+}
+
+}  // namespace
+
+std::string detect_hf_prefix(const checkpoint::Bundle& bundle) {
+    if (bundle.container() == weights::Container::gguf) return {};
+    if (has_hf_weight_or_exl3(bundle, "model.language_model.embed_tokens.weight") ||
+        bundle.contains("model.language_model.layers.0.input_layernorm.weight")) {
+        return "model.language_model.";
+    }
+    if (has_hf_weight_or_exl3(bundle, "model.embed_tokens.weight") ||
+        bundle.contains("model.layers.0.input_layernorm.weight")) {
+        return "model.";
+    }
+    return {};
+}
+
+std::uint64_t compute_model_hash(const checkpoint::Bundle& bundle, const weights::Policy& resolved,
+                                 std::span<const std::pair<std::filesystem::path, float>> loras,
+                                 std::span<const std::filesystem::path> extra_weights,
+                                 std::uint64_t seed) noexcept {
+    std::uint64_t h =
+        seed != 0 ? seed : math::fnv1a64(os::path_utf8(bundle.path().filename()));
+    h = math::hash_combine(h, static_cast<std::uint64_t>(bundle.container()));
+    h = math::hash_combine(h, static_cast<std::uint64_t>(bundle.size()));
+    h = math::hash_combine(h, weights::hash(resolved));
+    try {
+        h = math::hash_combine(h, qcache::fingerprint(bundle.path(), extra_weights));
+    } catch (...) {
+    }
+    for (const auto& pid : bundle.pack_ids()) {
+        h = math::fnv1a64(pid.data(), pid.size(), h);
+    }
+    for (const std::filesystem::path& p : extra_weights) {
+        if (p.empty()) continue;
+        std::error_code ec;
+        h = math::fnv1a64(os::path_utf8(p), h);
+        const std::uint64_t sz = std::filesystem::file_size(p, ec);
+        const auto mtime = std::filesystem::last_write_time(p, ec);
+        h = math::hash_combine(h, sz);
+        h = math::hash_combine(h, static_cast<std::uint64_t>(mtime.time_since_epoch().count()));
+    }
+    return lora::hash_files(h, loras);
+}
+
+void repack_moe_s8tc_layer(weights::Expert& ex, std::vector<cuda::PinnedHost>* moe_pinned,
+                           std::vector<weights::MoeS8tcHostJob>* host_jobs, int experts, int inter,
+                           int hidden, Stream stream) {
+    auto repack_one = [&](const void* ptr, int rows, int cols, weights::ExpertFormat fmt,
+                          weights::ExpertLayout& layout) {
+        if (moe_pinned != nullptr && host_jobs != nullptr) {
+            for (cuda::PinnedHost& pin : *moe_pinned) {
+                if (pin.device_ptr() == ptr) {
+                    host_jobs->push_back(
+                        weights::MoeS8tcHostJob{pin.data(), experts, rows, cols, fmt});
+                    layout = weights::ExpertLayout::s8tc_16x256;
+                    return;
+                }
+            }
+        }
+        kernels::moe::repack_s8tc_inplace(const_cast<void*>(ptr), experts, rows, cols, fmt, stream);
+        layout = weights::ExpertLayout::s8tc_16x256;
+    };
+    if (ex.w13 != nullptr &&
+        kernels::supports_moe_s8tc_gate_up(ex.w13_format, ex.gate_up, inter, hidden)) {
+        repack_one(ex.w13, 2 * inter, hidden, ex.w13_format, ex.w13_layout);
+    }
+    if (ex.w2 != nullptr && kernels::supports_moe_s8tc(ex.w2_format, hidden, inter)) {
+        repack_one(ex.w2, hidden, inter, ex.w2_format, ex.w2_layout);
+    }
+}
+
+Loader::Loader(const checkpoint::Bundle& bundle, cuda::Uploader& uploader, cuda::Heap& heap,
+               Stream stream, weights::DenseFormat target_dense, bool dense_fp8_repack,
+               bool allow_nvfp4_lt, const lora::Stack* lora_stack)
+    : bundle_(bundle),
+      uploader_(uploader),
+      heap_(heap),
+      stream_(stream),
+      target_dense_(target_dense),
+      dense_fp8_repack_(dense_fp8_repack),
+      allow_nvfp4_lt_(allow_nvfp4_lt),
+      is_gguf_(bundle.container() == weights::Container::gguf),
+      hf_prefix_(is_gguf_ ? std::string{} : detect_hf_prefix(bundle)),
+      lora_stack_(lora_stack) {}
+
+Loader::~Loader() noexcept {
+    if (any_staging_allocated() && stream_ != nullptr) {
+        cuda::drain_teardown(stream_);
+    }
+}
+
+bool Loader::any_staging_allocated() const noexcept {
+    return staging_ever_allocated_ || static_cast<bool>(quant_stage_) ||
+           static_cast<bool>(s8tc_stage_) || static_cast<bool>(exl3_stage_);
+}
+
+void Loader::flush() {
+    if (!pending_slices_.empty()) {
+        uploader_.upload(
+            std::span<const cuda::UploadSlice>(pending_slices_.data(), pending_slices_.size()),
+            stream_);
+        pending_slices_.clear();
+    }
+    if (!pending_nvfp4_swizzle_.empty()) {
+        for (const model::Nvfp4SwizzleJob& j : pending_nvfp4_swizzle_) {
+            kernels::dense::swizzle_nvfp4_scales_128x4(j.src_scales, j.rows, j.cols, j.dst_swizzled,
+                                                       stream_);
+        }
+        pending_nvfp4_swizzle_.clear();
+    }
+    if (!pending_host_.empty()) {
+        uploader_.read_host_batch(
+            std::span<const cuda::HostReadSlice>(pending_host_.data(), pending_host_.size()));
+        pending_host_.clear();
+    }
+    host_stage_.flush(uploader_, stream_);
+}
+
+void Loader::release_scratch() {
+    if (any_staging_allocated() && stream_ != nullptr) cuda::sync_setup(stream_);
+    quant_stage_.reset();
+    s8tc_stage_.reset();
+    exl3_stage_.reset();
+    fold_arena_.reset();
+    nvfp4_raw_.clear();
+    nvfp4_raw_.shrink_to_fit();
+    nvfp4_codes_.clear();
+    nvfp4_codes_.shrink_to_fit();
+    nvfp4_scales_.clear();
+    nvfp4_scales_.shrink_to_fit();
+}
+
+void Loader::queue_slice(const checkpoint::TensorInfo& t, void* dst, std::size_t off,
+                         std::size_t len) {
+    const std::size_t bytes = (len == 0) ? (t.bytes - off) : len;
+    SEPPIA_CHECK(off <= t.bytes && bytes <= t.bytes - off, "models::Loader: slice out of bounds");
+    pending_slices_.push_back(cuda::UploadSlice{
+        t.mapped,
+        t.file_offset + off,
+        bytes,
+        dst,
+        t.mapped ? nullptr : (t.data ? (t.data + off) : nullptr),
+    });
+}
+
+void Loader::queue_host_slice(const checkpoint::TensorInfo& t, void* dst, std::size_t off,
+                              std::size_t len) {
+    const std::size_t bytes = (len == 0) ? (t.bytes - off) : len;
+    SEPPIA_CHECK(off <= t.bytes && bytes <= t.bytes - off,
+                 "models::Loader: host slice out of bounds");
+    pending_host_.push_back(cuda::HostReadSlice{
+        t.mapped,
+        t.file_offset + off,
+        bytes,
+        dst,
+        t.mapped ? nullptr : (t.data ? (t.data + off) : nullptr),
+    });
+}
+
+void* Loader::raw_upload(const checkpoint::TensorInfo& t) {
+    void* d = heap_.alloc(t.bytes, model::k_align_bytes);
+    queue_slice(t, d);
+    return d;
+}
+
+const float* Loader::upload_f32(std::span<const float> vals) {
+    return host_stage_.upload_f32(vals, heap_, uploader_, stream_);
+}
+
+const std::uint16_t* Loader::upload_bf16_from_f32(std::span<const float> vals) {
+    return host_stage_.upload_bf16_from_f32<std::uint16_t>(vals, heap_, uploader_, stream_);
+}
+
+const float* Loader::load_norm_f32(std::string_view name, std::size_t expect_numel,
+                                   bool add_one_hf) {
+    return upload_f32(model::read_norm_f32(bundle_, name, expect_numel, add_one_hf && !is_gguf_));
+}
+
+const std::uint16_t* Loader::load_bf16_matrix(std::string_view name, int rows, int cols) {
+    return host_stage_.load_bf16_matrix<std::uint16_t>(
+        bundle_, name, rows, cols, heap_, uploader_, stream_,
+        [&](const auto& ti, void* dst) { queue_slice(ti, dst); });
+}
+
+void* Loader::acquire_stage(cuda::DeviceBuffer& retained, std::size_t need_bytes,
+                            std::size_t cap_bytes, cuda::DeviceBuffer& temp_out) {
+    staging_ever_allocated_ = true;
+    const std::size_t aligned = math::align_up(need_bytes, model::k_align_bytes);
+    if (aligned > cap_bytes) {
+        temp_out = cuda::DeviceBuffer(aligned);
+        return temp_out.data();
+    }
+    if (retained.bytes() < aligned) {
+        if (retained) cuda::sync_setup(stream_);
+        retained = cuda::DeviceBuffer(aligned);
+    }
+    return retained.data();
+}
+
+bool Loader::can_stack_float(std::span<const StackedPart> parts) const {
+    if (parts.empty()) return false;
+    for (const StackedPart& p : parts) {
+        if (p.rows <= 0 || has_lora(p.name)) return false;
+        const checkpoint::TensorInfo* ti = bundle_.find(p.name);
+        if (ti == nullptr || !weights::is_float_storage(ti->storage)) return false;
+    }
+    return true;
+}
+
+weights::Dense Loader::load_stacked_float(std::span<const StackedPart> parts, int cols,
+                                          std::optional<weights::DenseFormat> force_fmt) {
+    int total_rows = 0;
+    for (const StackedPart& p : parts) total_rows = model::add_matrix_rows(total_rows, p.rows);
+    SEPPIA_CHECK(total_rows > 0 && cols > 0, "models::Loader: invalid stacked float dims");
+    const weights::DenseFormat req = force_fmt.value_or(target_dense_);
+    const auto planes = model::stacked_float_planes(req, total_rows, cols);
+    const std::size_t row_b = static_cast<std::size_t>(cols) * sizeof(std::uint16_t);
+    const std::size_t elems = static_cast<std::size_t>(total_rows) * static_cast<std::size_t>(cols);
+
+    if (planes.scale_bytes == 0) {
+        auto* d = static_cast<std::byte*>(planes.bind(heap_).data);
+        int r_off = 0;
+        for (const StackedPart& p : parts) {
+            const checkpoint::TensorInfo& ti = bundle_.require(p.name);
+            std::byte* dst = d + static_cast<std::size_t>(r_off) * row_b;
+            const std::size_t part_elems =
+                static_cast<std::size_t>(p.rows) * static_cast<std::size_t>(cols);
+            if (ti.storage == weights::Storage::bf16) {
+                SEPPIA_CHECK(ti.bytes == part_elems * sizeof(std::uint16_t),
+                             "models::Loader: stacked bf16 size mismatch for " +
+                                 std::string(p.name));
+                queue_slice(ti, dst);
+            } else {
+                const std::vector<float> vals = bundle_.read_f32(p.name);
+                SEPPIA_CHECK(vals.size() == part_elems,
+                             "models::Loader: stacked float numel mismatch for " +
+                                 std::string(p.name));
+                host_stage_.upload_bf16_to(dst, vals, uploader_, stream_);
+            }
+            r_off += p.rows;
+        }
+        return weights::Dense{d, nullptr, nullptr, nullptr, total_rows, cols, 0,
+                              weights::DenseFormat::bf16};
+    }
+
+    const std::size_t stage_bytes = elems * sizeof(std::uint16_t);
+    cuda::DeviceBuffer temp_stage;
+    void* stage_ptr = acquire_stage(quant_stage_, stage_bytes, k_quant_stage_cap_bytes, temp_stage);
+    auto* base = static_cast<std::byte*>(stage_ptr);
+    std::vector<cuda::UploadSlice> slices;
+    slices.reserve(parts.size());
+    int r_off = 0;
+    for (const StackedPart& p : parts) {
+        const checkpoint::TensorInfo& ti = bundle_.require(p.name);
+        std::byte* dst = base + static_cast<std::size_t>(r_off) * row_b;
+        const std::size_t part_elems =
+            static_cast<std::size_t>(p.rows) * static_cast<std::size_t>(cols);
+        if (ti.storage == weights::Storage::bf16) {
+            SEPPIA_CHECK(ti.bytes == part_elems * sizeof(std::uint16_t),
+                         "models::Loader: stacked bf16 size mismatch for " + std::string(p.name));
+            slices.push_back(cuda::UploadSlice{ti.mapped, ti.file_offset, ti.bytes, dst,
+                                               ti.mapped ? nullptr : ti.data});
+        } else {
+            const std::vector<float> vals = bundle_.read_f32(p.name);
+            SEPPIA_CHECK(vals.size() == part_elems,
+                         "models::Loader: stacked quant numel mismatch for " + std::string(p.name));
+            host_stage_.upload_bf16_to(dst, vals, uploader_, stream_);
+        }
+        r_off += p.rows;
+    }
+    if (!slices.empty()) {
+        uploader_.upload(std::span<const cuda::UploadSlice>(slices.data(), slices.size()), stream_);
+    }
+    host_stage_.flush(uploader_, stream_);
+    const auto out =
+        model::quantize_dense_rows(stage_ptr, req, total_rows, cols, planes.bind(heap_), stream_);
+    if (temp_stage) cuda::sync_setup(stream_);
+    return out;
+}
+
+void Loader::append_fp8_row_scales(std::string_view sc_name, int rows, std::string_view tag,
+                                   std::vector<float>& out) {
+    const std::vector<float> sc = bundle_.read_f32(sc_name);
+    if (sc.size() == 1u) {
+        SEPPIA_CHECK(std::isfinite(sc[0]) && sc[0] >= 0.0f,
+                     "models::Loader: invalid fp8 scalar weight_scale for " + std::string(tag));
+        out.insert(out.end(), static_cast<std::size_t>(rows), sc[0]);
+        return;
+    }
+    SEPPIA_CHECK(sc.size() == static_cast<std::size_t>(rows),
+                 "models::Loader: fp8 weight_scale size mismatch for " + std::string(tag));
+    for (float v : sc) {
+        SEPPIA_CHECK(std::isfinite(v) && v >= 0.0f,
+                     "models::Loader: invalid fp8 row weight_scale for " + std::string(tag));
+    }
+    out.insert(out.end(), sc.begin(), sc.end());
+}
+
+weights::Dense Loader::upload_fp8_to_mxfp8(std::span<const StackedPart> parts, int total_rows,
+                                           int cols, std::span<const float> scales,
+                                           weights::DenseFormat src_fmt,
+                                           model::DensePlanes::Buffers dst) {
+    const std::size_t total_elems =
+        static_cast<std::size_t>(total_rows) * static_cast<std::size_t>(cols);
+    const std::size_t w_aligned = math::align_up(total_elems, model::k_align_bytes);
+    const std::size_t sc_bytes = scales.size() * sizeof(float);
+    cuda::DeviceBuffer temp_raw;
+    auto* raw_base = static_cast<std::byte*>(
+        acquire_stage(s8tc_stage_, w_aligned + sc_bytes, k_quant_stage_cap_bytes, temp_raw));
+    std::vector<cuda::UploadSlice> slices;
+    slices.reserve(parts.size() + 1u);
+    std::size_t w_off = 0;
+    for (const StackedPart& p : parts) {
+        const checkpoint::TensorInfo& tw = bundle_.require(p.name);
+        const std::size_t part_bytes =
+            static_cast<std::size_t>(p.rows) * static_cast<std::size_t>(cols);
+        SEPPIA_CHECK(tw.storage == weights::Storage::fp8_e4m3 && tw.bytes == part_bytes,
+                     "models::Loader: fp8 mxfp8-repack size mismatch for " + std::string(p.name));
+        slices.push_back(cuda::UploadSlice{tw.mapped, tw.file_offset, tw.bytes, raw_base + w_off,
+                                           tw.mapped ? nullptr : tw.data});
+        w_off += part_bytes;
+    }
+    slices.push_back(cuda::UploadSlice{nullptr, 0, sc_bytes, raw_base + w_aligned,
+                                       reinterpret_cast<const std::byte*>(scales.data())});
+    uploader_.upload(slices, stream_);
+    const weights::Dense staged{raw_base, raw_base + w_aligned, nullptr, nullptr, total_rows, cols,
+                                0,        src_fmt};
+    cuda::DeviceBuffer temp_bf16;
+    void* bf16 = acquire_stage(quant_stage_, total_elems * sizeof(std::uint16_t),
+                               k_quant_stage_cap_bytes, temp_bf16);
+    kernels::dense::dequant_rows(staged, bf16, stream_);
+    const auto out = model::quantize_dense_rows(bf16, weights::DenseFormat::mxfp8, total_rows, cols,
+                                                dst, stream_);
+    if (temp_bf16 || temp_raw) cuda::sync_setup(stream_);
+    return out;
+}
+
+weights::Dense Loader::try_load_fp8(std::span<const StackedPart> parts, int cols,
+                                    std::optional<weights::DenseFormat> force_fmt,
+                                    bool block_only) {
+    using F = weights::DenseFormat;
+    if (is_gguf_ || parts.empty() || cols <= 0) return {};
+    int rows = 0;
+    F source = F::bf16;
+    std::vector<const checkpoint::TensorInfo*> scale_parts;
+    scale_parts.reserve(parts.size());
+    for (const StackedPart& p : parts) {
+        if (p.rows <= 0 || has_lora(p.name)) return {};
+        const auto* t = bundle_.find(p.name);
+        if (!t) return {};
+        const auto fp8 = model::detect_fp8_dense(bundle_, *t, p.rows, cols);
+        if (!fp8 || (block_only && fp8->format != F::fp8_block) ||
+            (parts.size() > 1u && !fp8->stackable(p.rows, cols)) ||
+            (rows != 0 && source != fp8->format)) {
+            return {};
+        }
+        source = fp8->format;
+        scale_parts.push_back(&fp8->scales);
+        rows = model::add_matrix_rows(rows, p.rows);
+    }
+
+    const auto layout = model::fp8_layout(source, force_fmt.value_or(target_dense_), rows, cols);
+    const auto dst = layout.planes.bind(heap_);
+    const bool direct = layout.format == F::fp8_block && parts.size() == 1u &&
+                        scale_parts.front()->storage == weights::Storage::f32;
+    if (direct) {
+        queue_slice(*scale_parts.front(), dst.scales);
+    } else {
+        const auto count = model::fp8_scale_count(source, rows, cols);
+        std::vector<float> scales;
+        scales.reserve(count);
+        std::size_t part = 0;
+        for (const StackedPart& p : parts) {
+            const auto& scale = *scale_parts[part++];
+            if (source == F::fp8_block) {
+                const auto values = bundle_.read_f32(scale.name);
+                scales.insert(scales.end(), values.begin(), values.end());
+            } else {
+                append_fp8_row_scales(scale.name, p.rows, p.name, scales);
+            }
+        }
+        SEPPIA_CHECK(scales.size() == count, "models::Loader: FP8 scale count mismatch");
+        if (layout.format == F::mxfp8) {
+            return upload_fp8_to_mxfp8(parts, rows, cols, scales, source, dst);
+        }
+        host_stage_.stage_bytes(dst.scales, scales.data(), layout.planes.scale_bytes, uploader_,
+                                stream_);
+    }
+    auto* codes = static_cast<std::byte*>(dst.data);
+    for (const StackedPart& p : parts) {
+        const auto& t = bundle_.require(p.name);
+        queue_slice(t, codes);
+        codes += t.bytes;
+    }
+    return {dst.data, dst.scales, nullptr, nullptr, rows, cols, 0, source};
+}
+
+weights::Dense Loader::stage_nvfp4_dense(const checkpoint::TensorInfo& tp,
+                                         const checkpoint::TensorInfo& ts, int rows, int cols,
+                                         float global_scale,
+                                         const std::function<void*(std::size_t)>& acquire) {
+    const std::size_t w_aligned = math::align_up(tp.bytes, model::k_align_bytes);
+    const std::size_t raw_need = w_aligned + math::align_up(ts.bytes, model::k_align_bytes);
+    auto* raw_base = static_cast<std::byte*>(acquire(raw_need));
+    const std::array<cuda::UploadSlice, 2> slices{{
+        {tp.mapped, tp.file_offset, tp.bytes, raw_base, tp.mapped ? nullptr : tp.data},
+        {ts.mapped, ts.file_offset, ts.bytes, raw_base + w_aligned, ts.mapped ? nullptr : ts.data},
+    }};
+    uploader_.upload(slices, stream_);
+    weights::Dense src{};
+    src.data = raw_base;
+    src.scales = raw_base + w_aligned;
+    src.rows = rows;
+    src.cols = cols;
+    src.format = weights::DenseFormat::nvfp4;
+    src.global_scale = global_scale;
+    return src;
+}
+
+weights::Dense Loader::load_nvfp4_dense(const model::Nvfp4DenseNames& nv, int rows, int cols,
+                                        bool repack_to_fp8, bool allow_swizzle) {
+    const auto src = model::read_nvfp4_dense_source(bundle_, nv, rows, cols);
+    const auto layout = model::nvfp4_layout(rows, cols, src.factors.act_scale,
+                                            allow_swizzle && allow_nvfp4_lt_, repack_to_fp8);
+    const auto dst = layout.planes.bind(heap_);
+    if (layout.format == weights::DenseFormat::fp8) {
+        cuda::DeviceBuffer temp_raw;
+        const auto staged = stage_nvfp4_dense(
+            src.packed, src.scales, rows, cols, src.factors.global_scale, [&](std::size_t n) {
+                return acquire_stage(s8tc_stage_, n, k_quant_stage_cap_bytes, temp_raw);
+            });
+        kernels::dense::dequant_fp8_rows(staged, dst.data, static_cast<float*>(dst.scales),
+                                         stream_);
+        if (temp_raw) cuda::sync_setup(stream_);
+        return {dst.data, dst.scales, nullptr, nullptr, rows, cols, 0, layout.format};
+    }
+    return src.upload(rows, cols, dst, pending_nvfp4_swizzle_,
+                      [&](const auto& t, void* d) { queue_slice(t, d); });
+}
+
+void Loader::dequant_nvfp4_to_bf16(const model::Nvfp4DenseNames& nv, int rows, int cols,
+                                   void* wbf_ptr, const lora::FoldLayout::Buffers& buffers) {
+    const auto src = model::read_nvfp4_dense_source(bundle_, nv, rows, cols);
+    const auto staged = stage_nvfp4_dense(
+        src.packed, src.scales, rows, cols, src.factors.global_scale,
+        [&](std::size_t n) { return buffers.source(n); });
+    kernels::dense::dequant_rows(staged, wbf_ptr, stream_);
+}
+
+void Loader::dequant_fp8_to_bf16(const checkpoint::TensorInfo& tw, int rows, int cols,
+                                 std::span<const float> scales, weights::DenseFormat src_fmt,
+                                 std::string_view tag, void* wbf_ptr,
+                                 const lora::FoldLayout::Buffers& buffers) {
+    const std::size_t expect_w = static_cast<std::size_t>(rows) * static_cast<std::size_t>(cols);
+    SEPPIA_CHECK(tw.storage == weights::Storage::fp8_e4m3 && tw.bytes == expect_w,
+                 "models::Loader: fp8 LoRA base size mismatch for " + std::string(tag));
+    const std::size_t w_aligned = math::align_up(expect_w, model::k_align_bytes);
+    const std::size_t sc_bytes = scales.size() * sizeof(float);
+    auto* raw_base = buffers.source(checked::add(w_aligned, sc_bytes));
+    const std::array<cuda::UploadSlice, 2> slices{{
+        {tw.mapped, tw.file_offset, tw.bytes, raw_base, tw.mapped ? nullptr : tw.data},
+        {nullptr, 0, sc_bytes, raw_base + w_aligned,
+         reinterpret_cast<const std::byte*>(scales.data())},
+    }};
+    uploader_.upload(slices, stream_);
+    const weights::Dense src{raw_base, raw_base + w_aligned, nullptr, nullptr, rows, cols, 0,
+                             src_fmt};
+    kernels::dense::dequant_rows(src, wbf_ptr, stream_);
+}
+
+weights::Dense Loader::load_dense_lora(std::string_view name, int rows, int cols,
+                                       std::optional<weights::DenseFormat> force_fmt) {
+    staging_ever_allocated_ = true;
+    const std::string nm(name);
+    SEPPIA_CHECK(rows > 0 && cols > 0 && (cols % 32) == 0,
+                 "models::Loader: LoRA target needs cols % 32 == 0: " + nm);
+    const auto stage = model::projection_fold_stage(bundle_, *lora_stack_, name, rows, cols,
+                                                    k_lora_fold_scratch_bytes);
+    const auto buffers = fold_arena_.bind(stage, stream_);
+    const auto elems = model::matrix_elements(rows, cols);
+    const auto wbf_bytes = stage.bf16_bytes;
+    void* wbf_ptr = buffers.bf16;
+
+    const std::string_view stem_sv = lora::strip_weight_suffix(name);
+    if (const auto nv = !is_gguf_ ? model::detect_nvfp4_dense(bundle_, stem_sv)
+                                  : std::optional<model::Nvfp4DenseNames>{};
+        nv.has_value()) {
+        dequant_nvfp4_to_bf16(*nv, rows, cols, wbf_ptr, buffers);
+    } else if (!is_gguf_ && !bundle_.contains(name) && model::has_exl3_module(bundle_, stem_sv)) {
+        const auto alloc_src = [&](std::size_t bytes) -> void* { return buffers.source(bytes); };
+        const weights::Dense exl3_src =
+            model::exl3_load_dense(bundle_, uploader_, alloc_src, stream_, stem_sv, rows, cols,
+                                   &exl3_stage_);
+        kernels::dense::dequant_rows(exl3_src, wbf_ptr, stream_);
+    } else {
+        const checkpoint::TensorInfo& t = bundle_.require(name);
+        const std::string stem(stem_sv);
+        if (!is_gguf_ && t.storage == weights::Storage::fp8_e4m3 &&
+            bundle_.contains(stem + ".weight_scale_inv")) {
+            const checkpoint::TensorInfo& ts = bundle_.require(stem + ".weight_scale_inv");
+            const std::size_t expect_elems = static_cast<std::size_t>(math::ceil_div(rows, 128)) *
+                                             static_cast<std::size_t>(math::ceil_div(cols, 128));
+            const std::size_t eb = float_storage_elem_bytes(ts.storage);
+            SEPPIA_CHECK(eb > 0 && ts.bytes == expect_elems * eb,
+                         "models::Loader: fp8_block LoRA scale size mismatch for " + nm);
+            const std::vector<float> vals = bundle_.read_f32(ts.name);
+            SEPPIA_CHECK(vals.size() == expect_elems,
+                         "models::Loader: fp8_block LoRA scale numel mismatch for " + nm);
+            dequant_fp8_to_bf16(t, rows, cols, vals, weights::DenseFormat::fp8_block, name, wbf_ptr,
+                                buffers);
+        } else if (!is_gguf_ && t.storage == weights::Storage::fp8_e4m3 &&
+                   bundle_.contains(stem + ".weight_scale")) {
+            std::vector<float> row_scales;
+            row_scales.reserve(static_cast<std::size_t>(rows));
+            append_fp8_row_scales(stem + ".weight_scale", rows, name, row_scales);
+            dequant_fp8_to_bf16(t, rows, cols, row_scales, weights::DenseFormat::fp8, name, wbf_ptr,
+                                buffers);
+        } else if (weights::is_float_storage(t.storage)) {
+            if (t.storage == weights::Storage::bf16) {
+                SEPPIA_CHECK(t.bytes == wbf_bytes,
+                             "models::Loader: bf16 LoRA base size mismatch for " + nm);
+                const cuda::UploadSlice sl{t.mapped, t.file_offset, t.bytes, wbf_ptr,
+                                           t.mapped ? nullptr : t.data};
+                uploader_.upload(std::span<const cuda::UploadSlice>(&sl, 1), stream_);
+            } else {
+                const std::vector<float> vals = bundle_.read_f32(name);
+                SEPPIA_CHECK(vals.size() == elems,
+                             "models::Loader: float LoRA base numel mismatch for " + nm);
+                host_stage_.upload_bf16_to(wbf_ptr, vals, uploader_, stream_);
+                host_stage_.flush(uploader_, stream_);
+            }
+        } else if (t.storage == weights::Storage::nvfp4_ggml) {
+            model::dequant_gguf_nvfp4_rows_to_bf16(
+                bundle_, t, 0, rows, cols,
+                [&](std::size_t bytes) { return buffers.source(bytes); }, wbf_ptr, uploader_,
+                stream_, nvfp4_raw_);
+        } else {
+            const auto fmt = model::storage_to_dense(t.storage);
+            SEPPIA_CHECK(fmt.has_value(),
+                         "models::Loader: unsupported LoRA base format for " + nm);
+            const auto expect_b = weights::storage_bytes(t.storage, static_cast<std::size_t>(cols),
+                                                         static_cast<std::size_t>(rows));
+            SEPPIA_CHECK(expect_b.has_value() && t.bytes == *expect_b,
+                         "models::Loader: quantized LoRA base size mismatch for " + nm);
+            const std::size_t raw_a = math::align_up(t.bytes, model::k_align_bytes);
+            const std::size_t split_a =
+                (*fmt == weights::DenseFormat::q8_0)
+                    ? math::align_up(elems + (elems / 32u) * sizeof(std::uint16_t),
+                                     model::k_align_bytes)
+                    : 0;
+            auto* raw_base = buffers.source(raw_a + split_a);
+            const cuda::UploadSlice sl{t.mapped, t.file_offset, t.bytes, raw_base,
+                                       t.mapped ? nullptr : t.data};
+            uploader_.upload(std::span<const cuda::UploadSlice>(&sl, 1), stream_);
+            weights::Dense src{raw_base, nullptr, nullptr, nullptr, rows, cols, 0, *fmt};
+            if (*fmt == weights::DenseFormat::q8_0) {
+                const std::size_t n_blk = elems / 32u;
+                std::byte* qs = raw_base + raw_a;
+                kernels::dense::split_q8_0(raw_base, n_blk, qs, qs + elems, stream_);
+                src = weights::Dense{qs, qs + elems, nullptr, nullptr, rows, cols, 0,
+                                     weights::DenseFormat::q8_0};
+            }
+            kernels::dense::dequant_rows(src, wbf_ptr, stream_);
+        }
+    }
+
+    const auto factors = lora::read_factors(*lora_stack_, lora::Apply::fold, name, buffers.factors,
+                                            stream_, &uploader_);
+    lora::fold_bf16(wbf_ptr, rows, cols, factors, stream_, buffers.scratch, stage.scratch_bytes);
+
+    weights::Dense out{};
+    const auto req = force_fmt.value_or(target_dense_);
+    const auto planes = model::stacked_float_planes(req, rows, cols);
+    const auto dst = planes.bind(heap_);
+    if (planes.scale_bytes > 0) {
+        out = model::quantize_dense_rows(wbf_ptr, req, rows, cols, dst, stream_);
+    } else {
+        CUDA_CHECK(cudaMemcpyAsync(dst.data, wbf_ptr, wbf_bytes, cudaMemcpyDeviceToDevice, stream_));
+        out = weights::Dense{dst.data, nullptr, nullptr, nullptr, rows, cols, 0,
+                             weights::DenseFormat::bf16};
+    }
+    fold_arena_.finish(stage, k_quant_stage_cap_bytes, stream_);
+    lora_applied_.insert(std::string(lora::strip_prefixes(name)));
+    ++lora_tensors_;
+    lora_bytes_ += planes.payload_bytes();
+    return out;
+}
+
+weights::Dense Loader::upload_s8tc(std::span<const model::QuantizedProjection::Part> parts,
+                                   const model::QuantizedProjection& layout) {
+    std::vector<model::TensorUploadPart> up_parts;
+    up_parts.reserve(parts.size());
+    for (const auto& [tp, rp] : parts) up_parts.push_back(model::TensorUploadPart{tp, rp});
+    void* dst = layout.planes.bind(heap_).data;
+    model::upload_repack_s8tc_chunked(up_parts, layout.rows, layout.cols, layout.format, dst,
+                                      uploader_, stream_);
+    weights::Dense out{dst, nullptr, nullptr, nullptr, layout.rows, layout.cols, 0, layout.format};
+    out.layout = weights::DenseLayout::s8tc_16x32;
+    return out;
+}
+
+weights::Dense Loader::upload_q8_split(std::span<const model::QuantizedProjection::Part> parts,
+                                       const model::QuantizedProjection& layout) {
+    const std::size_t elems =
+        static_cast<std::size_t>(layout.rows) * static_cast<std::size_t>(layout.cols);
+    std::vector<model::TensorUploadPart> up_parts;
+    up_parts.reserve(parts.size());
+    for (const auto& [tp, rp] : parts) up_parts.push_back(model::TensorUploadPart{tp, rp});
+    auto* dst = static_cast<std::byte*>(layout.planes.bind(heap_).data);
+    model::upload_split_q8_0_chunked(up_parts, layout.rows, layout.cols, dst, dst + elems,
+                                     uploader_, stream_);
+    return weights::Dense{dst,         dst + elems, nullptr, nullptr,
+                          layout.rows, layout.cols, 0,       weights::DenseFormat::q8_0};
+}
+
+weights::Dense Loader::upload_fp8_repack(std::span<const model::QuantizedProjection::Part> parts,
+                                         const model::QuantizedProjection& layout) {
+    const std::size_t elems =
+        static_cast<std::size_t>(layout.rows) * static_cast<std::size_t>(layout.cols);
+    const std::size_t raw_a = math::align_up(layout.raw_bytes, model::k_align_bytes);
+    const std::size_t split_a =
+        (layout.format == weights::DenseFormat::q8_0)
+            ? math::align_up(elems + (elems / 32u) * sizeof(std::uint16_t), model::k_align_bytes)
+            : 0;
+    cuda::DeviceBuffer temp_raw;
+    cuda::DeviceBuffer temp_bf16;
+    auto* raw_base = static_cast<std::byte*>(
+        acquire_stage(s8tc_stage_, raw_a + split_a, k_quant_stage_cap_bytes, temp_raw));
+    void* bf16_ptr = acquire_stage(quant_stage_, elems * sizeof(std::uint16_t),
+                                   k_quant_stage_cap_bytes, temp_bf16);
+    std::vector<cuda::UploadSlice> slices;
+    slices.reserve(parts.size());
+    std::size_t off = 0;
+    for (const auto& [tp, rp] : parts) {
+        (void)rp;
+        slices.push_back(cuda::UploadSlice{tp->mapped, tp->file_offset, tp->bytes, raw_base + off,
+                                           tp->mapped ? nullptr : tp->data});
+        off += tp->bytes;
+    }
+    uploader_.upload(slices, stream_);
+    weights::Dense src{raw_base,    nullptr,     nullptr, nullptr,
+                       layout.rows, layout.cols, 0,       layout.format};
+    if (layout.format == weights::DenseFormat::q8_0) {
+        const std::size_t n_blk = elems / 32u;
+        std::byte* qs = raw_base + raw_a;
+        kernels::dense::split_q8_0(raw_base, n_blk, qs, qs + elems, stream_);
+        src = weights::Dense{qs,          qs + elems,  nullptr, nullptr,
+                             layout.rows, layout.cols, 0,       weights::DenseFormat::q8_0};
+    }
+    kernels::dense::dequant_rows(src, bf16_ptr, stream_);
+    const auto out = model::quantize_dense_rows(bf16_ptr, weights::DenseFormat::fp8, layout.rows,
+                                                layout.cols, layout.planes.bind(heap_), stream_);
+    if (temp_raw || temp_bf16) cuda::sync_setup(stream_);
+    return out;
+}
+
+weights::Dense Loader::load_dense(std::string_view name, int rows, int cols,
+                                  const DenseLoadConfig& cfg) {
+    if (has_lora(name)) {
+        return load_dense_lora(name, rows, cols, cfg.force_fmt);
+    }
+    if (!is_gguf_) {
+        const std::string_view stem = lora::strip_weight_suffix(name);
+        if (const auto nv = model::detect_nvfp4_dense(bundle_, stem); nv.has_value()) {
+            return load_nvfp4_dense(*nv, rows, cols, cfg.repack_nvfp4_to_fp8,
+                                    cfg.allow_nvfp4_swizzle);
+        }
+        if (cfg.allow_exl3 && !bundle_.contains(name) && model::has_exl3_module(bundle_, stem)) {
+            staging_ever_allocated_ = true;
+            const auto alloc_gpu = [&](std::size_t bytes) -> void* {
+                return heap_.alloc(bytes, model::k_align_bytes);
+            };
+            return model::exl3_load_dense(bundle_, uploader_, alloc_gpu, stream_, stem, rows, cols,
+                                          &exl3_stage_);
+        }
+        if (const auto* t = bundle_.find(name); t && t->storage == weights::Storage::fp8_e4m3) {
+            const StackedPart single_part{name, rows};
+            auto fp8 = try_load_fp8({&single_part, 1u}, cols, cfg.force_fmt);
+            if (fp8.data != nullptr) return fp8;
+        }
+    }
+
+    const checkpoint::TensorInfo& t = bundle_.require(name);
+    if (t.storage == weights::Storage::nvfp4_ggml) {
+        return model::upload_gguf_nvfp4_dense(bundle_, t, rows, cols, heap_, uploader_, stream_,
+                                              nvfp4_raw_);
+    }
+    if (!weights::is_float_storage(t.storage)) {
+        return model::QuantizedProjection::single(
+            *this, t, rows, cols,
+            {.allow_tiles = cfg.allow_s8tc,
+             .allow_fp8 = cfg.allow_fp8_repack && cfg.force_fmt != weights::DenseFormat::bf16,
+             .repack_fp8 = dense_fp8_repack_,
+             .allow_raw = cfg.allow_raw});
+    }
+    const StackedPart single_part{name, rows};
+    return load_stacked_float({&single_part, 1u}, cols, cfg.force_fmt);
+}
+
+weights::Dense Loader::load_dense_stacked(std::span<const StackedPart> parts, int cols,
+                                          const DenseLoadConfig& cfg) {
+    if (parts.empty()) return {};
+    if (parts.size() == 1u) {
+        return load_dense(parts[0].name, parts[0].rows, cols, cfg);
+    }
+    for (const StackedPart& p : parts) {
+        if (p.rows <= 0 || has_lora(p.name)) return {};
+    }
+    if (!is_gguf_) {
+        if (auto fp8 = try_load_fp8(parts, cols, cfg.force_fmt); fp8.data != nullptr) return fp8;
+    }
+    if (can_stack_float(parts)) {
+        return load_stacked_float(parts, cols, cfg.force_fmt);
+    }
+
+    std::vector<model::QuantizedProjection::Part> qparts;
+    qparts.reserve(parts.size());
+    bool all_gguf_nvfp4 = true;
+    int total_rows = 0;
+    for (const StackedPart& p : parts) {
+        const checkpoint::TensorInfo* ti = bundle_.find(p.name);
+        if (ti == nullptr) return {};
+        if (ti->storage != weights::Storage::nvfp4_ggml) all_gguf_nvfp4 = false;
+        total_rows = model::add_matrix_rows(total_rows, p.rows);
+        qparts.emplace_back(ti, p.rows);
+    }
+    if (all_gguf_nvfp4) {
+        std::vector<model::TensorUploadPart> up_parts;
+        up_parts.reserve(parts.size());
+        for (const auto& [tp, rp] : qparts) up_parts.push_back(model::TensorUploadPart{tp, rp});
+        return model::upload_gguf_nvfp4_dense_parts(
+            bundle_, up_parts, total_rows, cols,
+            [&](std::size_t bytes) { return heap_.alloc(bytes, model::k_align_bytes); }, uploader_,
+            stream_, nvfp4_raw_);
+    }
+
+    const auto layout = model::QuantizedProjection::select(
+        qparts, cols,
+        {.allow_tiles = cfg.allow_s8tc,
+         .allow_fp8 = cfg.allow_fp8_repack && cfg.force_fmt != weights::DenseFormat::bf16,
+         .repack_fp8 = dense_fp8_repack_,
+         .allow_raw = cfg.allow_raw});
+    if (!layout) return {};
+    return layout->upload(*this, qparts);
+}
+
+weights::Expert Loader::load_moe_experts(const MoeLoadSpec& spec) {
+    weights::Expert ex{};
+    ex.gate_up = weights::GateUpLayout::split;
+    const bool on_host = spec.moe_pinned != nullptr;
+
+    auto alloc_host = [&](std::size_t bytes, std::string_view tag) -> cuda::PinnedHost& {
+        std::string err;
+        auto pinned = cuda::try_pin(bytes, os::host_pin_headroom_bytes(), &err);
+        void* dev = pinned ? pinned->device_ptr(&err) : nullptr;
+        if (!pinned || dev == nullptr) {
+            char hdr[256];
+            std::snprintf(hdr, sizeof(hdr),
+                          "models::Loader: insufficient pinned host RAM for MoE offload "
+                          "(layer %d, tensor '%.*s', requested %.1f MiB): ",
+                          spec.layer, static_cast<int>(tag.size()), tag.data(),
+                          static_cast<double>(bytes) / k_mib_bytes);
+            SEPPIA_CHECK(false, std::string(hdr) + (err.empty() ? "unknown error" : err));
+        }
+        spec.moe_pinned->push_back(std::move(*pinned));
+        return spec.moe_pinned->back();
+    };
+
+    auto alloc_plane = [&](std::size_t bytes, std::string_view tag, const void*& dev_out,
+                           const void** host_out = nullptr) -> std::byte* {
+        if (on_host) {
+            cuda::PinnedHost& m = alloc_host(bytes, tag);
+            dev_out = m.device_ptr();
+            if (host_out != nullptr) *host_out = m.data();
+            return m.data();
+        }
+        auto* d = static_cast<std::byte*>(heap_.alloc(bytes, model::k_align_bytes));
+        dev_out = d;
+        if (host_out != nullptr) *host_out = nullptr;
+        return d;
+    };
+
+    auto queue_dst = [&](const checkpoint::TensorInfo& ti, std::byte* dst, std::size_t off = 0,
+                         std::size_t len = 0) {
+        if (on_host) queue_host_slice(ti, dst, off, len);
+        else queue_slice(ti, dst, off, len);
+    };
+
+    auto upload_expert_factors = [&](std::span<const float> factors,
+                                     std::string_view tag) -> const float* {
+        if (on_host) {
+            const std::size_t bytes = factors.size() * sizeof(float);
+            cuda::PinnedHost& m = alloc_host(bytes, tag);
+            std::memcpy(m.data(), factors.data(), bytes);
+            return reinterpret_cast<const float*>(m.device_ptr());
+        }
+        return upload_f32(factors);
+    };
+
+    auto load_single_3d = [&](const checkpoint::TensorInfo& t, int rows_per_exp, int cols,
+                              bool is_gate_up, const void*& out_w, const void*& out_sc,
+                              const float*& out_fac, weights::ExpertFormat& out_fmt,
+                              const void** host_ptr) {
+        if (t.storage == weights::Storage::nvfp4_ggml) {
+            const void* raw_ptr = model::read_cold_tensor(t, nvfp4_raw_, uploader_);
+            std::vector<std::uint8_t> codes(static_cast<std::size_t>(spec.num_experts) *
+                                            static_cast<std::size_t>(rows_per_exp) *
+                                            static_cast<std::size_t>(cols / 2));
+            std::vector<std::uint8_t> scales(static_cast<std::size_t>(spec.num_experts) *
+                                             static_cast<std::size_t>(rows_per_exp) *
+                                             static_cast<std::size_t>(cols / 16));
+            if (is_gate_up) {
+                model::reorder_nvfp4_gate_up_experts(raw_ptr, spec.num_experts, rows_per_exp / 2,
+                                                     cols, codes.data(), scales.data());
+                ex.gate_up = weights::GateUpLayout::interleaved;
+            } else {
+                model::reorder_nvfp4_down_experts(raw_ptr, spec.num_experts, rows_per_exp, cols,
+                                                  codes.data(), scales.data());
+            }
+            if (on_host) {
+                cuda::PinnedHost& mc = alloc_host(codes.size(), t.name + ".codes");
+                std::memcpy(mc.data(), codes.data(), codes.size());
+                cuda::PinnedHost& ms = alloc_host(scales.size(), t.name + ".scales");
+                std::memcpy(ms.data(), scales.data(), scales.size());
+                out_w = mc.device_ptr();
+                out_sc = ms.device_ptr();
+                if (host_ptr != nullptr) *host_ptr = mc.data();
+            } else {
+                model::upload_pair(codes.data(), codes.size(), scales.data(), scales.size(), heap_,
+                                   uploader_, stream_, out_w, out_sc);
+            }
+            const std::vector<float> factors =
+                model::read_gguf_nvfp4_expert_scales(bundle_, t.name, spec.num_experts);
+            out_fac = upload_expert_factors(factors, t.name + ".factors");
+            out_fmt = weights::ExpertFormat::nvfp4;
+            return;
+        }
+        if (t.storage == weights::Storage::fp8_e4m3) {
+            const checkpoint::TensorInfo& sc = bundle_.require(t.name + "_scale_inv");
+            std::byte* w_dst = alloc_plane(t.bytes, t.name, out_w, host_ptr);
+            queue_dst(t, w_dst);
+            if (sc.storage == weights::Storage::f32) {
+                std::byte* s_dst = alloc_plane(sc.bytes, sc.name, out_sc);
+                queue_dst(sc, s_dst);
+            } else {
+                const std::vector<float> vals = bundle_.read_f32(sc.name);
+                const std::size_t sb = vals.size() * sizeof(float);
+                std::byte* s_dst = alloc_plane(sb, sc.name, out_sc);
+                if (on_host) {
+                    std::memcpy(s_dst, vals.data(), sb);
+                } else {
+                    const cuda::UploadSlice sl{nullptr, 0, sb, s_dst,
+                                               reinterpret_cast<const std::byte*>(vals.data())};
+                    uploader_.upload(std::span<const cuda::UploadSlice>(&sl, 1), stream_);
+                }
+            }
+            out_fmt = weights::ExpertFormat::fp8_block;
+            return;
+        }
+        if (weights::is_float_storage(t.storage) && t.storage != weights::Storage::bf16) {
+            const std::vector<float> vals = bundle_.read_f32(t.name);
+            if (on_host) {
+                cuda::PinnedHost& m = alloc_host(vals.size() * sizeof(std::uint16_t), t.name);
+                auto* bf = reinterpret_cast<std::uint16_t*>(m.data());
+                for (std::size_t i = 0; i < vals.size(); ++i) bf[i] = f32_to_bf16(vals[i]);
+                out_w = m.device_ptr();
+                if (host_ptr != nullptr) *host_ptr = m.data();
+            } else {
+                out_w = upload_bf16_from_f32(vals);
+            }
+            out_fmt = weights::ExpertFormat::bf16;
+            return;
+        }
+        const auto fmt = model::storage_to_expert(t.storage);
+        SEPPIA_CHECK(fmt.has_value(), "models::Loader: unsupported expert format for " + t.name);
+        std::byte* dst = alloc_plane(t.bytes, t.name, out_w, host_ptr);
+        queue_dst(t, dst);
+        out_fmt = *fmt;
+    };
+
+    if (!is_gguf_) {
+        const std::string pfx =
+            spec.hf_layer_prefix.empty()
+                ? (hf_prefix_ + "layers." + std::to_string(spec.layer) + ".mlp.experts.")
+                : (std::string(spec.hf_layer_prefix) + "mlp.experts.");
+        if (spec.allow_exl3 && model::has_exl3_module(bundle_, pfx + "0.gate_proj")) {
+            staging_ever_allocated_ = true;
+            const auto alloc_gpu = [&](std::size_t bytes) -> void* {
+                return heap_.alloc(bytes, model::k_align_bytes);
+            };
+            model::Exl3ExpertSlabRequest req{
+                .prefix = pfx,
+                .gate_name = "gate_proj",
+                .up_name = "up_proj",
+                .down_name = "down_proj",
+                .num_experts = spec.num_experts,
+                .inter = spec.inter,
+                .hidden = spec.hidden,
+                .on_host = on_host,
+                .alloc_host =
+                    [&](std::size_t bytes, std::string_view tag) -> model::Exl3HostPlane {
+                    cuda::PinnedHost& m = alloc_host(bytes, tag);
+                    return model::Exl3HostPlane{m.data(), m.device_ptr()};
+                },
+            };
+            return model::exl3_load_expert_slab(bundle_, uploader_, alloc_gpu, stream_, req,
+                                                &exl3_stage_);
+        }
+        if (bundle_.contains(pfx + "0.gate_proj.weight") &&
+            bundle_.contains(pfx + "0.gate_proj.weight_scale_inv")) {
+            const Fp8BlockPlanes planes =
+                measure_fp8_block_planes(spec.num_experts, spec.inter, spec.hidden);
+            SEPPIA_CHECK(planes.w13_total_bytes > 0,
+                         "models::Loader: fp8_block experts require inter and hidden % 128 == 0");
+            std::byte* w13_dst =
+                alloc_plane(planes.w13_total_bytes, pfx + "w13", ex.w13, spec.out_w13_host);
+            std::byte* w13_sc_dst =
+                alloc_plane(planes.w13_scale_total_bytes, pfx + "w13_scale", ex.w13_scale);
+            std::byte* w2_dst =
+                alloc_plane(planes.w2_total_bytes, pfx + "w2", ex.w2, spec.out_w2_host);
+            std::byte* w2_sc_dst =
+                alloc_plane(planes.w2_scale_total_bytes, pfx + "w2_scale", ex.w2_scale);
+            const std::size_t gate_sc_elems = planes.gate_sc_bytes / sizeof(float);
+            const std::size_t down_sc_elems = planes.down_sc_bytes / sizeof(float);
+            const auto e_cnt = static_cast<std::size_t>(spec.num_experts);
+            bool all_sc_f32 = true;
+            std::vector<const checkpoint::TensorInfo*> sg_list(e_cnt);
+            std::vector<const checkpoint::TensorInfo*> su_list(e_cnt);
+            std::vector<const checkpoint::TensorInfo*> sd_list(e_cnt);
+            for (int e = 0; e < spec.num_experts; ++e) {
+                const std::string ep = pfx + std::to_string(e) + ".";
+                const auto& tg = bundle_.require(ep + "gate_proj.weight");
+                const auto& sg = bundle_.require(ep + "gate_proj.weight_scale_inv");
+                const auto& tu = bundle_.require(ep + "up_proj.weight");
+                const auto& su = bundle_.require(ep + "up_proj.weight_scale_inv");
+                const auto& td = bundle_.require(ep + "down_proj.weight");
+                const auto& sd = bundle_.require(ep + "down_proj.weight_scale_inv");
+                if (sg.storage != weights::Storage::f32 || su.storage != weights::Storage::f32 ||
+                    sd.storage != weights::Storage::f32) {
+                    all_sc_f32 = false;
+                }
+                const auto eu = static_cast<std::size_t>(e);
+                sg_list[eu] = &sg;
+                su_list[eu] = &su;
+                sd_list[eu] = &sd;
+                queue_dst(tg, w13_dst + (2u * eu) * planes.gate_w_bytes);
+                queue_dst(tu, w13_dst + (2u * eu + 1u) * planes.gate_w_bytes);
+                queue_dst(td, w2_dst + eu * planes.down_w_bytes);
+            }
+            if (all_sc_f32) {
+                for (std::size_t eu = 0; eu < e_cnt; ++eu) {
+                    queue_dst(*sg_list[eu], w13_sc_dst + (2u * eu) * planes.gate_sc_bytes);
+                    queue_dst(*su_list[eu], w13_sc_dst + (2u * eu + 1u) * planes.gate_sc_bytes);
+                    queue_dst(*sd_list[eu], w2_sc_dst + eu * planes.down_sc_bytes);
+                }
+            } else {
+                std::vector<float> w13_f32(2u * e_cnt * gate_sc_elems);
+                std::vector<float> w2_f32(e_cnt * down_sc_elems);
+                float* w13_out = on_host ? reinterpret_cast<float*>(w13_sc_dst) : w13_f32.data();
+                float* w2_out = on_host ? reinterpret_cast<float*>(w2_sc_dst) : w2_f32.data();
+                for (std::size_t eu = 0; eu < e_cnt; ++eu) {
+                    const auto vg = bundle_.read_f32(sg_list[eu]->name);
+                    const auto vu = bundle_.read_f32(su_list[eu]->name);
+                    const auto vd = bundle_.read_f32(sd_list[eu]->name);
+                    std::memcpy(w13_out + (2u * eu) * gate_sc_elems, vg.data(),
+                                planes.gate_sc_bytes);
+                    std::memcpy(w13_out + (2u * eu + 1u) * gate_sc_elems, vu.data(),
+                                planes.gate_sc_bytes);
+                    std::memcpy(w2_out + eu * down_sc_elems, vd.data(), planes.down_sc_bytes);
+                }
+                if (!on_host) {
+                    const std::array<cuda::UploadSlice, 2> sc_slices{{
+                        {nullptr, 0, planes.w13_scale_total_bytes, w13_sc_dst,
+                         reinterpret_cast<const std::byte*>(w13_f32.data())},
+                        {nullptr, 0, planes.w2_scale_total_bytes, w2_sc_dst,
+                         reinterpret_cast<const std::byte*>(w2_f32.data())},
+                    }};
+                    uploader_.upload(sc_slices, stream_);
+                }
+            }
+            ex.w13_format = weights::ExpertFormat::fp8_block;
+            ex.w2_format = weights::ExpertFormat::fp8_block;
+            ex.gate_up = weights::GateUpLayout::split;
+            return ex;
+        }
+        const bool is_modelopt = model::has_modelopt_nvfp4_experts(bundle_, pfx);
+        const bool is_ct = !is_modelopt &&
+                           model::detect_ct_nvfp4(bundle_, pfx + "0.gate_proj").has_value() &&
+                           model::detect_ct_nvfp4(bundle_, pfx + "0.up_proj").has_value() &&
+                           model::detect_ct_nvfp4(bundle_, pfx + "0.down_proj").has_value();
+        if (is_modelopt || is_ct) {
+            const model::Nvfp4ExpertPlanes planes =
+                model::nvfp4_expert_planes(spec.num_experts, spec.inter, spec.hidden);
+            SEPPIA_CHECK(planes.w13_total_bytes > 0,
+                         "models::Loader: nvfp4 experts require inter and hidden % 16 == 0");
+            std::byte* w13_dst =
+                alloc_plane(planes.w13_total_bytes, pfx + "w13", ex.w13, spec.out_w13_host);
+            std::byte* w13_sc_dst =
+                alloc_plane(planes.w13_scale_total_bytes, pfx + "w13_scale", ex.w13_scale);
+            std::byte* w2_dst =
+                alloc_plane(planes.w2_total_bytes, pfx + "w2", ex.w2, spec.out_w2_host);
+            std::byte* w2_sc_dst =
+                alloc_plane(planes.w2_scale_total_bytes, pfx + "w2_scale", ex.w2_scale);
+            const auto e_cnt = static_cast<std::size_t>(spec.num_experts);
+            std::vector<const checkpoint::TensorInfo*> tg_list(e_cnt);
+            std::vector<const checkpoint::TensorInfo*> sg_list(e_cnt);
+            std::vector<const checkpoint::TensorInfo*> tu_list(e_cnt);
+            std::vector<const checkpoint::TensorInfo*> su_list(e_cnt);
+            std::vector<const checkpoint::TensorInfo*> s2_list(e_cnt * 3u);
+            const char* w_sfx = is_ct ? ".weight_packed" : ".weight";
+            const char* s2_sfx = is_ct ? ".weight_global_scale" : ".weight_scale_2";
+            for (int e = 0; e < spec.num_experts; ++e) {
+                const std::string ep = pfx + std::to_string(e) + ".";
+                const auto eu = static_cast<std::size_t>(e);
+                tg_list[eu] = &bundle_.require(ep + "gate_proj" + w_sfx);
+                sg_list[eu] = &bundle_.require(ep + "gate_proj.weight_scale");
+                tu_list[eu] = &bundle_.require(ep + "up_proj" + w_sfx);
+                su_list[eu] = &bundle_.require(ep + "up_proj.weight_scale");
+                const auto& td = bundle_.require(ep + "down_proj" + w_sfx);
+                const auto& sd = bundle_.require(ep + "down_proj.weight_scale");
+                s2_list[eu] = &bundle_.require(ep + "gate_proj" + s2_sfx);
+                s2_list[e_cnt + eu] = &bundle_.require(ep + "up_proj" + s2_sfx);
+                s2_list[2u * e_cnt + eu] = &bundle_.require(ep + "down_proj" + s2_sfx);
+                queue_dst(td, w2_dst + eu * planes.down_w_bytes);
+                queue_dst(sd, w2_sc_dst + eu * planes.down_sc_bytes);
+            }
+            std::vector<float> s2_vals(e_cnt * 3u, 0.0f);
+            for (std::size_t i = 0; i < s2_list.size(); ++i) {
+                const auto v = bundle_.read_f32(s2_list[i]->name);
+                SEPPIA_CHECK(v.size() == 1u && std::isfinite(v[0]),
+                             "models::Loader: invalid nvfp4 global scale");
+                s2_vals[i] = is_ct ? (1.0f / v[0]) : v[0];
+            }
+            const std::span<const float> gate_s2(s2_vals.data(), e_cnt);
+            const std::span<const float> up_s2(s2_vals.data() + e_cnt, e_cnt);
+            const std::span<const float> down_s2(s2_vals.data() + 2u * e_cnt, e_cnt);
+            std::vector<float> w13_factors(e_cnt, 0.0f);
+            const std::size_t per_exp_b = 2u * (planes.gate_w_bytes + planes.gate_sc_bytes);
+            const int chunk_experts = std::max(
+                1, std::min(spec.num_experts,
+                            static_cast<int>(k_nvfp4_chunk_bytes /
+                                             std::max<std::size_t>(per_exp_b, 1u))));
+            std::vector<cuda::HostReadSlice> gu_reads;
+            gu_reads.reserve(static_cast<std::size_t>(chunk_experts) * 4u);
+            for (int e0 = 0; e0 < spec.num_experts; e0 += chunk_experts) {
+                const int chunk_count = std::min(chunk_experts, spec.num_experts - e0);
+                const auto cc = static_cast<std::size_t>(chunk_count);
+                const std::size_t gw_chunk = cc * planes.gate_w_bytes;
+                const std::size_t gs_chunk = cc * planes.gate_sc_bytes;
+                nvfp4_raw_.resize(2u * (gw_chunk + gs_chunk));
+                std::byte* g_raw = nvfp4_raw_.data();
+                std::byte* gs_raw = g_raw + gw_chunk;
+                std::byte* u_raw = gs_raw + gs_chunk;
+                std::byte* us_raw = u_raw + gw_chunk;
+                gu_reads.clear();
+                auto push_read = [&](const checkpoint::TensorInfo& ti, std::byte* dst) {
+                    gu_reads.push_back(cuda::HostReadSlice{ti.mapped, ti.file_offset, ti.bytes, dst,
+                                                           ti.mapped ? nullptr : ti.data});
+                };
+                for (int k = 0; k < chunk_count; ++k) {
+                    const auto ei = static_cast<std::size_t>(e0 + k);
+                    const auto ku = static_cast<std::size_t>(k);
+                    push_read(*tg_list[ei], g_raw + ku * planes.gate_w_bytes);
+                    push_read(*sg_list[ei], gs_raw + ku * planes.gate_sc_bytes);
+                    push_read(*tu_list[ei], u_raw + ku * planes.gate_w_bytes);
+                    push_read(*su_list[ei], us_raw + ku * planes.gate_sc_bytes);
+                }
+                uploader_.read_host_batch(gu_reads);
+                const auto e0_u = static_cast<std::size_t>(e0);
+                const std::size_t out_w_off = e0_u * 2u * planes.gate_w_bytes;
+                const std::size_t out_s_off = e0_u * 2u * planes.gate_sc_bytes;
+                std::uint8_t* pack_codes = nullptr;
+                std::uint8_t* pack_scales = nullptr;
+                if (on_host) {
+                    pack_codes = reinterpret_cast<std::uint8_t*>(w13_dst + out_w_off);
+                    pack_scales = reinterpret_cast<std::uint8_t*>(w13_sc_dst + out_s_off);
+                } else {
+                    nvfp4_codes_.resize(2u * gw_chunk);
+                    nvfp4_scales_.resize(2u * gs_chunk);
+                    pack_codes = nvfp4_codes_.data();
+                    pack_scales = nvfp4_scales_.data();
+                }
+                model::pack_modelopt_nvfp4_gate_up_batch(
+                    reinterpret_cast<const std::uint8_t*>(g_raw),
+                    reinterpret_cast<const std::uint8_t*>(gs_raw), gate_s2.subspan(e0_u, cc),
+                    reinterpret_cast<const std::uint8_t*>(u_raw),
+                    reinterpret_cast<const std::uint8_t*>(us_raw), up_s2.subspan(e0_u, cc),
+                    chunk_count, spec.inter, spec.hidden, pack_codes, pack_scales,
+                    std::span<float>(w13_factors.data() + e0_u, cc));
+                if (!on_host) {
+                    const std::array<cuda::UploadSlice, 2> up_slices{{
+                        {nullptr, 0, 2u * gw_chunk, w13_dst + out_w_off,
+                         reinterpret_cast<const std::byte*>(pack_codes)},
+                        {nullptr, 0, 2u * gs_chunk, w13_sc_dst + out_s_off,
+                         reinterpret_cast<const std::byte*>(pack_scales)},
+                    }};
+                    uploader_.upload(up_slices, stream_);
+                }
+            }
+            ex.w13_factor = upload_expert_factors(w13_factors, pfx + "w13_factor");
+            ex.w2_factor = upload_expert_factors(down_s2, pfx + "w2_factor");
+            ex.w13_format = weights::ExpertFormat::nvfp4;
+            ex.w2_format = weights::ExpertFormat::nvfp4;
+            ex.gate_up = weights::GateUpLayout::split;
+            return ex;
+        }
+        if (bundle_.contains(pfx + "0.gate_proj.weight")) {
+            const std::size_t gate_b = static_cast<std::size_t>(spec.inter) *
+                                       static_cast<std::size_t>(spec.hidden) *
+                                       sizeof(std::uint16_t);
+            const auto e_cnt = static_cast<std::size_t>(spec.num_experts);
+            std::byte* w13_dst =
+                alloc_plane(e_cnt * 2u * gate_b, pfx + "w13", ex.w13, spec.out_w13_host);
+            std::byte* w2_dst = alloc_plane(e_cnt * gate_b, pfx + "w2", ex.w2, spec.out_w2_host);
+            for (int e = 0; e < spec.num_experts; ++e) {
+                const std::string ep = pfx + std::to_string(e) + ".";
+                const auto eu = static_cast<std::size_t>(e);
+                queue_dst(bundle_.require(ep + "gate_proj.weight"), w13_dst + (2u * eu) * gate_b);
+                queue_dst(bundle_.require(ep + "up_proj.weight"),
+                          w13_dst + (2u * eu + 1u) * gate_b);
+                queue_dst(bundle_.require(ep + "down_proj.weight"), w2_dst + eu * gate_b);
+            }
+            ex.w13_format = weights::ExpertFormat::bf16;
+            ex.w2_format = weights::ExpertFormat::bf16;
+            ex.gate_up = weights::GateUpLayout::split;
+            return ex;
+        }
+        const checkpoint::TensorInfo& w13 = bundle_.require(pfx + "gate_up_proj");
+        const checkpoint::TensorInfo& w2 = bundle_.require(pfx + "down_proj");
+        load_single_3d(w13, 2 * spec.inter, spec.hidden, true, ex.w13, ex.w13_scale, ex.w13_factor,
+                       ex.w13_format, spec.out_w13_host);
+        load_single_3d(w2, spec.hidden, spec.inter, false, ex.w2, ex.w2_scale, ex.w2_factor,
+                       ex.w2_format, spec.out_w2_host);
+        return ex;
+    }
+
+    const std::string pfx = "blk." + std::to_string(spec.layer) + ".";
+    if (const checkpoint::TensorInfo* merged = bundle_.find(pfx + "ffn_gate_up_exps.weight");
+        merged != nullptr) {
+        load_single_3d(*merged, 2 * spec.inter, spec.hidden, true, ex.w13, ex.w13_scale,
+                       ex.w13_factor, ex.w13_format, spec.out_w13_host);
+    } else {
+        const checkpoint::TensorInfo& wg = bundle_.require(pfx + "ffn_gate_exps.weight");
+        const checkpoint::TensorInfo& wu = bundle_.require(pfx + "ffn_up_exps.weight");
+        if (wg.storage == weights::Storage::nvfp4_ggml &&
+            wu.storage == weights::Storage::nvfp4_ggml) {
+            const model::GgufNvfp4SeparateGateUpOut res =
+                model::upload_gguf_nvfp4_separate_gate_up_experts(
+                    bundle_, wg, wu, spec.num_experts, spec.inter, spec.hidden, on_host,
+                    alloc_plane, uploader_, stream_, spec.out_w13_host);
+            ex.w13 = res.w13;
+            ex.w13_scale = res.w13_scale;
+            ex.w13_factor =
+                upload_expert_factors(res.factors, wg.name + "+" + wu.name + ".factors");
+            ex.w13_format = weights::ExpertFormat::nvfp4;
+            ex.gate_up = weights::GateUpLayout::interleaved;
+        } else {
+            const auto fmt_opt = model::storage_to_expert(wg.storage);
+            SEPPIA_CHECK(wg.storage == wu.storage && wg.bytes == wu.bytes && fmt_opt.has_value() &&
+                             (wg.bytes % static_cast<std::size_t>(spec.num_experts)) == 0,
+                         "models::Loader: mismatched separate gate/up GGUF expert tensors");
+            const std::size_t exp_bytes = wg.bytes / static_cast<std::size_t>(spec.num_experts);
+            std::byte* dst =
+                alloc_plane(wg.bytes + wu.bytes, wg.name + "+" + wu.name, ex.w13, spec.out_w13_host);
+            for (int e = 0; e < spec.num_experts; ++e) {
+                const std::size_t src_off = static_cast<std::size_t>(e) * exp_bytes;
+                const std::size_t dst_off = static_cast<std::size_t>(e) * 2u * exp_bytes;
+                queue_dst(wg, dst + dst_off, src_off, exp_bytes);
+                queue_dst(wu, dst + dst_off + exp_bytes, src_off, exp_bytes);
+            }
+            ex.w13_format = *fmt_opt;
+        }
+    }
+    const checkpoint::TensorInfo& w2 = bundle_.require(pfx + "ffn_down_exps.weight");
+    load_single_3d(w2, spec.hidden, spec.inter, false, ex.w2, ex.w2_scale, ex.w2_factor,
+                   ex.w2_format, spec.out_w2_host);
+    return ex;
+}
+
+kernels::moe::ExpertLora Loader::load_experts_lora(int layer_idx, int moe_inter, int hidden) {
+    kernels::moe::ExpertLora out{};
+    if (lora_stack_ == nullptr) return out;
+    const std::string gp = "blk." + std::to_string(layer_idx) + ".";
+    auto alloc_dev = [&](std::size_t bytes) -> void* {
+        return heap_.alloc(bytes, model::k_align_bytes);
+    };
+    auto on_applied = [&](std::string_view key, std::size_t bytes) {
+        lora_applied_.insert(std::string(lora::strip_prefixes(key)));
+        ++lora_tensors_;
+        lora_bytes_ += bytes;
+    };
+    model::load_expert_lora_proj(*lora_stack_, gp + "ffn_gate_exps.weight", moe_inter, out.w1,
+                                 out.n_w1, alloc_dev, stream_, &uploader_, on_applied,
+                                 "models::Loader");
+    model::load_expert_lora_proj(*lora_stack_, gp + "ffn_up_exps.weight", moe_inter, out.w3,
+                                 out.n_w3, alloc_dev, stream_, &uploader_, on_applied,
+                                 "models::Loader");
+    model::load_expert_lora_proj(*lora_stack_, gp + "ffn_down_exps.weight", hidden, out.w2,
+                                 out.n_w2, alloc_dev, stream_, &uploader_, on_applied,
+                                 "models::Loader");
+    return out;
+}
+
+}  // namespace seppia::models

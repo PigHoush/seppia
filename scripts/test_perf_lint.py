@@ -467,7 +467,7 @@ def test_model_fastpath_contract_rules() -> None:
                     "struct State {",
                     "  cuda::L2PersistPartition l2_persist_partition;",
                     "};",
-                    "class BadRuntime : public ModelRuntime {",
+                    "class BadRuntime : public Model {",
                     "  void set_slot_pages(int32_t slot_id, std::span<const int32_t> pages) override;",
                     "};",
                 ]
@@ -482,7 +482,7 @@ def test_model_fastpath_contract_rules() -> None:
                     "struct State {",
                     "  cuda::L2PersistPartition l2_persist_partition;",
                     "};",
-                    "class GoodRuntime : public ModelRuntime {",
+                    "class GoodRuntime : public Model {",
                     "  void set_slot_pages(int32_t slot_id, std::span<const int32_t> pages) override;",
                     "  void copy_kv_pages(std::span<const int32_t> dst, std::span<const int32_t> src) override;",
                     "};",

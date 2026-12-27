@@ -61,6 +61,9 @@ StepHeadKind head_kind_from_sampler(const models::SamplerGraphKey& sk) noexcept 
         case models::HeadPath::pruned_argmax: return StepHeadKind::pruned_argmax;
         case models::HeadPath::pruned_topk: return StepHeadKind::pruned_topk;
         case models::HeadPath::s8tc_q6k_topk: return StepHeadKind::s8tc_q6k_topk;
+        case models::HeadPath::exl3_gemv_topk:
+        case models::HeadPath::gemv_topk:
+            return sk.pruned_top_k == 1 ? StepHeadKind::pruned_argmax : StepHeadKind::pruned_topk;
         case models::HeadPath::dense_logits: return StepHeadKind::dense_logits;
     }
     return StepHeadKind::dense_logits;

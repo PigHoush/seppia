@@ -634,56 +634,45 @@ RuntimeFootprint estimate_dflash2_runtime_footprint(
 }
 
 Config load_config(const std::filesystem::path& checkpoint_path) {
-    const auto resolved = resolve_checkpoint_path(checkpoint_path);
-    if (resolved.has_value() && checkpoint::is_gguf_file(*resolved)) {
-        const gguf::File gf(*resolved);
-        return parse_config_gguf(gf);
-    }
-    const std::filesystem::path dir = resolved.value_or(checkpoint_path);
-    return parse_config_json(os::read_text(dir / "config.json"));
-}
-
-std::optional<std::filesystem::path> resolve_checkpoint_path(const std::filesystem::path& path) {
-    std::error_code ec;
-    if (path.empty() || !std::filesystem::exists(path, ec)) return std::nullopt;
-    if (std::filesystem::is_regular_file(path, ec)) {
-        if (checkpoint::is_gguf_file(path)) return path;
-        const std::filesystem::path dir = path.parent_path();
-        if (std::filesystem::is_directory(dir, ec) &&
-            std::filesystem::is_regular_file(dir / "config.json", ec)) {
-            return dir;
-        }
-        return std::nullopt;
-    }
-    if (!std::filesystem::is_directory(path, ec)) return std::nullopt;
-    if (std::filesystem::is_regular_file(path / "config.json", ec)) return path;
-    return std::nullopt;
+    const checkpoint::Meta meta = checkpoint::read_meta(checkpoint_path);
+    return std::visit(
+        [](const auto& m) -> Config {
+            using T = std::decay_t<decltype(m)>;
+            if constexpr (std::is_same_v<T, checkpoint::GgufMeta>) {
+                return parse_config_gguf(*m.gguf);
+            } else {
+                return parse_config_json(m.text);
+            }
+        },
+        meta);
 }
 
 bool is_dflash2_checkpoint(const std::filesystem::path& path) {
-    const auto resolved = resolve_checkpoint_path(path);
-    if (!resolved.has_value()) return false;
-    try {
-        if (checkpoint::is_gguf_file(*resolved)) {
-            const gguf::File gf(*resolved);
-            const auto arch = gf.kv_string("general.architecture");
-            return arch.has_value() && *arch == "dflash";
-        }
-        const nlohmann::json j =
-            parse::json_checked<nlohmann::json>(os::read_text(*resolved / "config.json"));
-        if (j.contains("architectures") && j["architectures"].is_array()) {
-            for (const auto& a : j["architectures"]) {
-                if (a.is_string() && is_dflash2_arch_name(a.get<std::string>())) return true;
+    const auto meta = checkpoint::try_read_meta(path);
+    if (!meta.has_value()) return false;
+    return std::visit(
+        [](const auto& m) -> bool {
+            using T = std::decay_t<decltype(m)>;
+            if constexpr (std::is_same_v<T, checkpoint::GgufMeta>) {
+                const auto arch = m.gguf->kv_string("general.architecture");
+                return arch.has_value() && *arch == "dflash";
+            } else {
+                const nlohmann::json j = parse::json_checked<nlohmann::json>(m.text);
+                if (j.contains("architectures") && j["architectures"].is_array()) {
+                    for (const auto& a : j["architectures"]) {
+                        if (a.is_string() && is_dflash2_arch_name(a.get<std::string>())) {
+                            return true;
+                        }
+                    }
+                }
+                if (j.contains("dflash_config") && j["dflash_config"].is_object()) {
+                    const auto& dc = j["dflash_config"];
+                    if (json_opt<int>(dc, "selector_rank", 0) > 0) return true;
+                }
+                return false;
             }
-        }
-        if (j.contains("dflash_config") && j["dflash_config"].is_object()) {
-            const auto& dc = j["dflash_config"];
-            if (json_opt<int>(dc, "selector_rank", 0) > 0) return true;
-        }
-    } catch (...) {
-        return false;
-    }
-    return false;
+        },
+        *meta);
 }
 
 CodebookLayout plan_codebook_layout(int rows, int cols, weights::DenseFormat fmt) {
@@ -774,12 +763,12 @@ std::optional<std::filesystem::path> discover_checkpoint(const std::filesystem::
         is_file ? parse::ascii_lower(os::path_utf8(dirs.model_file.stem())) : dir_stem;
 
     auto accept_candidate = [&](const fs::path& cand) -> bool {
-        if (!is_dflash2_checkpoint(cand)) return false;
-        if (model_cfg == nullptr) return true;
         try {
+            if (!is_dflash2_checkpoint(cand)) return false;
+            if (model_cfg == nullptr) return true;
             const Config dcfg = load_config(cand);
             return is_compatible(dcfg, *model_cfg, arch_matcher);
-        } catch (...) {
+        } catch (const std::runtime_error&) {
             return false;
         }
     };

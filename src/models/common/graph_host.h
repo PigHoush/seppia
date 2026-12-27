@@ -6,6 +6,7 @@
 #include "seppia/types.h"
 
 #include <algorithm>
+#include <concepts>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
@@ -18,6 +19,52 @@
 namespace seppia::model {
 
 inline constexpr std::size_t k_max_graph_entries = 4;
+
+enum class StepHeadKind : std::uint8_t { dense_logits = 0, pruned_argmax = 1, pruned_topk = 2 };
+
+enum class StepKind : std::uint8_t {
+    linear_decode = 0,
+    wide_verify = 1,
+    batch_verify = 2,
+    solo_verify_only = 3,
+    solo_drafter_mega = 4,
+};
+
+struct StepKey {
+    std::uint16_t bucket_rows = 0;
+    std::uint16_t bucket_slots = 0;
+    std::uint8_t head_kind = 0;
+    std::uint8_t step_kind = 0;
+    std::uint8_t kv_format = 0;
+    std::uint8_t flags = 0;
+    std::uint32_t kv_generation = 0;
+    std::int32_t device_index = 0;
+    std::uint64_t active_lora_hash = 0;
+    std::uint64_t edit_plan_hash = 0;
+    std::uint64_t family_bits = 0;
+
+    bool operator==(const StepKey&) const noexcept = default;
+};
+static_assert(std::is_trivially_copyable_v<StepKey>);
+static_assert(!std::is_polymorphic_v<StepKey>);
+
+template <class K>
+concept StepKeyLike =
+    std::is_trivially_copyable_v<K> && !std::is_polymorphic_v<K> && requires(const K& k) {
+        k.bucket_rows;
+        k.bucket_slots;
+        k.head_kind;
+        k.step_kind;
+        k.kv_format;
+        k.flags;
+        k.kv_generation;
+        k.active_lora_hash;
+        k.edit_plan_hash;
+        k.device_index;
+        k.family_bits;
+        { k == k } -> std::convertible_to<bool>;
+    };
+static_assert(StepKeyLike<StepKey>);
 
 enum class GraphReplay : std::uint8_t { hit, captured, fallback, executed_uncached };
 
@@ -50,10 +97,13 @@ struct BasicGraphCacheEntry {
     bool direct_experts = false;
 };
 
-template <class Key, class Payload, std::size_t MaxEntries, class GraphHandle, class Ops>
+template <class Key, class Payload, std::size_t MaxEntries, class GraphHandle, class Ops,
+          bool EnforceStepKey = false>
 struct BasicGraphCache {
     using Entry = BasicGraphCacheEntry<Key, Payload, GraphHandle>;
     static_assert(MaxEntries > 0);
+    static_assert(!EnforceStepKey || StepKeyLike<Key>,
+                  "StepGraphCache key must satisfy StepKeyLike");
     static_assert(std::is_nothrow_move_constructible_v<Entry> &&
                   std::is_nothrow_move_assignable_v<Entry>);
 
@@ -67,6 +117,10 @@ struct BasicGraphCache {
     }
     BasicGraphCache(const BasicGraphCache&) = delete;
     BasicGraphCache& operator=(const BasicGraphCache&) = delete;
+
+    void seal() noexcept { sealed_ = true; }
+    void unseal() noexcept { sealed_ = false; }
+    bool is_sealed() const noexcept { return sealed_; }
 
     template <class Fn>
     void prepare(std::size_t floor_bytes, Fn&& dispatch) {
@@ -161,15 +215,17 @@ struct BasicGraphCache {
     }
 
     std::size_t clock_ = 0;
+    bool sealed_ = false;
 };
 
 enum class GraphUse { replay, prepare };
 
 template <GraphUse mode = GraphUse::prepare, class Key, class Payload, std::size_t MaxEntries,
-          class GraphHandle, class Ops, class RunFn, class MakePayload = std::nullptr_t>
+          class GraphHandle, class Ops, bool EnforceStepKey, class RunFn,
+          class MakePayload = std::nullptr_t>
 GraphCaptureResult prepare_graph(
-    BasicGraphCache<Key, Payload, MaxEntries, GraphHandle, Ops>& cache, const Key& key,
-    Stream stream, RunFn&& run_capture, MakePayload&& make_payload = nullptr,
+    BasicGraphCache<Key, Payload, MaxEntries, GraphHandle, Ops, EnforceStepKey>& cache,
+    const Key& key, Stream stream, RunFn&& run_capture, MakePayload&& make_payload = nullptr,
     BasicGraphCacheEntry<Key, Payload, GraphHandle>** out_entry = nullptr) {
     if (out_entry) *out_entry = nullptr;
     if constexpr (mode == GraphUse::prepare) {
@@ -179,6 +235,10 @@ GraphCaptureResult prepare_graph(
             if (out_entry) *out_entry = hit;
             return {GraphReplay::hit, nullptr};
         }
+    } else if (cache.is_sealed() && !cache.preparing) {
+        perf::state().note("graph_live_capture_blocked",
+                           "post-seal live graph capture rejected; falling back to eager");
+        return {GraphReplay::fallback, "graph_cache_sealed"};
     }
 
     BasicGraphCacheEntry<Key, Payload, GraphHandle>* slot = nullptr;
@@ -239,10 +299,10 @@ GraphCaptureResult prepare_graph(
 }
 
 template <class Key, class Payload, std::size_t MaxEntries, class GraphHandle, class Ops,
-          class RunFn, class MakePayload = std::nullptr_t>
+          bool EnforceStepKey, class RunFn, class MakePayload = std::nullptr_t>
 GraphCaptureResult capture_or_replay(
-    BasicGraphCache<Key, Payload, MaxEntries, GraphHandle, Ops>& cache, const Key& key,
-    Stream stream, RunFn&& run_capture, MakePayload&& make_payload = nullptr,
+    BasicGraphCache<Key, Payload, MaxEntries, GraphHandle, Ops, EnforceStepKey>& cache,
+    const Key& key, Stream stream, RunFn&& run_capture, MakePayload&& make_payload = nullptr,
     BasicGraphCacheEntry<Key, Payload, GraphHandle>** out_entry = nullptr) {
     if (auto* hit = cache.find(key)) {
         hit->graph.launch(stream);
@@ -255,10 +315,10 @@ GraphCaptureResult capture_or_replay(
 }
 
 template <class Key, class Payload, std::size_t MaxEntries, class GraphHandle, class Ops,
-          class RunFn>
+          bool EnforceStepKey, class RunFn>
 GraphCaptureResult replay_or_emit(
-    BasicGraphCache<Key, Payload, MaxEntries, GraphHandle, Ops>& cache, const Key& key,
-    Stream stream, perf::GraphStats& metric, const char* fallback_note_tag,
+    BasicGraphCache<Key, Payload, MaxEntries, GraphHandle, Ops, EnforceStepKey>& cache,
+    const Key& key, Stream stream, perf::GraphStats& metric, const char* fallback_note_tag,
     const char* fallback_reason, RunFn&& emit_body) {
     const GraphCaptureResult replay = capture_or_replay(cache, key, stream, emit_body);
     const char* const reason = replay.error ? replay.error : fallback_reason;

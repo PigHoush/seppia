@@ -340,7 +340,7 @@ inline KvLayerBytes single_full_layer_kv_bytes(kv::Format fmt, int tokens,
     };
 }
 
-class Runtime final : public ModelRuntime {
+class Runtime final : public Model {
   public:
     Runtime(const RuntimeConfig& cfg, edit::Plan edit_plan);
     ~Runtime() noexcept override;

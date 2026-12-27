@@ -60,7 +60,7 @@ struct VisionSource {
     vision_host::Layout layout{};
 };
 
-using MakeRuntimeFn = std::unique_ptr<ModelRuntime> (*)(const RuntimeConfig&, edit::Plan);
+using MakeRuntimeFn = std::unique_ptr<Model> (*)(const RuntimeConfig&, edit::Plan);
 
 struct Family {
     ArchFamily id = ArchFamily::unknown;
@@ -102,6 +102,6 @@ void validate_family_plan(ArchFamily family, const gpu::MemoryPlan& plan);
 void validate_family_plan(ArchFamily family, const gpu::MemoryPlan& plan,
                           const weights::Policy& policy, weights::DenseFormat base_dense);
 
-std::unique_ptr<ModelRuntime> open_model(const RuntimeConfig& cfg, edit::Plan edit_plan);
+std::unique_ptr<Model> open_model(const RuntimeConfig& cfg, edit::Plan edit_plan);
 
 }

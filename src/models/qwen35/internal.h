@@ -466,7 +466,7 @@ struct State {
 std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfig& model,
                                       Stream stream);
 
-class Qwen35Runtime final : public ModelRuntime {
+class Qwen35Runtime final : public Model {
   public:
     Qwen35Runtime(const RuntimeConfig& cfg, edit::Plan edit_plan);
     ~Qwen35Runtime() noexcept override;

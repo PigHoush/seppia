@@ -471,9 +471,9 @@ Schedule Schedule::from_model_path(const std::filesystem::path& model_path,
     if (model_path.empty()) return Schedule::default_schedule(cfg.num_layers);
     const std::filesystem::path resolved = checkpoint::resolve_model_path(model_path);
     Schedule s{};
-    if (auto pg = checkpoint::open_primary_gguf(resolved)) {
-        const std::string arch(pg->kv_string("general.architecture").value_or("deepseek41"));
-        parse_schedule_gguf(*pg, arch + ".", cfg.num_layers, s);
+    if (auto pg = checkpoint::open_gguf_meta(resolved)) {
+        const std::string arch(pg->gguf->kv_string("general.architecture").value_or("deepseek41"));
+        parse_schedule_gguf(*pg->gguf, arch + ".", cfg.num_layers, s);
         return s;
     }
     if (const auto cfg_text = checkpoint::read_optional_meta_text(resolved, "config.json")) {

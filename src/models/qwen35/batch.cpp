@@ -22,7 +22,9 @@ namespace {
 StepHeadKind head_kind_from_sampler(const SamplerGraphKey& sk) noexcept {
     if (sk.head_path == models::HeadPath::pruned_argmax) return StepHeadKind::pruned_argmax;
     if (sk.head_path == models::HeadPath::pruned_topk) return StepHeadKind::pruned_topk;
-    if (sk.head_path == models::HeadPath::s8tc_q6k_topk) {
+    if (sk.head_path == models::HeadPath::s8tc_q6k_topk ||
+        sk.head_path == models::HeadPath::exl3_gemv_topk ||
+        sk.head_path == models::HeadPath::gemv_topk) {
         return sk.pruned_top_k == 1 ? StepHeadKind::pruned_argmax : StepHeadKind::pruned_topk;
     }
     return StepHeadKind::dense_logits;
@@ -567,7 +569,7 @@ std::vector<PrefillResult> Qwen35Runtime::prefill_batch(std::span<const PrefillR
                                                         draft::Drafter* drafter) {
     if (reqs.empty()) return {};
     if (reqs.size() == 1) return {prefill(reqs[0], drafter)};
-    if (weights_->spill_moe != nullptr) return ModelRuntime::prefill_batch(reqs, drafter);
+    if (weights_->spill_moe != nullptr) return Model::prefill_batch(reqs, drafter);
     ensure_pool_initialized();
 
     bool any_short_prompt = false;
@@ -601,7 +603,7 @@ std::vector<PrefillResult> Qwen35Runtime::prefill_batch(std::span<const PrefillR
     }
     if (fallback_reason != nullptr) {
         perf::state().note("packed_prefill_fallback", fallback_reason);
-        return ModelRuntime::prefill_batch(reqs, drafter);
+        return Model::prefill_batch(reqs, drafter);
     }
 
     flush_pending_gdn_if_needed(stream_.get());

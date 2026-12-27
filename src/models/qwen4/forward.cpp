@@ -4445,7 +4445,7 @@ std::vector<PrefillResult> Qwen4Runtime::prefill_batch(std::span<const PrefillRe
                                                        draft::Drafter* drafter) {
     if (reqs.empty()) return {};
     if (reqs.size() == 1) return {prefill(reqs[0], drafter)};
-    if (weights_->spill_moe != nullptr) return ModelRuntime::prefill_batch(reqs, drafter);
+    if (weights_->spill_moe != nullptr) return Model::prefill_batch(reqs, drafter);
 
     const bool use_uva_ple = state_->has_ple && weights_->ple_uva.active();
     bool all_small_graphed =
@@ -4493,7 +4493,7 @@ std::vector<PrefillResult> Qwen4Runtime::prefill_batch(std::span<const PrefillRe
     }
     if (fallback_reason != nullptr) {
         perf::state().note("packed_prefill_fallback", fallback_reason);
-        return ModelRuntime::prefill_batch(reqs, drafter);
+        return Model::prefill_batch(reqs, drafter);
     }
 
     SEPPIA_CHECK(state_->dev_block_tables != nullptr && state_->max_pages_per_slot > 0 &&

@@ -392,7 +392,7 @@ def _internal_h(spec: ScaffoldSpec) -> str:
         "    model::GraphCache<StepGraphKey> step_graphs;\n"
         f"    int max_ctx_tokens = 0;{state_extra_block}\n"
         "};\n\n"
-        "class Runtime final : public ModelRuntime {\n"
+        "class Runtime final : public Model {\n"
         "  public:\n"
         "    Runtime(const RuntimeConfig& cfg, edit::Plan edit_plan);\n"
         "    ~Runtime() override = default;\n\n"
@@ -492,7 +492,7 @@ def _family_cpp(spec: ScaffoldSpec) -> str:
         void register_family() {{
             register_factory(ArchFamily::{f},
                              [](const RuntimeConfig& cfg, edit::Plan edit_plan)
-                                 -> std::unique_ptr<ModelRuntime> {{
+                                 -> std::unique_ptr<Model> {{
                                  return std::make_unique<Runtime>(cfg, std::move(edit_plan));
                              }});
         }}

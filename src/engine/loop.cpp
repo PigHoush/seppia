@@ -88,7 +88,7 @@ KvPoolConfig make_pool_config(const models::BatchSpec& spec, kv::Format kv_fmt,
 
 }  // namespace
 
-Loop::Loop(models::ModelRuntime& runtime, draft::Drafter* drafter, tier::Store* store,
+Loop::Loop(models::Model& runtime, draft::Drafter* drafter, tier::Store* store,
            const LoopConfig& config, LoopHostOps ops, ClockFn clock)
     : runtime_(runtime),
       drafter_(drafter),

@@ -931,17 +931,17 @@ std::string read_sidecar_chat_template(const std::filesystem::path& resolved) {
 template <class DialectArg>
 ChatFormat load_from_path(const std::filesystem::path& model_path, DialectArg&& dialect_arg) {
     const std::filesystem::path resolved = checkpoint::resolve_model_path(model_path);
-    if (auto pg = checkpoint::open_primary_gguf(resolved)) {
-        const auto gguf_tmpl = pg->kv_string("tokenizer.chat_template");
+    if (auto pg = checkpoint::open_gguf_meta(resolved)) {
+        const auto gguf_tmpl = pg->gguf->kv_string("tokenizer.chat_template");
         if (gguf_tmpl.has_value() && !gguf_tmpl->empty()) {
-            return ChatFormat::from_gguf(*pg, std::forward<DialectArg>(dialect_arg));
+            return ChatFormat::from_gguf(**pg, std::forward<DialectArg>(dialect_arg));
         }
         if (const std::string sidecar_tmpl = read_sidecar_chat_template(resolved);
             !sidecar_tmpl.empty()) {
             return ChatFormat::from_parts(Tokenizer::load(resolved), sidecar_tmpl,
                                           std::forward<DialectArg>(dialect_arg));
         }
-        return ChatFormat::from_gguf(*pg, std::forward<DialectArg>(dialect_arg));
+        return ChatFormat::from_gguf(**pg, std::forward<DialectArg>(dialect_arg));
     }
     const std::string tmpl = read_sidecar_chat_template(resolved);
     return ChatFormat::from_parts(Tokenizer::load(resolved), tmpl,

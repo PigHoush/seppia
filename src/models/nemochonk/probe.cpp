@@ -886,13 +886,14 @@ std::optional<std::filesystem::path> find_mmproj_gguf(const std::filesystem::pat
 
 ArchConfig load_arch_config(const std::filesystem::path& model_path) {
     const std::filesystem::path resolved = checkpoint::resolve_model_path(model_path);
-    if (auto pg = checkpoint::open_primary_gguf(resolved)) {
-        const std::string arch_name(pg->kv_string("general.architecture").value_or("nemochonk"));
-        ArchConfig arch = parse_arch_gguf(*pg, arch_name + ".");
+    if (auto pg = checkpoint::open_gguf_meta(resolved)) {
+        const std::string arch_name(
+            pg->gguf->kv_string("general.architecture").value_or("nemochonk"));
+        ArchConfig arch = parse_arch_gguf(*pg->gguf, arch_name + ".");
         if (const auto vpath = find_mmproj_gguf(resolved, &arch.base); vpath.has_value()) {
             try {
-                if (auto vpg = checkpoint::open_primary_gguf(*vpath)) {
-                    parse_vision_gguf_metadata(*vpg, arch.vision);
+                if (auto vpg = checkpoint::open_gguf_meta(*vpath)) {
+                    parse_vision_gguf_metadata(*vpg->gguf, arch.vision);
                     validate_arch_config(arch);
                 }
             } catch (...) {

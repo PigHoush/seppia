@@ -244,9 +244,19 @@ gpu::ModelFootprint probe_qwen4_footprint(const FootprintProbeInput& in) {
         return open_adapters(bundle, cfg, eff.loras,
                              eff.weight_policy && eff.weight_policy->is_embed_host);
     };
+    constexpr ProjectionConfig k_qwen4_fold_policy{
+        .retain_quantized_folds = true,
+        .fold_scratch = k_lora_fold_scratch_bytes,
+        .extra_bf16_projection = is_qwen4_bf16_projection,
+        .extra_fp8_repack_exclude = is_qwen4_excluded_fp8_repack,
+    };
     gpu::ModelFootprint fp = probe_standard_footprint(
         eff, k_qwen4_schema, nullptr, select,
-        {.reload_tied_head = true, .native_host_only = true, .host_table = measure_ple}, adapters);
+        {.reload_tied_head = true,
+         .native_host_only = true,
+         .host_table = measure_ple,
+         .fold_policy = k_qwen4_fold_policy},
+        adapters);
     const int eff_prefill_chunk =
         std::clamp(in.profile.prefill_chunk_tokens, 1, k_max_prefill_chunk_tokens);
     const int min_prefill_chunk = std::min(eff_prefill_chunk, k_min_vram_clamped_chunk);

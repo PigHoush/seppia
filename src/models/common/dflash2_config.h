@@ -452,7 +452,6 @@ const checkpoint::TensorInfo& require_tensor(const checkpoint::Bundle& bundle,
 void check_tensor_shape(const checkpoint::TensorInfo& info, std::initializer_list<int64_t> want);
 void read_tensor_bf16_into(const checkpoint::Bundle& bundle, const checkpoint::TensorInfo& t,
                            uint16_t* dst, std::size_t expect_elems);
-std::optional<std::filesystem::path> resolve_checkpoint_path(const std::filesystem::path& path);
 bool is_dflash2_checkpoint(const std::filesystem::path& path);
 std::optional<std::filesystem::path> discover_checkpoint(
     const std::filesystem::path& model_path, const ModelConfig* model_cfg = nullptr,

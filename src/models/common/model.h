@@ -307,9 +307,9 @@ inline std::vector<gpu::Backing> arena_backings(const auto&... arenas) {
     return {{arenas.data(), arenas.capacity_bytes()}...};
 }
 
-class ModelRuntime {
+class Model {
   public:
-    virtual ~ModelRuntime() = default;
+    virtual ~Model() = default;
 
     virtual const ModelConfig& config() const noexcept = 0;
     virtual const gpu::Facts& facts() const noexcept = 0;

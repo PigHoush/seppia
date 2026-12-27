@@ -8,7 +8,7 @@
 #include <vector>
 
 namespace seppia::models {
-class ModelRuntime;
+class Model;
 }
 
 namespace seppia::validate {
@@ -45,7 +45,7 @@ class LogitsSession {
 
   private:
     int device_index_ = 0;
-    std::unique_ptr<models::ModelRuntime> runtime_;
+    std::unique_ptr<models::Model> runtime_;
     bool batch_verify_enabled_ = false;
     int batch_max_slots_ = 1;
     int batch_max_verify_rows_ = 0;

@@ -87,8 +87,8 @@ Defaults load(const std::filesystem::path& model_path) {
         return d;
     }
     try {
-        if (auto pg = checkpoint::open_primary_gguf(resolved)) {
-            if (read_gguf_kv(*pg, d.values)) d.origin = Origin::gguf;
+        if (auto pg = checkpoint::open_gguf_meta(resolved)) {
+            if (read_gguf_kv(**pg, d.values)) d.origin = Origin::gguf;
             return d;
         }
     } catch (const std::runtime_error& e) {

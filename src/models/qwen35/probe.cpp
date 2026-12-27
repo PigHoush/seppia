@@ -169,7 +169,11 @@ gpu::ModelFootprint probe_footprint(const FootprintProbeInput& in) {
                              eff.weight_policy && eff.weight_policy->is_embed_host);
     };
     gpu::ModelFootprint fp = probe_standard_footprint(
-        eff, k_qwen35_schema, nullptr, select, {.reload_tied_head = true, .native_host_only = true}, adapters);
+        eff, k_qwen35_schema, nullptr, select,
+        {.reload_tied_head = true,
+         .native_host_only = true,
+         .fold_policy = {.native_fp8 = true, .fold_scratch = k_lora_fold_scratch_bytes}},
+        adapters);
     const int eff_prefill_chunk =
         cfg.max_position_embeddings > 0
             ? std::clamp(in.profile.prefill_chunk_tokens, 64,

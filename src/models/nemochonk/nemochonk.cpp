@@ -23,7 +23,7 @@
 namespace seppia::models::nemochonk {
 namespace {
 
-std::unique_ptr<ModelRuntime> make_runtime(const RuntimeConfig& cfg, edit::Plan edit_plan) {
+std::unique_ptr<Model> make_runtime(const RuntimeConfig& cfg, edit::Plan edit_plan) {
     return std::make_unique<NemochonkRuntime>(cfg, std::move(edit_plan));
 }
 

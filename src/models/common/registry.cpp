@@ -150,7 +150,12 @@ std::optional<std::filesystem::path> scan_sidecar_drafter_dir(
                                 : (os::path_utf8(a.filename()) < os::path_utf8(b.filename()));
     });
     for (const fs::path& candidate : matches) {
-        const draft::Kind kind = family.drafter_for_path(candidate);
+        draft::Kind kind = draft::Kind::none;
+        try {
+            kind = family.drafter_for_path(candidate);
+        } catch (const std::runtime_error&) {
+            continue;
+        }
         if (kind != draft::Kind::none && kind != draft::Kind::dflash2) {
             return candidate;
         }
@@ -230,8 +235,8 @@ DetectedModel detect_model(const std::filesystem::path& model_path) {
     }
 
     const std::filesystem::path resolved = checkpoint::resolve_model_path(model_path);
-    if (auto pg = checkpoint::open_primary_gguf(resolved)) {
-        parse_gguf_config(*pg, out);
+    if (auto pg = checkpoint::open_gguf_meta(resolved)) {
+        parse_gguf_config(**pg, out);
         return out;
     }
 
@@ -410,7 +415,7 @@ void validate_family_plan(ArchFamily family, const gpu::MemoryPlan& plan,
     }
 }
 
-std::unique_ptr<ModelRuntime> open_model(const RuntimeConfig& cfg, edit::Plan edit_plan) {
+std::unique_ptr<Model> open_model(const RuntimeConfig& cfg, edit::Plan edit_plan) {
     const DetectedModel detected = detect_model(cfg.model_path);
     const Family* fam = find_family(detected.family);
     if (fam == nullptr || !fam->caps.has_runtime) {

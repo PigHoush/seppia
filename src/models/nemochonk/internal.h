@@ -535,7 +535,7 @@ using LayerDumpCallback =
     std::function<void(int block_idx, std::string_view tag, const void* dev_ptr, std::size_t bytes,
                        bool is_f32)>;
 
-class NemochonkRuntime final : public ModelRuntime {
+class NemochonkRuntime final : public Model {
   public:
     NemochonkRuntime(const RuntimeConfig& cfg, edit::Plan edit_plan);
     ~NemochonkRuntime() noexcept override;

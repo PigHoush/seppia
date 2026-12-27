@@ -1162,7 +1162,7 @@ void test_butcher_c3_l2_restore_any_page_metadata_and_sealkv_fence() {
     }
 
     // 2. P1: BranchMode::any_page real DiskStore park+restore + corrupt metadata auto-detach.
-    class ForwardingContractRuntime : public models::ModelRuntime {
+    class ForwardingContractRuntime : public models::Model {
       public:
         explicit ForwardingContractRuntime(const test::ContractConfig& cfg) : inner_(cfg) {}
         const ModelConfig& config() const noexcept override { return inner_.config(); }

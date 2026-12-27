@@ -30,7 +30,7 @@
 namespace seppia::models::qwen35 {
 namespace {
 
-std::unique_ptr<ModelRuntime> make_runtime(const RuntimeConfig& cfg, edit::Plan edit_plan) {
+std::unique_ptr<Model> make_runtime(const RuntimeConfig& cfg, edit::Plan edit_plan) {
     return std::make_unique<Qwen35Runtime>(cfg, std::move(edit_plan));
 }
 

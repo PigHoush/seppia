@@ -253,6 +253,10 @@ void test_checkpoint_detection() {
     SEPPIA_TEST_CHECK(!is_dflash2_checkpoint(other_dir));
     SEPPIA_TEST_CHECK(!is_dflash2_checkpoint(tmp.child("mtp.safetensors")));
     SEPPIA_TEST_CHECK(!is_dflash2_checkpoint(tmp.child("nonexistent")));
+
+    const std::filesystem::path bad_dir = tmp.child("bad_json");
+    test::write_text_file(bad_dir / "config.json", "{ broken");
+    SEPPIA_TEST_THROWS((void)is_dflash2_checkpoint(bad_dir), std::runtime_error);
 }
 
 void test_codebook_layout_and_vram_policy() {
@@ -1249,8 +1253,9 @@ void test_gguf_dflash2_config_and_discovery() {
 
     SEPPIA_TEST_CHECK(!is_dflash2_checkpoint(model_gguf));
     SEPPIA_TEST_CHECK(is_dflash2_checkpoint(draft_gguf));
-    const auto resolved = resolve_checkpoint_path(draft_gguf);
-    SEPPIA_TEST_CHECK(resolved.has_value() && *resolved == draft_gguf);
+    const auto meta = checkpoint::try_read_meta(draft_gguf);
+    SEPPIA_TEST_CHECK(meta.has_value() && std::holds_alternative<checkpoint::GgufMeta>(*meta) &&
+                      std::get<checkpoint::GgufMeta>(*meta).path == draft_gguf);
 
     const Config cfg = load_config(draft_gguf);
     SEPPIA_TEST_EQ(cfg.hidden_size, 6656);

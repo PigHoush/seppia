@@ -19,7 +19,7 @@ std::unique_ptr<Drafter> make(Kind kind, const Settings& settings, const gpu::Fa
             return nullptr;
         case Kind::dspark:
             throw std::invalid_argument(
-                "draft::make: family-native drafter must be created via ModelRuntime::make_native_drafter");
+                "draft::make: family-native drafter must be created via Model::make_native_drafter");
         case Kind::dflash2:
             SEPPIA_CHECK(shared_weights != nullptr,
                          "draft::make: DFlash2 requires shared target weights");
@@ -47,7 +47,7 @@ std::unique_ptr<Drafter> make(Kind kind, const Settings& settings, const gpu::Fa
                                                     *shared_weights, max_ctx_tokens, stream);
             }
             throw std::invalid_argument(
-                "draft::make: non-DFlash2 hybrid requires ModelRuntime::make_native_drafter");
+                "draft::make: non-DFlash2 hybrid requires Model::make_native_drafter");
     }
     throw std::invalid_argument("draft::make: unknown drafter kind");
 }

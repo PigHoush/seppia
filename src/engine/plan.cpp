@@ -103,7 +103,7 @@ int reconcile_post_capture_pages(const PostCaptureReconcileInput& in) noexcept {
     return lo;
 }
 
-void validate_bound_pool(const models::ModelRuntime& runtime, const draft::Drafter* drafter,
+void validate_bound_pool(const models::Model& runtime, const draft::Drafter* drafter,
                          const models::PoolConfig& pool) {
     const auto bound = runtime.batch_spec();
     const auto draft = drafter ? drafter->slot_caps() : draft::SlotCaps{};
@@ -133,7 +133,7 @@ void validate_bound_pool(const models::ModelRuntime& runtime, const draft::Draft
     }
 }
 
-void bind_pool(models::ModelRuntime& runtime, draft::Drafter* drafter, const models::PoolConfig& pool) {
+void bind_pool(models::Model& runtime, draft::Drafter* drafter, const models::PoolConfig& pool) {
     const auto limits = runtime.batch_spec();
     if (const char* reason = models::validate_batch_spec(limits)) {
         throw std::invalid_argument(reason);

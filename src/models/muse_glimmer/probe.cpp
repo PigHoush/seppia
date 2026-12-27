@@ -169,8 +169,9 @@ gpu::ModelFootprint compute_footprint(const FootprintProbeInput& in) {
     const auto adapters = [&](const checkpoint::Bundle& bundle) {
         return open_adapters(arch, WeightNames(bundle, arch), eff.loras);
     };
-    gpu::ModelFootprint fp =
-        probe_standard_footprint(eff, k_muse_glimmer_schema, nullptr, select, {}, adapters);
+    gpu::ModelFootprint fp = probe_standard_footprint(
+        eff, k_muse_glimmer_schema, nullptr, select, {.fold_policy = {.native_fp8 = true}},
+        adapters);
     fp.supports_nvme_experts = false;
 
     const bool has_fp8 =
@@ -397,10 +398,11 @@ ArchParams parse_arch_gguf(const gguf::File& file, std::string_view prefix) {
 
 ArchParams load_arch_params(const std::filesystem::path& model_path) {
     const std::filesystem::path resolved = checkpoint::resolve_model_path(model_path);
-    if (auto pg = checkpoint::open_primary_gguf(resolved)) {
-        const std::string arch_name(pg->kv_string("general.architecture").value_or("muse-glimmer"));
+    if (auto pg = checkpoint::open_gguf_meta(resolved)) {
+        const std::string arch_name(
+            pg->gguf->kv_string("general.architecture").value_or("muse-glimmer"));
         const std::string pfx = arch_name.empty() ? std::string() : arch_name + ".";
-        return parse_arch_gguf(*pg, pfx);
+        return parse_arch_gguf(*pg->gguf, pfx);
     }
     if (const auto cfg_text = checkpoint::read_optional_meta_text(resolved, "config.json")) {
         const nlohmann::json root = parse::json_checked<nlohmann::json>(*cfg_text);
@@ -507,8 +509,8 @@ VisionConfig parse_vision_config(const std::filesystem::path& vision_path,
     if (!vision_path.empty()) {
         const std::filesystem::path resolved = checkpoint::try_resolve_model_path(vision_path);
         const std::filesystem::path probe_path = resolved.empty() ? vision_path : resolved;
-        if (auto pg = checkpoint::open_primary_gguf(probe_path)) {
-            apply_vision_gguf(*pg, cfg);
+        if (auto pg = checkpoint::open_gguf_meta(probe_path)) {
+            apply_vision_gguf(*pg->gguf, cfg);
         }
     }
     return cfg;

@@ -1691,13 +1691,13 @@ Tokenizer Tokenizer::load(const std::filesystem::path& model_path) {
     };
 
     std::optional<Tokenizer> loaded;
-    if (auto pg = checkpoint::open_primary_gguf(resolved)) {
-        if (pg->kv_string_array("tokenizer.ggml.tokens") != nullptr) {
-            return from_gguf(*pg);
+    if (auto pg = checkpoint::open_gguf_meta(resolved)) {
+        if (pg->gguf->kv_string_array("tokenizer.ggml.tokens") != nullptr) {
+            return from_gguf(**pg);
         }
         loaded = try_load_sidecar();
         if (!loaded.has_value()) {
-            return from_gguf(*pg);
+            return from_gguf(**pg);
         }
     } else {
         loaded = try_load_sidecar();

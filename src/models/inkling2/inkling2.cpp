@@ -519,7 +519,7 @@ void Inkling2Runtime::verify_logits(const float* logits_dev, int m, const draft:
                    arch_.logits_stride, vsc, hws);
 }
 
-std::unique_ptr<ModelRuntime> open(const RuntimeConfig& cfg, edit::Plan edit_plan) {
+std::unique_ptr<Model> open(const RuntimeConfig& cfg, edit::Plan edit_plan) {
     return std::make_unique<Inkling2Runtime>(cfg, std::move(edit_plan));
 }
 

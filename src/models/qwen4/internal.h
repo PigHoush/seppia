@@ -629,7 +629,7 @@ inline void record_host_slot_page(State& st, int slot_id, int logical_page, int 
 std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfig& model,
                                       Stream stream);
 
-class Qwen4Runtime final : public ModelRuntime {
+class Qwen4Runtime final : public Model {
   public:
     Qwen4Runtime(const RuntimeConfig& cfg, edit::Plan edit_plan);
     ~Qwen4Runtime() noexcept override;

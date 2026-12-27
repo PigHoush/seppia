@@ -34,7 +34,7 @@ namespace {
 
 constexpr std::size_t k_align_bytes = model::k_align_bytes;
 
-std::unique_ptr<ModelRuntime> make_runtime(const RuntimeConfig& cfg, edit::Plan edit_plan) {
+std::unique_ptr<Model> make_runtime(const RuntimeConfig& cfg, edit::Plan edit_plan) {
     return std::make_unique<Qwen4Runtime>(cfg, std::move(edit_plan));
 }
 

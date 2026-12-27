@@ -22,7 +22,7 @@
 
 namespace seppia::models::deepseek {
 
-class DeepSeekRuntime final : public ModelRuntime {
+class DeepSeekRuntime final : public Model {
   public:
     DeepSeekRuntime(const RuntimeConfig& cfg, edit::Plan edit_plan);
     ~DeepSeekRuntime() noexcept override;

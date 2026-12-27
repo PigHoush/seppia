@@ -58,7 +58,7 @@ void note_reuse_miss(ReuseMissReason reason, const char* detail) {
     }
 }
 
-void invalidate_restored_host_pages(models::ModelRuntime& runtime,
+void invalidate_restored_host_pages(models::Model& runtime,
                                     std::span<const int32_t> page_ids) {
     if (!page_ids.empty()) runtime.invalidate_kv_pages(page_ids);
 }
@@ -336,7 +336,7 @@ void TierIndex::verify_invariants() const {
                   "TierIndex::verify_invariants: handle count mismatch");
 }
 
-KvState::KvState(KvPool& pool, models::ModelRuntime& runtime,
+KvState::KvState(KvPool& pool, models::Model& runtime,
                  std::function<void()> fence_park_reads_fn)
     : pool_(pool),
       runtime_(runtime),

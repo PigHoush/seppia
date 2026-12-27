@@ -1933,7 +1933,7 @@ def find_family_tree_hazards(
                 SET_SLOT_PAGES_OVERRIDE_RE,
                 "paged-runtime-missing-copy-kv-pages",
                 lambda _m: (
-                    f"paged ModelRuntime in family '{fam}' overrides set_slot_pages() without overriding copy_kv_pages(); "
+                    f"paged Model in family '{fam}' overrides set_slot_pages() without overriding copy_kv_pages(); "
                     "base no-op breaks reuse=checkpoint/parked tail-page copies"
                 ),
             ),

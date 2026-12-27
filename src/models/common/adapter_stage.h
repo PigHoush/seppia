@@ -1,9 +1,85 @@
 #pragma once
 
 #include "lora/fold_layout.h"
+#include "lora/lora.h"
 #include "models/common/exl3_host.h"
 #include "models/common/nvfp4_reorder.h"
 #include "models/common/weight_layout.h"
+
+#include <cstdint>
+#include <functional>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <type_traits>
+#include <vector>
+
+namespace seppia::lora {
+
+struct GlobalAliasRule {
+    std::string alias;
+    std::string canonical;
+    int row_offset = 0;
+    bool transpose = false;
+};
+
+struct LayerAliasRule {
+    std::string alias;
+    std::string gguf_name;
+    std::string hf_name;
+    std::string fused_name;
+    int fused_row_offset = 0;
+    bool fuse_on_gguf = true;
+    bool fuse_on_hf = false;
+    std::uint32_t layer_mask_bit = 0;
+};
+
+struct AliasTable {
+    const checkpoint::Bundle* bundle = nullptr;
+    bool is_gguf = false;
+    std::string hf_prefix;
+    int num_layers = 0;
+    std::vector<GlobalAliasRule> globals;
+    std::vector<LayerAliasRule> layer_rules;
+    std::function<std::uint32_t(int)> layer_kind_bit{};
+
+    std::optional<Alias> resolve(std::string_view raw_key) const {
+        const std::string_view key = strip_prefixes(strip_weight_suffix(raw_key));
+        for (const GlobalAliasRule& g : globals) {
+            if (key == g.alias) return Alias{g.canonical, g.row_offset, g.transpose};
+        }
+        int il = 0;
+        std::string_view part;
+        if (!parse_layer_key(key, num_layers, il, part)) return std::nullopt;
+        const std::uint32_t kind_bit = layer_kind_bit ? layer_kind_bit(il) : 0u;
+        const std::string gp = "blk." + std::to_string(il) + ".";
+        const std::string hp = hf_prefix + "layers." + std::to_string(il) + ".";
+        for (const LayerAliasRule& r : layer_rules) {
+            if (part != r.alias) continue;
+            if (r.layer_mask_bit != 0u && (r.layer_mask_bit & kind_bit) == 0u) continue;
+            const bool try_fuse =
+                !r.fused_name.empty() && ((is_gguf && r.fuse_on_gguf) || (!is_gguf && r.fuse_on_hf));
+            if (try_fuse && bundle != nullptr) {
+                const std::string fused_full = (is_gguf ? gp : hp) + r.fused_name;
+                if (bundle->contains(fused_full)) {
+                    return Alias{fused_full, r.fused_row_offset, false};
+                }
+            }
+            const std::string& leaf = is_gguf ? r.gguf_name : r.hf_name;
+            if (leaf.empty()) return std::nullopt;
+            return Alias{(is_gguf ? gp : hp) + leaf, 0, false};
+        }
+        return std::nullopt;
+    }
+
+    static std::optional<Alias> resolve_cb(const void* ctx, std::string_view raw_key) {
+        if (ctx == nullptr) return std::nullopt;
+        return static_cast<const AliasTable*>(ctx)->resolve(raw_key);
+    }
+};
+static_assert(!std::is_polymorphic_v<AliasTable>);
+
+}  // namespace seppia::lora
 
 namespace seppia::model {
 

@@ -183,7 +183,7 @@ struct WarmSlot {
     bool drafter_synced = false;
 };
 
-void invalidate_restored_host_pages(models::ModelRuntime& runtime,
+void invalidate_restored_host_pages(models::Model& runtime,
                                     std::span<const int32_t> page_ids);
 
 class KvState {
@@ -240,7 +240,7 @@ class KvState {
         int32_t ckpt_slot_ = -1;
     };
 
-    KvState(KvPool& pool, models::ModelRuntime& runtime,
+    KvState(KvPool& pool, models::Model& runtime,
             std::function<void()> fence_park_reads_fn = {});
 
     KvState(const KvState&) = delete;
@@ -276,7 +276,7 @@ class KvState {
 
   private:
     KvPool& pool_;
-    models::ModelRuntime& runtime_;
+    models::Model& runtime_;
     std::function<void()> fence_park_reads_fn_;
     std::vector<SlotState> slot_states_;
     WarmSlot warm_slot_{};

@@ -673,7 +673,7 @@ inline uint32_t* measure_counter_sentinel() noexcept {
     return &dummy;
 }
 
-class Inkling2Runtime final : public ModelRuntime {
+class Inkling2Runtime final : public Model {
   public:
     Inkling2Runtime(const RuntimeConfig& cfg, edit::Plan edit_plan);
     ~Inkling2Runtime() override;

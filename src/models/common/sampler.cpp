@@ -28,7 +28,7 @@ struct BumpCalc {
 };
 
 template <class Fn>
-void prepare_slots(ModelRuntime& runtime, int first_slot, int slots, int rows, Fn&& dispatch) {
+void prepare_slots(Model& runtime, int first_slot, int slots, int rows, Fn&& dispatch) {
     const auto spec = runtime.batch_spec();
     if (first_slot < 0 || first_slot >= spec.max_slots ||
         slots < 1 || slots > std::min(spec.max_slots - first_slot, k_max_active_slots) ||
@@ -71,7 +71,7 @@ void prepare_slots(ModelRuntime& runtime, int first_slot, int slots, int rows, F
 
 }  // namespace
 
-void prepare_solo(ModelRuntime& runtime, int rows,
+void prepare_solo(Model& runtime, int rows,
                   const std::function<void(std::span<const int32_t>)>& dispatch) {
     prepare_slots(runtime, 0, 1, rows, [&](const auto&) {
         const std::vector<int32_t> tokens(rows);
@@ -79,7 +79,7 @@ void prepare_solo(ModelRuntime& runtime, int rows,
     });
 }
 
-void prepare_batch(ModelRuntime& runtime, WarmBatch batch) {
+void prepare_batch(Model& runtime, WarmBatch batch) {
     const auto [slots, rows, head, record_taps, use_tree, allow_graph, first_slot] = batch;
     prepare_slots(runtime, first_slot, slots, rows, [&](std::span<const SlotInput> inputs) {
         const bool masked = head == WarmHead::masked;
@@ -114,7 +114,7 @@ void prepare_batch(ModelRuntime& runtime, WarmBatch batch) {
     });
 }
 
-void prepare_decode(ModelRuntime& runtime, int slots, bool fast_head, bool record_taps,
+void prepare_decode(Model& runtime, int slots, bool fast_head, bool record_taps,
                     int first_slot, bool warm_dense) {
     WarmBatch batch{.slots = slots, .rows = slots, .first_slot = first_slot};
     prepare_batch(runtime, batch);
@@ -141,7 +141,7 @@ void prepare_decode(ModelRuntime& runtime, int slots, bool fast_head, bool recor
     }
 }
 
-void prepare_verify(ModelRuntime& runtime, int slots, int rows, bool fast_head, bool record_taps,
+void prepare_verify(Model& runtime, int slots, int rows, bool fast_head, bool record_taps,
                     bool use_tree, bool warm_dense) {
     prepare_batch(runtime, {slots, rows, WarmHead::greedy, record_taps});
     if (fast_head) {
