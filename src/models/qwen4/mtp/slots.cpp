@@ -36,7 +36,7 @@ void MtpDrafter::init_slots(int neural_slots, int suffix_slots, Stream stream) {
     (void)suffix_slots;
     const int target = std::clamp(neural_slots, 1, k_mtp_max_neural_slots);
     slots_initialized_ = true;
-    const int base_ctx = std::max({16, max_ctx_tokens_, rt_.state_->max_ctx});
+    const int base_ctx = std::max({16, max_ctx_tokens_, rt_.state_->kv.max_ctx});
     allocate_kv_pool(base_ctx, target, stream);
 }
 
@@ -541,7 +541,7 @@ void MtpDrafter::note_prompt_slot(int32_t slot_id, std::span<const int32_t> toke
     const int n = static_cast<int>(tokens.size());
     if (n <= 0 || taps_bf16_dev == nullptr) return;
     if (!slot_pool_.initialized()) {
-        allocate_kv_pool(std::max(max_ctx_tokens_, rt_.state_->max_ctx), 1, stream);
+        allocate_kv_pool(std::max(max_ctx_tokens_, rt_.state_->kv.max_ctx), 1, stream);
     }
     if (slot_id < 0 || slot_id >= slot_pool_.slot_count()) return;
     observe_tokens(tokens);

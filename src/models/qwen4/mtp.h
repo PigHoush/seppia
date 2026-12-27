@@ -68,7 +68,7 @@ static_assert(k_max_mtp_steps <= MtpBatchStaging::k_max_steps);
 
 class MtpDrafter final : public draft::Drafter {
   public:
-    MtpDrafter(Qwen4Runtime& rt, const draft::Settings& settings, int max_ctx_tokens);
+    MtpDrafter(Model& rt, const draft::Settings& settings, int max_ctx_tokens);
     ~MtpDrafter() noexcept override;
 
     MtpDrafter(const MtpDrafter&) = delete;
@@ -241,7 +241,7 @@ class MtpDrafter final : public draft::Drafter {
     void note_prompt_slot(int32_t slot_id, std::span<const int32_t> tokens,
                           const uint16_t* taps_bf16_dev, int start_token_pos, Stream stream);
 
-    Qwen4Runtime& rt_;
+    Model& rt_;
     std::unique_ptr<MtpWeights> weights_;
     kv::Format kv_fmt_ = kv::Format::fp8;
     float tau_ = 0.0f;
@@ -300,7 +300,7 @@ static_assert(std::is_same_v<decltype(&MtpDrafter::clear_caches), void (MtpDraft
 
 class HybridMtpDrafter final : public models::SuffixHybridMixin<MtpDrafter> {
   public:
-    HybridMtpDrafter(Qwen4Runtime& rt, const draft::Settings& settings, int max_ctx_tokens,
+    HybridMtpDrafter(Model& rt, const draft::Settings& settings, int max_ctx_tokens,
                      draft::Kind kind = draft::Kind::hybrid);
     ~HybridMtpDrafter() noexcept override = default;
 
@@ -337,7 +337,7 @@ inline constexpr std::size_t k_stage_conf_off =
     math::align_up(sizeof(MtpStepStage), std::size_t{64});
 inline constexpr std::size_t k_host_conf_off = 2048;
 
-std::unique_ptr<draft::Drafter> make_mtp_drafter(Qwen4Runtime& rt, draft::Kind kind,
+std::unique_ptr<draft::Drafter> make_mtp_drafter(Model& rt, draft::Kind kind,
                                                  const draft::Settings& settings,
                                                  int max_ctx_tokens);
 

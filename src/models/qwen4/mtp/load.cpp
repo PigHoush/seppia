@@ -59,7 +59,7 @@ int resolve_mtp_vocab_override(int vocab) {
 
 }  // namespace
 
-MtpDrafter::MtpDrafter(Qwen4Runtime& rt, const draft::Settings& settings, int max_ctx_tokens)
+MtpDrafter::MtpDrafter(Model& rt, const draft::Settings& settings, int max_ctx_tokens)
     : rt_(rt),
       kv_fmt_(rt.cfg_.facts.has_fp8 ? kv::Format::fp8 : kv::Format::bf16),
       tau_(resolve_mtp_tau(settings)),
@@ -75,7 +75,7 @@ MtpDrafter::MtpDrafter(Qwen4Runtime& rt, const draft::Settings& settings, int ma
     tok_stage_done_ = cuda::Event::create();
     allocate_fixed_buffers();
     batch_staging_.init(rt_.stream());
-    if (max_ctx_tokens >= 16 && rt_.state_->max_ctx > 0) {
+    if (max_ctx_tokens >= 16 && rt_.state_->kv.max_ctx > 0) {
         allocate_kv_pool(max_ctx_tokens, 1, rt_.stream());
     }
 }
@@ -445,7 +445,7 @@ bool MtpDrafter::adopt_checkpoint(std::span<const int32_t> ctx_tokens, Stream) {
     return true;
 }
 
-HybridMtpDrafter::HybridMtpDrafter(Qwen4Runtime& rt, const draft::Settings& settings,
+HybridMtpDrafter::HybridMtpDrafter(Model& rt, const draft::Settings& settings,
                                    int max_ctx_tokens, draft::Kind kind)
     : SuffixHybridMixin("seppia.qwen4.hybrid_mtp.v1", settings, max_ctx_tokens,
                         rt.config().ple_image_token_id > 0 ? rt.config().ple_image_token_id : 248056,
@@ -528,7 +528,7 @@ draft::Proposal HybridMtpDrafter::advance(std::span<const int32_t> verified_toke
                           first_verified_pos, temperature, seed, stream);
 }
 
-std::unique_ptr<draft::Drafter> make_mtp_drafter(Qwen4Runtime& rt, draft::Kind kind,
+std::unique_ptr<draft::Drafter> make_mtp_drafter(Model& rt, draft::Kind kind,
                                                  const draft::Settings& settings,
                                                  int max_ctx_tokens) {
     if (kind == draft::Kind::hybrid ||
