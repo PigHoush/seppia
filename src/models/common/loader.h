@@ -304,6 +304,7 @@ struct DenseLoadConfig {
     bool repack_nvfp4_to_fp8 = false;
     bool allow_nvfp4_swizzle = true;
     bool allow_exl3 = true;
+    bool allow_exl3_transcode = true;
     bool allow_raw = true;
 };
 static_assert(!std::is_polymorphic_v<DenseLoadConfig>);
@@ -334,10 +335,13 @@ class Loader {
     static constexpr std::size_t k_quant_stage_cap_bytes = std::size_t{96} << 20;
     static constexpr std::size_t k_nvfp4_chunk_bytes = std::size_t{32} << 20;
     static constexpr std::size_t k_lora_fold_scratch_bytes = std::size_t{32} << 20;
+    static constexpr std::size_t k_exl3_batch_bytes = std::size_t{64} << 20;
 
     Loader(const checkpoint::Bundle& bundle, cuda::Uploader& uploader, cuda::Heap& heap,
            Stream stream, weights::DenseFormat target_dense, bool dense_fp8_repack = false,
-           bool allow_nvfp4_lt = false, const lora::Stack* lora_stack = nullptr);
+           bool allow_nvfp4_lt = false, const lora::Stack* lora_stack = nullptr,
+           weights::Exl3DenseMode exl3_dense_mode = weights::Exl3DenseMode::native,
+           bool retain_quantized_folds = false);
     ~Loader() noexcept;
 
     Loader(const Loader&) = delete;
@@ -355,6 +359,7 @@ class Loader {
     }
     int lora_tensors() const noexcept { return lora_tensors_; }
     std::size_t lora_bytes() const noexcept { return lora_bytes_; }
+    std::uint32_t read_exl3_bad_count() const;
 
     bool has_lora(std::string_view name) const noexcept {
         return lora_stack_ != nullptr && lora::has_entries(*lora_stack_, lora::Apply::fold, name);
@@ -415,7 +420,28 @@ class Loader {
                              std::string_view tag, void* wbf_ptr,
                              const lora::FoldLayout::Buffers& buffers);
     weights::Dense load_dense_lora(std::string_view name, int rows, int cols,
-                                   std::optional<weights::DenseFormat> force_fmt);
+                                   std::optional<weights::DenseFormat> force_fmt,
+                                   bool allow_fp8_repack);
+
+    std::uint32_t* ensure_exl3_bad_cnt();
+    std::size_t reserve_exl3_stage(std::size_t bytes);
+    void queue_exl3_transcode_slice(std::string_view stem, int rows, int cols,
+                                    std::byte* base_data, std::byte* base_scales, int row_offset);
+    void queue_bf16_to_q8_slice(std::string_view name, int rows, int cols, std::byte* base_data,
+                                std::byte* base_scales, int row_offset);
+    weights::Dense try_load_stacked_exl3_q8(std::span<const StackedPart> parts, int cols);
+
+    void load_mixed_half_float(const checkpoint::TensorInfo& t, std::size_t half_idx,
+                               int num_experts, int inter, int hidden, std::byte* dst,
+                               bool on_host);
+    void load_mixed_half_quant(const checkpoint::TensorInfo& t, std::size_t half_idx,
+                               int num_experts, int inter, int hidden, std::byte* dst,
+                               bool on_host, weights::ExpertFormat target_fmt,
+                               std::size_t dst_half_bytes);
+    void load_mixed_separate_gate_up(const checkpoint::TensorInfo& wg,
+                                     const checkpoint::TensorInfo& wu, int num_experts, int inter,
+                                     int hidden, std::byte* dst, bool on_host,
+                                     weights::ExpertFormat target_fmt, std::size_t dst_half_bytes);
 
     weights::Dense upload_s8tc(std::span<const model::QuantizedProjection::Part> parts,
                                const model::QuantizedProjection& layout);
@@ -424,13 +450,27 @@ class Loader {
     weights::Dense upload_fp8_repack(std::span<const model::QuantizedProjection::Part> parts,
                                      const model::QuantizedProjection& layout);
 
+    struct Exl3TranscodeJob {
+        std::size_t tr_off = 0;
+        std::size_t suh_off = 0;
+        std::size_t svh_off = 0;
+        std::byte* dst_data = nullptr;
+        std::byte* dst_scales = nullptr;
+        int rows = 0;
+        int cols = 0;
+        int bits = 0;
+        bool is_bf16 = false;
+    };
+
     const checkpoint::Bundle& bundle_;
     cuda::Uploader& uploader_;
     cuda::Heap& heap_;
     Stream stream_;
     weights::DenseFormat target_dense_;
+    weights::Exl3DenseMode exl3_dense_mode_ = weights::Exl3DenseMode::native;
     bool dense_fp8_repack_ = false;
     bool allow_nvfp4_lt_ = false;
+    bool retain_quantized_folds_ = false;
     bool is_gguf_ = false;
     std::string hf_prefix_;
     const lora::Stack* lora_stack_ = nullptr;
@@ -438,11 +478,16 @@ class Loader {
     std::vector<cuda::UploadSlice> pending_slices_;
     std::vector<cuda::HostReadSlice> pending_host_;
     std::vector<model::Nvfp4SwizzleJob> pending_nvfp4_swizzle_;
+    std::vector<Exl3TranscodeJob> pending_exl3_transcode_;
     model::HostStage host_stage_;
 
     cuda::DeviceBuffer quant_stage_;
     cuda::DeviceBuffer s8tc_stage_;
     cuda::DeviceBuffer exl3_stage_;
+    std::size_t exl3_stage_used_ = 0;
+    cuda::DeviceBuffer exl3_f32_stage_;
+    cuda::DeviceBuffer exl3_bad_cnt_;
+    cuda::DeviceBuffer mixed_stage_;
     lora::FoldArena fold_arena_;
 
     std::vector<std::byte> nvfp4_raw_;
@@ -452,6 +497,7 @@ class Loader {
     std::unordered_set<std::string> lora_applied_;
     int lora_tensors_ = 0;
     std::size_t lora_bytes_ = 0;
+    bool exl3_mcg_verified_ = false;
     bool staging_ever_allocated_ = false;
 };
 static_assert(!std::is_polymorphic_v<Loader>);

@@ -630,13 +630,6 @@ gate_apply_kernel(const float* __restrict__ h, const float* __restrict__ msg,
 }
 
 __global__ void __launch_bounds__(k_nt)
-softcap_kernel(float* __restrict__ logits, std::size_t elems, float cap, float inv_cap) {
-    const std::size_t idx =
-        static_cast<std::size_t>(blockIdx.x) * k_nt + static_cast<std::size_t>(threadIdx.x);
-    if (idx < elems) logits[idx] = cap * tanhf(logits[idx] * inv_cap);
-}
-
-__global__ void __launch_bounds__(k_nt)
 put_rows_kernel(const uint16_t* __restrict__ src, int count, int hidden, float* __restrict__ dst) {
     const std::size_t idx =
         static_cast<std::size_t>(blockIdx.x) * k_nt + static_cast<std::size_t>(threadIdx.x);
@@ -1836,14 +1829,6 @@ void gate_apply(const float* h, const float* msg, const float* f, const float* g
     if (tokens <= 0) return;
     detail::gate_apply_kernel<<<static_cast<unsigned>(tokens), detail::k_nt, 0, stream>>>(
         h, msg, f, g, norm_w, hidden, static_cast<uint16_t*>(out_bf16));
-    CUDA_CHECK(cudaGetLastError());
-}
-
-void softcap_inplace(float* logits, std::size_t elems, float cap, Stream stream) {
-    if (elems == 0 || cap <= 0.0f) return;
-    const unsigned grid =
-        static_cast<unsigned>((elems + detail::k_nt - 1u) / static_cast<std::size_t>(detail::k_nt));
-    detail::softcap_kernel<<<grid, detail::k_nt, 0, stream>>>(logits, elems, cap, 1.0f / cap);
     CUDA_CHECK(cudaGetLastError());
 }
 

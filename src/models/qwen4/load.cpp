@@ -85,9 +85,10 @@ HcWeights load_hc(models::Loader& ld, weights::DenseFormat target_dense,
         const std::string dn_name = p + "input_mix_weight_down.weight";
         const std::string inj_name = p + "block_inject_weight.weight";
         const StackedPart di_parts[2] = {{dn_name, hc_lowrank}, {inj_name, hc_count}};
-        if (with_inject && !force_fmt.has_value() && ld.can_stack_float(di_parts)) {
+        if (with_inject && !force_fmt.has_value()) {
             hc.down_inject = ld.load_dense_stacked(di_parts, hc_dim, hc_cfg);
-        } else {
+        }
+        if (hc.down_inject.data == nullptr) {
             hc.down = ld.load_dense(dn_name, hc_lowrank, hc_dim, hc_cfg);
             if (with_inject) {
                 hc.inject = ld.load_dense(inj_name, hc_count, hc_dim, inj_cfg);
@@ -217,7 +218,7 @@ std::unique_ptr<Weights> load_checkpoint_weights(const RuntimeConfig& cfg, const
     const bool allow_nvfp4_lt =
         cfg.facts.has_block_scaled_mma && kernels::blas::supports_nvfp4_gemm();
     models::Loader ld(bundle, uploader, w->heap, stream, dense_fmt, dense_fp8_repack,
-                      allow_nvfp4_lt, lora_stack.get());
+                      allow_nvfp4_lt, lora_stack.get(), cfg.profile.precision.exl3_dense, true);
 
     const int hidden = model.hidden;
     const int vocab = model.vocab_size;
@@ -287,6 +288,7 @@ std::unique_ptr<Weights> load_checkpoint_weights(const RuntimeConfig& cfg, const
                                    .allow_s8tc = allow_head_s8tc,
                                    .allow_fp8_repack = false,
                                    .allow_nvfp4_swizzle = false,
+                                   .allow_exl3_transcode = false,
                                });
     if (w->lm_head.format == weights::DenseFormat::nvfp4) {
         w->lm_head.nvfp4_act_mode = weights::Nvfp4ActMode::a16_only;
@@ -373,9 +375,8 @@ std::unique_ptr<Weights> load_checkpoint_weights(const RuntimeConfig& cfg, const
                 const std::string kn = ap + "k_proj.weight";
                 const std::string vn = ap + "v_proj.weight";
                 const StackedPart qkv_parts[3] = {{qn, q_rows}, {kn, kv_rows}, {vn, kv_rows}};
-                if (ld.can_stack_float(qkv_parts)) {
-                    lw.qsa.qkv = ld.load_dense_stacked(qkv_parts, hidden);
-                } else {
+                lw.qsa.qkv = ld.load_dense_stacked(qkv_parts, hidden);
+                if (lw.qsa.qkv.data == nullptr) {
                     lw.qsa.q = ld.load_dense(qn, q_rows, hidden);
                     lw.qsa.k = ld.load_dense(kn, kv_rows, hidden);
                     lw.qsa.v = ld.load_dense(vn, kv_rows, hidden);
@@ -464,11 +465,12 @@ std::unique_ptr<Weights> load_checkpoint_weights(const RuntimeConfig& cfg, const
                                  "qwen4 load: failed to slice stacked gdn.ba");
                     lw.gdn.ba = *ba_slice;
                     lw.gdn.qkv_z_has_ba = true;
-                } else if (ld.can_stack_float(qkvz2)) {
-                    lw.gdn.qkv_z = ld.load_dense_stacked(qkvz2, hidden);
                 } else {
-                    lw.gdn.qkv = ld.load_dense(qkv_n, gdn_qkv_dim, hidden);
-                    lw.gdn.z = ld.load_dense(z_n, gdn_val_dim, hidden);
+                    lw.gdn.qkv_z = ld.load_dense_stacked(qkvz2, hidden);
+                    if (lw.gdn.qkv_z.data == nullptr) {
+                        lw.gdn.qkv = ld.load_dense(qkv_n, gdn_qkv_dim, hidden);
+                        lw.gdn.z = ld.load_dense(z_n, gdn_val_dim, hidden);
+                    }
                 }
                 if (!lw.gdn.qkv_z_has_ba) {
                     if (ld.can_stack_float(ba2)) {
@@ -580,6 +582,8 @@ std::unique_ptr<Weights> load_checkpoint_weights(const RuntimeConfig& cfg, const
     ld.flush();
     uploader.drain();
     cuda::sync_setup(stream);
+    SEPPIA_CHECK(ld.read_exl3_bad_count() == 0u,
+                 "qwen4 load: nonfinite or FP16-overflow weight during q8_0 quantization");
     if (lora_stack) {
         lora::verify_all_applied(*lora_stack, lora::Apply::fold, ld.lora_applied_targets(),
                                  "qwen4 load");
@@ -761,7 +765,7 @@ std::unique_ptr<MtpWeights> load_mtp_weights(const RuntimeConfig& cfg, const Mod
     const bool allow_nvfp4_lt =
         cfg.facts.has_block_scaled_mma && kernels::blas::supports_nvfp4_gemm();
     models::Loader ld(bundle, uploader, w->heap, stream, dense_fmt, dense_fp8_repack,
-                      allow_nvfp4_lt);
+                      allow_nvfp4_lt, nullptr, cfg.profile.precision.exl3_dense);
 
     const int hidden = model.hidden;
     const int hc_count = model.hc_count > 0 ? model.hc_count : k_hc_count;
@@ -846,9 +850,8 @@ std::unique_ptr<MtpWeights> load_mtp_weights(const RuntimeConfig& cfg, const Mod
         const std::string kn = ap + "k_proj.weight";
         const std::string vn = ap + "v_proj.weight";
         const StackedPart qkv_parts[3] = {{qn, q_rows}, {kn, kv_rows}, {vn, kv_rows}};
-        if (ld.can_stack_float(qkv_parts)) {
-            lw.qsa.qkv = ld.load_dense_stacked(qkv_parts, hidden);
-        } else {
+        lw.qsa.qkv = ld.load_dense_stacked(qkv_parts, hidden);
+        if (lw.qsa.qkv.data == nullptr) {
             lw.qsa.q = ld.load_dense(qn, q_rows, hidden);
             lw.qsa.k = ld.load_dense(kn, kv_rows, hidden);
             lw.qsa.v = ld.load_dense(vn, kv_rows, hidden);
@@ -889,6 +892,8 @@ std::unique_ptr<MtpWeights> load_mtp_weights(const RuntimeConfig& cfg, const Mod
     ld.flush();
     uploader.drain();
     cuda::sync_setup(stream);
+    SEPPIA_CHECK(ld.read_exl3_bad_count() == 0u,
+                 "qwen4 mtp load: nonfinite or FP16-overflow weight during q8_0 quantization");
     ld.release_scratch();
     models::repack_moe_s8tc_layer(w->layer.moe.experts, nullptr, nullptr, experts, moe_inter,
                                   hidden, stream);
