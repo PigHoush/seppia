@@ -15,15 +15,16 @@
 #include "kernels/head/pruned_unembed.h"
 #include "kernels/moe/cache.h"
 #include "kernels/moe/moe.h"
-#include "models/common/elastic_vmm.h"
 #include "models/common/graph.h"
 #include "models/common/hybrid.h"
+#include "models/common/kv_lifecycle.h"
 #include "models/common/model.h"
 #include "models/common/pruned_head.h"
-#include "models/common/vision/vit_merger.h"
 #include "models/common/sampler.h"
 #include "models/common/spec/policy.h"
 #include "models/common/spill_moe.h"
+#include "models/common/step_graph.h"
+#include "models/common/vision/vit_merger.h"
 #include "models/qwen35/arch.h"
 #include "models/qwen35/probe.h"
 #include "nn/ctx.h"
@@ -75,52 +76,16 @@ constexpr uint8_t step_row_bucket_for(int rows) noexcept {
     return 128;
 }
 
-enum class StepHeadKind : uint8_t {
-    pruned_argmax = 0,
-    pruned_topk = 1,
-    dense_logits = 2,
-    prefill_last = 3,
-};
-
-enum class StepKind : uint8_t {
-    linear_decode = 0,
-    batch_verify = 1,
-    solo_verify_only = 2,
-    solo_drafter_mega = 3,
-};
-
 inline constexpr uint8_t k_step_flag_paged = 1u << 0;
 inline constexpr uint8_t k_step_flag_cvec_steer = 1u << 1;
-inline constexpr uint8_t k_step_flag_has_modifiers = 1u << 2;
-inline constexpr uint8_t k_step_flag_has_bitmask = 1u << 3;
-inline constexpr uint8_t k_step_flag_batch_tree = 1u << 4;
-inline constexpr uint8_t k_step_flag_draft_ctx_proj = 1u << 5;
-inline constexpr uint8_t k_step_flag_solo_tree = 1u << 6;
+inline constexpr uint8_t k_step_flag_batch_tree = 1u << 2;
+inline constexpr uint8_t k_step_flag_draft_ctx_proj = 1u << 3;
+inline constexpr uint8_t k_step_flag_solo_tree = 1u << 4;
+inline constexpr uint8_t k_step_flag_prefill_last = 1u << 5;
 
-struct StepGraphKey {
-    uint8_t bucket_rows = 1;
-    StepHeadKind head_kind = StepHeadKind::dense_logits;
-    StepKind mode = StepKind::linear_decode;
-    uint8_t flags = 0;
-    uint8_t bucket_slots = 1;
-
-    constexpr bool paged() const noexcept { return (flags & k_step_flag_paged) != 0u; }
-    constexpr bool has_cvec_steer() const noexcept {
-        return (flags & k_step_flag_cvec_steer) != 0u;
-    }
-    constexpr bool has_modifiers() const noexcept {
-        return (flags & k_step_flag_has_modifiers) != 0u;
-    }
-    constexpr bool has_bitmask() const noexcept {
-        return (flags & k_step_flag_has_bitmask) != 0u;
-    }
-    constexpr bool batch_tree() const noexcept { return (flags & k_step_flag_batch_tree) != 0u; }
-    constexpr bool draft_ctx_proj() const noexcept {
-        return (flags & k_step_flag_draft_ctx_proj) != 0u;
-    }
-    constexpr bool solo_tree() const noexcept { return (flags & k_step_flag_solo_tree) != 0u; }
-    constexpr bool operator==(const StepGraphKey&) const noexcept = default;
-};
+constexpr bool has_step_flag(const model::StepKey& k, uint8_t bit) noexcept {
+    return (k.flags & bit) != 0u;
+}
 
 struct StepInDev {
     int32_t tokens[k_max_step_rows]{};
@@ -149,53 +114,6 @@ struct StepOutDev {
 };
 static_assert(std::is_trivially_copyable_v<StepOutDev>);
 static_assert(!std::is_polymorphic_v<StepOutDev>);
-
-struct StepIoHostBlock {
-    StepInDev in{};
-    StepOutDev out{};
-};
-static_assert(std::is_trivially_copyable_v<StepIoHostBlock>);
-static_assert(!std::is_polymorphic_v<StepIoHostBlock>);
-
-struct StepIoBuffer {
-    cuda::MappedHost mapped;
-    std::vector<std::byte> pageable;
-    StepIoHostBlock* host_block = nullptr;
-    StepIoHostBlock* mapped_dev_block = nullptr;
-    bool is_mapped = false;
-
-    void allocate() {
-        mapped.reset();
-        pageable.clear();
-        host_block = nullptr;
-        mapped_dev_block = nullptr;
-        is_mapped = false;
-        if (auto m = cuda::try_map(sizeof(StepIoHostBlock))) {
-            mapped = std::move(*m);
-            host_block = static_cast<StepIoHostBlock*>(mapped.data());
-            mapped_dev_block = static_cast<StepIoHostBlock*>(mapped.device_ptr());
-            *host_block = {};
-            is_mapped = (host_block != nullptr && mapped_dev_block != nullptr);
-            if (is_mapped) return;
-            mapped.reset();
-            host_block = nullptr;
-            mapped_dev_block = nullptr;
-        }
-        perf::state().note("mapped_io_fallback",
-                           "qwen35: StepIn/StepOut fell back to pageable host memory");
-        pageable.assign(sizeof(StepIoHostBlock), std::byte{0});
-        host_block = reinterpret_cast<StepIoHostBlock*>(pageable.data());
-    }
-
-    StepInDev* in_host() noexcept { return host_block ? &host_block->in : nullptr; }
-    StepOutDev* out_host() noexcept { return host_block ? &host_block->out : nullptr; }
-    const StepInDev* in_mapped_dev() const noexcept {
-        return mapped_dev_block ? &mapped_dev_block->in : nullptr;
-    }
-    StepOutDev* out_mapped_dev() noexcept {
-        return mapped_dev_block ? &mapped_dev_block->out : nullptr;
-    }
-};
 
 struct PrefillSlotSlice {
     int32_t slot_id = 0;
@@ -313,166 +231,21 @@ inline kernels::gdn::Shape make_gdn_shape(const ModelConfig& model, std::size_t 
     const std::size_t slots_u = static_cast<std::size_t>(active_slots > 1 ? active_slots : 1);
     const std::size_t per_slot_bytes =
         num_gdn_layers * (shape.recurrent_state_elems() + shape.conv_state_elems()) * sizeof(float);
-    shape.persist_state_l2 = l2_persist_enabled && l2_bytes > 0 &&
-                             slots_u * per_slot_bytes * 10u <= l2_bytes * 9u;
+    shape.persist_state_l2 =
+        l2_persist_enabled && l2_bytes > 0 && slots_u * per_slot_bytes * 10u <= l2_bytes * 9u;
     return shape;
 }
-
-struct State {
-    kv::Format kv_fmt = kv::Format::int8;
-    int max_ctx = 0;
-    int num_full = 0;
-    int num_gdn = 0;
-    bool kv_vmm = false;
-    bool batch_pool_initialized = false;
-
-    int max_slots = 1;
-    int checkpoint_slots = 0;
-    int total_slots = 1;
-    int max_kv_pages = 0;
-    int mapped_kv_pages = 0;
-    int init_mapped_kv_pages = 1;
-    int max_pages_per_slot = 0;
-    int fitted_spec_verify_rows = 0;
-    int batch_logits_rows = 0;
-
-    int64_t k_page_stride_bytes = 0;
-    int64_t v_page_stride_bytes = 0;
-    int64_t aux_page_stride_bytes = 0;
-    int64_t sink_slot_stride_bytes = 0;
-    int64_t win_slot_stride_bytes = 0;
-    int64_t gdn_conv_slot_stride_elems = 0;
-    int64_t gdn_rec_layer_stride_elems = 0;
-    int64_t gdn_rec_slot_stride_elems = 0;
-
-    std::vector<cuda::Heap> k_heaps;
-    std::vector<cuda::Heap> v_heaps;
-    std::vector<cuda::Heap> aux_heaps;
-    std::vector<void*> k_cache;
-    std::vector<void*> v_cache;
-    std::vector<void*> aux_cache;
-    cuda::Arena kv_arena;
-
-    cuda::Arena seal_arena;
-    std::vector<void*> k_sink;
-    std::vector<void*> v_sink;
-    std::vector<void*> k_win;
-    std::vector<void*> v_win;
-    cuda::Arena seal_stash_arena;
-    std::vector<void*> seal_kv_stash;
-
-    cuda::Arena gdn_arena;
-    std::array<std::vector<float*>, 2> gdn_conv;
-    float* gdn_rec_base = nullptr;
-    std::vector<float*> gdn_rec;
-
-    cuda::Arena gdn_stash_arena;
-    int gdn_stash_max_rows = 0;
-    std::array<std::vector<__nv_bfloat16*>, 2> gdn_qkv_conv_stash;
-    std::array<std::vector<__nv_bfloat16*>, 2> gdn_conv_in_stash;
-    std::array<std::vector<__nv_bfloat16*>, 2> gdn_a_stash;
-    std::array<std::vector<__nv_bfloat16*>, 2> gdn_b_stash;
-    std::array<kernels::gdn::CommitLayerArgs*, 2> dev_gdn_commit_descs{nullptr, nullptr};
-    PendingGdnState pending_gdn{};
-
-    cuda::Arena fixed_arena;
-    cuda::DeviceBuffer q8_workspace;
-    StepInDev* dev_step_in = nullptr;
-    StepOutDev* dev_step_out = nullptr;
-    float* dev_batch_logits = nullptr;
-    __nv_bfloat16* dev_final_h = nullptr;
-    __nv_bfloat16* dev_embed_stage = nullptr;
-    int32_t* dev_block_tables = nullptr;
-    kernels::SlotInput* dev_batch_slots = nullptr;
-    kernels::TreeSpec* dev_batch_trees = nullptr;
-    kernels::TreeSpec* dev_tree_spec = nullptr;
-    kernels::TreeCommit* dev_flush_tree_commit = nullptr;
-    kernels::SlotInput* dev_flush_gdn_slots = nullptr;
-    int32_t* dev_flush_gdn_accepted = nullptr;
-    kernels::SlotTreeCommit* dev_flush_gdn_commits = nullptr;
-    int32_t* dev_gdn_head_counters = nullptr;
-    void* router_scratch = nullptr;
-    std::size_t router_scratch_bytes = 0;
-    uint32_t* router_counters = nullptr;
-    std::size_t router_counter_bytes = 0;
-    void* moe_scratch = nullptr;
-    std::size_t moe_scratch_bytes = 0;
-    uint32_t* moe_counters = nullptr;
-    std::size_t moe_counter_bytes = 0;
-    int32_t* dev_topk_ids = nullptr;
-    float* dev_topk_vals = nullptr;
-    cuda::Arena taps_arena;
-    uint16_t* dev_taps = nullptr;
-    int taps_capacity_rows = 0;
-    int taps_capacity_slots = 0;
-    cuda::Arena mrope_arena;
-
-    StepIoBuffer step_io{};
-    cuda::PinnedHost prefill_tok_pinned;
-    std::array<int32_t*, 2> host_prefill_tokens{nullptr, nullptr};
-    std::array<cuda::Event, 2> ev_prefill_tok_done;
-    std::array<bool, 2> prefill_tok_in_flight{false, false};
-    int prefill_tok_ring_slot = 0;
-    int prefill_tok_cap = 0;
-    cuda::PinnedHost prefill_embed_pinned;
-    cuda::Event ev_prefill_embed_done;
-    bool prefill_embed_in_flight = false;
-    std::size_t prefill_embed_cap_bytes = 0;
-    cuda::PinnedHost spec_io_pinned;
-    int32_t* host_draft_count = nullptr;
-    int32_t* host_draft_tokens = nullptr;
-    kernels::TreeSpec* host_batch_trees = nullptr;
-    kernels::SlotInput* host_flush_gdn_slots = nullptr;
-    int32_t* host_flush_gdn_accepted = nullptr;
-    kernels::SlotTreeCommit* host_flush_gdn_commits = nullptr;
-    kernels::TreeCommit* host_flush_tree_commit = nullptr;
-    draft::TreeDraftMeta* host_tree_meta = nullptr;
-    int32_t* host_page_updates = nullptr;
-    std::vector<uint32_t> host_spec_bitmask;
-    std::vector<std::vector<int32_t>> host_block_tables;
-    std::array<int64_t, k_max_total_slots> rope_pos_delta{};
-    int32_t solo_linear_token = 0;
-    int32_t solo_linear_accepted = 0;
-    SlotError solo_linear_error = SlotError::none;
-
-    cuda::Arena decode_scratch;
-    cuda::Arena prefill_scratch;
-    std::size_t prefill_scratch_cap_bytes = 0;
-    int prefill_chunk_cap = 0;
-    int prefill_scratch_hwm = 0;
-    int prefill_measured_kv_len = 0;
-
-    model::PrunedHead pruned_unembed{};
-    models::Sampler sampler;
-
-    cuda::OwnedStream aux_stream;
-    cuda::Event fork_event;
-    cuda::Event join_event;
-    cuda::OwnedStream draft_bg_stream;
-    cuda::Event draft_fork_event;
-    cuda::Event draft_join_event;
-    cuda::Event ev_in_consumed;
-    cuda::Event ev_flush_gdn_h2d_done;
-    bool step_in_in_flight = false;
-    bool flush_gdn_h2d_in_flight = false;
-
-    cuda::DmaBatch dma_batch;
-    cuda::VmmReservoir vmm_reservoir;
-    SpillMoe::PrefillGuard* active_spill_prefill = nullptr;
-    int pending_spill_settle_rows = 0;
-    l2::Persist l2_persist;
-};
 
 std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfig& model,
                                       Stream stream);
 
-class Qwen35Runtime final : public ModelRuntime {
+class Model final : public models::Model {
   public:
-    Qwen35Runtime(const RuntimeConfig& cfg, edit::Plan edit_plan);
-    ~Qwen35Runtime() noexcept override;
+    Model(const RuntimeConfig& cfg, edit::Plan edit_plan);
+    ~Model() noexcept override;
 
-    Qwen35Runtime(const Qwen35Runtime&) = delete;
-    Qwen35Runtime& operator=(const Qwen35Runtime&) = delete;
+    Model(const Model&) = delete;
+    Model& operator=(const Model&) = delete;
 
     const ModelConfig& config() const noexcept override { return model_; }
     const gpu::Facts& facts() const noexcept override { return cfg_.facts; }
@@ -488,15 +261,13 @@ class Qwen35Runtime final : public ModelRuntime {
     FamilyCaps family_caps() const noexcept override { return family().caps; }
     int vocab_size() const noexcept override { return model_.vocab_size; }
     int logits_row_stride() const noexcept override { return model_.vocab_size; }
-    int max_ctx_tokens() const noexcept override { return state_->max_ctx; }
-    kv::Format kv_format() const noexcept override { return state_->kv_fmt; }
+    int max_ctx_tokens() const noexcept override { return kv_.max_ctx; }
+    kv::Format kv_format() const noexcept override { return kv_.format; }
     std::size_t kv_bytes_for(int ctx_tokens) const noexcept override {
-        return total_kv_bytes(state_->kv_fmt, ctx_tokens, model_);
+        return total_kv_bytes(kv_.format, ctx_tokens, model_);
     }
     bool has_vision() const noexcept override { return vision_ != nullptr; }
-    bool pruned_unembed_active() const noexcept override {
-        return state_ != nullptr && state_->pruned_unembed.ready;
-    }
+    bool pruned_unembed_active() const noexcept override { return pruned_head_.ready; }
     image::GridSpec vision_grid() const noexcept override {
         return image::GridSpec{.tile_px = vision_kernels::k_tile_px};
     }
@@ -514,7 +285,7 @@ class Qwen35Runtime final : public ModelRuntime {
     void bind_drafter(draft::Drafter* drafter) override;
     BatchSpec batch_spec() const noexcept override;
     std::vector<gpu::Backing> working_arenas() const override {
-        return arena_backings(state_->decode_scratch, state_->prefill_scratch, state_->fixed_arena);
+        return arena_backings(decode_scratch_, prefill_scratch_, fixed_arena_);
     }
     void init_batch_pool(const PoolConfig& cfg) override;
     void warm_batch_graphs(std::span<const int> slot_buckets,
@@ -565,6 +336,9 @@ class Qwen35Runtime final : public ModelRuntime {
                               CancelToken cancel, std::span<const int32_t> prompt_ids = {},
                               const SpecRoundHook* hook = nullptr) override;
     void copy_logits_to_host(const float* logits_dev, std::span<float> out_host) const override;
+    bool can_sleep_to_ram() const noexcept override {
+        return weights_ != nullptr && weights_->heap.can_park_to_host();
+    }
     bool sleep_to_ram(std::size_t ram_floor_bytes) override;
     bool wake_from_ram() override;
     void clear_caches() override;
@@ -585,8 +359,10 @@ class Qwen35Runtime final : public ModelRuntime {
 
     const Weights& weights() const noexcept { return *weights_; }
     const RuntimeConfig& runtime_config() const noexcept { return cfg_; }
-    const State& runtime_state() const noexcept { return *state_; }
-    const __nv_bfloat16* final_hidden_dev() const noexcept { return state_->dev_final_h; }
+    const __nv_bfloat16* final_hidden_dev() const noexcept { return dev_final_h_; }
+    const model::PrunedHead& pruned_head() const noexcept { return pruned_head_; }
+    const cuda::DeviceBuffer& q8_workspace() const noexcept { return q8_workspace_; }
+    std::span<const int64_t> rope_pos_delta() const noexcept { return rope_pos_delta_; }
 
     void run_dense_proj(nn::Ctx& c, nn::Tensor<const __nv_bfloat16> x, const weights::Dense& w,
                         nn::Tensor<__nv_bfloat16> out, bool x_q8_ready = false,
@@ -605,13 +381,18 @@ class Qwen35Runtime final : public ModelRuntime {
     std::size_t measure_fixed_overhead_bytes() const noexcept;
     int prefill_chunk_cap() const noexcept;
     bool can_overlap_draft_ctx_proj(int rows) const noexcept;
-    uint8_t current_step_flags(bool paged, bool has_mods = false, bool has_mask = false,
-                               bool draft_ctx_proj = false) const noexcept;
+    uint8_t current_step_flags(bool paged, bool draft_ctx_proj = false) const noexcept;
+    model::StepKey make_step_key(uint16_t bucket_rows, uint16_t bucket_slots,
+                                 model::StepHeadKind head_kind, model::StepKind step_kind,
+                                 uint8_t flags) const noexcept;
+    model::ElasticKvArgs elastic_kv_args(bool invalidate_graphs);
     void clear_all_graphs() noexcept;
     void set_l2_window_suspended(bool suspend) noexcept;
+    void drain_prefill_tok_ring();
+    void reset_gdn_slot(int32_t slot_id, Stream stream);
     void allocate_gdn_stash(int max_rows);
     void upload_gdn_commit_descs(Stream stream);
-    std::size_t measure_decode_scratch_bytes(int max_rows) const;
+    std::size_t measure_decode_scratch_bytes(int max_rows);
     void ensure_decode_scratch();
     std::size_t measure_prefill_scratch_bytes(int chunk_tokens, int max_kv_len) const;
     void allocate_scratch();
@@ -619,12 +400,10 @@ class Qwen35Runtime final : public ModelRuntime {
     void ensure_taps_capacity(int rows, int slots);
     void ensure_pool_initialized();
     void ensure_unpaged_kv_pages(int needed_tokens);
-    void wait_step_in_consumed();
     void stage_embed_if_host(std::span<const int32_t> tokens, Stream stream);
     void flush_pending_gdn_if_needed(Stream stream);
     void seal_step_all_layers(int m, const int32_t* block_table, Stream stream) const;
-    void stage_step_in(const StepInDev& in, Stream stream);
-    model::GraphCaptureResult run_step_graph(const StepGraphKey& key, bool allow_graph,
+    model::GraphCaptureResult run_step_graph(const model::StepKey& key, bool allow_graph,
                                              const BatchStepSlots* bs,
                                              const BatchRequest* sample_req);
     void run_linear_layer(nn::Ctx& c, const LayerWeights& lw, int gdn_idx,
@@ -642,7 +421,7 @@ class Qwen35Runtime final : public ModelRuntime {
                              const kernels::TreeSpec* solo_tree_spec,
                              const int32_t* mrope_thw_dev, bool x_q8_ready, bool& post_q8_ready,
                              std::span<const PrefillSlotSlice> pf_slices = {}) const;
-    void forward_step(nn::Ctx& c, const StepGraphKey& key, const BatchStepSlots* bs) const;
+    void forward_step(nn::Ctx& c, const model::StepKey& key, const BatchStepSlots* bs);
     void run_prefill_chunk(std::span<const int32_t> tokens, std::span<const PrefillSlotSlice> slices,
                            const uint16_t* vision_embeds_dev,
                            std::span<const int32_t> vision_dst_rows,
@@ -654,9 +433,130 @@ class Qwen35Runtime final : public ModelRuntime {
     edit::Plan edit_plan_;
     cuda::OwnedStream stream_;
     std::unique_ptr<Weights> weights_;
-    std::unique_ptr<State> state_;
     std::unique_ptr<vision::VitMergerEncoder> vision_;
     draft::Drafter* drafter_ = nullptr;
+    nn::LmHead lm_head_{};
+
+    model::PagedKv kv_;
+    model::KvSlots slots_{};
+    model::StepIo<StepInDev, StepOutDev> step_io_{};
+    model::PrunedHead pruned_head_{};
+    models::Sampler sampler_{};
+    model::StepGraphCache<std::monostate, 2 * k_step_graph_cache_cap> step_graphs_{};
+
+    int num_full_ = 0;
+    int num_gdn_ = 0;
+    bool kv_vmm_ = false;
+    bool batch_pool_initialized_ = false;
+    int total_slots_ = 1;
+    int fitted_spec_verify_rows_ = 0;
+    int batch_logits_rows_ = 0;
+    int32_t device_index_ = 0;
+    uint64_t lora_hash_ = 0;
+    uint64_t edit_plan_hash_ = 0;
+
+    cuda::Arena kv_arena_;
+    cuda::Arena seal_arena_;
+    cuda::Arena seal_stash_arena_;
+    std::vector<void*> seal_kv_stash_;
+
+    int64_t gdn_conv_slot_stride_elems_ = 0;
+    int64_t gdn_rec_layer_stride_elems_ = 0;
+    int64_t gdn_rec_slot_stride_elems_ = 0;
+    cuda::Arena gdn_arena_;
+    std::array<std::vector<float*>, 2> gdn_conv_;
+    float* gdn_rec_base_ = nullptr;
+    std::vector<float*> gdn_rec_;
+
+    cuda::Arena gdn_stash_arena_;
+    int gdn_stash_max_rows_ = 0;
+    std::array<std::vector<__nv_bfloat16*>, 2> gdn_qkv_conv_stash_;
+    std::array<std::vector<__nv_bfloat16*>, 2> gdn_conv_in_stash_;
+    std::array<std::vector<__nv_bfloat16*>, 2> gdn_a_stash_;
+    std::array<std::vector<__nv_bfloat16*>, 2> gdn_b_stash_;
+    std::array<kernels::gdn::CommitLayerArgs*, 2> dev_gdn_commit_descs_{nullptr, nullptr};
+    PendingGdnState pending_gdn_{};
+
+    cuda::Arena fixed_arena_;
+    cuda::DeviceBuffer q8_workspace_;
+    StepInDev* dev_step_in_ = nullptr;
+    StepOutDev* dev_step_out_ = nullptr;
+    float* dev_batch_logits_ = nullptr;
+    __nv_bfloat16* dev_final_h_ = nullptr;
+    __nv_bfloat16* dev_embed_stage_ = nullptr;
+    int32_t* dev_block_tables_ = nullptr;
+    kernels::SlotInput* dev_batch_slots_ = nullptr;
+    kernels::TreeSpec* dev_batch_trees_ = nullptr;
+    kernels::TreeSpec* dev_tree_spec_ = nullptr;
+    kernels::TreeCommit* dev_flush_tree_commit_ = nullptr;
+    kernels::SlotInput* dev_flush_gdn_slots_ = nullptr;
+    int32_t* dev_flush_gdn_accepted_ = nullptr;
+    kernels::SlotTreeCommit* dev_flush_gdn_commits_ = nullptr;
+    int32_t* dev_gdn_head_counters_ = nullptr;
+    void* router_scratch_ = nullptr;
+    std::size_t router_scratch_bytes_ = 0;
+    uint32_t* router_counters_ = nullptr;
+    std::size_t router_counter_bytes_ = 0;
+    void* moe_scratch_ = nullptr;
+    std::size_t moe_scratch_bytes_ = 0;
+    uint32_t* moe_counters_ = nullptr;
+    std::size_t moe_counter_bytes_ = 0;
+    int32_t* dev_topk_ids_ = nullptr;
+    float* dev_topk_vals_ = nullptr;
+    cuda::Arena taps_arena_;
+    uint16_t* dev_taps_ = nullptr;
+    int taps_capacity_rows_ = 0;
+    int taps_capacity_slots_ = 0;
+    cuda::Arena mrope_arena_;
+
+    cuda::PinnedHost prefill_tok_pinned_;
+    std::array<int32_t*, 2> host_prefill_tokens_{nullptr, nullptr};
+    std::array<cuda::Event, 2> ev_prefill_tok_done_;
+    std::array<bool, 2> prefill_tok_in_flight_{false, false};
+    int prefill_tok_ring_slot_ = 0;
+    int prefill_tok_cap_ = 0;
+    cuda::PinnedHost prefill_embed_pinned_;
+    cuda::Event ev_prefill_embed_done_;
+    bool prefill_embed_in_flight_ = false;
+    std::size_t prefill_embed_cap_bytes_ = 0;
+    cuda::PinnedHost spec_io_pinned_;
+    int32_t* host_draft_count_ = nullptr;
+    int32_t* host_draft_tokens_ = nullptr;
+    kernels::TreeSpec* host_batch_trees_ = nullptr;
+    kernels::SlotInput* host_flush_gdn_slots_ = nullptr;
+    int32_t* host_flush_gdn_accepted_ = nullptr;
+    kernels::SlotTreeCommit* host_flush_gdn_commits_ = nullptr;
+    kernels::TreeCommit* host_flush_tree_commit_ = nullptr;
+    draft::TreeDraftMeta* host_tree_meta_ = nullptr;
+    int32_t* host_page_updates_ = nullptr;
+    std::vector<uint32_t> host_spec_bitmask_;
+    std::array<int64_t, k_max_total_slots> rope_pos_delta_{};
+    int32_t solo_linear_token_ = 0;
+    int32_t solo_linear_accepted_ = 0;
+    SlotError solo_linear_error_ = SlotError::none;
+
+    cuda::Arena decode_scratch_;
+    cuda::Arena prefill_scratch_;
+    std::size_t prefill_scratch_cap_bytes_ = 0;
+    int prefill_chunk_cap_ = 0;
+    int prefill_scratch_hwm_ = 0;
+    int prefill_measured_kv_len_ = 0;
+
+    cuda::OwnedStream aux_stream_;
+    mutable cuda::Event fork_event_;
+    mutable cuda::Event join_event_;
+    cuda::OwnedStream draft_bg_stream_;
+    cuda::Event draft_fork_event_;
+    cuda::Event draft_join_event_;
+    cuda::Event ev_flush_gdn_h2d_done_;
+    bool flush_gdn_h2d_in_flight_ = false;
+    std::array<Stream, 1> aux_sync_streams_{nullptr};
+
+    cuda::DmaBatch dma_batch_;
+    SpillMoe::PrefillGuard* active_spill_prefill_ = nullptr;
+    int pending_spill_settle_rows_ = 0;
+    l2::Persist l2_persist_;
+
     std::vector<int> verify_widths_;
     std::vector<int> tap_slot_;
     int num_taps_ = 0;
@@ -665,7 +565,6 @@ class Qwen35Runtime final : public ModelRuntime {
     int last_input_pos_ = 0;
     std::array<int32_t, k_max_step_rows> last_input_tokens_{};
     draft::DraftCostModel solo_draft_policy_{};
-    model::GraphCache<StepGraphKey, std::monostate, 2 * k_step_graph_cache_cap> step_graphs_;
 };
 
 }  // namespace seppia::models::qwen35

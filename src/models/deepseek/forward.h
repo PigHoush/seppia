@@ -52,6 +52,8 @@ struct ForwardArgs {
     bool update_cache = true;
     __nv_bfloat16* taps_out_dev = nullptr;
     float* logits_out_dev = nullptr;
+    int32_t* solo_ids_out_dev = nullptr;
+    float* solo_vals_out_dev = nullptr;
     std::vector<int64_t>* expert_freq_out = nullptr;
     int total_prompt_tokens = 0;
     int chunk_prompt_offset = 0;

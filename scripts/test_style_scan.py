@@ -1366,6 +1366,59 @@ def main() -> int:
         if not ok:
             failures += 1
 
+        # Wave C1-A ratchets: family_duplicate_boilerplate, family_direct_head_launch, probe_hardcoded_graph_bytes
+        checks += 1
+        c1a_repo = base / "c1a-ratchets"
+        (c1a_repo / "src" / "models" / "zebra").mkdir(parents=True, exist_ok=True)
+        (c1a_repo / "CMakeLists.txt").write_text(
+            "set(SEPPIA_RUNTIME_FAMILIES zebra)\n"
+            "add_library(z STATIC src/models/zebra/bad.cpp src/models/zebra/probe.cpp src/models/zebra/ok.cpp)\n",
+            encoding="utf-8",
+        )
+        (c1a_repo / "src" / "models" / "zebra" / "bad.cpp").write_text(
+            "struct StepGraphKey { int r; };\n"
+            "struct StepIoBuffer { int x; };\n"
+            "class Loader {};\n"
+            "void repack_moe_s8tc_layer() {}\n"
+            "void run_zebra_elastic_kv() {}\n"
+            "void f() {\n"
+            "    kernels::head::pruned::argmax();\n"
+            "    kernels::dense::s8tc_q6k_topk();\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        (c1a_repo / "src" / "models" / "zebra" / "probe.cpp").write_text(
+            "constexpr std::size_t k_slot_graph_bytes = 64u << 20;\n"
+            "void p() {\n"
+            "    for (std::size_t i = 0; i < kv::k_format_count; ++i) {}\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        (c1a_repo / "src" / "models" / "zebra" / "ok.cpp").write_text(
+            "void ok() {\n"
+            "    models::repack_moe_s8tc_layer();\n"
+            "    nn::LmHead head{};\n"
+            "    (void)head;\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        c1a_rep = ss.scan_repo(c1a_repo)
+        c1a_rc = c1a_rep.get("rule_counts", {})
+        c1a_files = {
+            e["file"]: [h["rule"] for h in e["hits"]]
+            for files in c1a_rep.get("slices", {}).values()
+            for e in files
+        }
+        c1a_ok = (
+            c1a_rc.get("family_duplicate_boilerplate", 0) == 5
+            and c1a_rc.get("family_direct_head_launch", 0) == 2
+            and c1a_rc.get("probe_hardcoded_graph_bytes", 0) == 2
+            and "src/models/zebra/ok.cpp" not in c1a_files
+        )
+        print(f"{'PASS' if c1a_ok else 'FAIL'} c1a-family-ratchets: rules={c1a_rc}")
+        if not c1a_ok:
+            failures += 1
+
     print(f"\n{checks - failures}/{checks} checks passed")
     return 1 if failures else 0
 

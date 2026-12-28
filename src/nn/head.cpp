@@ -4,6 +4,7 @@
 #include "core/math.h"
 #include "core/perf.h"
 #include "kernels/dense/dense.h"
+#include "kernels/head/topk_lm_head.h"
 #include "kernels/norm/norm.h"
 #include "nn/nn_internal.h"
 
@@ -67,10 +68,6 @@ HeadPath pick_head_path(const weights::Dense& w, int rows, const gpu::Facts& fac
         kernels::dense::supports_mx_mma(w, rows, facts, paths)) {
         return HeadPath::mx_mma;
     }
-    if (rows <= kernels::dense::k_max_decode_m && w.cols == kernels::dense::k_head_hidden &&
-        kernels::dense::supports_gemv(w, rows)) {
-        return HeadPath::head_gemv;
-    }
     if (kernels::dense::supports_fp8_a16(w, rows)) return HeadPath::fp8_a16;
     if (kernels::dense::supports_gemv(w, rows)) return HeadPath::gemv;
     if (facts.cc_major >= 8 && rows <= k_head_strip_max_rows &&
@@ -99,6 +96,12 @@ void LmHead::forward(Ctx& c, Tensor<const __nv_bfloat16> x, Tensor<float> logits
     const gpu::Facts& f = detail::resolve_facts(facts);
     const gpu::Paths& p = detail::resolve_paths(paths);
     HeadPath path = pick_head_path(w, x.rows, f, p, kernels::blas::supports_mxfp8_gemm());
+    const auto finalize_logits = [&] {
+        if (!c.is_measuring() && (output_multiplier != 1.0f || softcap > 0.0f)) {
+            kernels::head::apply_logit_softcap(logits.data, logits.numel(), output_multiplier,
+                                               softcap, c.stream);
+        }
+    };
 
     for (;;) {
         switch (path) {
@@ -122,6 +125,7 @@ void LmHead::forward(Ctx& c, Tensor<const __nv_bfloat16> x, Tensor<float> logits
                                               vocab_size(), m_pad, vocab_size(), in_features(),
                                               blas_ws.data, blas_ws.bytes, c.stream)) {
                     kernels::norm::bf16_to_f32(y_bf16.data, logits.data, logits.numel(), c.stream);
+                    finalize_logits();
                     return;
                 }
                 perf::state().note("mxfp8_gemm_fallback",
@@ -135,6 +139,7 @@ void LmHead::forward(Ctx& c, Tensor<const __nv_bfloat16> x, Tensor<float> logits
                 if (c.is_measuring()) return;
                 kernels::dense::exl3_gemv(x.data, x.rows, w, logits.data, nullptr, ws.data,
                                           ws.bytes, f.sms, c.stream);
+                finalize_logits();
                 return;
             }
             case HeadPath::block_gemm_120a: {
@@ -145,6 +150,7 @@ void LmHead::forward(Ctx& c, Tensor<const __nv_bfloat16> x, Tensor<float> logits
                 kernels::dense::block_gemm_120a(x.data, x.rows, w, y_bf16.data, ws.data, ws.bytes,
                                                 f, p, c.stream);
                 kernels::norm::bf16_to_f32(y_bf16.data, logits.data, logits.numel(), c.stream);
+                finalize_logits();
                 return;
             }
             case HeadPath::mx_mma: {
@@ -157,11 +163,7 @@ void LmHead::forward(Ctx& c, Tensor<const __nv_bfloat16> x, Tensor<float> logits
                 const kernels::dense::MxMmaWorkspace mws{mx_ws.data, mx_ws.bytes};
                 kernels::dense::mx_mma_bf16(x.data, x.rows, w, y_bf16.data, f, p, c.stream, mws);
                 kernels::norm::bf16_to_f32(y_bf16.data, logits.data, logits.numel(), c.stream);
-                return;
-            }
-            case HeadPath::head_gemv: {
-                if (c.is_measuring()) return;
-                kernels::dense::head(x.data, x.rows, w, logits.data, f, p, c.stream);
+                finalize_logits();
                 return;
             }
             case HeadPath::fp8_a16: {
@@ -173,11 +175,13 @@ void LmHead::forward(Ctx& c, Tensor<const __nv_bfloat16> x, Tensor<float> logits
                 const kernels::dense::Fp8A16Workspace fws{ws.data, ws.bytes};
                 kernels::dense::fp8_a16_f32(x.data, x.rows, w, logits.data, logits.cols, false,
                                             0.0f, fws, f, p, c.stream);
+                finalize_logits();
                 return;
             }
             case HeadPath::gemv: {
                 if (c.is_measuring()) return;
                 kernels::dense::gemv(x.data, x.rows, in_features(), w, logits.data, f, p, c.stream);
+                finalize_logits();
                 return;
             }
             case HeadPath::small_gemm_q8_strip: {
@@ -198,6 +202,7 @@ void LmHead::forward(Ctx& c, Tensor<const __nv_bfloat16> x, Tensor<float> logits
                         y_bf16.data, logits.data + static_cast<std::size_t>(off) * vocab_u,
                         static_cast<std::size_t>(chunk) * vocab_u, c.stream);
                 }
+                finalize_logits();
                 return;
             }
             case HeadPath::mx_mma_strip: {
@@ -225,6 +230,7 @@ void LmHead::forward(Ctx& c, Tensor<const __nv_bfloat16> x, Tensor<float> logits
                         y_bf16.data, logits.data + static_cast<std::size_t>(off) * vocab_u,
                         static_cast<std::size_t>(chunk) * vocab_u, c.stream);
                 }
+                finalize_logits();
                 return;
             }
             case HeadPath::gemv_strip: {
@@ -238,6 +244,7 @@ void LmHead::forward(Ctx& c, Tensor<const __nv_bfloat16> x, Tensor<float> logits
                                          logits.data + static_cast<std::size_t>(off) * vocab_u, f,
                                          p, c.stream);
                 }
+                finalize_logits();
                 return;
             }
             case HeadPath::bf16_dequant: {
@@ -267,6 +274,7 @@ void LmHead::forward(Ctx& c, Tensor<const __nv_bfloat16> x, Tensor<float> logits
                                                  true, x.rows, chunk, in_features(), blas_ws.data,
                                                  blas_ws.bytes, c.stream, p.prefill_gemm, f.sms);
                     }
+                    finalize_logits();
                     return;
                 }
 
@@ -281,11 +289,115 @@ void LmHead::forward(Ctx& c, Tensor<const __nv_bfloat16> x, Tensor<float> logits
                                          vocab_size(), true, x.rows, vocab_size(), in_features(),
                                          blas_ws.data, blas_ws.bytes, c.stream, p.prefill_gemm,
                                          f.sms);
+                finalize_logits();
                 return;
             }
         }
         SEPPIA_UNREACHABLE();
     }
+}
+
+void LmHead::topk(Ctx& c, Tensor<const __nv_bfloat16> x, const HeadTopkArgs& args) const {
+    if (x.cols != in_features()) throw std::invalid_argument("LmHead::topk: shape mismatch");
+    if (x.empty() || effective_vocab() <= 0 || args.top_k <= 0) return;
+
+    const gpu::Facts& f = detail::resolve_facts(facts);
+    const gpu::Paths& p = detail::resolve_paths(paths);
+    const int eff_vocab = effective_vocab();
+    const int top_k = args.top_k;
+    auto sc = c.scope();
+
+    switch (args.mode) {
+        case FastHeadMode::s8tc_q6k_topk: {
+            auto ws = c.alloc_ws(
+                kernels::dense::s8tc_q6k_topk_scratch_bytes(x.rows, in_features(), eff_vocab, top_k));
+            if (c.is_measuring()) return;
+            kernels::dense::s8tc_q6k_topk(x.data, x.rows, w, eff_vocab, top_k, args.ids_out,
+                                          top_k == 1 ? nullptr : args.vals_out, ws.data, ws.bytes,
+                                          f, p, c.stream);
+            if (args.vals_out != nullptr && top_k > 1 &&
+                (output_multiplier != 1.0f || softcap > 0.0f)) {
+                kernels::head::apply_logit_softcap(
+                    args.vals_out, static_cast<std::size_t>(x.rows) * static_cast<std::size_t>(top_k),
+                    output_multiplier, softcap, c.stream);
+            }
+            return;
+        }
+        case FastHeadMode::exl3_gemv_topk: {
+            const int n_blocks = kernels::dense::exl3_gemv_topk_blocks(w, eff_vocab);
+            auto stage_vals = c.alloc<float>(x.rows, n_blocks * top_k);
+            auto stage_ids = c.alloc<std::int32_t>(x.rows, n_blocks * top_k);
+            auto exl3_ws =
+                c.alloc_ws(kernels::dense::exl3_gemv_scratch_bytes(x.rows, w, f.sms, eff_vocab));
+            auto dummy_vals =
+                (args.vals_out == nullptr) ? c.alloc<float>(x.rows, top_k) : Tensor<float>{};
+            if (c.is_measuring()) return;
+            kernels::dense::exl3_gemv_topk(x.data, x.rows, w, eff_vocab, top_k, stage_vals.data,
+                                           stage_ids.data, exl3_ws.data, exl3_ws.bytes, f.sms,
+                                           c.stream);
+            kernels::head::topk_merge(stage_vals.data, stage_ids.data, x.rows, n_blocks, top_k,
+                                      output_multiplier, softcap, args.ids_out,
+                                      args.vals_out != nullptr ? args.vals_out : dummy_vals.data,
+                                      c.stream, nullptr);
+            return;
+        }
+        case FastHeadMode::gemv_topk: {
+            const int n_blocks = kernels::dense::gemv_topk_blocks(eff_vocab);
+            auto stage_vals = c.alloc<float>(x.rows, n_blocks * top_k);
+            auto stage_ids = c.alloc<std::int32_t>(x.rows, n_blocks * top_k);
+            auto dummy_vals =
+                (args.vals_out == nullptr) ? c.alloc<float>(x.rows, top_k) : Tensor<float>{};
+            if (c.is_measuring()) return;
+            kernels::dense::gemv_topk(x.data, x.rows, in_features(), w, eff_vocab, top_k,
+                                      stage_vals.data, stage_ids.data, f, p, c.stream);
+            kernels::head::topk_merge(stage_vals.data, stage_ids.data, x.rows, n_blocks, top_k,
+                                      output_multiplier, softcap, args.ids_out,
+                                      args.vals_out != nullptr ? args.vals_out : dummy_vals.data,
+                                      c.stream, nullptr);
+            return;
+        }
+        case FastHeadMode::pruned_argmax:
+        case FastHeadMode::pruned_topk: {
+            constexpr int k_strip_rows = kernels::head::pruned::k_max_batch_rows;
+            const int max_chunk = std::min(k_strip_rows, x.rows);
+            const bool need_wide_ws = max_chunk > kernels::head::pruned::k_max_rows;
+            auto wide_ws_buf = need_wide_ws
+                                   ? c.alloc_ws(kernels::head::pruned::workspace_bytes(
+                                         max_chunk, eff_vocab, in_features()))
+                                   : Workspace{};
+            if (c.is_measuring()) return;
+            SEPPIA_CHECK(args.pruned != nullptr && args.pruned->ready,
+                         "LmHead::topk: pruned handle not ready");
+            const kernels::head::pruned::Workspace pws =
+                need_wide_ws ? kernels::head::pruned::Workspace{wide_ws_buf.data, wide_ws_buf.bytes}
+                             : args.pruned->ws;
+            const auto cols_u = static_cast<std::size_t>(in_features());
+            const auto tk_u = static_cast<std::size_t>(top_k);
+            for (int off = 0; off < x.rows; off += k_strip_rows) {
+                const int slice_m = std::min(k_strip_rows, x.rows - off);
+                const auto* h_ptr = x.data + static_cast<std::size_t>(off) * cols_u;
+                if (args.mode == FastHeadMode::pruned_argmax || top_k == 1) {
+                    kernels::head::pruned::argmax(h_ptr, slice_m, args.pruned->weights,
+                                                  args.pruned->index, args.ids_out + off, pws,
+                                                  c.stream, nullptr, softcap, nullptr, eff_vocab);
+                } else {
+                    kernels::head::pruned::topk(
+                        h_ptr, slice_m, top_k, args.pruned->weights, args.pruned->index,
+                        args.ids_out + static_cast<std::size_t>(off) * tk_u,
+                        args.vals_out + static_cast<std::size_t>(off) * tk_u, pws, c.stream,
+                        nullptr, args.round_bf16_out, args.active_k_dev);
+                }
+            }
+            if (args.mode == FastHeadMode::pruned_topk && args.vals_out != nullptr && top_k > 1 &&
+                (output_multiplier != 1.0f || softcap > 0.0f)) {
+                kernels::head::apply_logit_softcap(
+                    args.vals_out, static_cast<std::size_t>(x.rows) * tk_u, output_multiplier,
+                    softcap, c.stream);
+            }
+            return;
+        }
+    }
+    SEPPIA_UNREACHABLE();
 }
 
 void Sampler::argmax(Ctx& c, Tensor<const float> logits, std::int32_t* out,

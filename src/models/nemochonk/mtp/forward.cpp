@@ -397,12 +397,11 @@ void MtpDrafter::emit_single_step(nn::Ctx& c, const int32_t* tok_dev,
                              : c.alloc<__nv_bfloat16>(rows, dim);
     nn::RmsNorm<__nv_bfloat16, float>{weights_->out_norm, m.rms_norm_eps}.forward(c, x, h_final);
 
-    if (use_pruned_argmax && argmax_out != nullptr && rt_.state().pruned_unembed.ready &&
+    if (use_pruned_argmax && argmax_out != nullptr && rt_.pruned_head().ready &&
         lm_head_override == nullptr) {
         if (!c.is_measuring()) {
-            rt_.state().pruned_unembed.argmax_rows(h_final.data, rows, argmax_out, c.stream,
-                                                   nullptr, arch.softmax_tanh_gating,
-                                                   max_prob_out);
+            rt_.pruned_head().argmax_rows(h_final.data, rows, argmax_out, c.stream, nullptr,
+                                          arch.softmax_tanh_gating, max_prob_out);
         }
         return;
     }
@@ -412,11 +411,7 @@ void MtpDrafter::emit_single_step(nn::Ctx& c, const int32_t* tok_dev,
             lm_head_override != nullptr ? *lm_head_override : rt_.weights().lm_head;
         const int head_vocab = head_w.rows;
         nn::Tensor<float> lout{logits_out, rows, head_vocab};
-        nn::LmHead{head_w, &rt_.facts(), &rt_.paths()}.forward(c, h_final, lout);
-        if (!c.is_measuring() && arch.softmax_tanh_gating > 0.0f) {
-            kernels::head::apply_logit_softcap(lout.data, lout.numel(), 1.0f,
-                                               arch.softmax_tanh_gating, c.stream);
-        }
+        rt_.make_lm_head(lm_head_override).forward(c, h_final, lout);
         if (argmax_out != nullptr && !c.is_measuring()) {
             if (max_prob_out != nullptr && rows == 1) {
                 kernels_nc::argmax_and_max_prob_f32(lout.data, head_vocab, argmax_out, max_prob_out,
@@ -503,12 +498,12 @@ void MtpDrafter::emit_batch_head(nn::Ctx& c, int exec_slots, int step_idx,
         }
     };
 
-    if (!stochastic && use_pruned_argmax && rt_.state().pruned_unembed.ready &&
+    if (!stochastic && use_pruned_argmax && rt_.pruned_head().ready &&
         lm_head_override == nullptr && exec_slots <= kernels::head::pruned::k_max_batch_rows) {
         if (!c.is_measuring()) {
-            rt_.state().pruned_unembed.argmax_rows(h_final.data, exec_slots, cand_ids.data,
-                                                   c.stream, nullptr, arch.softmax_tanh_gating,
-                                                   nullptr, pruned_vocab_limit);
+            rt_.pruned_head().argmax_rows(h_final.data, exec_slots, cand_ids.data, c.stream,
+                                          nullptr, arch.softmax_tanh_gating, nullptr,
+                                          pruned_vocab_limit);
             emit_commit();
         }
         return;
@@ -867,12 +862,9 @@ void MtpDrafter::feed_pairs_slot(int32_t slot_id, const int32_t* tok_dev,
                                (h_dev == dev_last_h_ || h_dev == rt_.state().dev_y_final);
         if (use_graph) {
             upload_step_pos_pair(static_cast<int64_t>(start_kv_pos), stream);
-            StepGraphKey key{};
-            key.bucket_rows = static_cast<uint8_t>(count);
-            key.bucket_slots = 1;
-            key.head_kind = StepHeadKind::none;
-            key.step_kind = StepKind::mtp_propose;
-            key.mtp_steps = (h_dev == dev_last_h_) ? uint8_t{1} : uint8_t{0};
+            const model::StepKey key = rt_.make_step_key(
+                count, 1, k_head_none, k_step_kind_mtp_propose, 0,
+                pack_mtp_family_bits(0, (h_dev == dev_last_h_) ? uint8_t{1} : uint8_t{0}, 0));
             rt_.run_or_replay_step(key, [&](nn::Ctx& c) {
                 emit_single_step(c, tok_dev, h_dev, count, start_kv_pos, dev_step_pos_, false,
                                  false, nullptr, nullptr, nullptr, false, nullptr, 0, nullptr, 0);
@@ -987,7 +979,7 @@ int MtpDrafter::run_propose_chain(int32_t anchor_token, int base_kv_pos, int ste
     const uint8_t h_bucket = sparse ? pick_dsa_horizon_bucket(base_kv_pos + steps, max_ctx_) : 0;
     const int dsa_horizon = sparse ? dsa_horizon_from_bucket(h_bucket, max_ctx_) : 0;
     const bool greedy = (temperature <= 0.0f);
-    const bool has_pruned = rt_.state().pruned_unembed.ready;
+    const bool has_pruned = rt_.pruned_head().ready;
     const bool explicit_min_conf =
         (steps > 1 && min_confidence_explicit_ && min_confidence_ > 0.0f && greedy);
     const bool calibrated_chain =
@@ -1045,25 +1037,28 @@ int MtpDrafter::run_propose_chain(int32_t anchor_token, int base_kv_pos, int ste
                                  dev_step_prob_);
             };
             if (use_step_graph) {
-                StepGraphKey key{};
-                key.bucket_rows = 1;
-                key.bucket_slots = 1;
-                key.head_kind =
-                    has_pruned ? StepHeadKind::pruned_argmax : StepHeadKind::dense_logits;
-                key.step_kind = StepKind::mtp_propose;
-                key.flags = (sparse ? static_cast<uint16_t>(k_step_mtp_sparse) : uint16_t{0}) |
-                            (is_q4_head ? static_cast<uint16_t>(k_step_mtp_q4_head) : uint16_t{0}) |
-                            static_cast<uint16_t>(k_step_mtp_early_stop) | shortlist_flag;
-                key.mtp_steps = (d == 0) ? uint8_t{0} : static_cast<uint8_t>(1 + (d & 1));
-                key.dsa_horizon_bucket = h_bucket;
+                const uint16_t mtp_flags =
+                    (sparse ? static_cast<uint16_t>(k_step_mtp_sparse) : uint16_t{0}) |
+                    (is_q4_head ? static_cast<uint16_t>(k_step_mtp_q4_head) : uint16_t{0}) |
+                    static_cast<uint16_t>(k_step_mtp_early_stop) | shortlist_flag;
+                const uint8_t mtp_step_tag =
+                    (d == 0) ? uint8_t{0} : static_cast<uint8_t>(1 + (d & 1));
+                const model::StepKey key = rt_.make_step_key(
+                    1, 1,
+                    static_cast<uint8_t>(has_pruned ? HeadPath::pruned_argmax
+                                                    : HeadPath::dense_logits),
+                    k_step_kind_mtp_propose, 0,
+                    pack_mtp_family_bits(mtp_flags, mtp_step_tag, h_bucket));
                 rt_.run_or_replay_step(key, emit_step);
             } else {
-                if (rt_.weights().spill_moe != nullptr && weights_->moe.spill_index >= 0) {
-                    rt_.weights().spill_moe->begin_window(stream);
-                }
+                const bool use_mtp_spill =
+                    rt_.weights().spill_moe != nullptr && weights_->moe.spill_index >= 0;
+                spill::Window spill_win(use_mtp_spill ? rt_.weights().spill_moe.get() : nullptr,
+                                        stream);
                 nn::Ctx c = nn::Ctx::over(rt_.state().decode_scratch.data(),
                                           rt_.state().decode_scratch.capacity_bytes(), stream);
                 emit_step(c);
+                spill_win.commit(0);
             }
             CUDA_CHECK(cudaMemcpyAsync(host_step_out_, dev_step_out_, sizeof(StepOutHost),
                                        cudaMemcpyDeviceToHost, stream));
@@ -1150,16 +1145,15 @@ int MtpDrafter::run_propose_chain(int32_t anchor_token, int base_kv_pos, int ste
         CUDA_CHECK(cudaMemcpyAsync(dev_step_pos_, pos_slot.pos,
                                    static_cast<std::size_t>(steps) * 2u * sizeof(int64_t),
                                    cudaMemcpyHostToDevice, stream));
-        StepGraphKey key{};
-        key.bucket_rows = 1;
-        key.bucket_slots = 1;
-        key.head_kind = use_pruned_d0 ? StepHeadKind::pruned_argmax : StepHeadKind::dense_logits;
-        key.step_kind = StepKind::mtp_propose;
-        key.flags = (sparse ? static_cast<uint16_t>(k_step_mtp_sparse) : uint16_t{0}) |
-                    (is_q4_head ? static_cast<uint16_t>(k_step_mtp_q4_head) : uint16_t{0}) |
-                    shortlist_flags;
-        key.mtp_steps = static_cast<uint8_t>(steps);
-        key.dsa_horizon_bucket = h_bucket;
+        const uint16_t mtp_flags =
+            (sparse ? static_cast<uint16_t>(k_step_mtp_sparse) : uint16_t{0}) |
+            (is_q4_head ? static_cast<uint16_t>(k_step_mtp_q4_head) : uint16_t{0}) |
+            shortlist_flags;
+        const model::StepKey key = rt_.make_step_key(
+            1, 1,
+            static_cast<uint8_t>(use_pruned_d0 ? HeadPath::pruned_argmax : HeadPath::dense_logits),
+            k_step_kind_mtp_propose, 0,
+            pack_mtp_family_bits(mtp_flags, static_cast<uint8_t>(steps), h_bucket));
 
         rt_.run_or_replay_step(key, [&](nn::Ctx& c) {
             for (int d = 0; d < steps; ++d) {
@@ -1195,9 +1189,10 @@ int MtpDrafter::run_propose_chain(int32_t anchor_token, int base_kv_pos, int ste
             } else {
                 tok_in = (d == 0) ? dev_step_tok_ : (dev_prop_tokens_ + d - 1);
             }
-            if (rt_.weights().spill_moe != nullptr && weights_->moe.spill_index >= 0) {
-                rt_.weights().spill_moe->begin_window(stream);
-            }
+            const bool use_mtp_spill =
+                rt_.weights().spill_moe != nullptr && weights_->moe.spill_index >= 0;
+            spill::Window spill_win(use_mtp_spill ? rt_.weights().spill_moe.get() : nullptr,
+                                    stream);
             const __nv_bfloat16* h_in = (d == 0) ? dev_last_h_ : dev_step_h_[d & 1];
             nn::Ctx c = nn::Ctx::over(rt_.state().decode_scratch.data(),
                                       rt_.state().decode_scratch.capacity_bytes(), stream);
@@ -1205,6 +1200,7 @@ int MtpDrafter::run_propose_chain(int32_t anchor_token, int base_kv_pos, int ste
                              dev_step_h_[(d + 1) & 1], step_pruned ? nullptr : dev_logits_,
                              greedy ? (dev_prop_tokens_ + d) : nullptr, step_pruned, step_head,
                              dsa_horizon);
+            spill_win.commit(0);
             if (!greedy) {
                 const State& st = rt_.state();
                 const kernels::head::Workspace hws{st.head_scratch, st.head_scratch_bytes,

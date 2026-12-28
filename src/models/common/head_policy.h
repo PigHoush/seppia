@@ -11,6 +11,8 @@ enum class HeadPath : uint8_t {
     pruned_argmax,
     pruned_topk,
     s8tc_q6k_topk,
+    exl3_gemv_topk,
+    gemv_topk,
 };
 
 struct HeadQuery {
@@ -21,6 +23,7 @@ struct HeadQuery {
     bool has_pruned = false;
     bool has_s8tc_q6k = false;
     bool has_exl3_topk = false;
+    bool has_gemv_topk = false;
 };
 
 constexpr HeadPath select_head_path(const HeadQuery& q) noexcept {
@@ -30,13 +33,15 @@ constexpr HeadPath select_head_path(const HeadQuery& q) noexcept {
     if (q.top_k == 1) {
         if (pruned_ok) return HeadPath::pruned_argmax;
         if (q.has_s8tc_q6k) return HeadPath::s8tc_q6k_topk;
-        if (q.has_exl3_topk) return HeadPath::pruned_argmax;
+        if (q.has_exl3_topk) return HeadPath::exl3_gemv_topk;
+        if (q.has_gemv_topk) return HeadPath::gemv_topk;
         return HeadPath::dense_logits;
     }
     if (q.has_s8tc_q6k && q.m > 1) return HeadPath::s8tc_q6k_topk;
     if (pruned_ok) return HeadPath::pruned_topk;
     if (q.has_s8tc_q6k) return HeadPath::s8tc_q6k_topk;
-    if (q.has_exl3_topk) return HeadPath::pruned_topk;
+    if (q.has_exl3_topk) return HeadPath::exl3_gemv_topk;
+    if (q.has_gemv_topk) return HeadPath::gemv_topk;
     return HeadPath::dense_logits;
 }
 

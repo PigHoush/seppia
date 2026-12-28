@@ -840,16 +840,18 @@ const Candidate* bind_choice(const Layout& layout, const Config& cfg, const chec
     throw std::runtime_error("dflash2: placement does not match checkpoint, target or requested shape");
 }
 
+std::filesystem::path meta_path(const checkpoint::Meta& meta) {
+    return std::visit([](const auto& m) { return m.path; }, meta);
+}
+
 std::filesystem::path resolve_dflash2_path(const draft::Settings& settings,
                                            const std::filesystem::path& model_path) {
     if (settings.weights_path.has_value()) {
-        if (auto resolved = resolve_checkpoint_path(*settings.weights_path)) return *resolved;
-        throw std::runtime_error("dflash2: invalid checkpoint path " +
-                                 os::path_utf8(*settings.weights_path));
+        return meta_path(checkpoint::read_meta(*settings.weights_path));
     }
     if (auto discovered = discover_checkpoint(model_path)) return *discovered;
     if (is_dflash2_checkpoint(model_path)) {
-        if (auto resolved = resolve_checkpoint_path(model_path)) return *resolved;
+        return meta_path(checkpoint::read_meta(model_path));
     }
     throw std::runtime_error(
         "dflash2: no DFlash2 checkpoint found; pass --drafter-path <dflash2-path>");
@@ -859,9 +861,7 @@ std::filesystem::path resolve_dflash2_path(const draft::Settings& settings,
 
 std::vector<draft::Placement> measure_placements(const PlacementInput& input) {
     PlacementInput in = input;
-    const auto resolved = resolve_checkpoint_path(in.drafter_path);
-    SEPPIA_CHECK(resolved.has_value(), "dflash2: unresolved placement checkpoint");
-    in.drafter_path = *resolved;
+    in.drafter_path = meta_path(checkpoint::read_meta(in.drafter_path));
     Config cfg = load_config(in.drafter_path);
     const int valid = prepare_config(cfg, in);
     if (!supports_format(cfg, in.format)) return {};

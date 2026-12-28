@@ -199,12 +199,6 @@ gpu::ModelFootprint probe_nemochonk_footprint(const FootprintProbeInput& in) {
     }
 
     const ModelConfig& cfg = arch.base;
-    const bool has_fp8 =
-        in.facts.cc_major > 0
-            ? in.facts.has_fp8
-            : (in.profile.precision.kv == kv::Format::fp8 ||
-               in.profile.precision.dense == weights::DenseFormat::fp8 ||
-               in.profile.precision.dense == weights::DenseFormat::mxfp8);
     const bool has_block_scaled =
         in.facts.cc_major > 0
             ? in.facts.has_block_scaled_mma
@@ -316,10 +310,6 @@ gpu::ModelFootprint probe_nemochonk_footprint(const FootprintProbeInput& in) {
         }
     }
 
-    const kv::Format default_kv = has_fp8 ? kv::Format::fp8 : kv::Format::int8;
-    fp.default_kv_format = default_kv;
-    fp.prefer_default_kv_format = true;
-
     if (cfg.hidden > 0 && (cfg.hidden % 256) == 0 && cfg.vocab_size > 0) {
         const std::size_t q6_head_bytes = math::align_up(
             static_cast<std::size_t>(cfg.vocab_size) * static_cast<std::size_t>(cfg.hidden / 256) *
@@ -330,69 +320,60 @@ gpu::ModelFootprint probe_nemochonk_footprint(const FootprintProbeInput& in) {
         }
     }
 
+    constexpr std::uint32_t k_supported_kv_mask =
+        kv_format_bit(kv::Format::bf16) | kv_format_bit(kv::Format::fp8) |
+        kv_format_bit(kv::Format::int8) | kv_format_bit(kv::Format::seal4) |
+        kv_format_bit(kv::Format::seal42) | kv_format_bit(kv::Format::seal3) |
+        kv_format_bit(kv::Format::seal2);
+
     const std::size_t dsa_layers = static_cast<std::size_t>(arch.schedule.num_dsa);
     if (arch.schedule.num_dsa > 0) {
-        const int ratio = cfg.indexer_compress_ratio > 0 ? cfg.indexer_compress_ratio : k_idx_compress;
+        const int idx_ratio =
+            cfg.indexer_compress_ratio > 0 ? cfg.indexer_compress_ratio : k_idx_compress;
         const int budget = cfg.indexer_budget > 0 ? cfg.indexer_budget : k_idx_topk;
         fp.kv_resident = gpu::KvResidentCapability{
             .supported = true,
-            .sparse_block_tokens = ratio,
-            .max_selected_blocks_per_row = std::max(1, budget / std::max(1, ratio)),
+            .sparse_block_tokens = idx_ratio,
+            .max_selected_blocks_per_row = std::max(1, budget / std::max(1, idx_ratio)),
             .min_resident_pages = 1024,
         };
     }
-    ModelConfig kv_cfg = cfg;
-    kv_cfg.full_visits = static_cast<int>(dsa_layers);
 
-    constexpr std::size_t k_slot_align = 256;
     const std::size_t gdp_bytes = gdp_state_bytes(arch.schedule.num_gdp, cfg.gdn_k_heads,
                                                   cfg.gdn_head_dim, arch.gdp_v_head_dim,
                                                   cfg.gdn_conv_k, arch.num_householder);
-    const std::size_t sampler_slot_bytes = sampler_per_slot_state_bytes(cfg.vocab_size);
     const int tap_count = fp.drafter.tap_count > 0 ? fp.drafter.tap_count : (has_mtp ? 6 : 0);
     const std::size_t taps_verify_row_bytes =
         (tap_count > 0 && cfg.hidden > 0)
             ? static_cast<std::size_t>(tap_count) * static_cast<std::size_t>(cfg.hidden) *
                   sizeof(uint16_t)
             : std::size_t{0};
-    const std::size_t verify_row_bytes =
-        sampler_per_verify_row_bytes(cfg.vocab_size) +
+    const std::size_t family_verify_row_bytes =
         static_cast<std::size_t>(std::max(0, cfg.vocab_size)) * sizeof(float) +
         taps_verify_row_bytes;
 
-    for (std::size_t i = 0; i < kv::k_format_count; ++i) {
-        const auto fmt = static_cast<kv::Format>(i);
-        fp.kv_fallback[i] = default_kv;
-        if (!is_supported_kv_format(fmt)) {
-            fp.kv_by_format[i] = gpu::KvFormatFootprint{};
-            continue;
-        }
-        const int page_tokens = kernels::attn::k_kv_page_tokens;
-        const KvLayerBytes page_lb = single_layer_kv_bytes(fmt, page_tokens, kv_cfg);
-        auto& kv_fp = fp.kv_by_format[i];
-        kv_fp = gpu::KvFormatFootprint::layered(
-            page_tokens, dsa_layers, page_lb.k, page_lb.v, page_lb.aux, page_lb.pool);
-        const std::size_t fmt_seal_bytes =
-            kv::is_sealed(fmt)
-                ? dsa_layers * 2u *
-                      (math::align_up(kv::seal_sink_visit_bytes(cfg), k_slot_align) +
-                       math::align_up(kv::seal_win_visit_bytes(cfg), k_slot_align))
-                : std::size_t{0};
-        const std::size_t fmt_ckpt_bytes = gdp_bytes + fmt_seal_bytes;
-        kv_fp.has_slot_checkpoints = true;
-        kv_fp.bytes_per_checkpoint = fmt_ckpt_bytes;
-        kv_fp.bytes_per_slot_state = fmt_ckpt_bytes + sampler_slot_bytes;
-        kv_fp.bytes_per_verify_row = verify_row_bytes;
-        kv_fp.vmm_grow_chunk_bytes = std::size_t{2} << 20;
-    }
+    finalize_family_footprint(
+        fp,
+        FamilyFootprintSpec{
+            .kv_layout = KvLayoutKind::gqa_qsa,
+            .supported_kv_mask = k_supported_kv_mask,
+            .prefer_default_kv = true,
+            .full_layers = static_cast<int>(dsa_layers),
+            .page_tokens = kernels::attn::k_kv_page_tokens,
+            .extra_kv_bytes_per_page =
+                single_layer_kv_bytes(kv::Format::bf16, kernels::attn::k_kv_page_tokens, cfg).pool,
+            .base_slot_state_bytes = gdp_bytes,
+            .family_checkpoint_bytes = gdp_bytes,
+            .family_has_checkpoints = true,
+            .family_verify_row_bytes = family_verify_row_bytes,
+            .vmm_grow_chunk_bytes = std::size_t{2} << 20,
+            .min_prefill_chunk_tokens = std::min(fp.max_prefill_chunk_tokens, 512),
+        },
+        probe_in);
 
-    const kv::Format probe_kv_fmt =
-        is_supported_kv_format(in.profile.precision.kv) ? in.profile.precision.kv : default_kv;
-    const auto& probe_kv = fp.kv_by_format[static_cast<std::size_t>(probe_kv_fmt)];
-    fp.bytes_per_slot_state = probe_kv.bytes_per_slot_state;
-    fp.has_slot_checkpoints = true;
-    fp.bytes_per_checkpoint = probe_kv.bytes_per_checkpoint;
-    fp.bytes_per_verify_row = verify_row_bytes;
+    const kv::Format probe_kv_fmt = is_supported_kv_format(in.profile.precision.kv)
+                                        ? in.profile.precision.kv
+                                        : fp.default_kv_format;
     if (has_mtp) {
         const int page_toks = kernels::attn::k_kv_page_tokens;
         const KvLayerBytes mtp_page = single_layer_kv_bytes(probe_kv_fmt, page_toks, cfg);
@@ -426,7 +407,6 @@ gpu::ModelFootprint probe_nemochonk_footprint(const FootprintProbeInput& in) {
     const std::size_t full_prefill_bytes =
         vram::sat_add(fp.prefill.preferred_bytes, prefill_taps_bytes);
     fp.prefill = {min_prefill_bytes, std::max(min_prefill_bytes, full_prefill_bytes)};
-    fp.min_prefill_chunk_tokens = std::min(fp.max_prefill_chunk_tokens, 512);
 
     if (!in.model_path.empty() && cfg.experts > 0) {
         const auto elements = checked::mul(arch.moe_inter_size, arch.moe_latent_dim);
@@ -886,13 +866,14 @@ std::optional<std::filesystem::path> find_mmproj_gguf(const std::filesystem::pat
 
 ArchConfig load_arch_config(const std::filesystem::path& model_path) {
     const std::filesystem::path resolved = checkpoint::resolve_model_path(model_path);
-    if (auto pg = checkpoint::open_primary_gguf(resolved)) {
-        const std::string arch_name(pg->kv_string("general.architecture").value_or("nemochonk"));
-        ArchConfig arch = parse_arch_gguf(*pg, arch_name + ".");
+    if (auto pg = checkpoint::open_gguf_meta(resolved)) {
+        const std::string arch_name(
+            pg->gguf->kv_string("general.architecture").value_or("nemochonk"));
+        ArchConfig arch = parse_arch_gguf(*pg->gguf, arch_name + ".");
         if (const auto vpath = find_mmproj_gguf(resolved, &arch.base); vpath.has_value()) {
             try {
-                if (auto vpg = checkpoint::open_primary_gguf(*vpath)) {
-                    parse_vision_gguf_metadata(*vpg, arch.vision);
+                if (auto vpg = checkpoint::open_gguf_meta(*vpath)) {
+                    parse_vision_gguf_metadata(*vpg->gguf, arch.vision);
                     validate_arch_config(arch);
                 }
             } catch (...) {

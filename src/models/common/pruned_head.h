@@ -73,9 +73,21 @@ struct PrunedHead {
         return kernels::head::pruned::supports_weights(w);
     }
 
+    static constexpr bool can_use(bool enabled, const weights::Dense& w) noexcept {
+        return enabled && supports(w);
+    }
+
     std::size_t reserve_bytes(const weights::Dense& w, int vocab_rows) const noexcept {
         if (ready || !supports(w)) return 0;
         return kernels::head::pruned::reserve_bytes(w, vocab_rows);
+    }
+
+    bool try_init(bool enabled, const weights::Dense& w, int vocab_rows, const gpu::Facts& facts,
+                  Stream stream, std::size_t vram_floor_bytes = 0,
+                  const char* oom_msg = "insufficient free VRAM for pruned unembed index",
+                  std::size_t headroom_bytes = std::size_t{256} << 20) {
+        if (!can_use(enabled, w)) return false;
+        return init(w, vocab_rows, facts, stream, headroom_bytes, oom_msg, vram_floor_bytes);
     }
 
     static constexpr std::size_t guard_floor_bytes(std::size_t vram_floor_bytes,

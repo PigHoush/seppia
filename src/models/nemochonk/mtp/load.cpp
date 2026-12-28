@@ -16,7 +16,7 @@
 #include "kernels/dense/dense.h"
 #include "models/common/exl3_load.h"
 #include "models/common/nvfp4_reorder.h"
-#include "models/common/stage.h"
+#include "models/common/loader.h"
 #include "models/common/weight_layout.h"
 #include "models/nemochonk/load.h"
 #include "models/nemochonk/load_host.h"
@@ -143,7 +143,7 @@ bool storage_packable_mtp_body(weights::Storage st) noexcept {
            st == weights::Storage::q8_0;
 }
 
-std::optional<weights::Dense> pack_mtp_body_dense(const NemochonkRuntime& rt, cuda::Heap& dst_heap,
+std::optional<weights::Dense> pack_mtp_body_dense(const Model& rt, cuda::Heap& dst_heap,
                                                   const weights::Dense& src, Stream stream) {
     const auto pack = mtp_body_pack(src, rt.facts());
     if (!src.data || !pack) return std::nullopt;
@@ -224,8 +224,8 @@ void parse_mtp_json_override(const std::filesystem::path& path, MtpConfig& cfg) 
 
 }  // namespace
 
-std::unique_ptr<MtpWeights> load_mtp_weights(const NemochonkRuntime& rt,
-                                             const draft::Settings& settings, Stream stream) {
+std::unique_ptr<MtpWeights> load_mtp_weights(const Model& rt, const draft::Settings& settings,
+                                             Stream stream) {
     const ArchConfig& arch = rt.arch();
     const ModelConfig& m = rt.config();
     auto w = std::make_unique<MtpWeights>();
@@ -681,7 +681,7 @@ bool can_pack_draft_q4_0(const weights::Dense& src) noexcept {
 
 }  // namespace
 
-MtpDrafter::MtpDrafter(NemochonkRuntime& rt, const draft::Settings& settings, int max_ctx_tokens)
+MtpDrafter::MtpDrafter(Model& rt, const draft::Settings& settings, int max_ctx_tokens)
     : rt_(rt),
       weights_(load_mtp_weights(rt, settings, rt.stream())),
       kv_fmt_(resolve_mtp_kv_format(rt.kv_format(), rt.facts().has_fp8)) {

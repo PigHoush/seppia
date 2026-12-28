@@ -46,12 +46,12 @@ struct MtpWeights {
     uint64_t hash = 0;
 };
 
-std::unique_ptr<MtpWeights> load_mtp_weights(const NemochonkRuntime& rt,
-                                             const draft::Settings& settings, Stream stream);
+std::unique_ptr<MtpWeights> load_mtp_weights(const Model& rt, const draft::Settings& settings,
+                                             Stream stream);
 
 class MtpDrafter final : public draft::Drafter {
   public:
-    MtpDrafter(NemochonkRuntime& rt, const draft::Settings& settings, int max_ctx_tokens);
+    MtpDrafter(Model& rt, const draft::Settings& settings, int max_ctx_tokens);
     ~MtpDrafter() noexcept override;
 
     MtpDrafter(const MtpDrafter&) = delete;
@@ -207,7 +207,7 @@ class MtpDrafter final : public draft::Drafter {
     int run_propose_chain(int32_t anchor_token, int base_kv_pos, int steps, float temperature,
                           uint64_t seed, Stream stream);
 
-    NemochonkRuntime& rt_;
+    Model& rt_;
     std::unique_ptr<MtpWeights> weights_;
     int max_ctx_ = 0;
     int max_steps_ = k_mtp_default_depth;
@@ -285,7 +285,7 @@ static_assert(std::is_same_v<decltype(&MtpDrafter::clear_caches), void (MtpDraft
 
 class MtpHybridDrafter final : public SuffixHybridMixin<MtpDrafter> {
   public:
-    MtpHybridDrafter(NemochonkRuntime& rt, const draft::Settings& settings, int max_ctx_tokens)
+    MtpHybridDrafter(Model& rt, const draft::Settings& settings, int max_ctx_tokens)
         : SuffixHybridMixin<MtpDrafter>("nemochonk_mtp_hybrid", settings, max_ctx_tokens, 0, rt,
                                         settings, max_ctx_tokens) {}
 

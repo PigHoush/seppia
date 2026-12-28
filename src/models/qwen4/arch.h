@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/math.h"
+#include "models/common/graph_host.h"
 #include "models/qwen4/kernels/ple_tree.h"
 #include "kernels/attn/gqa_qsa.h"
 #include "seppia/gpu_facts.h"
@@ -451,19 +452,7 @@ constexpr uint8_t pick_solo_verify_rows(int rows) noexcept {
     return pick_step_row_bucket(rows);
 }
 
-enum class StepHeadKind : uint8_t {
-    pruned_argmax = 0,
-    pruned_topk = 1,
-    dense_logits = 2,
-    prefill_last = 3,
-};
-
-enum class StepKind : uint8_t {
-    linear_decode = 0,
-    solo_verify_only = 1,
-    solo_drafter_mega = 2,
-    batch_verify = 3,
-};
+inline constexpr uint8_t k_head_prefill_last = 3u;
 
 inline constexpr uint8_t k_step_flag_paged = 1u << 0;
 inline constexpr uint8_t k_step_flag_cvec_steer = 1u << 1;
@@ -474,37 +463,27 @@ inline constexpr uint8_t k_step_flag_draft_ctx_proj = 1u << 5;
 inline constexpr uint8_t k_step_flag_batch_tree = 1u << 6;
 inline constexpr uint8_t k_step_flag_kv_resident = 1u << 7;
 
-struct StepGraphKey {
-    uint8_t bucket_rows = 1;
-    StepHeadKind head_kind = StepHeadKind::dense_logits;
-    StepKind mode = StepKind::linear_decode;
-    uint8_t flags = 0;
-    uint8_t bucket_slots = 1;
-    uint8_t ple_active_slot = 0;
-
-    constexpr bool paged() const noexcept { return (flags & k_step_flag_paged) != 0u; }
-    constexpr bool uses_solo_stash(kv::Format format, int full_layers) const noexcept {
-        return mode == StepKind::solo_verify_only && bucket_rows > k_qwen4_max_tree_nodes &&
-               paged() && kv::is_sealed(format) && full_layers > 0;
-    }
-    constexpr bool has_cvec_steer() const noexcept {
-        return (flags & k_step_flag_cvec_steer) != 0u;
-    }
-    constexpr bool has_modifiers() const noexcept {
-        return (flags & k_step_flag_has_modifiers) != 0u;
-    }
-    constexpr bool has_bitmask() const noexcept {
-        return (flags & k_step_flag_has_bitmask) != 0u;
-    }
-    constexpr bool sparse_qsa() const noexcept {
-        return (flags & k_step_flag_sparse_qsa) != 0u;
-    }
-    constexpr bool draft_ctx_proj() const noexcept {
-        return (flags & k_step_flag_draft_ctx_proj) != 0u;
-    }
-    constexpr bool batch_tree() const noexcept { return (flags & k_step_flag_batch_tree) != 0u; }
-    constexpr bool operator==(const StepGraphKey&) const noexcept = default;
-};
+constexpr bool step_key_paged(const model::StepKey& k) noexcept {
+    return (k.flags & k_step_flag_paged) != 0u;
+}
+constexpr bool step_key_uses_solo_stash(const model::StepKey& k, kv::Format format,
+                                        int full_layers) noexcept {
+    return k.step_kind == static_cast<uint8_t>(model::StepKind::solo_verify_only) &&
+           k.bucket_rows > k_qwen4_max_tree_nodes && step_key_paged(k) &&
+           kv::is_sealed(format) && full_layers > 0;
+}
+constexpr bool step_key_sparse_qsa(const model::StepKey& k) noexcept {
+    return (k.flags & k_step_flag_sparse_qsa) != 0u;
+}
+constexpr bool step_key_draft_ctx_proj(const model::StepKey& k) noexcept {
+    return (k.flags & k_step_flag_draft_ctx_proj) != 0u;
+}
+constexpr bool step_key_batch_tree(const model::StepKey& k) noexcept {
+    return (k.flags & k_step_flag_batch_tree) != 0u;
+}
+constexpr uint8_t step_key_ple_slot(const model::StepKey& k) noexcept {
+    return static_cast<uint8_t>(k.family_bits & 0xFFu);
+}
 
 static_assert(k_qwen4_max_tree_nodes == k_max_decode_m);
 static_assert(k_step_row_buckets.back() == k_max_step_rows);

@@ -327,7 +327,6 @@ constexpr int head_tier_rank(nn::HeadPath p) noexcept {
         case nn::HeadPath::small_gemm_q8_strip: return 2;
         case nn::HeadPath::mx_mma_strip:        return 3;
         case nn::HeadPath::gemv:                return 3;
-        case nn::HeadPath::head_gemv:           return 3;
         case nn::HeadPath::fp8_a16:             return 3;
         case nn::HeadPath::exl3_gemv:           return 3;
         case nn::HeadPath::mx_mma:              return 4;

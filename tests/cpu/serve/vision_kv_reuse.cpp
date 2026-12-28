@@ -167,7 +167,7 @@ text::ChatFormat make_deepseek_test_format() {
     return test::make_chat_format(k_specials, d.fallback_template, d);
 }
 
-class SnapFakeRuntime final : public models::ModelRuntime {
+class SnapFakeRuntime final : public models::Model {
   public:
     explicit SnapFakeRuntime(models::BatchSpec spec, image::GridSpec grid, int max_ctx = 16384)
         : spec_(spec), grid_(grid), max_ctx_(max_ctx) {

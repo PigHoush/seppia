@@ -825,6 +825,88 @@ void test_split_gguf_boundary_and_corruption_matrix() {
     }
 }
 
+struct ScopedCwd {
+    fs::path saved;
+    explicit ScopedCwd(const fs::path& next) : saved(fs::current_path()) { fs::current_path(next); }
+    ~ScopedCwd() noexcept {
+        std::error_code ec;
+        fs::current_path(saved, ec);
+    }
+    ScopedCwd(const ScopedCwd&) = delete;
+    ScopedCwd& operator=(const ScopedCwd&) = delete;
+};
+
+void test_read_meta_and_try_read_meta() {
+    static_assert(!std::is_default_constructible_v<checkpoint::GgufMeta>);
+    static_assert(std::is_same_v<checkpoint::Meta,
+                                 std::variant<checkpoint::GgufMeta, checkpoint::JsonMeta>>);
+
+    const test::TempDir tmp("checkpoint_read_meta");
+
+    SEPPIA_TEST_CHECK(!checkpoint::try_read_meta(tmp.child("does_not_exist")).has_value());
+    SEPPIA_TEST_THROWS((void)checkpoint::read_meta(tmp.child("does_not_exist")),
+                       std::runtime_error);
+
+    const fs::path empty_dir = tmp.child("empty_dir");
+    fs::create_directories(empty_dir);
+    SEPPIA_TEST_CHECK(!checkpoint::try_read_meta(empty_dir).has_value());
+
+    const fs::path parent_cfg_dir = tmp.child("parent_with_cfg");
+    const fs::path child_no_cfg = parent_cfg_dir / "child";
+    fs::create_directories(child_no_cfg);
+    test::write_text_file(parent_cfg_dir / "config.json", R"({"model_type":"parent_only"})");
+    const fs::path child_st = child_no_cfg / "model.safetensors";
+    write_st_f32(child_st, "w", {1.0f});
+    SEPPIA_TEST_CHECK(!checkpoint::try_read_meta(child_no_cfg).has_value());
+    SEPPIA_TEST_CHECK(!checkpoint::try_read_meta(child_st).has_value());
+
+    const fs::path corrupt_gguf = tmp.child("corrupt.gguf");
+    test::write_text_file(corrupt_gguf, "NOT_A_VALID_GGUF_FILE");
+    SEPPIA_TEST_THROWS((void)checkpoint::try_read_meta(corrupt_gguf), std::runtime_error);
+    SEPPIA_TEST_THROWS((void)checkpoint::read_meta(corrupt_gguf), std::runtime_error);
+
+    const fs::path bad_json_dir = tmp.child("bad_json");
+    fs::create_directories(bad_json_dir);
+    test::write_text_file(bad_json_dir / "config.json", "{ malformed json");
+    SEPPIA_TEST_THROWS((void)checkpoint::try_read_meta(bad_json_dir), std::runtime_error);
+    SEPPIA_TEST_THROWS((void)checkpoint::read_meta(bad_json_dir), std::runtime_error);
+
+    const fs::path valid_gguf = tmp.child("valid.gguf");
+    write_bytes(valid_gguf, build_gguf_shard_bytes("blk.0.weight", {2.0f}, true));
+    {
+        const auto maybe = checkpoint::try_read_meta(valid_gguf);
+        SEPPIA_TEST_CHECK(maybe.has_value());
+        SEPPIA_TEST_CHECK(std::holds_alternative<checkpoint::GgufMeta>(*maybe));
+        const auto& gm = std::get<checkpoint::GgufMeta>(*maybe);
+        SEPPIA_TEST_CHECK(gm.path == valid_gguf);
+        SEPPIA_TEST_CHECK(gm.gguf != nullptr);
+    }
+
+    const fs::path json_dir = tmp.child("json_meta");
+    fs::create_directories(json_dir);
+    test::write_text_file(json_dir / "config.json", R"({"model_type":"test_config"})");
+    test::write_text_file(json_dir / "params.json", R"({"model_type":"test_params"})");
+    const fs::path rel_st = json_dir / "model.safetensors";
+    write_st_f32(rel_st, "w", {1.0f});
+    {
+        const std::array<std::string_view, 2> order{"params.json", "config.json"};
+        const checkpoint::Meta m = checkpoint::read_meta(json_dir, order);
+        SEPPIA_TEST_CHECK(std::holds_alternative<checkpoint::JsonMeta>(m));
+        const auto& jm = std::get<checkpoint::JsonMeta>(m);
+        SEPPIA_TEST_CHECK(jm.path == json_dir);
+        SEPPIA_TEST_CHECK(jm.text.find("test_params") != std::string::npos);
+    }
+    {
+        const ScopedCwd cwd(json_dir);
+        const auto maybe = checkpoint::try_read_meta(fs::path("model.safetensors"));
+        SEPPIA_TEST_CHECK(maybe.has_value());
+        SEPPIA_TEST_CHECK(std::holds_alternative<checkpoint::JsonMeta>(*maybe));
+        const auto& jm = std::get<checkpoint::JsonMeta>(*maybe);
+        SEPPIA_TEST_CHECK(jm.path == fs::path("."));
+        SEPPIA_TEST_CHECK(jm.text.find("test_config") != std::string::npos);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -836,5 +918,6 @@ int main() {
         test_heterogeneous_overlays_and_pack_metadata();
         test_fd_vma_headroom_matrix();
         test_split_gguf_boundary_and_corruption_matrix();
+        test_read_meta_and_try_read_meta();
     });
 }

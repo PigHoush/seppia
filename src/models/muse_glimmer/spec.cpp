@@ -25,39 +25,36 @@
 namespace seppia::models::muse_glimmer {
 namespace {
 
-models::BitmaskBuf make_bitmask_buf(const State& st) noexcept {
-    return {st.host_bitmask_pinned, st.dev_bitmask, st.bitmask_words, st.bitmask_stride_words};
-}
-
-int32_t sample_one_from_logits(State& st, int vocab_size, Stream stream,
+int32_t sample_one_from_logits(const models::BitmaskBuf& bm_buf, cuda::Arena& scratch,
+                               float* scratch_logits, int32_t* dev_argmax,
+                               int32_t* host_out_pinned, int vocab_size, Stream stream,
                                const nn::Sampler& sampler, kernels::head::SamplerRng& rng,
                                const kernels::head::Workspace& hws, const float* logits_dev,
                                const models::LogitModifier& modifier, TokenConstraint* constraint) {
     const float* modified =
-        modifier.apply(logits_dev, st.dev_logits, nullptr, 1, vocab_size, stream);
-    const float* masked = models::apply_single_bitmask(make_bitmask_buf(st), modified,
-                                                       st.dev_logits, vocab_size, vocab_size,
-                                                       constraint, stream);
-    nn::Ctx c = nn::Ctx::over(st.decode_scratch.data(), st.decode_scratch.capacity_bytes(), stream);
+        modifier.apply(logits_dev, scratch_logits, nullptr, 1, vocab_size, stream);
+    const float* masked = models::apply_single_bitmask(bm_buf, modified, scratch_logits, vocab_size,
+                                                       vocab_size, constraint, stream);
+    nn::Ctx c = nn::Ctx::over(scratch.data(), scratch.capacity_bytes(), stream);
     if (sampler.params.temperature <= 0.0f) {
-        sampler.argmax(c, {masked, 1, vocab_size}, st.dev_argmax, vocab_size, hws);
+        sampler.argmax(c, {masked, 1, vocab_size}, dev_argmax, vocab_size, hws);
     } else {
-        sampler.sample(c, {masked, 1, vocab_size}, rng, st.dev_argmax, vocab_size, hws);
+        sampler.sample(c, {masked, 1, vocab_size}, rng, dev_argmax, vocab_size, hws);
     }
-    CUDA_CHECK(cudaMemcpyAsync(st.host_out_token_pinned, st.dev_argmax, sizeof(int32_t),
-                               cudaMemcpyDeviceToHost, stream));
+    CUDA_CHECK(cudaMemcpyAsync(host_out_pinned, dev_argmax, sizeof(int32_t), cudaMemcpyDeviceToHost,
+                               stream));
     cuda::sync_download(stream);
-    return *st.host_out_token_pinned;
+    return *host_out_pinned;
 }
 
 }  // namespace
 
-SpecStats Runtime::run_spec_decode(const float* first_logits_dev, int start_pos, int max_new_tokens,
-                                   const Sampling& sampling, std::span<const int32_t> stop_ids,
-                                   draft::Drafter& drafter,
-                                   const std::function<bool(std::span<const int32_t>)>& on_tokens,
-                                   CancelToken cancel, std::span<const int32_t> prompt_ids,
-                                   const SpecRoundHook* hook) {
+SpecStats Model::run_spec_decode(const float* first_logits_dev, int start_pos, int max_new_tokens,
+                                 const Sampling& sampling, std::span<const int32_t> stop_ids,
+                                 draft::Drafter& drafter,
+                                 const std::function<bool(std::span<const int32_t>)>& on_tokens,
+                                 CancelToken cancel, std::span<const int32_t> prompt_ids,
+                                 const SpecRoundHook* hook) {
     SpecStats stats{};
     if (max_new_tokens <= 0) {
         stats.finish = FinishReason::length;
@@ -65,25 +62,26 @@ SpecStats Runtime::run_spec_decode(const float* first_logits_dev, int start_pos,
     }
 
     Stream s = stream_.get();
-    State& st = *state_;
-    const ArchParams& arch = weights_->arch;
-    const int vocab = arch.vocab_size;
+    const int vocab = arch_.vocab_size;
+    const models::BitmaskBuf bm_buf{host_bitmask_pinned_, dev_bitmask_, bitmask_words_,
+                                    bitmask_stride_words_};
 
-    const kernels::head::Workspace hws{st.head_scratch, st.head_scratch_bytes,
-                                       st.head_counters, st.head_counter_bytes};
+    const kernels::head::Workspace hws{head_scratch_, head_scratch_bytes_, head_counters_,
+                                       head_counter_bytes_};
     kernels::head::SamplerRng rng{resolve_seed(sampling.seed), 0};
     kernels::head::SamplingParams sp = to_sampling_params(sampling);
     sp.softcap = 0.0f;
     nn::Sampler sampler{sp};
     models::LogitModifier modifier;
-    modifier.begin(st.penalty_buf, sampling, prompt_ids, s);
+    modifier.begin(penalty_buf_, sampling, prompt_ids, s);
     TokenConstraint* constraint = sampling.constraint.get();
     const bool forced_mode = !sampling.forced.empty();
 
     const int32_t first_tok =
         forced_mode ? sampling.forced[0]
-                    : sample_one_from_logits(st, vocab, s, sampler, rng, hws, first_logits_dev,
-                                             modifier, constraint);
+                    : sample_one_from_logits(bm_buf, decode_scratch_, dev_logits_, dev_argmax_,
+                                             host_out_token_pinned_, vocab, s, sampler, rng, hws,
+                                             first_logits_dev, modifier, constraint);
     validate_sampled_token(first_tok, vocab);
     if (constraint != nullptr) {
         constraint->accept(first_tok);
@@ -106,7 +104,7 @@ SpecStats Runtime::run_spec_decode(const float* first_logits_dev, int start_pos,
         stats.finish = FinishReason::length;
         return stats;
     }
-    if (start_pos >= st.max_ctx) {
+    if (start_pos >= kv_.max_ctx) {
         stats.finish = FinishReason::ctx_limit;
         return stats;
     }
@@ -123,12 +121,11 @@ SpecStats Runtime::run_spec_decode(const float* first_logits_dev, int start_pos,
         return (hook != nullptr && hook->clock) ? hook->clock() : std::chrono::steady_clock::now();
     };
 
-    const bool use_taps = (num_taps_ > 0 && st.dev_taps != nullptr);
+    const bool use_taps = (num_taps_ > 0 && dev_taps_ != nullptr);
     const TreeHwConfig tree_hw_cfg{
         .base_hw_ready = use_taps && drafter.supports_tree_mode() && sampling.temperature <= 0.0f &&
-                         st.pruned_unembed.ready && !weights_->embed_on_host &&
-                         st.dev_tree_spec != nullptr && st.dev_tree_commit != nullptr &&
-                         st.dev_tree_emitted != nullptr,
+                         pruned_unembed_.ready && !embed_on_host_ && dev_tree_spec_ != nullptr &&
+                         dev_tree_commit_ != nullptr && dev_tree_emitted_ != nullptr,
         .has_modifiers = modifier.is_active(),
         .has_forced = forced_mode,
         .min_tree_nodes = 8,
@@ -173,7 +170,7 @@ SpecStats Runtime::run_spec_decode(const float* first_logits_dev, int start_pos,
         const int cap0 = budget0 > 0 ? std::min(k_max_decode_m, budget0) : k_max_decode_m;
         const SoloConstraintGate gate0 = eval_solo_constraint_gate(
             constraint, max_new_tokens - stats.generated_tokens, cap0, 15, k_max_decode_m);
-        sync_tree_mode(target_tree_nodes_for(gate0, st.max_ctx - pos, cap0));
+        sync_tree_mode(target_tree_nodes_for(gate0, kv_.max_ctx - pos, cap0));
         drafter.set_sampling(sampler.params.top_k, sampler.params.top_p);
     }
 
@@ -181,13 +178,13 @@ SpecStats Runtime::run_spec_decode(const float* first_logits_dev, int start_pos,
     int pending_tree_nodes = 0;
     draft::Proposal pending_prop{};
     bool drafter_in_sync = true;
-    if (!use_taps && pos < st.max_ctx &&
+    if (!use_taps && pos < kv_.max_ctx &&
         (spec_policy == nullptr || spec_policy->should_speculate())) {
         pending_prop = drafter.propose(anchor, pos, sampling.temperature, rng.seed + rng.counter, s);
         have_pending_prop = true;
     }
 
-    while (stats.generated_tokens < max_new_tokens && pos < st.max_ctx) {
+    while (stats.generated_tokens < max_new_tokens && pos < kv_.max_ctx) {
         if (cancel.is_requested()) {
             stats.drafter_synced = false;
             stats.finish = FinishReason::cancelled;
@@ -198,7 +195,7 @@ SpecStats Runtime::run_spec_decode(const float* first_logits_dev, int start_pos,
             rem_gen = std::min(rem_gen, static_cast<int>(sampling.forced.size()) -
                                             stats.generated_tokens);
         }
-        const int rem_ctx = st.max_ctx - pos;
+        const int rem_ctx = kv_.max_ctx - pos;
         const int budget_nodes = drafter.max_verify_nodes();
         const int verify_cap =
             budget_nodes > 0 ? std::min(k_max_decode_m, budget_nodes) : k_max_decode_m;
@@ -220,8 +217,8 @@ SpecStats Runtime::run_spec_decode(const float* first_logits_dev, int start_pos,
                     take_pending_forced_tokens(constraint, anchor, rem_gen, rem_ctx, stop_ids);
                 const int n_f = static_cast<int>(pf.emitted.size());
                 std::vector<int32_t> pages_copy;
-                if (st.batch_pool_initialized && !st.host_slot_pages.empty()) {
-                    pages_copy = st.host_slot_pages[0];
+                if (batch_pool_initialized_ && !slots_.host_slot_pages.empty()) {
+                    pages_copy = slots_.host_slot_pages[0];
                 }
                 (void)prefill(PrefillRequest{.tokens = pf.feed,
                                              .start_pos = pos,
@@ -237,8 +234,8 @@ SpecStats Runtime::run_spec_decode(const float* first_logits_dev, int start_pos,
                 drafter_in_sync = true;
                 modifier.commit(pf.emitted, s);
                 pos += n_f;
-                st.cur_pos = pos;
-                if (!st.host_slot_pos.empty()) st.host_slot_pos[0] = pos;
+                cur_pos_ = pos;
+                if (!slots_.host_slot_pos.empty()) slots_.host_slot_pos[0] = pos;
                 anchor = pf.emitted.back();
                 stats.generated_tokens += n_f;
                 ++stats.rounds;
@@ -255,7 +252,7 @@ SpecStats Runtime::run_spec_decode(const float* first_logits_dev, int start_pos,
                     stats.finish = FinishReason::length;
                     break;
                 }
-                if (pos >= st.max_ctx) {
+                if (pos >= kv_.max_ctx) {
                     stats.finish = FinishReason::ctx_limit;
                     break;
                 }
@@ -272,10 +269,9 @@ SpecStats Runtime::run_spec_decode(const float* first_logits_dev, int start_pos,
         if (max_verify <= 0) break;
 
         const bool is_nvfp4 =
-            !weights_->blocks.empty() &&
-            weights_->blocks[0].mlp.fc2.w.format == weights::DenseFormat::nvfp4;
+            !blocks_.empty() && blocks_[0].mlp.fc2.w.format == weights::DenseFormat::nvfp4;
         const int max_wide_rows =
-            kv::is_sealed(st.kv_fmt)
+            kv::is_sealed(kv_.format)
                 ? k_max_decode_m
                 : ((!is_nvfp4 || cfg_.facts.has_block_scaled_mma || cfg_.facts.has_fp8)
                        ? k_max_step_rows
@@ -311,12 +307,13 @@ SpecStats Runtime::run_spec_decode(const float* first_logits_dev, int start_pos,
 
         const bool fast_greedy_eligible =
             (sampling.temperature <= 0.0f) && !modifier.is_active() && !gate.constrain_round &&
-            !forced_mode && st.pruned_unembed.ready;
+            !forced_mode && pruned_unembed_.ready;
         const int max_linear_draft =
             fast_greedy_eligible ? (max_verify - 1)
                                  : std::min(max_verify - 1, kernels::head::k_fast_max_rows - 1);
 
-        if (max_draft > 0 && fast_greedy_eligible && gate.allow_wide && !kv::is_sealed(st.kv_fmt)) {
+        if (max_draft > 0 && fast_greedy_eligible && gate.allow_wide &&
+            !kv::is_sealed(kv_.format)) {
             constexpr int k_min_wide_draft_tokens = 15;
             const WideVerifyConfig wide_policy{
                 .max_decode_m = k_max_decode_m,
@@ -345,8 +342,7 @@ SpecStats Runtime::run_spec_decode(const float* first_logits_dev, int start_pos,
                 if (use_taps) {
                     sync_tree_mode(target_tree_nodes_for(gate, rem_ctx, max_verify));
                 }
-                prop =
-                    drafter.propose(anchor, pos, sampling.temperature, rng.seed + rng.counter, s);
+                prop = drafter.propose(anchor, pos, sampling.temperature, rng.seed + rng.counter, s);
                 prop_tree_nodes = configured_tree_nodes;
             }
             if (tree_hw_ready && prop.tree_spec_dev != nullptr && prop_tree_nodes >= 8 &&
@@ -358,7 +354,7 @@ SpecStats Runtime::run_spec_decode(const float* first_logits_dev, int start_pos,
                     constraint != nullptr &&
                     constraint->may_activate_within(std::max(1, prop.host_count));
                 const bool can_device_handoff =
-                    fast_greedy_eligible && !may_act_dev && !weights_->embed_on_host &&
+                    fast_greedy_eligible && !may_act_dev && !embed_on_host_ &&
                     prop.tokens_dev != nullptr && prop.host_count > 0 &&
                     prop.host_count <= max_linear_draft;
                 if (can_device_handoff) {
@@ -384,7 +380,7 @@ SpecStats Runtime::run_spec_decode(const float* first_logits_dev, int start_pos,
         }
 
         const int m = 1 + k_draft;
-        SEPPIA_CHECK(!kv::is_sealed(st.kv_fmt) || m <= k_max_decode_m,
+        SEPPIA_CHECK(!kv::is_sealed(kv_.format) || m <= k_max_decode_m,
                      "muse_glimmer::run_spec_decode: sealed KV solo verify width exceeds "
                      "k_max_decode_m");
         batch_toks[0] = anchor;
@@ -398,213 +394,212 @@ SpecStats Runtime::run_spec_decode(const float* first_logits_dev, int start_pos,
         flush_pending_swa_if_needed(s);
         ensure_mapped_ctx(pos + m);
         if (is_tree) {
-            CUDA_CHECK(cudaMemcpyAsync(st.dev_tree_spec, prop.tree_spec_dev,
+            CUDA_CHECK(cudaMemcpyAsync(dev_tree_spec_, prop.tree_spec_dev,
                                        sizeof(kernels::TreeSpec), cudaMemcpyDeviceToDevice, s));
             set_inputs(std::span<const int32_t>(&anchor, 1), pos);
-            st.step_io.in_host()->active_rows = m;
+            step_io_.in_host()->active_rows = m;
             stage_step_in(s);
-            CUDA_CHECK(cudaMemcpyAsync(st.step_in_dev->tokens, st.dev_tree_spec->tokens,
+            CUDA_CHECK(cudaMemcpyAsync(step_in_dev_->tokens, dev_tree_spec_->tokens,
                                        static_cast<std::size_t>(m) * sizeof(int32_t),
                                        cudaMemcpyDeviceToDevice, s));
         } else if (used_device_handoff) {
             set_inputs(std::span<const int32_t>(&anchor, 1), pos);
-            st.step_io.in_host()->active_rows = m;
+            step_io_.in_host()->active_rows = m;
             stage_step_in(s);
-            CUDA_CHECK(cudaMemcpyAsync(st.step_in_dev->tokens + 1, prop.tokens_dev,
+            CUDA_CHECK(cudaMemcpyAsync(step_in_dev_->tokens + 1, prop.tokens_dev,
                                        static_cast<std::size_t>(k_draft) * sizeof(int32_t),
                                        cudaMemcpyDeviceToDevice, s));
         } else {
             set_inputs(std::span<const int32_t>(batch_toks.data(), static_cast<std::size_t>(m)),
                        pos);
-            if (weights_->embed_on_host) {
-                nn::Ctx ec = nn::Ctx::over(st.decode_scratch.data(),
-                                           st.decode_scratch.capacity_bytes(), s);
-                nn::Embedding{weights_->embed, nullptr, &paths(), arch.rms_norm_eps}.forward_host(
+            if (embed_on_host_) {
+                nn::Ctx ec =
+                    nn::Ctx::over(decode_scratch_.data(), decode_scratch_.capacity_bytes(), s);
+                nn::Embedding{embed_, nullptr, &paths(), arch_.rms_norm_eps}.forward_host(
                     ec, std::span<const int32_t>(batch_toks.data(), static_cast<std::size_t>(m)),
-                    nn::Tensor<__nv_bfloat16>{st.dev_embed_stage, m, model_.hidden});
+                    nn::Tensor<__nv_bfloat16>{dev_embed_stage_, m, model_.hidden});
             }
             stage_step_in(s);
         }
 
-        const int32_t* const bt =
-            (st.batch_pool_initialized && !st.host_slot_pages.empty() &&
-             !st.host_slot_pages[0].empty())
-                ? st.dev_block_tables
-                : nullptr;
+        const int32_t* const bt = slot0_block_table();
         const bool defer_swa = (m > 1);
         const bool fast_greedy_verify = fast_greedy_eligible;
+        const HeadPath head_path =
+            fast_greedy_verify ? HeadPath::pruned_argmax : HeadPath::dense_logits;
+        const uint8_t flags =
+            (bt != nullptr ? static_cast<uint8_t>(k_step_paged_kv) : uint8_t{0}) |
+            (edit_plan_.is_active() ? static_cast<uint8_t>(k_step_has_edit) : uint8_t{0}) |
+            (defer_swa ? static_cast<uint8_t>(k_step_defer_swa | k_step_swa_staged) : uint8_t{0}) |
+            (use_taps ? static_cast<uint8_t>(k_step_record_taps) : uint8_t{0}) |
+            (is_tree ? static_cast<uint8_t>(k_step_tree_verify) : uint8_t{0});
+        const model::StepKey key = make_step_key(
+            m, 1, head_path,
+            m > 1 ? model::StepKind::wide_verify : model::StepKind::linear_decode, flags);
+        const LmHeadEmitArgs head_args{
+            .path = head_path,
+            .top_k = 1,
+            .pruned = pruned_unembed_.ready ? &pruned_unembed_ : nullptr,
+            .logits_dev = dev_logits_,
+            .solo_ids_out = dev_argmax_,
+        };
 
-        StepGraphKey key{};
-        key.bucket_rows = static_cast<uint8_t>(m);
-        key.bucket_slots = 1;
-        key.head_kind = fast_greedy_verify ? StepHeadKind::pruned_argmax : StepHeadKind::dense_logits;
-        key.step_kind = m > 1 ? StepKind::wide_verify : StepKind::linear_decode;
-        key.flags = (bt != nullptr ? static_cast<uint16_t>(k_step_paged_kv) : uint16_t{0}) |
-                    (edit_plan_.is_active() ? static_cast<uint16_t>(k_step_has_edit) : uint16_t{0}) |
-                    (defer_swa ? static_cast<uint16_t>(k_step_defer_swa | k_step_swa_staged)
-                               : uint16_t{0}) |
-                    (use_taps ? static_cast<uint16_t>(k_step_record_taps) : uint16_t{0}) |
-                    (is_tree ? static_cast<uint16_t>(k_step_tree_verify) : uint16_t{0});
-        key.kv_generation = st.kv_generation;
-        key.edit_plan_hash = edit_plan_.hash;
-
-        run_or_replay_step(key, [&](nn::Ctx& c) {
-            forward_step(c, key, m, pos, st.step_in_dev->pos, st.step_in_dev->tokens,
-                         weights_->embed_on_host ? st.dev_embed_stage : nullptr, nullptr, 1, false,
-                         defer_swa, bt, bt != nullptr ? st.max_pages_per_slot : 0, st.dev_logits,
-                         st.dev_y_final, 0, use_taps ? st.dev_taps : nullptr,
-                         is_tree ? st.dev_tree_spec : nullptr);
+        (void)run_or_replay_step(key, true, [&](nn::Ctx& c) {
+            forward_step(c, flags, m, pos, step_in_dev_->pos, step_in_dev_->tokens,
+                         embed_on_host_ ? dev_embed_stage_ : nullptr, nullptr, 1, false, defer_swa,
+                         bt, bt != nullptr ? slots_.max_pages_per_slot : 0, false, false, head_args,
+                         dev_y_final_, 0, use_taps ? dev_taps_ : nullptr,
+                         is_tree ? dev_tree_spec_ : nullptr);
         });
 
         int accepted_drafts = 0;
         int32_t bonus_tok = 0;
         kernels::TreeCommit round_swa_commit{};
         if (is_tree) {
-            kernels::head::verify_accept_tree_greedy(st.dev_argmax, st.dev_tree_spec, st.dev_accept,
-                                                     st.dev_tree_commit, st.dev_tree_emitted, s);
-            if (st.num_full > 0) {
+            kernels::head::verify_accept_tree_greedy(dev_argmax_, dev_tree_spec_, dev_accept_,
+                                                     dev_tree_commit_, dev_tree_emitted_, s);
+            if (kv_.num_layers > 0) {
                 kernels::attn::GqaCompactKv ck{
-                    .format = st.kv_fmt,
+                    .format = kv_.format,
                     .pos0 = static_cast<int64_t>(pos),
                     .pos_dev = nullptr,
-                    .layers = st.num_full,
+                    .layers = kv_.num_layers,
                     .block_table = bt,
-                    .max_pages = bt != nullptr ? st.max_pages_per_slot : 0,
-                    .shape = kernels::attn::GqaShape{arch.q_heads, arch.kv_heads, arch.head_dim},
+                    .max_pages = bt != nullptr ? slots_.max_pages_per_slot : 0,
+                    .shape = kernels::attn::GqaShape{arch_.q_heads, arch_.kv_heads, arch_.head_dim},
                 };
-                std::copy_n(st.kv_k, st.num_full, ck.k_cache);
-                std::copy_n(st.kv_v, st.num_full, ck.v_cache);
-                std::copy_n(st.kv_aux, st.num_full, ck.aux_cache);
-                std::copy_n(st.kv_k_sink, st.num_full, ck.k_sink);
-                std::copy_n(st.kv_v_sink, st.num_full, ck.v_sink);
-                std::copy_n(st.kv_k_win, st.num_full, ck.k_win);
-                std::copy_n(st.kv_v_win, st.num_full, ck.v_win);
-                kernels::attn::gqa_compact_kv(ck, st.dev_tree_commit, s);
+                std::copy_n(kv_.k_ptrs.data(), kv_.num_layers, ck.k_cache);
+                std::copy_n(kv_.v_ptrs.data(), kv_.num_layers, ck.v_cache);
+                std::copy_n(kv_.aux_ptrs.data(), kv_.num_layers, ck.aux_cache);
+                std::copy_n(kv_.k_sink_ptrs.data(), kv_.num_layers, ck.k_sink);
+                std::copy_n(kv_.v_sink_ptrs.data(), kv_.num_layers, ck.v_sink);
+                std::copy_n(kv_.k_win_ptrs.data(), kv_.num_layers, ck.k_win);
+                std::copy_n(kv_.v_win_ptrs.data(), kv_.num_layers, ck.v_win);
+                kernels::attn::gqa_compact_kv(ck, dev_tree_commit_, s);
             }
             if (use_taps) {
-                hybrid_ops::compact_rows_u16(reinterpret_cast<uint16_t*>(st.dev_taps),
-                                             num_taps_ * model_.hidden, st.dev_tree_commit, s);
+                hybrid_ops::compact_rows_u16(reinterpret_cast<uint16_t*>(dev_taps_),
+                                             num_taps_ * model_.hidden, dev_tree_commit_, s);
             }
-            CUDA_CHECK(cudaMemcpyAsync(st.host_accept_pinned, st.dev_accept,
+            CUDA_CHECK(cudaMemcpyAsync(host_accept_pinned_, dev_accept_,
                                        sizeof(kernels::head::AcceptResult), cudaMemcpyDeviceToHost,
                                        s));
-            CUDA_CHECK(cudaMemcpyAsync(st.host_tree_commit_pinned, st.dev_tree_commit,
+            CUDA_CHECK(cudaMemcpyAsync(host_tree_commit_pinned_, dev_tree_commit_,
                                        sizeof(kernels::TreeCommit), cudaMemcpyDeviceToHost, s));
-            CUDA_CHECK(cudaMemcpyAsync(st.host_tree_emitted_pinned, st.dev_tree_emitted,
+            CUDA_CHECK(cudaMemcpyAsync(host_tree_emitted_pinned_, dev_tree_emitted_,
                                        static_cast<std::size_t>(m) * sizeof(int32_t),
                                        cudaMemcpyDeviceToHost, s));
             cuda::sync_download(s);
-            accepted_drafts = std::clamp(st.host_accept_pinned->accepted, 0, m - 1);
-            bonus_tok = st.host_accept_pinned->next;
-            round_swa_commit = *st.host_tree_commit_pinned;
+            accepted_drafts = std::clamp(host_accept_pinned_->accepted, 0, m - 1);
+            bonus_tok = host_accept_pinned_->next;
+            round_swa_commit = *host_tree_commit_pinned_;
             for (int i = 0; i < accepted_drafts; ++i) {
-                const int32_t dt = st.host_tree_emitted_pinned[i];
+                const int32_t dt = host_tree_emitted_pinned_[i];
                 draft_host[static_cast<std::size_t>(i)] = dt;
                 batch_toks[static_cast<std::size_t>(1 + i)] = dt;
             }
         } else if (fast_greedy_verify) {
             if (k_draft == 0) {
-                CUDA_CHECK(cudaMemcpyAsync(st.host_out_token_pinned, st.dev_argmax,
-                                           sizeof(int32_t), cudaMemcpyDeviceToHost, s));
+                CUDA_CHECK(cudaMemcpyAsync(host_out_token_pinned_, dev_argmax_, sizeof(int32_t),
+                                           cudaMemcpyDeviceToHost, s));
                 cuda::sync_download(s);
-                bonus_tok = *st.host_out_token_pinned;
+                bonus_tok = *host_out_token_pinned_;
             } else if (m > kernels::head::k_fast_max_rows) {
-                CUDA_CHECK(cudaMemcpyAsync(st.host_out_token_pinned, st.dev_argmax,
+                CUDA_CHECK(cudaMemcpyAsync(host_out_token_pinned_, dev_argmax_,
                                            static_cast<std::size_t>(m) * sizeof(int32_t),
                                            cudaMemcpyDeviceToHost, s));
                 if (used_device_handoff) {
-                    CUDA_CHECK(cudaMemcpyAsync(st.host_batch_tokens_pinned, prop.tokens_dev,
+                    CUDA_CHECK(cudaMemcpyAsync(host_batch_tokens_pinned_, prop.tokens_dev,
                                                static_cast<std::size_t>(k_draft) * sizeof(int32_t),
                                                cudaMemcpyDeviceToHost, s));
                 }
                 cuda::sync_download(s);
                 if (used_device_handoff) {
                     for (int i = 0; i < k_draft; ++i) {
-                        const int32_t dt = st.host_batch_tokens_pinned[i];
+                        const int32_t dt = host_batch_tokens_pinned_[i];
                         draft_host[static_cast<std::size_t>(i)] = dt;
                         batch_toks[static_cast<std::size_t>(1 + i)] = dt;
                     }
                 }
                 accepted_drafts = 0;
                 while (accepted_drafts < k_draft &&
-                       st.host_out_token_pinned[accepted_drafts] ==
+                       host_out_token_pinned_[accepted_drafts] ==
                            draft_host[static_cast<std::size_t>(accepted_drafts)]) {
                     ++accepted_drafts;
                 }
-                bonus_tok = st.host_out_token_pinned[accepted_drafts];
+                bonus_tok = host_out_token_pinned_[accepted_drafts];
             } else if (used_device_handoff) {
                 draft::Proposal ver_prop{};
                 ver_prop.tokens_dev = prop.tokens_dev;
                 ver_prop.max_tokens = k_draft;
                 ver_prop.host_count = k_draft;
-                kernels::head::verify_accept_greedy(st.dev_argmax, m, ver_prop, st.dev_accept, s);
-                CUDA_CHECK(cudaMemcpyAsync(st.host_accept_pinned, st.dev_accept,
+                kernels::head::verify_accept_greedy(dev_argmax_, m, ver_prop, dev_accept_, s);
+                CUDA_CHECK(cudaMemcpyAsync(host_accept_pinned_, dev_accept_,
                                            sizeof(kernels::head::AcceptResult),
                                            cudaMemcpyDeviceToHost, s));
-                CUDA_CHECK(cudaMemcpyAsync(st.host_batch_tokens_pinned, prop.tokens_dev,
+                CUDA_CHECK(cudaMemcpyAsync(host_batch_tokens_pinned_, prop.tokens_dev,
                                            static_cast<std::size_t>(k_draft) * sizeof(int32_t),
                                            cudaMemcpyDeviceToHost, s));
                 cuda::sync_download(s);
-                accepted_drafts = std::clamp(st.host_accept_pinned->accepted, 0, k_draft);
-                bonus_tok = st.host_accept_pinned->next;
+                accepted_drafts = std::clamp(host_accept_pinned_->accepted, 0, k_draft);
+                bonus_tok = host_accept_pinned_->next;
                 for (int i = 0; i < k_draft; ++i) {
-                    const int32_t dt = st.host_batch_tokens_pinned[i];
+                    const int32_t dt = host_batch_tokens_pinned_[i];
                     draft_host[static_cast<std::size_t>(i)] = dt;
                     batch_toks[static_cast<std::size_t>(1 + i)] = dt;
                 }
             } else {
-                std::copy_n(draft_host.data(), k_draft, st.host_batch_tokens_pinned);
-                CUDA_CHECK(cudaMemcpyAsync(st.dev_prop_tokens, st.host_batch_tokens_pinned,
+                std::copy_n(draft_host.data(), k_draft, host_batch_tokens_pinned_);
+                CUDA_CHECK(cudaMemcpyAsync(dev_prop_tokens_, host_batch_tokens_pinned_,
                                            static_cast<std::size_t>(k_draft) * sizeof(int32_t),
                                            cudaMemcpyHostToDevice, s));
                 draft::Proposal ver_prop{};
-                ver_prop.tokens_dev = st.dev_prop_tokens;
+                ver_prop.tokens_dev = dev_prop_tokens_;
                 ver_prop.max_tokens = k_draft;
                 ver_prop.host_count = k_draft;
-                kernels::head::verify_accept_greedy(st.dev_argmax, m, ver_prop, st.dev_accept, s);
-                CUDA_CHECK(cudaMemcpyAsync(st.host_accept_pinned, st.dev_accept,
+                kernels::head::verify_accept_greedy(dev_argmax_, m, ver_prop, dev_accept_, s);
+                CUDA_CHECK(cudaMemcpyAsync(host_accept_pinned_, dev_accept_,
                                            sizeof(kernels::head::AcceptResult),
                                            cudaMemcpyDeviceToHost, s));
                 cuda::sync_download(s);
-                accepted_drafts = std::clamp(st.host_accept_pinned->accepted, 0, k_draft);
-                bonus_tok = st.host_accept_pinned->next;
+                accepted_drafts = std::clamp(host_accept_pinned_->accepted, 0, k_draft);
+                bonus_tok = host_accept_pinned_->next;
             }
         } else if (k_draft == 0) {
             if (forced_mode) {
                 bonus_tok = sampling.forced[static_cast<std::size_t>(stats.generated_tokens)];
             } else {
-                bonus_tok = sample_one_from_logits(st, vocab, s, sampler, rng, hws, st.dev_logits,
-                                                   modifier, constraint);
+                bonus_tok = sample_one_from_logits(bm_buf, decode_scratch_, dev_logits_,
+                                                   dev_argmax_, host_out_token_pinned_, vocab, s,
+                                                   sampler, rng, hws, dev_logits_, modifier,
+                                                   constraint);
             }
         } else {
-            std::copy_n(draft_host.data(), k_draft, st.host_batch_tokens_pinned);
-            CUDA_CHECK(cudaMemcpyAsync(st.dev_prop_tokens, st.host_batch_tokens_pinned,
+            std::copy_n(draft_host.data(), k_draft, host_batch_tokens_pinned_);
+            CUDA_CHECK(cudaMemcpyAsync(dev_prop_tokens_, host_batch_tokens_pinned_,
                                        static_cast<std::size_t>(k_draft) * sizeof(int32_t),
                                        cudaMemcpyHostToDevice, s));
             const float* mod_logits =
-                modifier.apply(st.dev_logits, st.dev_logits, st.dev_prop_tokens, m, vocab, s);
+                modifier.apply(dev_logits_, dev_logits_, dev_prop_tokens_, m, vocab, s);
             if (constraint != nullptr && constraint->is_active()) {
                 models::apply_batch_bitmask(
-                    make_bitmask_buf(st), const_cast<float*>(mod_logits), vocab, vocab,
+                    bm_buf, const_cast<float*>(mod_logits), vocab, vocab,
                     std::span<const int32_t>(draft_host.data(), static_cast<std::size_t>(k_draft)),
                     constraint, s);
             }
             draft::Proposal ver_prop{};
-            ver_prop.tokens_dev = st.dev_prop_tokens;
+            ver_prop.tokens_dev = dev_prop_tokens_;
             ver_prop.max_tokens = k_draft;
             ver_prop.host_count = k_draft;
-            const kernels::head::VerifyScratch vsc{st.verify_probs, st.verify_resid, nullptr,
-                                                   nullptr};
-            nn::Ctx c =
-                nn::Ctx::over(st.decode_scratch.data(), st.decode_scratch.capacity_bytes(), s);
-            sampler.verify(c, {mod_logits, m, vocab}, ver_prop, rng, st.dev_accept, vocab, vsc,
-                           hws);
-            CUDA_CHECK(cudaMemcpyAsync(st.host_accept_pinned, st.dev_accept,
+            const kernels::head::VerifyScratch vsc{verify_probs_, verify_resid_, nullptr, nullptr};
+            nn::Ctx c = nn::Ctx::over(decode_scratch_.data(), decode_scratch_.capacity_bytes(), s);
+            sampler.verify(c, {mod_logits, m, vocab}, ver_prop, rng, dev_accept_, vocab, vsc, hws);
+            CUDA_CHECK(cudaMemcpyAsync(host_accept_pinned_, dev_accept_,
                                        sizeof(kernels::head::AcceptResult), cudaMemcpyDeviceToHost,
                                        s));
             cuda::sync_download(s);
-            accepted_drafts = std::clamp(st.host_accept_pinned->accepted, 0, k_draft);
-            bonus_tok = st.host_accept_pinned->next;
+            accepted_drafts = std::clamp(host_accept_pinned_->accepted, 0, k_draft);
+            bonus_tok = host_accept_pinned_->next;
         }
 
         validate_sampled_token(bonus_tok, vocab);
@@ -626,39 +621,39 @@ SpecStats Runtime::run_spec_decode(const float* first_logits_dev, int start_pos,
         const bool forced_done =
             forced_mode &&
             static_cast<std::size_t>(stats.generated_tokens + kept) >= sampling.forced.size();
-        const bool will_terminate =
-            hit_stop || forced_done || (stats.generated_tokens + kept >= max_new_tokens) ||
-            (pos + kept >= st.max_ctx);
+        const bool will_terminate = hit_stop || forced_done ||
+                                    (stats.generated_tokens + kept >= max_new_tokens) ||
+                                    (pos + kept >= kv_.max_ctx);
         const int keep_acc = will_terminate ? std::max(0, kept - 1) : round_acc;
 
         if (defer_swa) {
-            st.pending_swa.solo_active = true;
-            st.pending_swa.solo_pos0 = static_cast<int64_t>(pos);
-            st.pending_swa.solo_count = keep_acc + 1;
+            pending_swa_.solo_active = true;
+            pending_swa_.solo_pos0 = static_cast<int64_t>(pos);
+            pending_swa_.solo_count = keep_acc + 1;
             if (is_tree) {
                 round_swa_commit.count = keep_acc + 1;
-                st.pending_swa.solo_commit = round_swa_commit;
+                pending_swa_.solo_commit = round_swa_commit;
             } else {
-                st.pending_swa.solo_commit = {};
+                pending_swa_.solo_commit = {};
             }
             flush_pending_swa_if_needed(s);
         }
 
-        if ((defer_swa || is_tree) && kv::is_sealed(st.kv_fmt) && st.num_full > 0) {
+        if ((defer_swa || is_tree) && kv::is_sealed(kv_.format) && kv_.num_layers > 0) {
             kernels::attn::GqaSealStep st_seal{
-                .format = st.kv_fmt,
-                .pos = st.step_in_dev->pos,
+                .format = kv_.format,
+                .pos = step_in_dev_->pos,
                 .m = keep_acc + 1,
-                .layers = st.num_full,
+                .layers = kv_.num_layers,
                 .block_table = bt,
-                .max_pages = bt != nullptr ? st.max_pages_per_slot : 0,
-                .shape = kernels::attn::GqaShape{arch.q_heads, arch.kv_heads, arch.head_dim},
+                .max_pages = bt != nullptr ? slots_.max_pages_per_slot : 0,
+                .shape = kernels::attn::GqaShape{arch_.q_heads, arch_.kv_heads, arch_.head_dim},
             };
-            std::copy_n(st.kv_k, st.num_full, st_seal.k_cache);
-            std::copy_n(st.kv_v, st.num_full, st_seal.v_cache);
-            std::copy_n(st.kv_aux, st.num_full, st_seal.aux_cache);
-            std::copy_n(st.kv_k_win, st.num_full, st_seal.k_win);
-            std::copy_n(st.kv_v_win, st.num_full, st_seal.v_win);
+            std::copy_n(kv_.k_ptrs.data(), kv_.num_layers, st_seal.k_cache);
+            std::copy_n(kv_.v_ptrs.data(), kv_.num_layers, st_seal.v_cache);
+            std::copy_n(kv_.aux_ptrs.data(), kv_.num_layers, st_seal.aux_cache);
+            std::copy_n(kv_.k_win_ptrs.data(), kv_.num_layers, st_seal.k_win);
+            std::copy_n(kv_.v_win_ptrs.data(), kv_.num_layers, st_seal.v_win);
             kernels::attn::gqa_seal_step(st_seal, s);
         }
 
@@ -689,7 +684,7 @@ SpecStats Runtime::run_spec_decode(const float* first_logits_dev, int start_pos,
 
         const int round_pos = pos;
         const uint16_t* const round_taps_dev =
-            use_taps ? reinterpret_cast<const uint16_t*>(st.dev_taps) : nullptr;
+            use_taps ? reinterpret_cast<const uint16_t*>(dev_taps_) : nullptr;
         const bool next_wants_spec = (spec_policy == nullptr) || spec_policy->should_speculate();
         if (use_taps) {
             if (will_terminate || !next_wants_spec) {
@@ -701,7 +696,7 @@ SpecStats Runtime::run_spec_decode(const float* first_logits_dev, int start_pos,
             } else {
                 const int next_pos = round_pos + committed;
                 const int next_rem_gen = max_new_tokens - (stats.generated_tokens + kept);
-                const int next_rem_ctx = st.max_ctx - next_pos;
+                const int next_rem_ctx = kv_.max_ctx - next_pos;
                 const SoloConstraintGate next_gate = eval_solo_constraint_gate(
                     constraint, next_rem_gen, verify_cap, 15, k_max_decode_m);
                 int next_verify = std::min({verify_cap, next_gate.rem_spec, next_rem_ctx});
@@ -721,12 +716,12 @@ SpecStats Runtime::run_spec_decode(const float* first_logits_dev, int start_pos,
             if (will_terminate) {
                 drafter.finish_round(
                     std::span<const int32_t>(emitted.data(), static_cast<std::size_t>(kept)),
-                    nullptr, reinterpret_cast<const uint16_t*>(st.dev_y_final), round_pos + 1, s);
+                    nullptr, reinterpret_cast<const uint16_t*>(dev_y_final_), round_pos + 1, s);
                 have_pending_prop = false;
             } else {
                 pending_prop = drafter.advance(
                     std::span<const int32_t>(emitted.data(), static_cast<std::size_t>(committed)),
-                    nullptr, reinterpret_cast<const uint16_t*>(st.dev_y_final), round_pos + 1,
+                    nullptr, reinterpret_cast<const uint16_t*>(dev_y_final_), round_pos + 1,
                     sampling.temperature, rng.seed + rng.counter, s);
                 have_pending_prop = true;
             }
@@ -738,8 +733,8 @@ SpecStats Runtime::run_spec_decode(const float* first_logits_dev, int start_pos,
         stats.drafter_synced = drafter_in_sync && (kept == committed);
 
         pos = round_pos + (will_terminate ? (keep_acc + 1) : committed);
-        st.cur_pos = pos;
-        if (!st.host_slot_pos.empty()) st.host_slot_pos[0] = pos;
+        cur_pos_ = pos;
+        if (!slots_.host_slot_pos.empty()) slots_.host_slot_pos[0] = pos;
         anchor = emitted[static_cast<std::size_t>(kept - 1)];
 
         if (k_draft > 0) {
@@ -762,7 +757,7 @@ SpecStats Runtime::run_spec_decode(const float* first_logits_dev, int start_pos,
             stats.finish = FinishReason::length;
             break;
         }
-        if (pos >= st.max_ctx) {
+        if (pos >= kv_.max_ctx) {
             stats.finish = FinishReason::ctx_limit;
             break;
         }

@@ -17,17 +17,21 @@
 #include "kernels/moe/moe.h"
 #include "models/common/batch.h"
 #include "models/common/graph.h"
+#include "models/common/head_policy.h"
+#include "models/common/kv_lifecycle.h"
 #include "models/common/model.h"
 #include "models/common/pruned_head.h"
 #include "models/common/sampler.h"
 #include "models/common/spec/draft_io.h"
 #include "models/common/spec/round.h"
+#include "models/common/step_graph.h"
 #include "models/inkling2/arch.h"
 #include "models/inkling2/dspark.h"
 #include "models/inkling2/kernels.h"
 #include "models/inkling2/probe.h"
 #include "models/inkling2/vision.h"
 #include "nn/ctx.h"
+#include "nn/head.h"
 #include "seppia/gpu.h"
 #include "seppia/kv.h"
 #include "seppia/types.h"
@@ -186,11 +190,51 @@ struct DecodeOut {
     float* hist_v = nullptr;
 };
 
+inline constexpr std::uint8_t k_step_solo_decode =
+    static_cast<std::uint8_t>(model::StepKind::linear_decode);
+inline constexpr std::uint8_t k_step_dflash_tree =
+    static_cast<std::uint8_t>(model::StepKind::wide_verify);
+inline constexpr std::uint8_t k_step_batch_solo =
+    static_cast<std::uint8_t>(model::StepKind::solo_verify_only);
+inline constexpr std::uint8_t k_step_batch_multi =
+    static_cast<std::uint8_t>(model::StepKind::batch_verify);
+
+inline constexpr std::uint8_t k_step_flag_history = 1u << 0;
+inline constexpr std::uint8_t k_step_flag_record_taps = 1u << 1;
+inline constexpr std::uint8_t k_step_flag_is_spec = 1u << 2;
+inline constexpr std::uint8_t k_step_flag_copy_in_graph = 1u << 3;
+inline constexpr std::uint8_t k_step_flag_pruned_ready = 1u << 4;
+
+struct BatchStepIn {
+    std::int64_t tokens[models::k_max_spec_verify_rows]{};
+    std::int64_t pos = 0;
+};
+struct BatchStepOut {
+    std::int32_t status = 0;
+};
+static_assert(std::is_trivially_copyable_v<BatchStepIn>);
+static_assert(std::is_trivially_copyable_v<BatchStepOut>);
+
+constexpr std::uint64_t pack_step_family_bits(int top_k, int solo_slot_id,
+                                              int max_ctx_tokens) noexcept {
+    return static_cast<std::uint64_t>(static_cast<std::uint16_t>(top_k)) |
+           (static_cast<std::uint64_t>(static_cast<std::uint16_t>(solo_slot_id + 1)) << 16) |
+           (static_cast<std::uint64_t>(static_cast<std::uint32_t>(max_ctx_tokens)) << 32);
+}
+
+constexpr int unpack_step_top_k(std::uint64_t bits) noexcept {
+    return static_cast<int>(static_cast<std::uint16_t>(bits & 0xFFFFu));
+}
+
+constexpr int unpack_step_solo_slot(std::uint64_t bits) noexcept {
+    return static_cast<int>(static_cast<std::uint16_t>((bits >> 16) & 0xFFFFu)) - 1;
+}
+
 struct State {
     ArchParams arch = ArchParams::production();
-    int max_ctx_tokens = 0;
-    int cap_ctx_tokens = 0;
-    kv::Format kv_format = kv::Format::int8;
+    cuda::Heap fixed_heap;
+    model::PagedKv kv;
+    model::KvSlots slots{};
     int length = 0;
 
     uint16_t* k_ring = nullptr;
@@ -201,33 +245,11 @@ struct State {
     float* conv_attn = nullptr;
     float* conv_mlp = nullptr;
 
-    std::vector<void*> k_full;
-    std::vector<void*> v_full;
-    std::vector<void*> aux_full;
-    uint16_t* k_sink_full = nullptr;
-    uint16_t* v_sink_full = nullptr;
-    uint16_t* k_win_full = nullptr;
-    uint16_t* v_win_full = nullptr;
-
-    cuda::Heap fixed_heap;
-    cuda::VmmReservoir kv_reservoir;
     cuda::DeviceBuffer q8_workspace;
-    std::vector<cuda::Heap> k_heaps;
-    std::vector<cuda::Heap> v_heaps;
-    std::vector<cuda::Heap> aux_heaps;
 
-    int max_slots = 1;
-    int checkpoint_slots = 0;
-    int max_kv_pages = 0;
-    int mapped_kv_pages = 0;
-    int init_mapped_kv_pages = 1;
-    int max_pages_per_slot = 0;
     int fitted_spec_verify_rows = 0;
     bool batch_pool_initialized = false;
 
-    int64_t k_page_stride_bytes = 0;
-    int64_t v_page_stride_bytes = 0;
-    int64_t aux_page_stride_bytes = 0;
     int64_t ring_slot_stride_elems = 0;
     int64_t ring_pos_slot_stride_elems = 0;
     int64_t conv_kv_slot_stride_elems = 0;
@@ -248,16 +270,15 @@ struct State {
         return static_cast<std::size_t>(conv_h_slot_stride_elems) * sizeof(float);
     }
     std::size_t seal_sink_bytes() const noexcept {
-        return static_cast<std::size_t>(seal_sink_slot_stride_elems) * sizeof(uint16_t);
+        return static_cast<std::size_t>(arch.full_visits) * kv.sink_slot_stride_bytes;
     }
     std::size_t seal_win_bytes() const noexcept {
-        return static_cast<std::size_t>(seal_win_slot_stride_elems) * sizeof(uint16_t);
+        return static_cast<std::size_t>(arch.full_visits) * kv.win_slot_stride_bytes;
     }
 
     cuda::Arena slot_meta_arena;
-    cuda::PinnedHost batch_io_pinned;
-    int64_t* host_batch_tokens_pinned = nullptr;
-    int32_t* dev_block_tables = nullptr;
+    BatchStepIn* dev_batch_in = nullptr;
+    BatchStepOut* dev_batch_out = nullptr;
     int64_t* dev_batch_tokens = nullptr;
     int64_t* dev_batch_pos = nullptr;
     uint16_t* dev_batch_solo_xf = nullptr;
@@ -277,7 +298,6 @@ struct State {
     float* batch_conv_v_stash = nullptr;
     std::vector<uint16_t*> batch_conv_attn_stash;
     std::vector<uint16_t*> batch_conv_mlp_stash;
-    std::vector<std::vector<int32_t>> host_slot_pages;
     models::Sampler batch_sampler;
 
     void* full_kv_stash_at(int fi) const noexcept {
@@ -305,39 +325,36 @@ struct State {
                    static_cast<std::size_t>(arch.kv_dim());
     }
 
-    uint16_t* seal_at(uint16_t* base, int fi, int tokens) const noexcept {
-        return base ? base + static_cast<std::size_t>(fi) *
-                                 static_cast<std::size_t>(arch.kv_heads) *
-                                 static_cast<std::size_t>(tokens) *
-                                 static_cast<std::size_t>(arch.head_dim)
-                    : nullptr;
-    }
     uint16_t* k_sink_at(int fi, int slot = 0) const noexcept {
-        return k_sink_full
-                   ? seal_at(k_sink_full + static_cast<std::size_t>(slot) *
-                                               static_cast<std::size_t>(seal_sink_slot_stride_elems),
-                             fi, kv::k_seal_sink_tokens)
+        const auto idx = static_cast<std::size_t>(fi);
+        return (idx < kv.k_sink_ptrs.size() && kv.k_sink_ptrs[idx] != nullptr)
+                   ? static_cast<uint16_t*>(kv.k_sink_ptrs[idx]) +
+                         static_cast<std::size_t>(slot) *
+                             static_cast<std::size_t>(seal_sink_slot_stride_elems)
                    : nullptr;
     }
     uint16_t* v_sink_at(int fi, int slot = 0) const noexcept {
-        return v_sink_full
-                   ? seal_at(v_sink_full + static_cast<std::size_t>(slot) *
-                                               static_cast<std::size_t>(seal_sink_slot_stride_elems),
-                             fi, kv::k_seal_sink_tokens)
+        const auto idx = static_cast<std::size_t>(fi);
+        return (idx < kv.v_sink_ptrs.size() && kv.v_sink_ptrs[idx] != nullptr)
+                   ? static_cast<uint16_t*>(kv.v_sink_ptrs[idx]) +
+                         static_cast<std::size_t>(slot) *
+                             static_cast<std::size_t>(seal_sink_slot_stride_elems)
                    : nullptr;
     }
     uint16_t* k_win_at(int fi, int slot = 0) const noexcept {
-        return k_win_full
-                   ? seal_at(k_win_full + static_cast<std::size_t>(slot) *
-                                              static_cast<std::size_t>(seal_win_slot_stride_elems),
-                             fi, kv::k_seal_ring_tokens)
+        const auto idx = static_cast<std::size_t>(fi);
+        return (idx < kv.k_win_ptrs.size() && kv.k_win_ptrs[idx] != nullptr)
+                   ? static_cast<uint16_t*>(kv.k_win_ptrs[idx]) +
+                         static_cast<std::size_t>(slot) *
+                             static_cast<std::size_t>(seal_win_slot_stride_elems)
                    : nullptr;
     }
     uint16_t* v_win_at(int fi, int slot = 0) const noexcept {
-        return v_win_full
-                   ? seal_at(v_win_full + static_cast<std::size_t>(slot) *
-                                              static_cast<std::size_t>(seal_win_slot_stride_elems),
-                             fi, kv::k_seal_ring_tokens)
+        const auto idx = static_cast<std::size_t>(fi);
+        return (idx < kv.v_win_ptrs.size() && kv.v_win_ptrs[idx] != nullptr)
+                   ? static_cast<uint16_t*>(kv.v_win_ptrs[idx]) +
+                         static_cast<std::size_t>(slot) *
+                             static_cast<std::size_t>(seal_win_slot_stride_elems)
                    : nullptr;
     }
     uint16_t* k_ring_at(int ring, int slot = 0) const noexcept {
@@ -396,7 +413,7 @@ struct State {
     static std::unique_ptr<State> create(int cap_ctx_tokens, kv::Format kv_format, Stream stream,
                                          const ArchParams& arch = ArchParams::production());
     void reset(Stream stream);
-    void reset_slot_state(int slot, Stream stream);
+    void reset_slot_recurrent_state(int slot, Stream stream);
 };
 
 struct ScratchArena {
@@ -424,6 +441,8 @@ struct ScratchArena {
     int64_t* pos_dev = nullptr;
     int64_t* token_dev = nullptr;
     int32_t* sampled_dev = nullptr;
+    int32_t* topk_ids_dev = nullptr;
+    float* topk_vals_dev = nullptr;
     int32_t* verify_width_dev = nullptr;
     kernels::head::AcceptResult* accept_result_dev = nullptr;
     std::array<kernels::control::StepUndo, 2> undo{};
@@ -514,46 +533,6 @@ struct TreeSpecRuntime {
     }
 };
 
-enum class StepKind : uint8_t {
-    solo_decode,
-    dflash_tree,
-    batch_solo,
-    batch_multi,
-};
-
-enum class StepHeadKind : uint8_t {
-    dense_logits,
-    pruned_argmax,
-    pruned_topk,
-    gemv_topk,
-    s8tc_q6k_topk,
-};
-
-struct StepGraphKey {
-    StepKind kind = StepKind::solo_decode;
-    StepHeadKind head = StepHeadKind::dense_logits;
-    kv::Format kv_format = kv::Format::int8;
-    int bucket_slots = 1;
-    int rows = 1;
-    int top_k = 0;
-    int solo_slot_id = -1;
-    int max_ctx_tokens = 0;
-    bool history = false;
-    bool record_taps = false;
-    bool has_modifiers = false;
-    bool has_bitmask = false;
-    bool is_spec = false;
-    bool copy_in_graph = false;
-    const void* tree_spec_dev = nullptr;
-    const void* pruned_ws = nullptr;
-    constexpr bool operator==(const StepGraphKey&) const noexcept = default;
-};
-
-struct StepGraphPayload {
-    int32_t* topk_ids_dev = nullptr;
-    float* topk_vals_dev = nullptr;
-};
-
 inline constexpr int k_inkling2_max_tree_nodes = 8;
 
 struct DFlashTreeOut {
@@ -570,6 +549,7 @@ struct DFlashTreeRuntime {
     float* topk_vals_dev = nullptr;
     DFlashTreeOut* out_dev = nullptr;
     DFlashTreeOut* out_host = nullptr;
+    const kernels::TreeSpec* bound_tree_spec = nullptr;
     cuda::Event fork_event;
     cuda::Event join_event;
     bool ready = false;
@@ -673,10 +653,10 @@ inline uint32_t* measure_counter_sentinel() noexcept {
     return &dummy;
 }
 
-class Inkling2Runtime final : public ModelRuntime {
+class Model final : public models::Model {
   public:
-    Inkling2Runtime(const RuntimeConfig& cfg, edit::Plan edit_plan);
-    ~Inkling2Runtime() override;
+    Model(const RuntimeConfig& cfg, edit::Plan edit_plan);
+    ~Model() override;
 
     const ModelConfig& config() const noexcept override { return cfg_.model; }
     const gpu::Facts& facts() const noexcept override { return cfg_.facts; }
@@ -691,8 +671,8 @@ class Inkling2Runtime final : public ModelRuntime {
     int vocab_size() const noexcept override { return arch_.vocab_unpadded; }
     int logits_row_stride() const noexcept override { return arch_.logits_stride; }
     int max_ctx_tokens() const noexcept override { return cfg_.max_ctx_tokens; }
-    int cap_ctx_tokens() const noexcept { return state_ ? state_->cap_ctx_tokens : cfg_.cap_ctx_tokens; }
-    kv::Format kv_format() const noexcept override { return state_->kv_format; }
+    int cap_ctx_tokens() const noexcept { return state_ ? state_->kv.max_ctx : cfg_.cap_ctx_tokens; }
+    kv::Format kv_format() const noexcept override { return state_->kv.format; }
     bool has_vision() const noexcept override { return vision_ != nullptr; }
     bool pruned_unembed_active() const noexcept override { return pruned_unembed_.ready; }
     image::GridSpec vision_grid() const noexcept override { return image::GridSpec{.tile_px = 40}; }
@@ -758,6 +738,9 @@ class Inkling2Runtime final : public ModelRuntime {
                               const SpecRoundHook* hook = nullptr) override;
 
     void copy_logits_to_host(const float* logits_dev, std::span<float> out_host) const override;
+    bool can_sleep_to_ram() const noexcept override;
+    bool sleep_to_ram(std::size_t ram_floor_bytes) override;
+    bool wake_from_ram() override;
     void clear_caches() override;
     int effective_prefill_chunk_tokens() const noexcept override {
         return scratch_ ? scratch_->max_prefill_chunk
@@ -766,25 +749,17 @@ class Inkling2Runtime final : public ModelRuntime {
     }
     std::size_t step_graph_cache_size() const noexcept { return step_graphs_.entries.size(); }  // dead-wiring-ok: test-hook
     KvMemoryStats kv_memory_stats() const noexcept override {
-        KvMemoryStats out{};
-        if (!state_) return out;
-        for (int i = 0; i < arch_.full_visits; ++i) {
-            const auto idx = static_cast<std::size_t>(i);
-            out.committed_bytes += state_->k_heaps[idx].mapped_bytes() +
-                                   state_->v_heaps[idx].mapped_bytes() +
-                                   state_->aux_heaps[idx].mapped_bytes();
-            out.reserved_bytes += state_->k_heaps[idx].reserved_bytes() +
-                                  state_->v_heaps[idx].reserved_bytes() +
-                                  state_->aux_heaps[idx].reserved_bytes();
-        }
-        return out;
+        return state_ ? state_->kv.kv_memory_stats() : KvMemoryStats{};
     }
 
   private:
     void init_segments();
-    bool can_use_pruned_unembed() const noexcept;
-    void emit_topk_head1(nn::Ctx& c, int top_k, bool use_pruned, int32_t*& ids_out,
-                         float*& vals_out);
+    nn::LmHead make_lm_head(const gpu::Paths* paths_override = nullptr) const noexcept;
+    model::ElasticKvArgs elastic_kv_args();
+    model::StepKey make_step_key(std::uint8_t step_kind, HeadPath head_path, int bucket_slots,
+                                 int rows, std::uint8_t flags, int top_k = 0,
+                                 int solo_slot_id = -1) const noexcept;
+    void emit_topk_head1(nn::Ctx& c, int top_k, bool use_pruned);
     void run_topk_step1(int top_k, bool use_pruned, const kernels::head::SamplingParams& params,
                         kernels::head::SamplerRng& rng);
     void sample_one_row(const float* logits_dev, const kernels::head::SamplingParams& params,
@@ -854,16 +829,17 @@ class Inkling2Runtime final : public ModelRuntime {
                      const int64_t* pos_dev, bool history, bool record_taps,
                      const uint64_t* tree_mask_dev, const int8_t* pos_delta_dev, bool emit_logits,
                      const PagedSlotBind* paged_slot = nullptr);
-    void emit_batch_head_and_commit(nn::Ctx& c, const BatchRequest& req, const StepGraphKey& key,
-                                    const uint16_t* xf_dev);
-    void emit_batch_multi(nn::Ctx& c, const BatchRequest& req, const StepGraphKey& key);
-    void forward_step(nn::Ctx& c, const StepGraphKey& key, const BatchRequest* batch_req = nullptr,
-                      StepGraphPayload* payload_out = nullptr);
-    model::GraphCaptureResult run_step_graph(const StepGraphKey& key, bool allow_graph,
-                                             const BatchRequest* batch_req = nullptr,
-                                             StepGraphPayload* payload_out = nullptr,
-                                             perf::GraphStats* gate = nullptr,
-                                             const char* fallback_note = nullptr);
+    void emit_batch_head_and_commit(nn::Ctx& c, const BatchRequest& req,
+                                    const model::StepKey& key, const uint16_t* xf_dev);
+    void emit_batch_multi(nn::Ctx& c, const BatchRequest& req, const model::StepKey& key);
+    void forward_step(nn::Ctx& c, const model::StepKey& key,
+                      const BatchRequest* batch_req = nullptr,
+                      const kernels::TreeSpec* tree_spec_dev = nullptr);
+    model::GraphCaptureResult dispatch_step_graph(const model::StepKey& key, bool allow_graph,
+                                                  bool is_spec_metric,
+                                                  const BatchRequest* batch_req = nullptr,
+                                                  const kernels::TreeSpec* tree_spec_dev = nullptr,
+                                                  const char* fallback_note = "decode_graph_fallback");
     void run_decode(int m, const int64_t* pos_dev, bool history, bool record_taps, Stream s,
                     const uint64_t* tree_mask_dev = nullptr, const int8_t* pos_delta_dev = nullptr,
                     bool emit_logits = true);
@@ -913,12 +889,11 @@ class Inkling2Runtime final : public ModelRuntime {
                             uint16_t* taps_m, const std::array<uint8_t, 8>& round_path,
                             bool& tree_commit_pending, Stream s);
 
-    void emit_dyn_head(nn::Ctx& c, const uint16_t* xf_bf16, int rows, float* logits_dst);
-
     RuntimeConfig cfg_;
     ArchParams arch_ = ArchParams::production();
     weights::Policy resolved_policy_;
     uint64_t model_hash_ = 0;
+    uint64_t edit_plan_hash_ = 0;
     cuda::OwnedStream stream_;
     cuda::OwnedStream capture_stream_;
     std::unique_ptr<Weights> weights_;
@@ -938,8 +913,9 @@ class Inkling2Runtime final : public ModelRuntime {
 
     cuda::MappedHost chain_host_;
     std::array<cuda::Event, 2> chain_done_;
+    model::StepIo<BatchStepIn, BatchStepOut> step_io_{};
     static constexpr std::size_t k_step_graph_cache_cap = 320;
-    model::GraphCache<StepGraphKey, StepGraphPayload, k_step_graph_cache_cap> step_graphs_;
+    model::StepGraphCache<std::monostate, k_step_graph_cache_cap> step_graphs_;
     cuda::Graph verify_switch_graph_;
     bool has_verify_switch_ = false;
     std::array<bool, k_decode_widths.size()> width_enabled_{true, false, false, false, false};

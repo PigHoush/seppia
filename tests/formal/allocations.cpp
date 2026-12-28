@@ -24,15 +24,15 @@ using namespace seppia;
 
 void exercise_state(std::size_t granule_bytes, Stream stream) {
     models::inkling2::State state;
-    state.kv_format = kv::Format::k8v4;
-    state.max_slots = 2;
-    state.checkpoint_slots = 1;
-    state.reallocate_fixed(state.max_slots + state.checkpoint_slots, stream);
-    state.reset_slot_state(state.max_slots, stream);
-    state.cap_ctx_tokens = static_cast<int>(granule_bytes / 1024) + 1;
-    state.map_ctx(state.cap_ctx_tokens, stream);
+    state.kv.format = kv::Format::k8v4;
+    state.slots.max_slots = 2;
+    state.slots.checkpoint_slots = 1;
+    state.reallocate_fixed(state.slots.max_slots + state.slots.checkpoint_slots, stream);
+    state.reset_slot_recurrent_state(state.slots.max_slots, stream);
+    state.kv.max_ctx = static_cast<int>(granule_bytes / 1024) + 1;
+    state.map_ctx(state.kv.max_ctx, stream);
     state.shrink_ctx(16, stream);
-    state.map_ctx(state.cap_ctx_tokens, stream);
+    state.map_ctx(state.kv.max_ctx, stream);
     cuda::sync_setup(stream);
 }
 

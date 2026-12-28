@@ -1,0 +1,114 @@
+#include "models/common/footprint.h"
+
+#include <algorithm>
+
+namespace seppia::models {
+
+std::string detect_hf_prefix(const checkpoint::Bundle& bundle) {
+    if (bundle.container() == weights::Container::gguf) return {};
+    const auto has = [&](std::string_view name) {
+        return model::has_dense_weight(bundle, name) ||
+               model::has_exl3_module(bundle, lora::strip_weight_suffix(name));
+    };
+    if (has("model.language_model.embed_tokens.weight") ||
+        bundle.contains("model.language_model.layers.0.input_layernorm.weight")) {
+        return "model.language_model.";
+    }
+    if (has("model.embed_tokens.weight") ||
+        bundle.contains("model.layers.0.input_layernorm.weight")) {
+        return "model.";
+    }
+    return {};
+}
+
+kv::Format resolve_default_kv_format(const gpu::Facts& facts, const gpu::Profile& profile,
+                                     std::uint32_t supported_kv_mask) noexcept {
+    const bool has_fp8 = facts.cc_major > 0
+                             ? facts.has_fp8
+                             : (profile.precision.kv == kv::Format::fp8 ||
+                                profile.precision.dense == weights::DenseFormat::fp8 ||
+                                profile.precision.dense == weights::DenseFormat::mxfp8);
+    if (has_fp8 && (supported_kv_mask & kv_format_bit(kv::Format::fp8)) != 0u) {
+        return kv::Format::fp8;
+    }
+    if ((supported_kv_mask & kv_format_bit(kv::Format::int8)) != 0u) return kv::Format::int8;
+    if ((supported_kv_mask & kv_format_bit(kv::Format::bf16)) != 0u) return kv::Format::bf16;
+    for (std::size_t i = 0; i < kv::k_format_count; ++i) {
+        const auto fmt = static_cast<kv::Format>(i);
+        if ((supported_kv_mask & kv_format_bit(fmt)) != 0u) return fmt;
+    }
+    return kv::Format::fp8;
+}
+
+void finalize_family_footprint(gpu::ModelFootprint& fp, const FamilyFootprintSpec& spec,
+                               const FootprintProbeInput& in) noexcept {
+    const ModelConfig& cfg = in.config;
+    const kv::Format default_kv = spec.force_default_kv.value_or(
+        resolve_default_kv_format(in.facts, in.profile, spec.supported_kv_mask));
+    const int full_layers =
+        spec.full_layers >= 0 ? spec.full_layers : cfg.effective_full_visits();
+
+    const bool is_mla = spec.kv_layout == KvLayoutKind::mla;
+    if (is_mla) {
+        fill_mla_kv_footprints(cfg, fp, default_kv, true, spec.extra_kv_bytes_per_token,
+                               spec.supported_kv_mask, full_layers);
+    } else {
+        fill_gqa_kv_footprints(cfg, fp, default_kv, true, spec.extra_kv_bytes_per_token,
+                               spec.supported_kv_mask, full_layers, spec.page_tokens,
+                               spec.extra_kv_bytes_per_page,
+                               spec.kv_layout == KvLayoutKind::gqa_qsa);
+    }
+    fp.default_kv_format = default_kv;
+    fp.prefer_default_kv_format = spec.prefer_default_kv;
+
+    const std::size_t layers_u = static_cast<std::size_t>(std::max(0, full_layers));
+    const std::size_t sampler_slot = sampler_per_slot_state_bytes(cfg.vocab_size);
+    const std::size_t sampler_verify = sampler_per_verify_row_bytes(cfg.vocab_size);
+    const std::size_t base_slot =
+        spec.base_slot_state_bytes > 0 ? spec.base_slot_state_bytes : fp.bytes_per_slot_state;
+    const std::size_t default_verify =
+        spec.family_verify_row_bytes > 0
+            ? spec.family_verify_row_bytes
+            : static_cast<std::size_t>(std::max(0, cfg.vocab_size)) * sizeof(float);
+
+    for (std::size_t i = 0; i < kv::k_format_count; ++i) {
+        const auto fmt = static_cast<kv::Format>(i);
+        fp.kv_fallback[i] = default_kv;
+        if ((spec.supported_kv_mask & kv_format_bit(fmt)) == 0u) {
+            fp.kv_by_format[i] = gpu::KvFormatFootprint{};
+            continue;
+        }
+        auto& kv_fp = fp.kv_by_format[i];
+        const bool sealed = kv::is_sealed(fmt);
+        const std::size_t seal_ckpt =
+            (!is_mla && sealed) ? seal_slot_state_bytes(cfg, layers_u) : std::size_t{0};
+        const bool has_ckpt = spec.family_has_checkpoints || (!is_mla && sealed);
+        const std::size_t ckpt_bytes =
+            has_ckpt ? vram::sat_add(spec.family_checkpoint_bytes, seal_ckpt) : std::size_t{0};
+        kv_fp.has_slot_checkpoints = has_ckpt;
+        kv_fp.bytes_per_checkpoint = ckpt_bytes;
+        kv_fp.bytes_per_slot_state =
+            vram::sat_add(std::max(base_slot, ckpt_bytes), sampler_slot);
+        kv_fp.bytes_per_verify_row = vram::sat_add(
+            vram::sat_add(default_verify, sealed ? spec.seal_verify_row_extra_bytes : 0u),
+            sampler_verify);
+        kv_fp.fixed_bytes = vram::sat_add(
+            kv_fp.fixed_bytes,
+            vram::sat_add(spec.base_fixed_bytes, sealed ? spec.seal_fixed_extra_bytes : 0u));
+        kv_fp.vmm_grow_chunk_bytes = spec.vmm_grow_chunk_bytes;
+    }
+
+    const kv::Format probe_kv_fmt =
+        ((spec.supported_kv_mask & kv_format_bit(in.profile.precision.kv)) != 0u)
+            ? in.profile.precision.kv
+            : default_kv;
+    const auto& probe_kv = fp.kv_by_format[static_cast<std::size_t>(probe_kv_fmt)];
+    fp.has_slot_checkpoints = probe_kv.has_slot_checkpoints.value_or(false);
+    fp.bytes_per_checkpoint = probe_kv.bytes_per_checkpoint;
+    fp.bytes_per_slot_state = probe_kv.bytes_per_slot_state;
+    fp.bytes_per_verify_row = probe_kv.bytes_per_verify_row;
+    if (spec.min_prefill_chunk_tokens > 0) fp.min_prefill_chunk_tokens = spec.min_prefill_chunk_tokens;
+    if (spec.min_verify_rows > 0) fp.min_verify_rows = spec.min_verify_rows;
+}
+
+}  // namespace seppia::models

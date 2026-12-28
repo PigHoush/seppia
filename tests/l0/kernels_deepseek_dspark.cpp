@@ -224,25 +224,22 @@ void test_compress_rollback_and_tap_ring(GpuContext& ctx) {
 }
 
 void test_r6b_graph_key_source_mask() {
-    GraphKey a{};
-    a.width = 4;
-    a.pos_mode = 1;
-    a.kv_format = static_cast<int>(kv::Format::fp8);
-    a.head_mode = 0;
-    a.pruned_top_k = 0;
-    a.source_mode_mask = 0x155u;
-    a.record_taps = true;
-    a.record_verify_history = false;
+    model::StepKey a{};
+    a.bucket_rows = 4;
+    a.bucket_slots = 1;
+    a.kv_format = static_cast<uint8_t>(kv::Format::fp8);
+    a.flags = 1u;
+    a.family_bits = 0x155u | (uint64_t{1} << 32u);
 
-    GraphKey b = a;
-    b.record_verify_history = true;
+    model::StepKey b = a;
+    b.flags |= 2u;
     SEPPIA_TEST_CHECK(!(a == b));
 
-    GraphKey c = a;
-    c.source_mode_mask = 0x154u;
+    model::StepKey c = a;
+    c.family_bits = 0x154u | (uint64_t{1} << 32u);
     SEPPIA_TEST_CHECK(!(a == c));
 
-    model::GraphCache<GraphKey, int> cache;
+    model::StepGraphCache<int, 4> cache;
     cache.entries.emplace_back().key = a;
     cache.entries.emplace_back().key = b;
     cache.entries.emplace_back().key = c;

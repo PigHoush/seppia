@@ -91,7 +91,7 @@ void MtpDrafter::stage_step_inputs(int32_t anchor_token, std::span<const int32_t
     SEPPIA_CHECK(steps >= 0 && steps <= k_max_mtp_steps,
                  "qwen35::mtp: steps exceeds staging cap");
 
-    const int64_t rope_delta = rt_.runtime_state().rope_pos_delta[0];
+    const int64_t rope_delta = rt_.rope_pos_delta()[0];
     for (int i = 0; i < n_kv; ++i) {
         host_step_stage_->kv_toks[i] =
             draft::sanitize_token_id(kv_tokens[static_cast<std::size_t>(i)], image_token_id());
@@ -376,7 +376,7 @@ void MtpDrafter::emit_head(nn::Ctx& c, int rows, int step_idx,
         }
     };
 
-    const auto& pu = rt_.runtime_state().pruned_unembed;
+    const auto& pu = rt_.pruned_head();
     if (pu.ready && hw.row_map == nullptr && rows <= kernels::head::pruned::k_max_batch_rows &&
         (!stochastic || top_k <= k_graph_top_k)) {
         if (!c.is_measuring()) {
@@ -455,9 +455,8 @@ void MtpDrafter::emit_step(nn::Ctx& c, int rows, int step_idx, const int32_t* to
     const bool batched = (batch_slots_dev != nullptr);
     auto step_sc = c.scope();
     std::optional<kernels::dense::Q8WorkspaceScope> q8_scope;
-    if (!c.is_measuring() && rt_.runtime_state().q8_workspace.data() != nullptr) {
-        q8_scope.emplace(rt_.runtime_state().q8_workspace.data(),
-                         rt_.runtime_state().q8_workspace.bytes());
+    if (!c.is_measuring() && rt_.q8_workspace().data() != nullptr) {
+        q8_scope.emplace(rt_.q8_workspace().data(), rt_.q8_workspace().bytes());
     }
     nn::Tensor<__nv_bfloat16> h_cur{dev_h_cur_, rows, hidden};
     emit_input_proj(c, rows, tok_dev, {}, host_emb_dev, h_in, h_cur);

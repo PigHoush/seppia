@@ -22,7 +22,7 @@ namespace seppia::models::nemochonk {
 MtpDrafter::BatchHeads MtpDrafter::select_batch_heads(int steps, bool greedy, bool sparse,
                                                       bool allow_128k_escalation, Stream stream) {
     BatchHeads bh{};
-    bh.use_pruned_d0 = greedy && rt_.state().pruned_unembed.ready;
+    bh.use_pruned_d0 = greedy && rt_.pruned_head().ready;
     bh.use_pruned_d1 = bh.use_pruned_d0;
     bh.flags = sparse ? static_cast<uint16_t>(k_step_mtp_sparse) : uint16_t{0};
     if (bh.use_pruned_d0) {
@@ -128,9 +128,7 @@ void MtpDrafter::warm_slots(std::span<const int> slot_counts, int verify_row_cap
             }
         }
     } spill_guard{use_spill ? rt_.weights().spill_moe.get() : nullptr};
-    if (use_spill) {
-        rt_.weights().spill_moe->begin_window(s);
-    }
+    spill::Window spill_win(use_spill ? rt_.weights().spill_moe.get() : nullptr, s);
     batch_staging_.warm_batch_graphs(
         batch_graphs_, slot_counts, k_base_buckets, slot_pool_, steps, vram_floor_bytes, stream,
         [&](int exec_slots) {
@@ -143,6 +141,7 @@ void MtpDrafter::warm_slots(std::span<const int> slot_counts, int verify_row_cap
             emit_batch_propose(c, exec_slots, steps, false, 0, false, bh.use_pruned_d0,
                                bh.use_pruned_d1, bh.d0, bh.d1);
         });
+    spill_win.commit(0);
 }
 
 void MtpDrafter::reset(Stream stream) {
@@ -464,9 +463,9 @@ draft::BatchProposeHandle MtpDrafter::propose_slots_begin(draft::Source source,
         select_batch_heads(batch.max_effective_steps, !batch.has_stochastic, sparse, true, stream);
 
     auto s = static_cast<cudaStream_t>(stream);
-    if (rt_.weights().spill_moe != nullptr && weights_->moe.spill_index >= 0) {
-        rt_.weights().spill_moe->begin_window(s);
-    }
+    const bool use_mtp_spill =
+        rt_.weights().spill_moe != nullptr && weights_->moe.spill_index >= 0;
+    spill::Window spill_win(use_mtp_spill ? rt_.weights().spill_moe.get() : nullptr, s);
     if (rt_.weights().embed_on_host) {
         perf::state().note("mtp_batch_embed_host",
                            "nemochonk::mtp: embed_on_host using batched host-staged embeddings");
@@ -528,6 +527,7 @@ draft::BatchProposeHandle MtpDrafter::propose_slots_begin(draft::Source source,
         }
     }
 
+    spill_win.commit(0);
     return batch_staging_.launch_d2h_and_build_handle(batch, stream);
 }
 

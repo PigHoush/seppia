@@ -231,25 +231,22 @@ RuntimeState::RuntimeState(const ModelConfig& c, const Schedule& sched, kv::Form
                                           static_cast<std::size_t>(max_pages_per_slot) *
                                           sizeof(int32_t));
     CUDA_CHECK(cudaMemsetAsync(block_tables_dev.data(), 0, block_tables_dev.bytes(), main_stream));
-    batch_slot_ids_dev = cuda::DeviceBuffer(static_cast<std::size_t>(step_rows_cap) * sizeof(int32_t));
-    step_slots_dev =
-        cuda::DeviceBuffer(static_cast<std::size_t>(step_rows_cap) * sizeof(kernels::SlotInput));
+    step_io.allocate();
+    step_in_dev = cuda::DeviceBuffer(sizeof(StepIn));
+    CUDA_CHECK(cudaMemsetAsync(step_in_dev.data(), 0, step_in_dev.bytes(), main_stream));
+    step_out_dev = cuda::DeviceBuffer(sizeof(StepOut));
+    CUDA_CHECK(cudaMemsetAsync(step_out_dev.data(), 0, step_out_dev.bytes(), main_stream));
 
     engram_stages.resize(schedule.engram_layer_ids.size());
-    pos_dev = cuda::DeviceBuffer(static_cast<std::size_t>(step_rows_cap) * sizeof(int32_t));
-    pos_i64_dev = cuda::DeviceBuffer(static_cast<std::size_t>(step_rows_cap) * sizeof(int64_t));
-    tok_dev = cuda::DeviceBuffer(static_cast<std::size_t>(step_rows_cap) * sizeof(int64_t));
-    image_mask_dev = cuda::DeviceBuffer(static_cast<std::size_t>(step_rows_cap));
     taps_dev = cuda::DeviceBuffer(static_cast<std::size_t>(step_rows_cap) * 3u *
                                   static_cast<std::size_t>(cfg.hidden) * sizeof(uint16_t));
     logits_dev = cuda::DeviceBuffer(static_cast<std::size_t>(step_rows_cap) *
                                     static_cast<std::size_t>(cfg.vocab_size) * sizeof(float));
     ckpt_logits_dev = cuda::DeviceBuffer(static_cast<std::size_t>(std::max(1, checkpoint_slots)) *
                                          static_cast<std::size_t>(cfg.vocab_size) * sizeof(float));
-    argmax_dev = cuda::DeviceBuffer(static_cast<std::size_t>(step_rows_cap) * sizeof(int32_t));
 
-    host_slot_pages.resize(static_cast<std::size_t>(max_slots));
-    slot_pos.assign(static_cast<std::size_t>(tot_slots), 0);
+    slots.init(max_slots, checkpoint_slots, max_pages_per_slot,
+               static_cast<int32_t*>(block_tables_dev.data()));
     slot_recent_tokens.resize(static_cast<std::size_t>(tot_slots));
 
     reset(main_stream);
@@ -257,21 +254,11 @@ RuntimeState::RuntimeState(const ModelConfig& c, const Schedule& sched, kv::Form
 
 RuntimeState::~RuntimeState() noexcept {
     engram_worker.shutdown();
+    slots.drain_uploads();
     if (kv_resident) kv_resident->release();
     if (main_stream != nullptr) cuda::drain_teardown(main_stream);
     if (side_stream.get() != nullptr) cuda::drain_teardown(side_stream.get());
     if (engram_copy_stream.get() != nullptr) cuda::drain_teardown(engram_copy_stream.get());
-}
-
-int RuntimeState::resolve_phys_slot(SlotRef ref) const {
-    if (ref.kind == SlotKind::active) {
-        SEPPIA_CHECK(ref.id >= 0 && ref.id < max_slots,
-                     "deepseek::RuntimeState: active slot out of range");
-        return ref.id;
-    }
-    SEPPIA_CHECK(ref.id >= 0 && ref.id < checkpoint_slots,
-                 "deepseek::RuntimeState: checkpoint slot out of range");
-    return max_slots + ref.id;
 }
 
 void* RuntimeState::window_ring_ptr(int layer, int phys_slot) const noexcept {
@@ -289,8 +276,8 @@ const int32_t* RuntimeState::slot_block_table_dev(int slot_id) const noexcept {
 }
 
 bool RuntimeState::slot_has_pages(int slot_id) const noexcept {
-    return slot_id >= 0 && static_cast<std::size_t>(slot_id) < host_slot_pages.size() &&
-           !host_slot_pages[static_cast<std::size_t>(slot_id)].empty();
+    return slot_id >= 0 && static_cast<std::size_t>(slot_id) < slots.host_slot_pages.size() &&
+           !slots.host_slot_pages[static_cast<std::size_t>(slot_id)].empty();
 }
 
 void RuntimeState::reserve_engram_stages(std::span<const std::size_t> row_bytes_per_table) {
@@ -306,19 +293,7 @@ void RuntimeState::reserve_engram_stages(std::span<const std::size_t> row_bytes_
 
 void RuntimeState::set_slot_pages(int32_t slot_id, std::span<const int32_t> page_ids,
                                   Stream stream) {
-    SEPPIA_CHECK(slot_id >= 0 && slot_id < max_slots,
-                 "deepseek::set_slot_pages: slot_id out of range");
-    SEPPIA_CHECK(static_cast<int>(page_ids.size()) <= max_pages_per_slot,
-                 "deepseek::set_slot_pages: page_ids exceeds max_pages_per_slot");
-    auto& host_bt = host_slot_pages[static_cast<std::size_t>(slot_id)];
-    host_bt.assign(page_ids.begin(), page_ids.end());
-    if (!host_bt.empty()) {
-        int32_t* const dst = static_cast<int32_t*>(block_tables_dev.data()) +
-                             static_cast<std::size_t>(slot_id) *
-                                 static_cast<std::size_t>(max_pages_per_slot);
-        CUDA_CHECK(cudaMemcpyAsync(dst, host_bt.data(), host_bt.size() * sizeof(int32_t),
-                                   cudaMemcpyHostToDevice, stream));
-    }
+    slots.set_slot_pages(slot_id, page_ids, stream);
 }
 
 void RuntimeState::set_slot_page(int32_t slot_id, int32_t logical_page, int32_t physical_page,
@@ -329,17 +304,12 @@ void RuntimeState::set_slot_page(int32_t slot_id, int32_t logical_page, int32_t 
                  "deepseek::set_slot_page: logical_page out of range");
     SEPPIA_CHECK(physical_page >= 0 && physical_page < mapped_kv_pages,
                  "deepseek::set_slot_page: physical_page out of range");
-    auto& host_bt = host_slot_pages[static_cast<std::size_t>(slot_id)];
-    if (static_cast<int>(host_bt.size()) <= logical_page) {
-        host_bt.resize(static_cast<std::size_t>(logical_page + 1), 0);
+    auto pages = slots.host_slot_pages[static_cast<std::size_t>(slot_id)];
+    if (static_cast<int>(pages.size()) <= logical_page) {
+        pages.resize(static_cast<std::size_t>(logical_page + 1), 0);
     }
-    host_bt[static_cast<std::size_t>(logical_page)] = physical_page;
-    int32_t* const dst = static_cast<int32_t*>(block_tables_dev.data()) +
-                         static_cast<std::size_t>(slot_id) *
-                             static_cast<std::size_t>(max_pages_per_slot) +
-                         static_cast<std::size_t>(logical_page);
-    CUDA_CHECK(cudaMemcpyAsync(dst, &host_bt[static_cast<std::size_t>(logical_page)],
-                               sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+    pages[static_cast<std::size_t>(logical_page)] = physical_page;
+    slots.set_slot_pages(slot_id, pages, stream);
 }
 
 void RuntimeState::ensure_default_pages(int32_t slot_id, int needed_tokens, Stream stream) {
@@ -347,18 +317,15 @@ void RuntimeState::ensure_default_pages(int32_t slot_id, int needed_tokens, Stre
                  "deepseek::ensure_default_pages: slot_id out of range");
     const int need_pages = std::clamp(math::ceil_div(std::max(1, needed_tokens), page_tokens), 1,
                                       max_pages_per_slot);
-    auto& host_bt = host_slot_pages[static_cast<std::size_t>(slot_id)];
-    if (static_cast<int>(host_bt.size()) >= need_pages) return;
-    const std::size_t old_n = host_bt.size();
-    host_bt.resize(static_cast<std::size_t>(need_pages));
-    for (std::size_t p = old_n; p < host_bt.size(); ++p) {
-        host_bt[p] = static_cast<int32_t>(p);
+    const auto& cur = slots.host_slot_pages[static_cast<std::size_t>(slot_id)];
+    if (static_cast<int>(cur.size()) >= need_pages) return;
+    std::vector<int32_t> pages = cur;
+    const std::size_t old_n = pages.size();
+    pages.resize(static_cast<std::size_t>(need_pages));
+    for (std::size_t p = old_n; p < pages.size(); ++p) {
+        pages[p] = static_cast<int32_t>(p);
     }
-    int32_t* const dst = static_cast<int32_t*>(block_tables_dev.data()) +
-                         static_cast<std::size_t>(slot_id) *
-                             static_cast<std::size_t>(max_pages_per_slot);
-    CUDA_CHECK(cudaMemcpyAsync(dst, host_bt.data(), host_bt.size() * sizeof(int32_t),
-                               cudaMemcpyHostToDevice, stream));
+    slots.set_slot_pages(slot_id, pages, stream);
 }
 
 void RuntimeState::copy_slot(SlotRef dst_ref, SlotRef src_ref, Stream stream) {
@@ -396,7 +363,7 @@ void RuntimeState::copy_slot(SlotRef dst_ref, SlotRef src_ref, Stream stream) {
                             sizeof(int32_t), cudaMemcpyDeviceToDevice, stream));
     }
 
-    slot_pos[static_cast<std::size_t>(dst)] = slot_pos[static_cast<std::size_t>(src)];
+    slots.copy_slot_meta(dst, src);
     slot_recent_tokens[static_cast<std::size_t>(dst)] =
         slot_recent_tokens[static_cast<std::size_t>(src)];
 
@@ -593,7 +560,7 @@ void RuntimeState::rollback_draft_checkpoint(int slot_id, int start_pos, int tot
     }
 
     slot_recent_tokens[su] = ckpt.saved_recent_tokens;
-    slot_pos[su] = start_pos + n_accepted;
+    slots.host_slot_pos[su] = start_pos + n_accepted;
 }
 
 int RuntimeState::grow_kv_pages(int target_pages, int min_target_pages,
@@ -616,6 +583,12 @@ int RuntimeState::grow_kv_pages(int target_pages, int min_target_pages,
         side_stream ? side_stream.get() : nullptr,
         engram_copy_stream ? engram_copy_stream.get() : nullptr,
     };
+    const bool any_fallback = std::ranges::any_of(
+        planes, [](const model::KvVmmPlane& p) { return p.heap != nullptr && p.heap->is_fallback(); });
+    std::function<void()> invalidate = [this, fn = std::move(before_remap)] {
+        ++kv_generation;
+        if (fn) fn();
+    };
     const model::ElasticVmmContext ctx{
         .kv_planes = planes,
         .reservoir = &kv_reservoir,
@@ -634,7 +607,8 @@ int RuntimeState::grow_kv_pages(int target_pages, int min_target_pages,
         .is_wddm = is_wddm,
         .release_to_driver = false,
         .log_prefix = "deepseek",
-        .before_remap = std::move(before_remap),
+        .before_remap = any_fallback ? invalidate : std::function<void()>{},
+        .reclaim_graphs = any_fallback ? std::function<void()>{} : std::move(invalidate),
     };
     const model::ElasticVmmResult res = model::elastic_vmm_grow(ctx, clamped);
     if (kv_res && res.mapped_pages > prev_pages) {
@@ -645,6 +619,7 @@ int RuntimeState::grow_kv_pages(int target_pages, int min_target_pages,
             rb.current_mapped_pages = res.mapped_pages;
             rb.init_mapped_pages = std::max(1, prev_pages);
             rb.before_remap = {};
+            rb.reclaim_graphs = {};
             (void)model::elastic_vmm_shrink(rb, std::max(1, prev_pages));
             mapped_kv_pages = prev_pages;
             return mapped_kv_pages;
@@ -673,6 +648,12 @@ int RuntimeState::shrink_kv_pages(int target_pages, bool release_to_driver,
         side_stream ? side_stream.get() : nullptr,
         engram_copy_stream ? engram_copy_stream.get() : nullptr,
     };
+    const bool any_fallback = std::ranges::any_of(
+        planes, [](const model::KvVmmPlane& p) { return p.heap != nullptr && p.heap->is_fallback(); });
+    std::function<void()> invalidate = [this, fn = std::move(before_remap)] {
+        ++kv_generation;
+        if (fn) fn();
+    };
     const model::ElasticVmmContext ctx{
         .kv_planes = planes,
         .reservoir = &kv_reservoir,
@@ -691,7 +672,8 @@ int RuntimeState::shrink_kv_pages(int target_pages, bool release_to_driver,
         .is_wddm = is_wddm,
         .release_to_driver = release_to_driver,
         .log_prefix = "deepseek",
-        .before_remap = std::move(before_remap),
+        .before_remap = any_fallback ? invalidate : std::function<void()>{},
+        .reclaim_graphs = any_fallback ? std::function<void()>{} : std::move(invalidate),
     };
     const model::ElasticVmmResult res = model::elastic_vmm_shrink(ctx, clamped);
     mapped_kv_pages = res.mapped_pages;
@@ -743,7 +725,7 @@ bool RuntimeState::describe_state_bundle(std::span<const int32_t> page_ids,
         out_bundle.slot_metadata.reserve(5u + kv_sources.size() + recent.size());
         out_bundle.slot_metadata.push_back(k_slot_meta_magic);
         out_bundle.slot_metadata.push_back(k_slot_meta_schema_version);
-        out_bundle.slot_metadata.push_back(static_cast<int32_t>(slot_pos[pu]));
+        out_bundle.slot_metadata.push_back(static_cast<int32_t>(slots.host_slot_pos[pu]));
         out_bundle.slot_metadata.push_back(static_cast<int32_t>(kv_sources.size()));
         for (const auto& src : kv_sources) {
             out_bundle.slot_metadata.push_back(static_cast<int32_t>(src.compress_lens[pu]));
@@ -784,7 +766,7 @@ bool RuntimeState::apply_slot_metadata(SlotRef state_slot, std::span<const int32
     std::vector<int32_t> next_recent(recent_begin,
                                      recent_begin + static_cast<std::ptrdiff_t>(recent_n));
 
-    slot_pos[pu] = pos;
+    slots.host_slot_pos[pu] = pos;
     for (std::size_t i = 0; i < n_src; ++i) {
         auto& src = kv_sources[i];
         src.compress_lens[pu] = metadata[k_header_words + i];
@@ -851,13 +833,10 @@ void RuntimeState::stage_nvme_wave_h2d(void* dev_dst, const void* host_src, std:
     }
 }
 
-void RuntimeState::reset_slot(int32_t slot_id, Stream stream) {
-    SEPPIA_CHECK(slot_id >= 0 && slot_id < max_slots,
-                 "deepseek::reset_slot: slot_id out of range");
+void RuntimeState::reset_slot_family(int32_t slot_id, Stream stream) {
+    if (slot_id < 0 || slot_id >= max_slots) return;
     const auto su = static_cast<std::size_t>(slot_id);
-    slot_pos[su] = 0;
     slot_recent_tokens[su].clear();
-    host_slot_pages[su].clear();
     draft_ckpts[su].active = false;
     for (auto& src : kv_sources) {
         src.compress_lens[su] = 0;
@@ -868,6 +847,13 @@ void RuntimeState::reset_slot(int32_t slot_id, Stream stream) {
         CUDA_CHECK(cudaMemsetAsync(static_cast<int32_t*>(src.post_compress_len_dev.data()) + su, 0,
                                    sizeof(int32_t), stream));
     }
+}
+
+void RuntimeState::reset_slot(int32_t slot_id, Stream stream) {
+    SEPPIA_CHECK(slot_id >= 0 && slot_id < max_slots,
+                 "deepseek::reset_slot: slot_id out of range");
+    reset_slot_family(slot_id, stream);
+    slots.clear_slot(slot_id);
 }
 
 void RuntimeState::reset(Stream stream) {

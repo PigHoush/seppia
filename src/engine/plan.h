@@ -16,7 +16,7 @@
 #include <vector>
 
 namespace seppia::models {
-class ModelRuntime;
+class Model;
 }
 
 namespace seppia::plan {
@@ -26,8 +26,8 @@ models::PoolConfig target_pool(const models::BatchSpec& limits, const draft::Slo
                                int prefill_chunk_tokens,
                                const std::function<bool(const models::PoolConfig&)>& accepts = {},
                                bool prepare_only = false);
-void bind_pool(models::ModelRuntime& runtime, draft::Drafter* drafter, const models::PoolConfig& pool);
-void validate_bound_pool(const models::ModelRuntime& runtime, const draft::Drafter* drafter,
+void bind_pool(models::Model& runtime, draft::Drafter* drafter, const models::PoolConfig& pool);
+void validate_bound_pool(const models::Model& runtime, const draft::Drafter* drafter,
                          const models::PoolConfig& pool);
 
 struct PostCaptureReconcileInput {

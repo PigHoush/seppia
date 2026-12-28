@@ -43,7 +43,7 @@ struct ContractConfig {
     LiveStats initial_stats{};
 };
 
-class ContractRuntime final : public models::ModelRuntime {
+class ContractRuntime final : public models::Model {
   public:
     explicit ContractRuntime(const ContractConfig& cfg);
     ~ContractRuntime() override { stop_waits(); }

@@ -426,18 +426,21 @@ lora::Stack open_adapters(const GlobalTensorMap& gm, std::span<const LayerTensor
             add_linear(tm.engram_wkv.weight, dim(checked::add(hc, 1), d), cfg.ple_embed_dim);
         }
         if (cfg.experts > 0) {
-            const std::string k1 = expert_lora_key(l, "gate_proj");
-            const std::string k3 = expert_lora_key(l, "up_proj");
-            const std::string k2 = expert_lora_key(l, "down_proj");
+            const std::string k1 = gp + "ffn_gate_exps.weight";
+            const std::string k3 = gp + "ffn_up_exps.weight";
+            const std::string k2 = gp + "ffn_down_exps.weight";
             linears.push_back(lora::Linear{k1, cfg.inter_size, d, 0, false,
                                            cfg.experts});
             linears.push_back(lora::Linear{k3, cfg.inter_size, d, 0, false,
                                            cfg.experts});
             linears.push_back(lora::Linear{k2, d, cfg.inter_size, 0, false,
                                            cfg.experts});
-            by_key[gp + "ffn_gate_exps.weight"] = k1;
-            by_key[gp + "ffn_up_exps.weight"] = k3;
-            by_key[gp + "ffn_down_exps.weight"] = k2;
+            by_key[k1] = k1;
+            by_key[k3] = k3;
+            by_key[k2] = k2;
+            by_key[expert_lora_key(l, "gate_proj")] = k1;
+            by_key[expert_lora_key(l, "up_proj")] = k3;
+            by_key[expert_lora_key(l, "down_proj")] = k2;
             by_key[hp + "mlp.experts.w1.weight"] = k1;
             by_key[hp + "mlp.experts.w3.weight"] = k3;
             by_key[hp + "mlp.experts.w2.weight"] = k2;

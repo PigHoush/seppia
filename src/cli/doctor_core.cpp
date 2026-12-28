@@ -122,22 +122,22 @@ DoctorModelReport probe_doctor_model(const fs::path& path) {
         m.error = "expected model directory or checkpoint file (.gguf, .safetensors, .seppia, .basalt)";
         return m;
     }
-    checkpoint::PrimaryGguf primary;
+    std::optional<checkpoint::GgufMeta> primary;
     try {
-        primary = checkpoint::open_primary_gguf(resolved);
+        primary = checkpoint::open_gguf_meta(resolved);
     } catch (const std::exception& e) {
         m.error = e.what();
         return m;
     }
-    m.is_gguf = static_cast<bool>(primary);
+    m.is_gguf = primary.has_value();
     if (m.is_gguf) {
         m.has_config = true;
-        if (std::string shard_err = check_split_gguf_shards(resolved, *primary);
+        if (std::string shard_err = check_split_gguf_shards(resolved, **primary);
             !shard_err.empty()) {
             m.error = std::move(shard_err);
         }
-        const auto gguf_tok_model = primary->kv_string("tokenizer.ggml.model");
-        const bool has_gguf_tokens = primary->find_kv("tokenizer.ggml.tokens") != nullptr;
+        const auto gguf_tok_model = primary->gguf->kv_string("tokenizer.ggml.model");
+        const bool has_gguf_tokens = primary->gguf->find_kv("tokenizer.ggml.tokens") != nullptr;
         if (gguf_tok_model.has_value() || has_gguf_tokens) {
             m.has_tokenizer = true;
             m.tokenizer = gguf_tok_model.has_value() && !gguf_tok_model->empty()
@@ -151,7 +151,7 @@ DoctorModelReport probe_doctor_model(const fs::path& path) {
             m.tokenizer = "missing";
             if (m.error.empty()) m.error = "missing GGUF tokenizer metadata or sibling tokenizer";
         }
-        if (const auto tpl = primary->kv_string("tokenizer.chat_template");
+        if (const auto tpl = primary->gguf->kv_string("tokenizer.chat_template");
             tpl.has_value() && !tpl->empty()) {
             m.chat_template = "gguf";
         } else {

@@ -1461,7 +1461,7 @@ void test_qwen4_164k_int8_runtime_scratch_and_step(const GpuContext& gpu) {
     cfg.use_pruned_unembed = false;
     cfg.enable_spec = true;
 
-    q4::Qwen4Runtime rt(cfg, edit::Plan{});
+    q4::Model rt(cfg, edit::Plan{});
     rt.init_batch_pool(models::PoolConfig{
         .max_slots = 2,
         .reserved_kv_pages = k_pages_164k,
@@ -1470,22 +1470,40 @@ void test_qwen4_164k_int8_runtime_scratch_and_step(const GpuContext& gpu) {
         .max_spec_verify_rows = 48,
     });
 
-    for (const uint8_t rows : {uint8_t{16}, uint8_t{32}, uint8_t{48}}) {
-        const q4::StepGraphKey b_dense{rows, q4::StepHeadKind::dense_logits,
-                                       q4::StepKind::batch_verify, q4::k_step_flag_paged, 2};
-        const q4::StepGraphKey b_sparse{
-            rows, q4::StepHeadKind::dense_logits, q4::StepKind::batch_verify,
-            static_cast<uint8_t>(q4::k_step_flag_paged | q4::k_step_flag_sparse_qsa), 2};
+    for (const uint16_t rows : {uint16_t{16}, uint16_t{32}, uint16_t{48}}) {
+        const model::StepKey b_dense{
+            .bucket_rows = rows,
+            .bucket_slots = 2,
+            .head_kind = static_cast<uint8_t>(model::StepHeadKind::dense_logits),
+            .step_kind = static_cast<uint8_t>(model::StepKind::batch_verify),
+            .flags = q4::k_step_flag_paged,
+        };
+        const model::StepKey b_sparse{
+            .bucket_rows = rows,
+            .bucket_slots = 2,
+            .head_kind = static_cast<uint8_t>(model::StepHeadKind::dense_logits),
+            .step_kind = static_cast<uint8_t>(model::StepKind::batch_verify),
+            .flags = static_cast<uint8_t>(q4::k_step_flag_paged | q4::k_step_flag_sparse_qsa),
+        };
         const std::size_t sz_bd = rt.measure_step_scratch_bytes(b_dense);
         const std::size_t sz_bs = rt.measure_step_scratch_bytes(b_sparse);
         SEPPIA_TEST_CHECK(sz_bd > 0);
         SEPPIA_TEST_EQ(sz_bd, sz_bs);
 
-        const q4::StepGraphKey w_dense{rows, q4::StepHeadKind::dense_logits,
-                                       q4::StepKind::solo_verify_only, q4::k_step_flag_paged, 1};
-        const q4::StepGraphKey w_sparse{
-            rows, q4::StepHeadKind::dense_logits, q4::StepKind::solo_verify_only,
-            static_cast<uint8_t>(q4::k_step_flag_paged | q4::k_step_flag_sparse_qsa), 1};
+        const model::StepKey w_dense{
+            .bucket_rows = rows,
+            .bucket_slots = 1,
+            .head_kind = static_cast<uint8_t>(model::StepHeadKind::dense_logits),
+            .step_kind = static_cast<uint8_t>(model::StepKind::solo_verify_only),
+            .flags = q4::k_step_flag_paged,
+        };
+        const model::StepKey w_sparse{
+            .bucket_rows = rows,
+            .bucket_slots = 1,
+            .head_kind = static_cast<uint8_t>(model::StepHeadKind::dense_logits),
+            .step_kind = static_cast<uint8_t>(model::StepKind::solo_verify_only),
+            .flags = static_cast<uint8_t>(q4::k_step_flag_paged | q4::k_step_flag_sparse_qsa),
+        };
         const std::size_t sz_wd = rt.measure_step_scratch_bytes(w_dense);
         const std::size_t sz_ws = rt.measure_step_scratch_bytes(w_sparse);
         SEPPIA_TEST_CHECK(sz_wd > 0);

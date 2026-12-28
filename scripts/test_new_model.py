@@ -107,6 +107,9 @@ def assert_template_invariants(
     assert "probe_standard_footprint(eff, k_schema)" in probe_cpp, (
         f"{family}: probe.cpp must call single-open probe_standard_footprint(eff, k_schema)"
     )
+    assert "finalize_family_footprint(" in probe_cpp, (
+        f"{family}: probe.cpp must call finalize_family_footprint()"
+    )
     assert "FamilyCaps{" in probe_cpp and ".has_runtime = true" in probe_cpp, (
         f"{family}: probe.cpp must emit FamilyCaps with has_runtime = true"
     )
@@ -130,16 +133,24 @@ def assert_template_invariants(
     assert "finalize_reserve_bytes" not in internal_h
     assert "void clear_caches() override" in internal_h
     assert "KvMemoryStats kv_memory_stats() const noexcept override" in internal_h
+    assert "class Model final : public models::Model" in internal_h, f"{family}: must use flat Model final : public models::Model"
+    assert "model::StepGraphCache<" in internal_h, f"{family}: must use model::StepGraphCache"
+    assert "model::PagedKv kv;" in internal_h and "model::KvSlots slots{};" in internal_h, (
+        f"{family}: must hold flat PagedKv + KvSlots"
+    )
+    assert "StepGraphKey" not in internal_h, f"{family}: must not define legacy StepGraphKey"
     assert "PrefillResult prefill(const PrefillRequest& req, draft::Drafter* drafter = nullptr) override;" in internal_h
     assert "const float* decode_logits(int32_t token_id, int pos_tokens) override;" in internal_h
     load_cpp = (fam_dir / "load.cpp").read_text(encoding="utf-8")
-    assert '#include "models/common/stage.h"' in load_cpp, f"{family}: load.cpp must include shared stage.h"
+    assert '#include "models/common/loader.h"' in load_cpp, f"{family}: load.cpp must include shared loader.h"
     family_cpp = (fam_dir / f"{family}.cpp").read_text(encoding="utf-8")
     assert "init_perf_gates(" in family_cpp, f"{family}: {family}.cpp must call init_perf_gates()"
     state_cpp = (fam_dir / "state.cpp").read_text(encoding="utf-8")
     assert "slot_caps().max_neural_slots" in state_cpp, f"{family}: batch_spec must query dynamic slot_caps"
-    assert "void Runtime::warm_batch_graphs(" in state_cpp, f"{family}: state.cpp must implement warm_batch_graphs"
-    assert "model::prepare_graph(" in state_cpp, f"{family}: warm_batch_graphs must use model::prepare_graph"
+    assert "void Model::warm_batch_graphs(" in state_cpp, f"{family}: state.cpp must implement warm_batch_graphs"
+    assert "model::warm_runtime_graphs(" in state_cpp and ".seal_after_warm = true" in state_cpp, (
+        f"{family}: warm_batch_graphs must use model::warm_runtime_graphs with seal_after_warm = true"
+    )
     prompt_cpp = (fam_dir / "prompt.cpp").read_text(encoding="utf-8")
     assert "text::ChatDialect d{};" in prompt_cpp, f"{family}: avoid -Wmissing-field-initializers on ChatDialect"
     syn_h = (root / "tests" / "common" / "synthetic" / f"{family}.h").read_text(encoding="utf-8")

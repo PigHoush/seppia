@@ -901,13 +901,13 @@ void test_padded_c8_bucket_and_l20_mask_isolation(GpuContext& ctx) {
 }
 
 void test_deepseek_runtime_paged_batch_park_rollback_and_i9_r02(GpuContext& ctx) {
-    models::deepseek::GraphKey k0{};
-    models::deepseek::GraphKey k1 = k0;
-    k1.is_paged = true;
-    models::deepseek::GraphKey k2 = k1;
-    k2.kv_resident_active = true;
-    models::deepseek::GraphKey k3 = k1;
-    k3.batch_bucket_slots = 4;
+    model::StepKey k0{};
+    model::StepKey k1 = k0;
+    k1.flags |= 4u;
+    model::StepKey k2 = k1;
+    k2.flags |= 8u;
+    model::StepKey k3 = k1;
+    k3.bucket_slots = 4;
     SEPPIA_TEST_CHECK(!(k0 == k1));
     SEPPIA_TEST_CHECK(!(k1 == k2));
     SEPPIA_TEST_CHECK(!(k1 == k3));
@@ -928,7 +928,7 @@ void test_deepseek_runtime_paged_batch_park_rollback_and_i9_r02(GpuContext& ctx)
     rcfg.cap_ctx_tokens = 512;
     rcfg.use_cuda_graphs = true;
 
-    models::deepseek::DeepSeekRuntime rt(rcfg, edit::Plan{});
+    models::deepseek::Model rt(rcfg, edit::Plan{});
     const models::BatchSpec bs0 = rt.batch_spec();
     SEPPIA_TEST_EQ(bs0.branch_mode, models::BranchMode::checkpointed);
     SEPPIA_TEST_EQ(bs0.page_tokens, 16);
@@ -942,12 +942,58 @@ void test_deepseek_runtime_paged_batch_park_rollback_and_i9_r02(GpuContext& ctx)
     rt.init_batch_pool(pool);
 
     const models::KvMemoryStats kv_init = rt.kv_memory_stats();
-    SEPPIA_TEST_EQ(rt.grow_kv_pages(24), 24);
-    const models::KvMemoryStats kv_grown = rt.kv_memory_stats();
-    SEPPIA_TEST_CHECK(kv_grown.committed_bytes >= kv_init.committed_bytes);
-    SEPPIA_TEST_EQ(rt.shrink_kv_pages(16, true), 16);
-    const models::KvMemoryStats kv_shrunk = rt.kv_memory_stats();
-    SEPPIA_TEST_CHECK(kv_shrunk.committed_bytes <= kv_grown.committed_bytes);
+    if (cuda::vmm_supported()) {
+        const std::array<int, 1> warm_slots = {4};
+        rt.warm_batch_graphs(warm_slots, {});
+        const std::array<int32_t, 2> warm_pages_s0 = {6, 2};
+        const std::array<int32_t, 2> warm_pages_s1 = {7, 3};
+        std::vector<int32_t> wp0(20, 11);
+        std::vector<int32_t> wp1(20, 17);
+        (void)rt.prefill(models::PrefillRequest{
+            .tokens = wp0, .start_pos = 0, .slot_id = 0, .page_ids = warm_pages_s0,
+            .total_seq_tokens = static_cast<int>(wp0.size()), .wants_logits = true});
+        (void)rt.prefill(models::PrefillRequest{
+            .tokens = wp1, .start_pos = 0, .slot_id = 1, .page_ids = warm_pages_s1,
+            .total_seq_tokens = static_cast<int>(wp1.size()), .wants_logits = true});
+        const std::array<models::SlotInput, 2> w_in{{
+            {.slot_id = 0, .token_id = 42, .seq_tokens = 20, .draft_tokens = 0, .offset_rows = 0},
+            {.slot_id = 1, .token_id = 99, .seq_tokens = 20, .draft_tokens = 0, .offset_rows = 1},
+        }};
+        std::array<models::SlotSampling, 2> w_samp{};
+        w_samp[0].params.temperature = 0.0f;
+        w_samp[1].params.temperature = 0.0f;
+        auto run_and_check_replay = [&](int seq_pos) {
+            std::array<models::SlotInput, 2> cur_in = w_in;
+            cur_in[0].seq_tokens = seq_pos;
+            cur_in[1].seq_tokens = seq_pos;
+            perf::state().decode_graph.reset();
+            const models::BatchResult br = rt.step_batch(models::BatchRequest{
+                .bucket_slots = 4, .verify_bucket_rows = 0, .active_slots = 2, .total_rows = 2,
+                .slots = cur_in, .sampling = w_samp, .allow_graph = true});
+            SEPPIA_TEST_EQ(br.sampled_tokens.size(), std::size_t{2});
+            SEPPIA_TEST_EQ(perf::state().decode_graph.captures.load(), 0);
+            SEPPIA_TEST_CHECK(perf::state().decode_graph.replays.load() > 0);
+            SEPPIA_TEST_CHECK(!perf::state().decode_graph.off.load());
+        };
+        run_and_check_replay(20);
+        SEPPIA_TEST_EQ(rt.grow_kv_pages(24), 24);
+        const models::KvMemoryStats kv_grown = rt.kv_memory_stats();
+        SEPPIA_TEST_CHECK(kv_grown.committed_bytes >= kv_init.committed_bytes);
+        run_and_check_replay(21);
+        SEPPIA_TEST_EQ(rt.shrink_kv_pages(16, true), 16);
+        const models::KvMemoryStats kv_shrunk = rt.kv_memory_stats();
+        SEPPIA_TEST_CHECK(kv_shrunk.committed_bytes <= kv_grown.committed_bytes);
+        run_and_check_replay(22);
+        rt.reset_slot(0);
+        rt.reset_slot(1);
+    } else {
+        SEPPIA_TEST_EQ(rt.grow_kv_pages(24), 24);
+        const models::KvMemoryStats kv_grown = rt.kv_memory_stats();
+        SEPPIA_TEST_CHECK(kv_grown.committed_bytes >= kv_init.committed_bytes);
+        SEPPIA_TEST_EQ(rt.shrink_kv_pages(16, true), 16);
+        const models::KvMemoryStats kv_shrunk = rt.kv_memory_stats();
+        SEPPIA_TEST_CHECK(kv_shrunk.committed_bytes <= kv_grown.committed_bytes);
+    }
 
     std::vector<int32_t> p0(20);
     std::vector<int32_t> p1(25);

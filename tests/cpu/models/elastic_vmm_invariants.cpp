@@ -227,7 +227,7 @@ void test_composed_plan_and_pool_conservation_all_families() {
     SEPPIA_TEST_EQ(failures, 0);
 }
 
-class StrictVmmMockRuntime final : public models::ModelRuntime {
+class StrictVmmMockRuntime final : public models::Model {
   public:
     StrictVmmMockRuntime(int max_slots, int reserved_pages, int init_pages, int max_moe_slots,
                          int checkpoint_slots = 4,

@@ -211,7 +211,7 @@ void run_mtp_batch_tests(const GpuContext& ctx, const std::filesystem::path& ggu
     Rng rng(202612184ULL);
 
     models::RuntimeConfig cfg = make_runtime_cfg(gguf_path, ctx, m, false);
-    q4::Qwen4Runtime rt(cfg, edit::Plan{});
+    q4::Model rt(cfg, edit::Plan{});
     rt.init_batch_pool(models::PoolConfig{.max_slots = 8, .reserved_kv_pages = 8, .initial_kv_pages = 8});
     const Stream stream = rt.stream();
     SEPPIA_TEST_CHECK(rt.has_native_mtp());
@@ -563,7 +563,7 @@ void run_mtp_batch_tests(const GpuContext& ctx, const std::filesystem::path& ggu
         setenv("SEPPIA_HOST_PIN_LIMIT_MB", "0", 1);
 #endif
         models::RuntimeConfig host_cfg = make_runtime_cfg(gguf_path, ctx, m, true);
-        q4::Qwen4Runtime rt_host(host_cfg, edit::Plan{});
+        q4::Model rt_host(host_cfg, edit::Plan{});
 #ifdef _WIN32
         _putenv_s("SEPPIA_HOST_PIN_LIMIT_MB", "");
 #else
@@ -620,7 +620,7 @@ void run_observe_width_sweep(const GpuContext& ctx, const std::filesystem::path&
                              const ModelConfig& m) {
     constexpr int k_slots = 8;
     constexpr int k_max_rows = models::k_mtp_max_batch_observe_rows;
-    q4::Qwen4Runtime rt(make_runtime_cfg(gguf_path, ctx, m, false), edit::Plan{});
+    q4::Model rt(make_runtime_cfg(gguf_path, ctx, m, false), edit::Plan{});
     rt.init_batch_pool(
         models::PoolConfig{.max_slots = k_slots, .reserved_kv_pages = 8, .initial_kv_pages = 8});
     const Stream stream = rt.stream();
@@ -657,7 +657,7 @@ void run_vision_rope_delta_tests(const GpuContext& ctx, const std::filesystem::p
     models::RuntimeConfig cfg = make_runtime_cfg(gguf_path, ctx, m, false);
     cfg.max_ctx_tokens = 1024;
     cfg.cap_ctx_tokens = 1024;
-    q4::Qwen4Runtime rt(cfg, edit::Plan{});
+    q4::Model rt(cfg, edit::Plan{});
     rt.init_batch_pool(models::PoolConfig{
         .max_slots = 4,
         .reserved_kv_pages = 64,
@@ -883,7 +883,7 @@ void run_r6b_qwen4_parity_contracts(const GpuContext& ctx, const std::filesystem
         cfg.is_vision_explicit = true;
         bool threw = false;
         try {
-            q4::Qwen4Runtime rt_vis(cfg, {});
+            q4::Model rt_vis(cfg, {});
         } catch (const std::invalid_argument&) {
             threw = true;
         }
@@ -901,7 +901,7 @@ void run_r6b_qwen4_parity_contracts(const GpuContext& ctx, const std::filesystem
         cfg.vision_mode = gpu::VisionMode::off;
         cfg.use_cuda_graphs = true;
         cfg.enable_spec = true;
-        q4::Qwen4Runtime rt(cfg, {});
+        q4::Model rt(cfg, {});
         const models::BatchSpec bs = rt.batch_spec();
         SEPPIA_TEST_EQ(bs.branch_mode, models::BranchMode::checkpointed);
         SEPPIA_TEST_CHECK(bs.checkpoint_slots > 0);
@@ -943,7 +943,7 @@ void run_r6b_qwen4_parity_contracts(const GpuContext& ctx, const std::filesystem
         cfg.vision_mode = gpu::VisionMode::off;
         cfg.use_cuda_graphs = true;
         cfg.enable_spec = true;
-        q4::Qwen4Runtime rt(cfg, {});
+        q4::Model rt(cfg, {});
 
         models::PoolConfig pcfg{};
         pcfg.max_slots = 4;

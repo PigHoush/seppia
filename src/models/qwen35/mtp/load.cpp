@@ -36,7 +36,7 @@ int resolve_mtp_steps(const draft::Settings& settings) noexcept {
 
 }  // namespace
 
-MtpDrafter::MtpDrafter(Qwen35Runtime& rt, const draft::Settings& settings, int max_ctx_tokens)
+MtpDrafter::MtpDrafter(Model& rt, const draft::Settings& settings, int max_ctx_tokens)
     : rt_(rt),
       kv_fmt_(rt.runtime_config().facts.has_fp8 ? kv::Format::fp8 : kv::Format::bf16),
       max_steps_(resolve_mtp_steps(settings)),
@@ -317,7 +317,7 @@ bool MtpDrafter::adopt_checkpoint(std::span<const int32_t> ctx_tokens, Stream) {
     return true;
 }
 
-HybridMtpDrafter::HybridMtpDrafter(Qwen35Runtime& rt, const draft::Settings& settings,
+HybridMtpDrafter::HybridMtpDrafter(Model& rt, const draft::Settings& settings,
                                    int max_ctx_tokens, draft::Kind kind)
     : SuffixHybridMixin("seppia.qwen35.hybrid_mtp.v1", settings, max_ctx_tokens,
                         rt.config().ple_image_token_id > 0 ? rt.config().ple_image_token_id
@@ -363,7 +363,7 @@ draft::Proposal HybridMtpDrafter::advance(std::span<const int32_t> verified_toke
                           first_verified_pos, temperature, seed, stream);
 }
 
-std::unique_ptr<draft::Drafter> make_mtp_drafter(Qwen35Runtime& rt, draft::Kind kind,
+std::unique_ptr<draft::Drafter> make_mtp_drafter(Model& rt, draft::Kind kind,
                                                  const draft::Settings& settings,
                                                  int max_ctx_tokens) {
     if (kind == draft::Kind::hybrid) {

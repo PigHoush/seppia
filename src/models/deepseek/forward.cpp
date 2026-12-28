@@ -1,3 +1,5 @@
+#include "models/common/head_policy.h"
+#include "models/common/step_graph.h"
 #include "models/deepseek/forward.h"
 
 #include "core/check.h"
@@ -417,7 +419,7 @@ void on_mla_compressed_ready_prefill(void* user, const void* comp_bf16, int coun
     const int p_first = prev_comp_row / rpp;
     const int p_last = (prev_comp_row + count - 1) / rpp;
     const int n_pages = p_last - p_first + 1;
-    const auto& host_pages = st.host_slot_pages[static_cast<std::size_t>(ctx->slot_id)];
+    const auto& host_pages = st.slots.host_slot_pages[static_cast<std::size_t>(ctx->slot_id)];
     const int32_t* bt_dev = st.slot_block_table_dev(ctx->slot_id);
     st.kv_resident->prefill_stage_and_d2h(
         ctx->kv_src_idx, p_first, n_pages, (prev_comp_row % rpp) != 0, bt_dev, host_pages,
@@ -448,7 +450,7 @@ void on_mla_before_attn_decode(void* user, const std::int32_t* selected_indices,
             kv_src.compressed_kv_data(), nullptr, nullptr, stream);
     } else {
         st.kv_resident->resolve_and_copy_solo(
-            ctx->kv_src_idx, st.slot_pos[static_cast<std::size_t>(ctx->slot_id)], tokens,
+            ctx->kv_src_idx, st.slots.host_slot_pos[static_cast<std::size_t>(ctx->slot_id)], tokens,
             st.slot_block_table_dev(ctx->slot_id), st.max_pages_per_slot, selected_indices,
             selected_indices != nullptr ? top_k : 0, ctx->read_only_verify,
             kv_src.compressed_kv_data(), nullptr, nullptr, stream);
@@ -911,19 +913,38 @@ void emit_forward(nn::Ctx& c, const LoadedWeights& weights, RuntimeState* state,
                                     cfg.rms_norm_eps, norm_in.data, c.stream);
         }
 
-        if (args.compute_logits && (args.logits_out_dev != nullptr || c.is_measuring())) {
+        if (args.compute_logits &&
+            (args.logits_out_dev != nullptr || args.solo_ids_out_dev != nullptr ||
+             c.is_measuring())) {
             nn::LmHead head{.w = weights.lm_head, .facts = &facts, .paths = &paths};
-            if (args.logits_last_row_only && tokens > 1) {
-                nn::Tensor<const __nv_bfloat16> last_row{
-                    norm_in.data +
-                        static_cast<std::size_t>(tokens - 1) * static_cast<std::size_t>(hidden),
-                    1, hidden};
-                nn::Tensor<float> logits_t{args.logits_out_dev, 1, cfg.vocab_size};
-                head.forward(c, last_row, logits_t);
-            } else {
-                nn::Tensor<float> logits_t{args.logits_out_dev, tokens, cfg.vocab_size};
-                head.forward(c, norm_in, logits_t);
-            }
+            const bool has_pruned =
+                args.use_pruned_head && state != nullptr && state->pruned_head.ready;
+            const HeadPath hpath =
+                args.use_pruned_head
+                    ? select_head_path(HeadQuery{
+                          .m = tokens,
+                          .top_k = std::max(1, args.pruned_top_k),
+                          .has_pruned = has_pruned,
+                      })
+                    : HeadPath::dense_logits;
+            nn::Tensor<__nv_bfloat16> head_in =
+                (args.logits_last_row_only && tokens > 1 && hpath == HeadPath::dense_logits)
+                    ? nn::Tensor<__nv_bfloat16>{
+                          norm_in.data +
+                              static_cast<std::size_t>(tokens - 1) * static_cast<std::size_t>(hidden),
+                          1, hidden}
+                    : norm_in;
+            emit_lm_head(c, head, head_in,
+                         LmHeadEmitArgs{
+                             .path = hpath,
+                             .top_k = std::max(1, args.pruned_top_k),
+                             .slots_dev = args.step_slots_dev,
+                             .capture_slots = args.batch_bucket_slots,
+                             .pruned = has_pruned ? &state->pruned_head : nullptr,
+                             .logits_dev = args.logits_out_dev,
+                             .solo_ids_out = args.solo_ids_out_dev,
+                             .solo_vals_out = args.solo_vals_out_dev,
+                         });
         }
     }
 }

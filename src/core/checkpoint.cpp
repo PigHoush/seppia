@@ -1,7 +1,9 @@
 #include "core/os.h"
 #include "core/checkpoint.h"
 
+#include "core/check.h"
 #include "core/convert.h"
+#include "core/json.h"
 #include "core/log.h"
 #include "core/pack_v3.h"
 #include "core/parse.h"
@@ -302,10 +304,22 @@ void validate_split_gguf_metadata(const std::vector<const gguf::File*>& shards,
 
 }  // namespace
 
-PrimaryGguf::PrimaryGguf() noexcept = default;
-PrimaryGguf::~PrimaryGguf() noexcept = default;
-PrimaryGguf::PrimaryGguf(PrimaryGguf&&) noexcept = default;
-PrimaryGguf& PrimaryGguf::operator=(PrimaryGguf&&) noexcept = default;
+GgufMeta::GgufMeta(std::filesystem::path path_in, std::unique_ptr<pack::PackFile> pack_in,
+                   std::unique_ptr<gguf::File> gguf_in)
+    : path(std::move(path_in)), pack(std::move(pack_in)), gguf(std::move(gguf_in)) {
+    SEPPIA_CHECK(gguf != nullptr, "checkpoint::GgufMeta: null gguf");
+}
+GgufMeta::~GgufMeta() noexcept = default;
+GgufMeta::GgufMeta(GgufMeta&&) noexcept = default;
+GgufMeta& GgufMeta::operator=(GgufMeta&& other) noexcept {
+    if (this != &other) {
+        gguf.reset();
+        path = std::move(other.path);
+        pack = std::move(other.pack);
+        gguf = std::move(other.gguf);
+    }
+    return *this;
+}
 
 bool is_gguf_file(const std::filesystem::path& path) {
     std::error_code ec;
@@ -720,22 +734,90 @@ std::vector<std::filesystem::path> discover_sidecar_ggufs(
     return out;
 }
 
-PrimaryGguf open_primary_gguf(const std::filesystem::path& resolved) {
-    PrimaryGguf out;
+std::optional<GgufMeta> open_gguf_meta(const std::filesystem::path& resolved) {
     if (pack::is_pack_file(resolved)) {
         auto pf = std::make_unique<pack::PackFile>(resolved);
         if (const pack::Section* gsec = pf->find_section("gguf");
             gsec != nullptr && section_has_gguf_magic(*gsec)) {
-            out.pack = std::move(pf);
-            out.gguf = std::make_unique<gguf::File>(
+            auto gf = std::make_unique<gguf::File>(
                 gguf::File::open_slice(gsec->mapped, gsec->offset, gsec->bytes));
+            return GgufMeta(resolved, std::move(pf), std::move(gf));
         }
-        return out;
+        return std::nullopt;
     }
     if (is_gguf_file(resolved)) {
-        out.gguf = std::make_unique<gguf::File>(resolved);
+        return GgufMeta(resolved, nullptr, std::make_unique<gguf::File>(resolved));
     }
-    return out;
+    return std::nullopt;
+}
+
+std::optional<Meta> try_read_meta(const std::filesystem::path& path,
+                                  std::span<const std::string_view> meta_files) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    if (path.empty() || !fs::exists(path, ec) || ec) return std::nullopt;
+
+    const auto validate_json = [](const fs::path& src, const std::string& text) {
+        try {
+            (void)parse::json_checked<nlohmann::json>(text);
+        } catch (const nlohmann::json::exception& e) {
+            throw std::runtime_error("checkpoint: invalid JSON in " + os::path_utf8(src) + ": " +
+                                     e.what());
+        }
+    };
+
+    if (fs::is_regular_file(path, ec) && !ec) {
+        if (pack::is_pack_file(path)) {
+            auto pf = std::make_unique<pack::PackFile>(path);
+            if (const pack::Section* gsec = pf->find_section("gguf");
+                gsec != nullptr && section_has_gguf_magic(*gsec)) {
+                auto gf = std::make_unique<gguf::File>(
+                    gguf::File::open_slice(gsec->mapped, gsec->offset, gsec->bytes));
+                return Meta(GgufMeta(path, std::move(pf), std::move(gf)));
+            }
+            for (const std::string_view name : meta_files) {
+                if (const pack::Section* sec = pf->find_section(name); sec != nullptr) {
+                    std::string text(reinterpret_cast<const char*>(sec->data),
+                                     static_cast<std::size_t>(sec->bytes));
+                    validate_json(path, text);
+                    return Meta(JsonMeta{path, std::move(text)});
+                }
+            }
+            return std::nullopt;
+        }
+        if (is_gguf_file(path)) {
+            return Meta(GgufMeta(path, nullptr, std::make_unique<gguf::File>(path)));
+        }
+        const fs::path dir = path.has_parent_path() ? path.parent_path() : fs::path(".");
+        for (const std::string_view name : meta_files) {
+            const fs::path cand = dir / os::path_from_utf8(name);
+            ec.clear();
+            if (fs::is_regular_file(cand, ec) && !ec) {
+                std::string text = os::read_text(cand);
+                validate_json(cand, text);
+                return Meta(JsonMeta{dir, std::move(text)});
+            }
+        }
+        return std::nullopt;
+    }
+
+    ec.clear();
+    if (!fs::is_directory(path, ec) || ec) return std::nullopt;
+    for (const std::string_view name : meta_files) {
+        const fs::path cand = path / os::path_from_utf8(name);
+        ec.clear();
+        if (fs::is_regular_file(cand, ec) && !ec) {
+            std::string text = os::read_text(cand);
+            validate_json(cand, text);
+            return Meta(JsonMeta{path, std::move(text)});
+        }
+    }
+    return std::nullopt;
+}
+
+Meta read_meta(const std::filesystem::path& path, std::span<const std::string_view> meta_files) {
+    if (auto meta = try_read_meta(path, meta_files)) return std::move(*meta);
+    throw std::runtime_error("checkpoint metadata not found: " + os::path_utf8(path));
 }
 
 std::optional<std::string> read_optional_meta_text(const std::filesystem::path& resolved,

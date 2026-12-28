@@ -53,6 +53,9 @@ template <class Key, class Payload = std::monostate>
 using GraphCacheEntry = BasicGraphCacheEntry<Key, Payload, cuda::Graph>;
 
 template <class Key, class Payload = std::monostate, std::size_t MaxEntries = k_max_graph_entries>
-using GraphCache = BasicGraphCache<Key, Payload, MaxEntries, cuda::Graph, CudaGraphOps>;
+using GraphCache = BasicGraphCache<Key, Payload, MaxEntries, cuda::Graph, CudaGraphOps, false>;
+
+template <class Payload = std::monostate, std::size_t MaxEntries = k_max_graph_entries>
+using StepGraphCache = BasicGraphCache<StepKey, Payload, MaxEntries, cuda::Graph, CudaGraphOps, true>;
 
 }  // namespace seppia::model

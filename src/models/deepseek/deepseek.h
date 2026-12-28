@@ -1,8 +1,10 @@
 #pragma once
 
 #include "core/stream.h"
+#include "models/common/kv_lifecycle.h"
 #include "models/common/model.h"
 #include "models/common/sampler.h"
+#include "models/common/step_graph.h"
 #include "models/deepseek/arch.h"
 #include "models/deepseek/dspark.h"
 #include "models/deepseek/load.h"
@@ -22,13 +24,13 @@
 
 namespace seppia::models::deepseek {
 
-class DeepSeekRuntime final : public ModelRuntime {
+class Model final : public models::Model {
   public:
-    DeepSeekRuntime(const RuntimeConfig& cfg, edit::Plan edit_plan);
-    ~DeepSeekRuntime() noexcept override;
+    Model(const RuntimeConfig& cfg, edit::Plan edit_plan);
+    ~Model() noexcept override;
 
-    DeepSeekRuntime(const DeepSeekRuntime&) = delete;
-    DeepSeekRuntime& operator=(const DeepSeekRuntime&) = delete;
+    Model(const Model&) = delete;
+    Model& operator=(const Model&) = delete;
 
     const ModelConfig& config() const noexcept override { return cfg_.model; }
     const gpu::Facts& facts() const noexcept override { return cfg_.facts; }
@@ -53,6 +55,9 @@ class DeepSeekRuntime final : public ModelRuntime {
     bool has_drafter() const noexcept override { return bound_drafter_ != nullptr; }
     bool has_native_mtp() const noexcept override {
         return cfg_.model.has_mtp && weights_ != nullptr && weights_->has_dspark_weights;
+    }
+    bool pruned_unembed_active() const noexcept override {
+        return state_ != nullptr && state_->pruned_head.ready;
     }
     bool has_width(int m) const noexcept override;
     std::span<const int> verify_widths() const noexcept override { return verify_widths_; }
@@ -125,7 +130,9 @@ class DeepSeekRuntime final : public ModelRuntime {
 
     void copy_logits_to_host(const float* logits_dev, std::span<float> out_host) const override;
 
-    bool can_sleep_to_ram() const noexcept override { return weights_ != nullptr; }
+    bool can_sleep_to_ram() const noexcept override {
+        return weights_ != nullptr && weights_->weight_heap.can_park_to_host();
+    }
     bool sleep_to_ram(std::size_t ram_floor_bytes) override;
     bool wake_from_ram() override;
     void clear_caches() override;
@@ -145,9 +152,9 @@ class DeepSeekRuntime final : public ModelRuntime {
     const float* run_step_impl(int m, bool allow_graph, bool record_verify_history = false);
     PrefillResult prefill_layer_major(const PrefillRequest& req,
                                       const std::vector<EncodedImageSlice>& img_embs);
-    GraphKey make_graph_key(int m, bool record_taps, bool record_verify_history, int island = -1,
-                            int batch_bucket_slots = 1, bool is_paged = true,
-                            bool is_multi_slot = false) const noexcept;
+    model::StepKey make_step_key(int m, bool record_taps, bool record_verify_history,
+                                 int island = -1, int batch_bucket_slots = 1, bool is_paged = true,
+                                 bool is_multi_slot = false) const noexcept;
     int max_compress_ratio() const noexcept;
     std::size_t estimate_slot_state_bytes(bool bf16_kv) const noexcept;
     std::size_t estimate_checkpoint_slot_bytes(bool bf16_kv) const noexcept;
@@ -169,12 +176,6 @@ class DeepSeekRuntime final : public ModelRuntime {
     std::vector<int> verify_widths_{1, 2, 3, 4, 5};
     std::vector<int32_t> pending_tokens_;
     int pending_pos_ = 0;
-    std::vector<int32_t> h_step_tokens_;
-    std::vector<uint8_t> h_step_image_mask_;
-    std::vector<int32_t> h_step_pos_;
-    std::vector<int64_t> h_step_pos64_;
-    std::vector<int32_t> h_step_batch_slot_ids_;
-    std::vector<kernels::SlotInput> h_step_slots_;
     std::vector<int32_t> h_comp_len_stage_;
     std::vector<int32_t> h_post_comp_len_stage_;
     std::array<int64_t, 8> h_comp_pos64_stage_{};

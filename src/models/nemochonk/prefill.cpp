@@ -72,23 +72,19 @@ void release_prefill_scratch(State& st) noexcept {
 
 }  // namespace
 
-std::size_t NemochonkRuntime::measure_prefill_scratch_bytes(int target) const {
+std::size_t Model::measure_prefill_scratch_bytes(int target) const {
     const int t = std::max(target, 64);
-    StepGraphKey key{};
-    key.bucket_rows = 0;
-    key.head_kind = StepHeadKind::prefill_last;
-    key.flags = k_step_sparse_dsa;
 
     std::size_t need = 4096;
     for (int p : nn::prefill_measure_grid(t)) {
         const int probe_pos0 =
-            kv::is_sealed(state_->kv_fmt)
-                ? std::max(0, std::min(state_->max_ctx, 16384) - p)
-                : 0;
+            kv::is_sealed(kv_.format) ? std::max(0, std::min(kv_.max_ctx, 16384) - p) : 0;
         for (bool sp : {false, true}) {
-            key.flags = sp ? static_cast<uint16_t>(k_step_sparse_dsa) : uint16_t{0};
+            const model::StepKey key = make_step_key(
+                0, 1, k_head_prefill_last, static_cast<uint8_t>(model::StepKind::linear_decode),
+                sp ? static_cast<uint8_t>(k_step_sparse_dsa) : uint8_t{0});
             nn::Ctx m = nn::Ctx::measure();
-            const_cast<NemochonkRuntime*>(this)->emit_step_body(
+            const_cast<Model*>(this)->emit_step_body(
                 m, key, p, probe_pos0, nullptr, nullptr, nullptr, nullptr, 1, true, false, nullptr,
                 0, state_->dev_logits, nullptr, 0);
             need = std::max(need, m.total_bytes());
@@ -103,7 +99,7 @@ std::size_t NemochonkRuntime::measure_prefill_scratch_bytes(int target) const {
     return need;
 }
 
-void NemochonkRuntime::ensure_prefill_scratch(int chunk_tokens) {
+void Model::ensure_prefill_scratch(int chunk_tokens) {
     if (chunk_tokens <= state_->prefill_scratch_hwm && state_->prefill_scratch.data() != nullptr &&
         state_->prefill_io_arena.data() != nullptr) {
         return;
@@ -127,15 +123,14 @@ void NemochonkRuntime::ensure_prefill_scratch(int chunk_tokens) {
     state_->prefill_scratch_hwm = target;
 }
 
-PrefillResult NemochonkRuntime::prefill(const PrefillRequest& req, draft::Drafter* drafter) {
+PrefillResult Model::prefill(const PrefillRequest& req, draft::Drafter* drafter) {
     PrefillResult out{};
     const int n_tok = static_cast<int>(req.tokens.size());
     if (n_tok <= 0) return out;
 
     const int slot_id = req.slot_id;
-    SEPPIA_CHECK(slot_id >= 0 && slot_id < state_->max_slots,
-                 "nemochonk::prefill: invalid slot_id");
-    SEPPIA_CHECK(req.start_pos >= 0 && req.start_pos + n_tok <= state_->max_ctx,
+    SEPPIA_CHECK(slot_id >= 0 && slot_id < slots_.max_slots, "nemochonk::prefill: invalid slot_id");
+    SEPPIA_CHECK(req.start_pos >= 0 && req.start_pos + n_tok <= kv_.max_ctx,
                  "nemochonk::prefill: prompt exceeds max_ctx_tokens");
 
     Stream s = stream_.get();
@@ -153,7 +148,7 @@ PrefillResult NemochonkRuntime::prefill(const PrefillRequest& req, draft::Drafte
         targets.stream = s;
         targets.vram_floor_bytes = cfg_.inference_vram_floor_bytes();
         targets.required_floor = cfg_.inference_required_floor();
-        targets.reservoir = &state_->kv_reservoir;
+        targets.reservoir = &kv_.reservoir;
         targets.moe_bank = &weights_->moe_cache;
         targets.spill_moe = weights_->spill_moe.get();
         targets.pending_spill_settle_rows = &state_->pending_spill_settle_rows;
@@ -254,11 +249,11 @@ PrefillResult NemochonkRuntime::prefill(const PrefillRequest& req, draft::Drafte
     }
     const int32_t* const block_table =
         (state_->batch_pool_initialized &&
-         !state_->host_slot_pages[static_cast<std::size_t>(slot_id)].empty())
-            ? (state_->dev_block_tables +
-               static_cast<int64_t>(slot_id) * state_->max_pages_per_slot)
+         !slots_.host_slot_pages[static_cast<std::size_t>(slot_id)].empty())
+            ? (slots_.dev_block_tables +
+               static_cast<int64_t>(slot_id) * slots_.max_pages_per_slot)
             : nullptr;
-    const int max_pages = block_table != nullptr ? state_->max_pages_per_slot : 0;
+    const int max_pages = block_table != nullptr ? slots_.max_pages_per_slot : 0;
 
     const bool unstaged_spill = (weights_->spill_moe != nullptr && !spill_guard.is_staged());
     const int base_chunk_cap =
@@ -279,7 +274,7 @@ PrefillResult NemochonkRuntime::prefill(const PrefillRequest& req, draft::Drafte
         ReclaimTargets scratch_targets{};
         scratch_targets.stream = s;
         scratch_targets.vram_floor_bytes = cfg_.inference_vram_floor_bytes();
-        scratch_targets.reservoir = &state_->kv_reservoir;
+        scratch_targets.reservoir = &kv_.reservoir;
         scratch_targets.moe_bank = &weights_->moe_cache;
         scratch_targets.spill_moe = weights_->spill_moe.get();
         scratch_targets.pending_spill_settle_rows = &state_->pending_spill_settle_rows;
@@ -340,7 +335,7 @@ PrefillResult NemochonkRuntime::prefill(const PrefillRequest& req, draft::Drafte
     __nv_bfloat16* const chunk_y_dev = state_->prefill_y_dev;
 
     float* const slot_logits_dst =
-        (slot_id > 0 && state_->dev_batch_logits != nullptr)
+        (state_->dev_batch_logits != nullptr && slot_id < state_->batch_logits_rows)
             ? (state_->dev_batch_logits +
                static_cast<int64_t>(slot_id) * static_cast<int64_t>(model_.vocab_size))
             : state_->dev_logits;
@@ -465,7 +460,6 @@ PrefillResult NemochonkRuntime::prefill(const PrefillRequest& req, draft::Drafte
             auto* pass_streams = static_cast<float*>(pass_streams_arena.data());
 
             const int n_blocks = static_cast<int>(weights_->layers.size());
-            const ArchConfig& arch = weights_->arch;
             int done = 0;
             while (done < n_tok) {
                 if (req.cancel.is_requested()) {
@@ -553,12 +547,7 @@ PrefillResult NemochonkRuntime::prefill(const PrefillRequest& req, draft::Drafte
                                 static_cast<std::size_t>(cur - 1) * static_cast<std::size_t>(dim),
                             1, dim};
                         nn::Tensor<float> lout{slot_logits_dst, 1, model_.vocab_size};
-                        nn::LmHead{weights_->lm_head, &facts(), &paths()}.forward(pc, last_row,
-                                                                                  lout);
-                        if (arch.softmax_tanh_gating > 0.0f) {
-                            kernels::head::apply_logit_softcap(
-                                lout.data, lout.numel(), 1.0f, arch.softmax_tanh_gating, s);
-                        }
+                        make_lm_head().forward(pc, last_row, lout);
                     }
                     const auto chunk_host = req.tokens.subspan(
                         static_cast<std::size_t>(done + chunk_offset),
@@ -573,7 +562,7 @@ PrefillResult NemochonkRuntime::prefill(const PrefillRequest& req, draft::Drafte
                 }
 
                 done += pass_toks;
-                state_->host_slot_pos[static_cast<std::size_t>(slot_id)] = req.start_pos + done;
+                slots_.host_slot_pos[static_cast<std::size_t>(slot_id)] = req.start_pos + done;
                 if (slot_id == 0) state_->cur_pos = req.start_pos + done;
             }
 
@@ -613,35 +602,35 @@ PrefillResult NemochonkRuntime::prefill(const PrefillRequest& req, draft::Drafte
                                        cudaMemcpyHostToDevice, s));
         }
 
-        StepGraphKey key{};
-        key.head_kind = (is_last && req.wants_logits) ? StepHeadKind::prefill_last
-                                                      : StepHeadKind::none;
-        key.flags =
-            (block_table != nullptr ? static_cast<uint16_t>(k_step_paged_kv) : uint16_t{0}) |
-            (wants_sparse_dsa(pos0 + cur, model_) ? static_cast<uint16_t>(k_step_sparse_dsa)
-                                                  : uint16_t{0}) |
-            (edit_plan_.is_active() ? static_cast<uint16_t>(k_step_has_edit) : uint16_t{0}) |
-            (capture_dflash_taps ? static_cast<uint16_t>(k_step_record_taps) : uint16_t{0});
+        const uint8_t flags =
+            (block_table != nullptr ? static_cast<uint8_t>(k_step_paged_kv) : uint8_t{0}) |
+            (wants_sparse_dsa(pos0 + cur, model_) ? static_cast<uint8_t>(k_step_sparse_dsa)
+                                                  : uint8_t{0}) |
+            (edit_plan_.is_active() ? static_cast<uint8_t>(k_step_has_edit) : uint8_t{0}) |
+            (capture_dflash_taps ? static_cast<uint8_t>(k_step_record_taps) : uint8_t{0});
+        const model::StepKey key =
+            make_step_key(0, 1, (is_last && req.wants_logits) ? k_head_prefill_last : k_head_none,
+                          static_cast<uint8_t>(model::StepKind::linear_decode), flags);
 
         nn::Ctx pc = nn::Ctx::over(state_->prefill_scratch.data(),
                                    state_->prefill_scratch.capacity_bytes(), s);
         const bool spill_decode_chunk =
             weights_->spill_moe != nullptr && !spill_guard.is_staged();
-        if (spill_decode_chunk) weights_->spill_moe->begin_window(s);
-        emit_step_body(pc, key, cur, pos0, nullptr, chunk_tok_dev, emb_override, nullptr, 1, true,
-                       false, block_table, max_pages,
-                       (is_last && req.wants_logits) ? slot_logits_dst : nullptr,
-                       capture_mtp_h ? chunk_y_dev : nullptr, slot_id,
-                       capture_dflash_taps ? state_->dev_prefill_taps : nullptr, nullptr);
-        if (spill_decode_chunk) {
-            weights_->spill_moe->after_graph_launch(s);
-            weights_->spill_moe->settle_accepted(cur);
+        {
+            spill::Window spill_win(spill_decode_chunk ? weights_->spill_moe.get() : nullptr, s);
+            emit_step_body(pc, key, cur, pos0, nullptr, chunk_tok_dev, emb_override, nullptr, 1,
+                           true, false, block_table, max_pages,
+                           (is_last && req.wants_logits) ? slot_logits_dst : nullptr,
+                           capture_mtp_h ? chunk_y_dev : nullptr, slot_id,
+                           capture_dflash_taps ? state_->dev_prefill_taps : nullptr, nullptr);
+            spill_win.commit(0);
         }
+        if (spill_decode_chunk) weights_->spill_moe->settle_accepted(cur);
 
         finish_chunk_taps(chunk_host, pos0, is_last, chunk_y_dev, state_->dev_prefill_taps);
 
         done += cur;
-        state_->host_slot_pos[static_cast<std::size_t>(slot_id)] = req.start_pos + done;
+        slots_.host_slot_pos[static_cast<std::size_t>(slot_id)] = req.start_pos + done;
         if (slot_id == 0) state_->cur_pos = req.start_pos + done;
     }
 

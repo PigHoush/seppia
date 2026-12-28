@@ -21,7 +21,6 @@ enum class HeadPath : std::uint8_t {
     mxfp8_lt,
     block_gemm_120a,
     mx_mma,
-    head_gemv,
     fp8_a16,
     gemv,
     small_gemm_q8_strip,
@@ -29,6 +28,26 @@ enum class HeadPath : std::uint8_t {
     gemv_strip,
     bf16_dequant,
 };
+
+enum class FastHeadMode : std::uint8_t {
+    pruned_argmax = 0,
+    pruned_topk = 1,
+    s8tc_q6k_topk = 2,
+    exl3_gemv_topk = 3,
+    gemv_topk = 4,
+};
+
+struct HeadTopkArgs {
+    FastHeadMode mode = FastHeadMode::pruned_argmax;
+    int top_k = 1;
+    std::int32_t* ids_out = nullptr;
+    float* vals_out = nullptr;
+    const kernels::head::pruned::Handle* pruned = nullptr;
+    const std::int32_t* active_k_dev = nullptr;
+    bool round_bf16_out = false;
+};
+static_assert(std::is_trivially_copyable_v<HeadTopkArgs>);
+static_assert(!std::is_polymorphic_v<HeadTopkArgs>);
 
 HeadPath pick_head_path(const weights::Dense& w, int rows, const gpu::Facts& facts,
                         const gpu::Paths& paths, bool allow_mxfp8_lt = true) noexcept;
@@ -38,8 +57,12 @@ struct LmHead {
     const gpu::Facts* facts = nullptr;
     const gpu::Paths* paths = nullptr;
     std::size_t blas_workspace_bytes = kernels::blas::k_default_workspace_bytes;
+    float output_multiplier = 1.0f;
+    float softcap = 0.0f;
+    int valid_vocab = 0;
 
     constexpr int vocab_size() const noexcept { return w.rows; }
+    constexpr int effective_vocab() const noexcept { return valid_vocab > 0 ? valid_vocab : w.rows; }
     constexpr int in_features() const noexcept { return w.cols; }
     constexpr bool supports_pruned() const noexcept {
         return kernels::head::pruned::supports_weights(w);
@@ -51,6 +74,7 @@ struct LmHead {
         return logits;
     }
     void forward(Ctx& c, Tensor<const __nv_bfloat16> x, Tensor<float> logits) const;
+    void topk(Ctx& c, Tensor<const __nv_bfloat16> x, const HeadTopkArgs& args) const;
 };
 
 struct Sampler {

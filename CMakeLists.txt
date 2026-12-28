@@ -321,6 +321,7 @@ seppia_static_library(seppia_models_common_host
   src/models/common/elastic_vmm_host.cpp
   src/models/common/exl3_host.cpp
   src/models/common/expert_tier_plan.cpp
+  src/models/common/footprint.cpp
   src/models/common/host_table.cpp
   src/models/common/kv_resident_host.cpp
   src/models/common/logprob_math.cpp
@@ -785,14 +786,16 @@ if(SEPPIA_ENABLE_CUDA)
     src/models/common/dflash2/kernels/select_walk.cu
     src/models/common/dflash2/kernels/select_tree.cu
     src/models/common/elastic_vmm.cpp
+    src/models/common/kv_lifecycle.cpp
     src/models/common/kv_resident.cpp
     src/models/common/exl3_load.cpp
     src/models/common/expert_tier.cpp
     src/models/common/host_table_uva.cpp
     src/models/common/hybrid/kernels/ops.cu
+    src/models/common/loader.cpp
     src/models/common/logprob_capture.cpp
     src/models/common/sampler.cpp
-    src/models/common/stage.cpp
+    src/models/common/step_graph.cpp
     src/models/common/spec/make.cpp
     src/models/common/spec/mtp_pool.cpp
     src/models/common/spec/suffix_drafter.cpp
@@ -807,6 +810,7 @@ if(SEPPIA_ENABLE_CUDA)
     seppia_models_common_host
     seppia_gpu_cuda
     seppia_edit
+    seppia_lora
     seppia_nn
   )
 
@@ -1237,6 +1241,7 @@ if(SEPPIA_BUILD_TESTS)
   )
 
   seppia_add_test(cpu models_registry tests/cpu/models/registry.cpp seppia_models_registry_host seppia_models_common_host seppia_model_deepseek_host)
+  seppia_add_test(cpu models_shared_core_stage1 tests/cpu/models/shared_core_stage1.cpp seppia_models_common_host seppia_gpu_host seppia_lora_host seppia_core_host)
   seppia_add_test(cpu family_host_contract tests/cpu/models/family_host_contract.cpp
                   seppia_test_family_laws_host seppia_test_synthetic seppia_serve
                   seppia_models_registry_host ${seppia_family_hosts}

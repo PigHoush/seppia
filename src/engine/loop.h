@@ -91,7 +91,7 @@ struct LoopStats {
 
 class Loop {
   public:
-    Loop(models::ModelRuntime& runtime, draft::Drafter* drafter, tier::Store* store,
+    Loop(models::Model& runtime, draft::Drafter* drafter, tier::Store* store,
          const LoopConfig& config, LoopHostOps ops = {}, ClockFn clock = {});
     ~Loop() noexcept;
 
@@ -431,7 +431,7 @@ class Loop {
     void bg_park_main() noexcept;
     std::chrono::steady_clock::time_point now() const;
 
-    models::ModelRuntime& runtime_;
+    models::Model& runtime_;
     draft::Drafter* drafter_ = nullptr;
     tier::Store* store_ = nullptr;
     LoopConfig cfg_{};

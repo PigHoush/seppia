@@ -76,7 +76,7 @@ core/ -> kernels/ -> lora/ -> nn/ -> models/{common,<family>}/ -> engine/ -> ser
 
        | Canonical Slot | Purpose & CMake Target |
        | :--- | :--- |
-       | `<family>.{h,cpp}` | Public `ModelRuntime` factory & lifecycle (CUDA) |
+       | `<family>.{h,cpp}` | Public `models::Model` factory & lifecycle (CUDA) |
        | `arch.h` | Architecture constants & config structs (`_host`) |
        | `internal.h` | Private runtime/state header shared across family TUs |
        | `probe.{h,cpp}` | Checkpoint / config probe (`_host`, CPU-only) |
@@ -151,7 +151,8 @@ using Meta = std::variant<PrimaryGguf, JsonFile>;
 
 // GOOD — symmetric sibling postfixes + illegal states unrepresentable + JSON-free header (throws on corruption)
 using Meta = std::variant<GgufMeta, JsonMeta>;
-Meta checkpoint::read_meta(const fs::path& path, std::span<const std::string_view> json_names);
+Meta checkpoint::read_meta(const fs::path& path, std::span<const std::string_view> meta_files = k_default_meta_files);
+std::optional<Meta> checkpoint::try_read_meta(const fs::path& path, std::span<const std::string_view> meta_files = k_default_meta_files);
 ```
 
 | Avoid (Java-Enterprise Filler) | Prefer (Blunt `seppia` C++20) |

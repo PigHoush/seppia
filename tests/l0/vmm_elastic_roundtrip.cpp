@@ -17,6 +17,7 @@
 #include "models/common/elastic_vmm.h"
 #include "models/common/graph.h"
 #include "models/common/spill_moe.h"
+#include "models/common/step_graph.h"
 #include "models/common/vram_reclaim.h"
 #include "models/inkling2/internal.h"
 #include "seppia/kv.h"
@@ -511,19 +512,19 @@ void test_inkling2_state_vmm_grow_and_shrink(const GpuContext& ctx, bool skip_oo
     if (!cuda::vmm_supported()) return;
     auto st = models::inkling2::State::create(512000, kv::Format::int8, ctx.stream.get());
     st->map_ctx(2048, ctx.stream.get());
-    SEPPIA_TEST_EQ(st->max_ctx_tokens, 2048);
-    const std::size_t mapped_init = st->k_heaps[0].mapped_bytes();
+    SEPPIA_TEST_EQ(st->kv.mapped_ctx, 2048);
+    const std::size_t mapped_init = st->kv.k_heaps[0].mapped_bytes();
     SEPPIA_TEST_CHECK(mapped_init > 0);
-    SEPPIA_TEST_EQ(st->k_heaps[0].used_bytes(), std::size_t{0});
+    SEPPIA_TEST_EQ(st->kv.k_heaps[0].used_bytes(), std::size_t{0});
 
     st->map_ctx(65536, ctx.stream.get());
-    SEPPIA_TEST_EQ(st->max_ctx_tokens, 65536);
-    const std::size_t mapped_grown = st->k_heaps[0].mapped_bytes();
+    SEPPIA_TEST_EQ(st->kv.mapped_ctx, 65536);
+    const std::size_t mapped_grown = st->kv.k_heaps[0].mapped_bytes();
     SEPPIA_TEST_CHECK(mapped_grown > mapped_init);
 
     st->shrink_ctx(2048, ctx.stream.get());
-    SEPPIA_TEST_EQ(st->max_ctx_tokens, 2048);
-    SEPPIA_TEST_EQ(st->k_heaps[0].mapped_bytes(), mapped_init);
+    SEPPIA_TEST_EQ(st->kv.mapped_ctx, 2048);
+    SEPPIA_TEST_EQ(st->kv.k_heaps[0].mapped_bytes(), mapped_init);
 
     if (!skip_oom_inject) {
         std::size_t free_vram = 0;
@@ -542,8 +543,8 @@ void test_inkling2_state_vmm_grow_and_shrink(const GpuContext& ctx, bool skip_oo
         std::array<std::size_t, models::inkling2::k_full_visits> prev_v{};
         for (int i = 0; i < models::inkling2::k_full_visits; ++i) {
             const auto idx = static_cast<std::size_t>(i);
-            prev_k[idx] = oom_st->k_heaps[idx].mapped_bytes();
-            prev_v[idx] = oom_st->v_heaps[idx].mapped_bytes();
+            prev_k[idx] = oom_st->kv.k_heaps[idx].mapped_bytes();
+            prev_v[idx] = oom_st->kv.v_heaps[idx].mapped_bytes();
         }
         bool threw = false;
         try {
@@ -553,11 +554,11 @@ void test_inkling2_state_vmm_grow_and_shrink(const GpuContext& ctx, bool skip_oo
             threw = true;
         }
         SEPPIA_TEST_CHECK(threw);
-        SEPPIA_TEST_EQ(oom_st->max_ctx_tokens, 2048);
+        SEPPIA_TEST_EQ(oom_st->kv.mapped_ctx, 2048);
         for (int i = 0; i < models::inkling2::k_full_visits; ++i) {
             const auto idx = static_cast<std::size_t>(i);
-            SEPPIA_TEST_EQ(oom_st->k_heaps[idx].mapped_bytes(), prev_k[idx]);
-            SEPPIA_TEST_EQ(oom_st->v_heaps[idx].mapped_bytes(), prev_v[idx]);
+            SEPPIA_TEST_EQ(oom_st->kv.k_heaps[idx].mapped_bytes(), prev_k[idx]);
+            SEPPIA_TEST_EQ(oom_st->kv.v_heaps[idx].mapped_bytes(), prev_v[idx]);
         }
     }
 }
@@ -1112,22 +1113,24 @@ void test_park_async_followed_by_overwrite_and_vmm_shrink(const GpuContext& ctx)
 
     auto st = models::inkling2::State::create(k_grown_ctx, kv::Format::int8, ctx.stream.get());
     st->map_ctx(k_grown_ctx, ctx.stream.get());
-    st->mapped_kv_pages = k_grown_pages;
+    st->kv.mapped_pages = k_grown_pages;
 
     std::vector<int32_t> pids(k_grown_pages);
     for (int i = 0; i < k_grown_pages; ++i) pids[static_cast<std::size_t>(i)] = i;
 
-    const std::size_t kp = static_cast<std::size_t>(st->k_page_stride_bytes);
-    const std::size_t vp = static_cast<std::size_t>(st->v_page_stride_bytes);
-    const std::size_t ap = static_cast<std::size_t>(st->aux_page_stride_bytes);
+    const std::size_t kp = st->kv.k_page_bytes;
+    const std::size_t vp = st->kv.v_page_bytes;
+    const std::size_t ap = st->kv.aux_page_bytes;
     cuda::PackPlan plan;
     for (int f = 0; f < models::inkling2::k_full_visits; ++f) {
         const auto fi = static_cast<std::size_t>(f);
-        cuda::append_coalesced_plane_segments(plan, st->k_full[fi], kp, pids, st->mapped_kv_pages);
-        cuda::append_coalesced_plane_segments(plan, st->v_full[fi], vp, pids, st->mapped_kv_pages);
-        if (ap > 0 && st->aux_full[fi] != nullptr) {
-            cuda::append_coalesced_plane_segments(plan, st->aux_full[fi], ap, pids,
-                                                  st->mapped_kv_pages);
+        cuda::append_coalesced_plane_segments(plan, st->kv.k_ptrs[fi], kp, pids,
+                                              st->kv.mapped_pages);
+        cuda::append_coalesced_plane_segments(plan, st->kv.v_ptrs[fi], vp, pids,
+                                              st->kv.mapped_pages);
+        if (ap > 0 && st->kv.aux_ptrs[fi] != nullptr) {
+            cuda::append_coalesced_plane_segments(plan, st->kv.aux_ptrs[fi], ap, pids,
+                                                  st->kv.mapped_pages);
         }
     }
     const std::size_t ring_b =
@@ -1187,7 +1190,7 @@ void test_park_async_followed_by_overwrite_and_vmm_shrink(const GpuContext& ctx)
     }
     st->shrink_ctx(k_init_ctx, ctx.stream.get());
     st->map_ctx(k_grown_ctx, ctx.stream.get());
-    st->mapped_kv_pages = k_grown_pages;
+    st->kv.mapped_pages = k_grown_pages;
 
     park_src_ready.record(ctx.stream.get());
     park_src_ready.wait(aux_stream.get());
@@ -1663,6 +1666,64 @@ void test_vmm_ram_park_roundtrip(const GpuContext& ctx) {
     vram.check_clean("vmm_ram_park_roundtrip");
 }
 
+void test_step_io_in_flight_arming_and_teardown(const GpuContext& ctx) {
+    struct TestIn {
+        int32_t x = 0;
+        int32_t y = 0;
+    };
+    struct TestOut {
+        int32_t sum = 0;
+        int32_t prod = 0;
+    };
+
+    VramScope vram;
+    {
+        DeviceArray<TestIn> d_in(1);
+        DeviceArray<TestOut> d_out(1);
+        const TestOut init_out{.sum = 42, .prod = 99};
+        CUDA_CHECK(cudaMemcpyAsync(d_out.get(), &init_out, sizeof(TestOut), cudaMemcpyHostToDevice,
+                                   ctx.stream.get()));
+
+        model::StepIo<TestIn, TestOut> pageable_io;
+        pageable_io.allocate(true, "test pageable StepIo");
+        SEPPIA_TEST_CHECK(!pageable_io.is_mapped);
+        SEPPIA_TEST_CHECK(!pageable_io.in_flight);
+        SEPPIA_TEST_CHECK(!pageable_io.out_in_flight);
+        pageable_io.in_host()->x = 7;
+        pageable_io.in_host()->y = 6;
+        pageable_io.stage_in(d_in.get(), ctx.stream.get());
+        SEPPIA_TEST_CHECK(pageable_io.in_flight);
+        pageable_io.stage_out(d_out.get(), ctx.stream.get());
+        SEPPIA_TEST_CHECK(pageable_io.out_in_flight);
+        pageable_io.wait_in_consumed();
+        SEPPIA_TEST_CHECK(!pageable_io.in_flight);
+        SEPPIA_TEST_CHECK(pageable_io.out_in_flight);
+
+        model::StepIo<TestIn, TestOut> mapped_io;
+        mapped_io.allocate(false, "test mapped StepIo");
+        if (mapped_io.is_mapped) {
+            SEPPIA_TEST_CHECK(!mapped_io.in_flight);
+            SEPPIA_TEST_CHECK(!mapped_io.out_in_flight);
+            mapped_io.in_host()->x = 13;
+            mapped_io.in_host()->y = 14;
+            mapped_io.emit_mapped_in(d_in.get(), ctx.stream.get());
+            SEPPIA_TEST_CHECK(mapped_io.in_flight);
+            mapped_io.emit_mapped_out(d_out.get(), ctx.stream.get());
+            SEPPIA_TEST_CHECK(mapped_io.out_in_flight);
+            mapped_io.wait_in_consumed();
+            SEPPIA_TEST_CHECK(!mapped_io.in_flight);
+            SEPPIA_TEST_CHECK(mapped_io.out_in_flight);
+        }
+
+        pageable_io = std::move(mapped_io);
+        pageable_io.allocate(true, "test reallocate drains");
+        SEPPIA_TEST_CHECK(!pageable_io.in_flight);
+        SEPPIA_TEST_CHECK(!pageable_io.out_in_flight);
+        ctx.sync();
+    }
+    vram.check_clean("step_io_in_flight_arming_and_teardown");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1688,6 +1749,7 @@ int main(int argc, char** argv) {
         test_transition_faults_bind_experts_and_warm_reservoir(ctx);
         test_m2_moe_cache_bank_commit_slots_direct_recovery_and_rollback(ctx);
         test_vmm_ram_park_roundtrip(ctx);
+        test_step_io_in_flight_arming_and_teardown(ctx);
         ctx.sync();
     });
 }

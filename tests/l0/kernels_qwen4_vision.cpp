@@ -877,7 +877,7 @@ bool test_solo_mega_graph_invariants(const GpuContext& ctx, Rng& rng) {
     DeviceArray<int32_t> d_ids(h_ids);
     DeviceArray<float> d_vals(h_vals);
 
-    model::GraphCache<models::qwen4::StepGraphKey, std::monostate, 24> mega_cache;
+    model::GraphCache<model::StepKey, std::monostate, 24> mega_cache;
     kernels::head::SamplingParams sparams{};
     sparams.temperature = 0.7f;
     sparams.top_p = 0.95f;
@@ -903,10 +903,11 @@ bool test_solo_mega_graph_invariants(const GpuContext& ctx, Rng& rng) {
         CUDA_CHECK(cudaMemcpyAsync(d_args.get(), &h_args, sizeof(h_args), cudaMemcpyHostToDevice,
                                    ctx.stream.get()));
 
-        const models::qwen4::StepGraphKey key{
-            .bucket_rows = static_cast<uint8_t>(k_nodes),
-            .head_kind = models::qwen4::StepHeadKind::pruned_topk,
-            .mode = models::qwen4::StepKind::solo_drafter_mega,
+        const model::StepKey key{
+            .bucket_rows = static_cast<uint16_t>(k_nodes),
+            .bucket_slots = 1,
+            .head_kind = static_cast<uint8_t>(model::StepHeadKind::pruned_topk),
+            .step_kind = static_cast<uint8_t>(model::StepKind::solo_drafter_mega),
             .flags = static_cast<uint8_t>(((round % 2) == 0 ? models::qwen4::k_step_flag_paged : 0u) |
                                           (round >= 8 ? models::qwen4::k_step_flag_cvec_steer : 0u)),
         };

@@ -101,7 +101,8 @@ Config config();
 void configure(Config cfg);
 
 uint64_t fingerprint(const std::filesystem::path& model_path,
-                     std::span<const std::filesystem::path> extra_weights = {});
+                     std::span<const std::filesystem::path> extra_weights = {},
+                     bool allow_partial_trailing = false);
 uint64_t key(uint64_t model_fingerprint, weights::DenseFormat format) noexcept;
 uint64_t key(uint64_t model_fingerprint, uint64_t policy_hash) noexcept;
 std::filesystem::path path(const std::filesystem::path& dir, uint64_t cache_key);

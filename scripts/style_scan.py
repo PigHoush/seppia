@@ -152,6 +152,71 @@ SHARED_FAMILY_DIRS: tuple[str, ...] = (
 LARGE_FILE_ADVISORY_CPP = 1000
 LARGE_FILE_ADVISORY_CUDA = 1500
 
+C1A_DUP_BOILERPLATE_RE = re.compile(
+    r"\b(?:struct\s+(?:StepIoBuffer|StepGraphKey|GraphKey|LoaderContext)\b"
+    r"|class\s+(?:Loader|WeightLoader)\b"
+    r"|(?:static\s+|inline\s+)*void\s+repack_moe_s8tc_layer\s*\("
+    r"|run_[a-z0-9_]+_elastic_kv\b)"
+)
+C1A_DIRECT_HEAD_LAUNCH_RE = re.compile(
+    r"\bkernels::(?:head::pruned::(?:argmax|topk)|dense::s8tc_q6k_topk)\b"
+)
+C1A_PROBE_HARDCODED_GRAPH_RE = re.compile(
+    r"\bk_slot_graph_bytes\b|\bkv::k_format_count\b|\b\w*graph\w*[^;\n]*<<\s*20\b",
+    re.IGNORECASE,
+)
+
+
+def parse_runtime_families_set(root: Path | None) -> frozenset[str]:
+    if root is not None:
+        cm = root / "CMakeLists.txt"
+        if cm.is_file():
+            try:
+                return frozenset(_gate_contract.parse_runtime_families(cm))
+            except RuntimeError:
+                pass
+    return frozenset()
+
+
+def check_c1a_family_ratchets(
+    rel: str,
+    lines: list[str],
+    pfx: str = "",
+    runtime_families: frozenset[str] = frozenset(),
+) -> list[dict]:
+    trimmed = _norm_rel(rel, pfx)
+    parts = PurePosixPath(trimmed).parts
+    if len(parts) < 4 or parts[0:2] != ("src", "models") or parts[2] == "common":
+        return []
+    family = parts[2]
+    if runtime_families and family not in runtime_families:
+        return []
+    hits: list[dict] = []
+    is_probe = parts[-1] == "probe.cpp"
+    for idx, line in enumerate(lines, 1):
+        code_part = strip_strings(line).partition("//")[0]
+        if not code_part.strip():
+            continue
+        if m := C1A_DUP_BOILERPLATE_RE.search(code_part):
+            hits.append({
+                "line": idx,
+                "rule": "family_duplicate_boilerplate",
+                "detail": f"duplicated family boilerplate '{m.group(0).strip()}' (use src/models/common/ shared primitive)",
+            })
+        if m := C1A_DIRECT_HEAD_LAUNCH_RE.search(code_part):
+            hits.append({
+                "line": idx,
+                "rule": "family_direct_head_launch",
+                "detail": f"direct head kernel launch '{m.group(0)}' in family code (route through nn::LmHead)",
+            })
+        if is_probe and (m := C1A_PROBE_HARDCODED_GRAPH_RE.search(code_part)):
+            hits.append({
+                "line": idx,
+                "rule": "probe_hardcoded_graph_bytes",
+                "detail": f"hardcoded probe graph/kv sizing '{m.group(0).strip()}' (use finalize_family_footprint + prepare_graph_bytes)",
+            })
+    return hits
+
 SLOP_FILENAME_ALLOWLIST: frozenset[str] = frozenset()
 SHARED_FAMILY_FILENAME_ALLOWLIST: frozenset[str] = frozenset()
 CANONICAL_FILENAME_ALLOWLIST: frozenset[str] = frozenset()
@@ -2242,7 +2307,9 @@ def scan_repo(
 ) -> dict:
     slices = build_slices(root)
     pfx = "native/" if (root / "native" / "src").is_dir() else ""
-    shared_family_re = build_shared_family_stem_re(root / pfx if pfx else root)
+    repo_root_eff = root / pfx if pfx else root
+    shared_family_re = build_shared_family_stem_re(repo_root_eff)
+    runtime_families = parse_runtime_families_set(repo_root_eff)
     check_stale = check_stale_allowlists if check_stale_allowlists is not None else (root.resolve() == REPO_ROOT)
     changed = git_changed_files(root, diff_base) if diff_base else None
     slice_files: dict[str, list[dict]] = collections.defaultdict(list)
@@ -2314,6 +2381,7 @@ def scan_repo(
                 )
             )
             hits.extend(check_java_slop_names(rel, text, pfx))
+            hits.extend(check_c1a_family_ratchets(rel, lines, pfx, runtime_families))
         else:
             for idx, line in enumerate(lines, 1):
                 if Path(rel).name != "style_scan.py" and MARKER_RE.search(line):

@@ -61,7 +61,7 @@ static_assert(std::is_trivially_copyable_v<MtpStepStage>);
 
 class MtpDrafter final : public draft::Drafter {
   public:
-    MtpDrafter(Qwen35Runtime& rt, const draft::Settings& settings, int max_ctx_tokens);
+    MtpDrafter(Model& rt, const draft::Settings& settings, int max_ctx_tokens);
     ~MtpDrafter() noexcept override;
 
     MtpDrafter(const MtpDrafter&) = delete;
@@ -212,7 +212,7 @@ class MtpDrafter final : public draft::Drafter {
                            const uint16_t* verified_taps_bf16_dev, int first_accepted_pos,
                            Stream stream);
 
-    Qwen35Runtime& rt_;
+    Model& rt_;
     std::unique_ptr<MtpWeights> weights_;
     kv::Format kv_fmt_ = kv::Format::fp8;
     int max_ctx_tokens_ = 0;
@@ -266,7 +266,7 @@ static_assert(std::is_same_v<decltype(&MtpDrafter::clear_caches), void (MtpDraft
 
 class HybridMtpDrafter final : public models::SuffixHybridMixin<MtpDrafter> {
   public:
-    HybridMtpDrafter(Qwen35Runtime& rt, const draft::Settings& settings, int max_ctx_tokens,
+    HybridMtpDrafter(Model& rt, const draft::Settings& settings, int max_ctx_tokens,
                      draft::Kind kind = draft::Kind::hybrid);
     ~HybridMtpDrafter() noexcept override = default;
 
@@ -296,7 +296,7 @@ class HybridMtpDrafter final : public models::SuffixHybridMixin<MtpDrafter> {
     int suffix_max_tokens_ = draft::k_suffix_max_tokens;
 };
 
-std::unique_ptr<draft::Drafter> make_mtp_drafter(Qwen35Runtime& rt, draft::Kind kind,
+std::unique_ptr<draft::Drafter> make_mtp_drafter(Model& rt, draft::Kind kind,
                                                  const draft::Settings& settings,
                                                  int max_ctx_tokens);
 

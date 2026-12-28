@@ -3244,9 +3244,11 @@ void test_safetensors_drafter_diagnostics() {
         const auto renamed = valid_dir / "Qwen4-35B-A3B-Dflash2.safetensors";
         write_dummy_safetensors(renamed);
         SEPPIA_TEST_CHECK(dflash2::is_dflash2_checkpoint(renamed));
-        const auto resolved = dflash2::resolve_checkpoint_path(renamed);
-        SEPPIA_TEST_CHECK(resolved.has_value() && *resolved == valid_dir);
-        const checkpoint::Bundle bundle(*resolved);
+        const auto meta = checkpoint::try_read_meta(renamed);
+        SEPPIA_TEST_CHECK(meta.has_value());
+        const auto resolved = std::visit([](const auto& m) { return m.path; }, *meta);
+        SEPPIA_TEST_CHECK(resolved == valid_dir);
+        const checkpoint::Bundle bundle(resolved);
         SEPPIA_TEST_CHECK(bundle.find("fc.weight") != nullptr);
         for (const auto mode : {draft::Kind::hybrid, draft::Kind::dflash2}) {
             Options opts = make_base_opts(renamed);
@@ -3265,7 +3267,7 @@ void test_safetensors_drafter_diagnostics() {
         write_dummy_safetensors(standalone);
         write_dummy_safetensors(upper);
         SEPPIA_TEST_CHECK(!dflash2::is_dflash2_checkpoint(standalone));
-        SEPPIA_TEST_CHECK(!dflash2::resolve_checkpoint_path(standalone).has_value());
+        SEPPIA_TEST_CHECK(!checkpoint::try_read_meta(standalone).has_value());
         for (const std::optional<draft::Kind> mode :
              {std::optional<draft::Kind>{draft::Kind::hybrid},
               std::optional<draft::Kind>{draft::Kind::dflash2}, std::optional<draft::Kind>{}}) {

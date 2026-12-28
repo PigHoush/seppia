@@ -191,7 +191,16 @@ def _probe_cpp(spec: ScaffoldSpec) -> str:
         "gpu::ModelFootprint compute_footprint(const FootprintProbeInput& in) {\n"
         "    FootprintProbeInput eff = in;\n"
         "    if (eff.config.hidden == 0) eff.config = default_config();\n"
-        "    return probe_standard_footprint(eff, k_schema);\n"
+        "    gpu::ModelFootprint fp = probe_standard_footprint(eff, k_schema);\n"
+        "    finalize_family_footprint(\n"
+        "        fp,\n"
+        "        FamilyFootprintSpec{\n"
+        "            .kv_layout = KvLayoutKind::gqa_qsa,\n"
+        "            .supported_kv_mask = static_cast<std::uint32_t>(k_gqa_kv_mask),\n"
+        "            .prefer_default_kv = true,\n"
+        "        },\n"
+        "        eff);\n"
+        "    return fp;\n"
         "}\n\n"
         "}  // namespace\n\n"
         "const Family& family() noexcept {\n"
@@ -336,11 +345,15 @@ def _internal_h(spec: ScaffoldSpec) -> str:
         "core/arena.h",
         "core/stream.h",
         "models/common/batch.h",
-        "models/common/graph.h",
+        "models/common/head_policy.h",
+        "models/common/kv_lifecycle.h",
         "models/common/model.h",
+        "models/common/pruned_head.h",
+        "models/common/step_graph.h",
         f"models/{f}/arch.h",
         f"models/{f}/probe.h",
         "nn/ctx.h",
+        "nn/head.h",
         "nn/norm.h",
     ]
     if spec.is_moe:
@@ -373,11 +386,6 @@ def _internal_h(spec: ScaffoldSpec) -> str:
     )
 
     body = (
-        "struct StepGraphKey {\n"
-        "    int rows = 0;\n"
-        "    uint32_t flags = 0;\n"
-        "    bool operator==(const StepGraphKey&) const noexcept = default;\n"
-        "};\n\n"
         "struct BlockWeights {\n"
         "    nn::RmsNorm<__nv_bfloat16> input_norm{};\n"
         "    nn::RmsNorm<__nv_bfloat16> post_norm{};\n"
@@ -385,17 +393,21 @@ def _internal_h(spec: ScaffoldSpec) -> str:
         "};\n\n"
         "struct Weights {\n"
         "    ArchParams params{};\n"
+        "    weights::Dense lm_head{};\n"
         "    std::vector<BlockWeights> blocks;\n"
         "};\n\n"
         "struct State {\n"
         "    cuda::Arena scratch;\n"
-        "    model::GraphCache<StepGraphKey> step_graphs;\n"
+        "    model::PagedKv kv;\n"
+        "    model::KvSlots slots{};\n"
+        "    model::PrunedHead pruned_head{};\n"
+        "    model::StepGraphCache<std::monostate, 64> step_graphs;\n"
         f"    int max_ctx_tokens = 0;{state_extra_block}\n"
         "};\n\n"
-        "class Runtime final : public ModelRuntime {\n"
+        "class Model final : public models::Model {\n"
         "  public:\n"
-        "    Runtime(const RuntimeConfig& cfg, edit::Plan edit_plan);\n"
-        "    ~Runtime() override = default;\n\n"
+        "    Model(const RuntimeConfig& cfg, edit::Plan edit_plan);\n"
+        "    ~Model() override = default;\n\n"
         "    const ModelConfig& config() const noexcept override { return cfg_.model; }\n"
         "    const gpu::Facts& facts() const noexcept override { return cfg_.facts; }\n"
         "    const gpu::Paths& paths() const noexcept override { return cfg_.profile.precision.paths; }\n"
@@ -458,10 +470,13 @@ def _internal_h(spec: ScaffoldSpec) -> str:
         "        state_.step_graphs.clear(stream_.get());\n"
         "        if (bound_drafter_) bound_drafter_->clear_caches();\n"
         "    }\n"
-        "    KvMemoryStats kv_memory_stats() const noexcept override { return {}; }\n\n"
+        "    KvMemoryStats kv_memory_stats() const noexcept override {\n"
+        "        return state_.kv.kv_memory_stats();\n"
+        "    }\n\n"
         "    void load_weights();\n"
         "    void init_state();\n"
         "    void reset_slot(int32_t slot_id) override;\n"
+        "    nn::LmHead make_lm_head() const noexcept;\n"
         "    void forward_step(nn::Ctx& c, int rows);\n"
         "    PrefillResult prefill(const PrefillRequest& req, draft::Drafter* drafter = nullptr) override;\n"
         f"    const float* decode_logits(int32_t token_id, int pos_tokens) override;{spec_decl}\n\n"
@@ -474,14 +489,14 @@ def _internal_h(spec: ScaffoldSpec) -> str:
         "    State state_{};\n"
         "};"
     )
-    return _unit(incs, ["cstddef", "cstdint", "functional", "memory", "span", "string_view", "vector"], f, body, header=True)
+    return _unit(incs, ["cstddef", "cstdint", "functional", "memory", "span", "string_view", "variant", "vector"], f, body, header=True)
 
 
 def _family_cpp(spec: ScaffoldSpec) -> str:
     f = spec.family
     is_moe = "true" if spec.is_moe else "false"
     body = f"""\
-        Runtime::Runtime(const RuntimeConfig& cfg, edit::Plan edit_plan)
+        Model::Model(const RuntimeConfig& cfg, edit::Plan edit_plan)
             : cfg_(cfg), edit_plan_(std::move(edit_plan)), stream_(cuda::OwnedStream::create()) {{
             load_weights();
             init_state();
@@ -492,8 +507,8 @@ def _family_cpp(spec: ScaffoldSpec) -> str:
         void register_family() {{
             register_factory(ArchFamily::{f},
                              [](const RuntimeConfig& cfg, edit::Plan edit_plan)
-                                 -> std::unique_ptr<ModelRuntime> {{
-                                 return std::make_unique<Runtime>(cfg, std::move(edit_plan));
+                                 -> std::unique_ptr<models::Model> {{
+                                 return std::make_unique<Model>(cfg, std::move(edit_plan));
                              }});
         }}
     """
@@ -505,13 +520,13 @@ def _family_cpp(spec: ScaffoldSpec) -> str:
 
 def _load_cpp(spec: ScaffoldSpec) -> str:
     f = spec.family
-    incs = [f"models/{f}/internal.h", "models/common/stage.h"]
+    incs = [f"models/{f}/internal.h", "models/common/loader.h"]
     if spec.is_moe:
         incs.append(f"models/{f}/load_host.h")
     incs.extend([f"models/{f}/names.h", "core/check.h"])
     moe_line = "\n    state_.spill_plan = resolve_spill_plan(cfg_.memory_plan, weights_.params);" if spec.is_moe else ""
     body = (
-        "void Runtime::load_weights() {\n"
+        "void Model::load_weights() {\n"
         f'    SEPPIA_CHECK(!cfg_.model_path.empty(), "{f}: empty model_path");\n'
         "    weights_.params.hidden = cfg_.model.hidden > 0 ? cfg_.model.hidden : k_default_hidden;\n"
         "    weights_.params.num_layers =\n"
@@ -525,7 +540,7 @@ def _load_cpp(spec: ScaffoldSpec) -> str:
 def _state_cpp(spec: ScaffoldSpec) -> str:
     f = spec.family
     body = f"""\
-        BatchSpec Runtime::batch_spec() const noexcept {{
+        BatchSpec Model::batch_spec() const noexcept {{
             BatchSpec s{{}};
             s.max_slots = 1;
             s.max_neural_spec_slots =
@@ -535,7 +550,7 @@ def _state_cpp(spec: ScaffoldSpec) -> str:
             return s;
         }}
 
-        void Runtime::init_state() {{
+        void Model::init_state() {{
             SEPPIA_CHECK(cfg_.max_ctx_tokens > 0, "{f}: max_ctx_tokens must be positive");
             state_.max_ctx_tokens = cfg_.max_ctx_tokens;
             nn::Ctx mc = nn::Ctx::measure();
@@ -543,27 +558,23 @@ def _state_cpp(spec: ScaffoldSpec) -> str:
             state_.scratch.resize(mc.total_bytes(), stream_.get());
         }}
 
-        void Runtime::warm_batch_graphs(std::span<const int> slot_buckets,
-                                        std::span<const int> verify_row_buckets,
-                                        std::size_t vram_floor_bytes) {{
-            (void)verify_row_buckets;
-            (void)vram_floor_bytes;
-            if (!cfg_.use_cuda_graphs) return;
-            const Stream s = stream_.get();
-            for (int bucket : slot_buckets) {{
-                if (bucket <= 0) continue;
-                const StepGraphKey key{{.rows = bucket, .flags = 0}};
-                if (state_.step_graphs.contains(key)) continue;
-                (void)model::prepare_graph(state_.step_graphs, key, s, [&] {{
-                    nn::Ctx ctx =
-                        nn::Ctx::over(state_.scratch.at(0), state_.scratch.capacity_bytes(), s);
-                    forward_step(ctx, bucket);
-                }});
-            }}
+        void Model::warm_batch_graphs(std::span<const int> slot_buckets,
+                                      std::span<const int> verify_row_buckets,
+                                      std::size_t vram_floor_bytes) {{
+            const model::WarmGraphPlan plan{{
+                .graphs_enabled = cfg_.use_cuda_graphs,
+                .pool_initialized = true,
+                .max_slots = 1,
+                .vram_floor_bytes = vram_floor_bytes,
+                .seal_after_warm = true,
+            }};
+            model::warm_runtime_graphs(*this, state_.step_graphs, plan, slot_buckets,
+                                       verify_row_buckets);
         }}
 
-        void Runtime::reset_slot(int32_t slot_id) {{
+        void Model::reset_slot(int32_t slot_id) {{
             SEPPIA_CHECK(slot_id >= 0, "{f}: negative slot_id");
+            state_.slots.clear_slot(slot_id);
         }}
     """
     return _unit([f"models/{f}/internal.h", "core/check.h"], ["algorithm"], f, body)
@@ -584,17 +595,26 @@ def _forward_step_fn(spec: ScaffoldSpec) -> str:
         else ""
     )
     return (
-        "void Runtime::forward_step(nn::Ctx& c, int rows) {\n"
+        "nn::LmHead Model::make_lm_head() const noexcept {\n"
+        "    return nn::LmHead{\n"
+        "        .w = weights_.lm_head,\n"
+        "        .facts = &cfg_.facts,\n"
+        "        .paths = &cfg_.profile.precision.paths,\n"
+        "    };\n"
+        "}\n\n"
+        "void Model::forward_step(nn::Ctx& c, int rows) {\n"
         f'    SEPPIA_CHECK(rows > 0, "{f}: forward_step requires positive rows");\n'
         "    auto scope = c.scope();\n"
-        f"    (void)scope;{moe_chunk_line}\n"
+        "    (void)scope;\n"
+        "    const nn::LmHead head = make_lm_head();\n"
+        f"    (void)head;{moe_chunk_line}\n"
         "}"
     )
 
 
 def _prefill_fn() -> str:
     return (
-        "PrefillResult Runtime::prefill(const PrefillRequest& req, draft::Drafter*) {\n"
+        "PrefillResult Model::prefill(const PrefillRequest& req, draft::Drafter*) {\n"
         "    const int rows = static_cast<int>(req.tokens.size());\n"
         "    if (rows <= 0) return PrefillResult{};\n"
         "    nn::Ctx ctx = nn::Ctx::over(state_.scratch.at(0), state_.scratch.capacity_bytes(), stream_.get());\n"
@@ -606,7 +626,7 @@ def _prefill_fn() -> str:
 
 def _decode_fn(f: str) -> str:
     return (
-        "const float* Runtime::decode_logits(int32_t token_id, int pos_tokens) {\n"
+        "const float* Model::decode_logits(int32_t token_id, int pos_tokens) {\n"
         "    (void)token_id;\n"
         f'    SEPPIA_CHECK(pos_tokens >= 0, "{f}: negative decode position");\n'
         "    nn::Ctx ctx = nn::Ctx::over(state_.scratch.at(0), state_.scratch.capacity_bytes(), stream_.get());\n"
@@ -727,7 +747,7 @@ def _spec_cpp(spec: ScaffoldSpec) -> str:
             "    return nullptr;"
         )
     body = (
-        "std::unique_ptr<draft::Drafter> Runtime::make_native_drafter(\n"
+        "std::unique_ptr<draft::Drafter> Model::make_native_drafter(\n"
         "    draft::Kind, const draft::Settings&, int) {\n"
         f"{init_body}\n"
         "}"

@@ -52,8 +52,9 @@ int32_t sample_one_from_logits(State& st, int vocab_size, Stream stream,
 
 }  // namespace
 
-std::unique_ptr<draft::Drafter> NemochonkRuntime::make_native_drafter(
-    draft::Kind kind, const draft::Settings& settings, int max_ctx_tokens) {
+std::unique_ptr<draft::Drafter> Model::make_native_drafter(draft::Kind kind,
+                                                           const draft::Settings& settings,
+                                                           int max_ctx_tokens) {
     if (kind == draft::Kind::dspark) {
         throw std::invalid_argument(
             "nemochonk: --drafter " + std::string(draft::name_of(kind)) +
@@ -83,7 +84,7 @@ std::unique_ptr<draft::Drafter> NemochonkRuntime::make_native_drafter(
     return nullptr;
 }
 
-void NemochonkRuntime::bind_drafter(draft::Drafter* drafter) {
+void Model::bind_drafter(draft::Drafter* drafter) {
     drafter_ = drafter;
     mtp_drafter_ = nullptr;
     tap_slot_.clear();
@@ -123,7 +124,7 @@ void NemochonkRuntime::bind_drafter(draft::Drafter* drafter) {
     }
 }
 
-SpecStats NemochonkRuntime::run_spec_decode(
+SpecStats Model::run_spec_decode(
     const float* first_logits_dev, int start_pos, int max_new_tokens, const Sampling& sampling,
     std::span<const int32_t> stop_ids, draft::Drafter& drafter,
     const std::function<bool(std::span<const int32_t>)>& on_tokens, CancelToken cancel,
@@ -173,7 +174,7 @@ SpecStats NemochonkRuntime::run_spec_decode(
         stats.finish = FinishReason::length;
         return stats;
     }
-    if (start_pos >= st.max_ctx) {
+    if (start_pos >= kv_.max_ctx) {
         stats.finish = FinishReason::ctx_limit;
         return stats;
     }
@@ -203,7 +204,7 @@ SpecStats NemochonkRuntime::run_spec_decode(
     const bool use_taps = (num_taps_ > 0 && st.dev_taps != nullptr);
     const TreeHwConfig tree_hw_cfg{
         .base_hw_ready = use_taps && drafter.supports_tree_mode() && weights_->moe_host_layers == 0 &&
-                         sampling.temperature <= 0.0f && st.pruned_unembed.ready &&
+                         sampling.temperature <= 0.0f && pruned_head_.ready &&
                          !weights_->embed_on_host && st.dev_tree_spec != nullptr &&
                          st.dev_tree_commit != nullptr && st.dev_tree_emitted != nullptr &&
                          st.dev_taps_compact != nullptr,
@@ -230,7 +231,7 @@ SpecStats NemochonkRuntime::run_spec_decode(
     };
     if (use_taps) {
         const int rem_gen0 = max_new_tokens - stats.generated_tokens;
-        const int rem_ctx0 = st.max_ctx - pos;
+        const int rem_ctx0 = kv_.max_ctx - pos;
         const SoloConstraintGate gate0 =
             eval_solo_constraint_gate(constraint, rem_gen0, k_nemochonk_max_tree_nodes, 15,
                                       k_max_decode_m);
@@ -241,7 +242,7 @@ SpecStats NemochonkRuntime::run_spec_decode(
     draft::Proposal pending_prop{};
     bool drafter_in_sync = true;
 
-    while (stats.generated_tokens < max_new_tokens && pos < st.max_ctx) {
+    while (stats.generated_tokens < max_new_tokens && pos < kv_.max_ctx) {
         if (cancel.is_requested()) {
             stats.drafter_synced = false;
             stats.finish = FinishReason::cancelled;
@@ -252,7 +253,7 @@ SpecStats NemochonkRuntime::run_spec_decode(
             rem_gen = std::min(rem_gen, static_cast<int>(sampling.forced.size()) -
                                             stats.generated_tokens);
         }
-        const int rem_ctx = st.max_ctx - pos;
+        const int rem_ctx = kv_.max_ctx - pos;
         const SoloConstraintGate gate =
             eval_solo_constraint_gate(constraint, rem_gen, k_nemochonk_max_tree_nodes, 15,
                                       k_max_decode_m);
@@ -272,8 +273,8 @@ SpecStats NemochonkRuntime::run_spec_decode(
                     take_pending_forced_tokens(constraint, anchor, rem_gen, rem_ctx, stop_ids);
                 const int n_f = static_cast<int>(pf.emitted.size());
                 std::vector<int32_t> pages_copy;
-                if (st.batch_pool_initialized && !st.host_slot_pages.empty()) {
-                    pages_copy = st.host_slot_pages[0];
+                if (st.batch_pool_initialized && !slots_.host_slot_pages.empty()) {
+                    pages_copy = slots_.host_slot_pages[0];
                 }
                 (void)prefill(PrefillRequest{.tokens = pf.feed,
                                              .start_pos = pos,
@@ -289,7 +290,7 @@ SpecStats NemochonkRuntime::run_spec_decode(
                 modifier.commit(pf.emitted, s);
                 pos += n_f;
                 st.cur_pos = pos;
-                if (!st.host_slot_pos.empty()) st.host_slot_pos[0] = pos;
+                if (!slots_.host_slot_pos.empty()) slots_.host_slot_pos[0] = pos;
                 anchor = pf.emitted.back();
                 stats.generated_tokens += n_f;
                 ++stats.rounds;
@@ -306,7 +307,7 @@ SpecStats NemochonkRuntime::run_spec_decode(
                     stats.finish = FinishReason::length;
                     break;
                 }
-                if (pos >= st.max_ctx) {
+                if (pos >= kv_.max_ctx) {
                     stats.finish = FinishReason::ctx_limit;
                     break;
                 }
@@ -341,7 +342,7 @@ SpecStats NemochonkRuntime::run_spec_decode(
             max_draft = spec_policy->choose_draft_depth(max_draft, explicit_depth);
         }
         const bool calibrated_mtp_active =
-            (mtp_drafter_ != nullptr && sampling.temperature <= 0.0f && st.pruned_unembed.ready);
+            (mtp_drafter_ != nullptr && sampling.temperature <= 0.0f && pruned_head_.ready);
         int neural_kd = max_draft;
         if (max_draft > 0 && mtp_drafter_ != nullptr) {
             const int base_mtp = std::min(max_draft, mtp_drafter_->max_tokens());
@@ -366,14 +367,14 @@ SpecStats NemochonkRuntime::run_spec_decode(
 
         const bool fast_greedy_eligible =
             (sampling.temperature <= 0.0f) && !modifier.is_active() && !gate.constrain_round &&
-            !forced_mode && st.pruned_unembed.ready;
+            !forced_mode && pruned_head_.ready;
 
         if (max_draft > 0 && sampling.temperature <= 0.0f && gate.allow_wide) {
             const int wide_k = drafter.wide_draft_tokens(wide_probe, sampling.temperature);
             if (wide_k >= 15) {
                 int wide_verify_cap = max_verify;
                 if (fast_greedy_eligible) {
-                    const int mapped_headroom = std::max(1, st.mapped_ctx - pos);
+                    const int mapped_headroom = std::max(1, kv_.mapped_ctx - pos);
                     const int greedy_cap = std::min({k_max_wide_verify_m, rem_gen, rem_ctx,
                                                      mapped_headroom,
                                                      kernels::head::pruned::k_max_rows});
@@ -471,14 +472,14 @@ SpecStats NemochonkRuntime::run_spec_decode(
             CUDA_CHECK(cudaMemcpyAsync(st.dev_tree_spec, prop.tree_spec_dev,
                                        sizeof(kernels::TreeSpec), cudaMemcpyDeviceToDevice, s));
             set_inputs(std::span<const int32_t>(&anchor, 1), pos);
-            st.step_io.in_host()->active_rows = m;
+            step_io_.in_host()->active_rows = m;
             stage_step_in(s);
             CUDA_CHECK(cudaMemcpyAsync(st.step_in_dev->tokens, st.dev_tree_spec->tokens,
                                        static_cast<std::size_t>(m) * sizeof(int32_t),
                                        cudaMemcpyDeviceToDevice, s));
         } else if (used_device_handoff) {
             set_inputs(std::span<const int32_t>(&anchor, 1), pos);
-            st.step_io.in_host()->active_rows = m;
+            step_io_.in_host()->active_rows = m;
             stage_step_in(s);
             CUDA_CHECK(cudaMemcpyAsync(st.step_in_dev->tokens + 1, prop.tokens_dev,
                                        static_cast<std::size_t>(k_draft) * sizeof(int32_t),
@@ -497,30 +498,38 @@ SpecStats NemochonkRuntime::run_spec_decode(
         }
 
         const int32_t* const bt =
-            (st.batch_pool_initialized && !st.host_slot_pages.empty() && !st.host_slot_pages[0].empty())
-                ? st.dev_block_tables
+            (st.batch_pool_initialized && !slots_.host_slot_pages.empty() &&
+             !slots_.host_slot_pages[0].empty())
+                ? slots_.dev_block_tables
                 : nullptr;
         const bool sparse = (pos + m > model_.indexer_budget);
         const bool defer_gdp = (m > 1);
-        const bool fast_greedy_verify =
-            fast_greedy_eligible && m <= kernels::head::pruned::k_max_rows;
+        const HeadPath head_path = select_head_path(HeadQuery{
+            .m = m,
+            .top_k = fast_greedy_eligible ? 1 : 0,
+            .pruned_max_m = kernels::head::pruned::k_max_rows,
+            .pruned_max_k = kernels::head::pruned::k_max_top_k,
+            .has_pruned = pruned_head_.ready,
+        });
+        const bool fast_greedy_verify = (head_path == HeadPath::pruned_argmax);
 
-        StepGraphKey key{};
-        key.bucket_rows = static_cast<uint8_t>(m);
-        key.bucket_slots = 1;
-        key.head_kind = fast_greedy_verify ? StepHeadKind::pruned_argmax : StepHeadKind::dense_logits;
-        key.step_kind = m > 1 ? StepKind::wide_verify : StepKind::linear_decode;
-        key.flags = (bt != nullptr ? static_cast<uint16_t>(k_step_paged_kv) : uint16_t{0}) |
-                    (sparse ? static_cast<uint16_t>(k_step_sparse_dsa) : uint16_t{0}) |
-                    (edit_plan_.is_active() ? static_cast<uint16_t>(k_step_has_edit) : uint16_t{0}) |
-                    (defer_gdp ? static_cast<uint16_t>(k_step_defer_gdp) : uint16_t{0}) |
-                    (use_taps ? static_cast<uint16_t>(k_step_record_taps) : uint16_t{0}) |
-                    (is_tree ? static_cast<uint16_t>(k_step_tree_verify) : uint16_t{0});
+        const uint8_t flags =
+            (bt != nullptr ? static_cast<uint8_t>(k_step_paged_kv) : uint8_t{0}) |
+            (sparse ? static_cast<uint8_t>(k_step_sparse_dsa) : uint8_t{0}) |
+            (edit_plan_.is_active() ? static_cast<uint8_t>(k_step_has_edit) : uint8_t{0}) |
+            (defer_gdp ? static_cast<uint8_t>(k_step_defer_gdp) : uint8_t{0}) |
+            (use_taps ? static_cast<uint8_t>(k_step_record_taps) : uint8_t{0}) |
+            (is_tree ? static_cast<uint8_t>(k_step_tree_verify) : uint8_t{0});
+        const model::StepKey key = make_step_key(
+            m, 1, static_cast<uint8_t>(head_path),
+            static_cast<uint8_t>(m > 1 ? model::StepKind::wide_verify
+                                       : model::StepKind::linear_decode),
+            flags);
 
         run_or_replay_step(key, [&](nn::Ctx& c) {
             emit_step_body(c, key, m, pos, st.step_in_dev->pos, st.step_in_dev->tokens,
                            weights_->embed_on_host ? st.dev_embed_stage : nullptr, nullptr, 1,
-                           false, defer_gdp, bt, bt != nullptr ? st.max_pages_per_slot : 0,
+                           false, defer_gdp, bt, bt != nullptr ? slots_.max_pages_per_slot : 0,
                            st.dev_logits, st.dev_y_final, 0, use_taps ? st.dev_taps : nullptr,
                            is_tree ? st.dev_tree_spec : nullptr);
         });
@@ -533,26 +542,32 @@ SpecStats NemochonkRuntime::run_spec_decode(
                                                      st.dev_tree_commit, st.dev_tree_emitted, s);
             if (st.num_dsa > 0) {
                 kernels::attn::GqaCompactKv ck{
-                    .format = st.kv_fmt,
+                    .format = kv_.format,
                     .pos0 = static_cast<int64_t>(pos),
                     .pos_dev = nullptr,
                     .layers = st.num_dsa,
                     .block_table = bt,
-                    .max_pages = bt != nullptr ? st.max_pages_per_slot : 0,
+                    .max_pages = bt != nullptr ? slots_.max_pages_per_slot : 0,
                     .shape = kernels::attn::GqaShape{model_.q_heads, model_.kv_heads,
                                                      model_.head_dim},
                 };
-                std::copy_n(st.kv_k, st.num_dsa, ck.k_cache);
-                std::copy_n(st.kv_v, st.num_dsa, ck.v_cache);
-                std::copy_n(st.kv_aux, st.num_dsa, ck.aux_cache);
-                std::copy_n(st.kv_k_sink, st.num_dsa, ck.k_sink);
-                std::copy_n(st.kv_v_sink, st.num_dsa, ck.v_sink);
-                std::copy_n(st.kv_k_win, st.num_dsa, ck.k_win);
-                std::copy_n(st.kv_v_win, st.num_dsa, ck.v_win);
+                std::copy_n(kv_.k_ptrs.data(), st.num_dsa, ck.k_cache);
+                std::copy_n(kv_.v_ptrs.data(), st.num_dsa, ck.v_cache);
+                std::copy_n(kv_.aux_ptrs.data(), st.num_dsa, ck.aux_cache);
+                std::copy_n(kv_.k_sink_ptrs.data(), st.num_dsa, ck.k_sink);
+                std::copy_n(kv_.v_sink_ptrs.data(), st.num_dsa, ck.v_sink);
+                std::copy_n(kv_.k_win_ptrs.data(), st.num_dsa, ck.k_win);
+                std::copy_n(kv_.v_win_ptrs.data(), st.num_dsa, ck.v_win);
                 kernels::attn::gqa_compact_kv(ck, st.dev_tree_commit, s);
+                std::array<uint8_t*, kv::k_max_full_visits> idx_pools{};
+                for (int f = 0; f < st.num_dsa; ++f) {
+                    idx_pools[static_cast<std::size_t>(f)] =
+                        static_cast<uint8_t*>(kv_.index_ptrs[static_cast<std::size_t>(f)]);
+                }
                 kernels_nc::compact_qsa_idx_pool(
-                    st.idx_k_pool, st.num_dsa, static_cast<int64_t>(pos), model_.indexer_head_dim,
-                    bt, bt != nullptr ? st.max_pages_per_slot : 0, st.dev_tree_commit, s);
+                    idx_pools.data(), st.num_dsa, static_cast<int64_t>(pos),
+                    model_.indexer_head_dim, bt, bt != nullptr ? slots_.max_pages_per_slot : 0,
+                    st.dev_tree_commit, s);
             }
             kernels_nc::compact_taps_rows_bf16(st.dev_taps, st.dev_taps_compact, st.dev_tree_commit,
                                                num_taps_ * model_.hidden, s);
@@ -686,7 +701,7 @@ SpecStats NemochonkRuntime::run_spec_decode(
             static_cast<std::size_t>(stats.generated_tokens + kept) >= sampling.forced.size();
         const bool will_terminate =
             hit_stop || forced_done || (stats.generated_tokens + kept >= max_new_tokens) ||
-            (pos + kept >= st.max_ctx);
+            (pos + kept >= kv_.max_ctx);
         const int keep_acc = will_terminate ? std::max(0, kept - 1) : round_acc;
 
         if (defer_gdp) {
@@ -702,22 +717,22 @@ SpecStats NemochonkRuntime::run_spec_decode(
             st.pending_gdp.solo_commit = round_gdp_commit;
             flush_pending_gdp_if_needed(s);
         }
-        if ((defer_gdp || is_tree) && kv::is_sealed(st.kv_fmt) && st.num_dsa > 0) {
+        if ((defer_gdp || is_tree) && kv::is_sealed(kv_.format) && st.num_dsa > 0) {
             kernels::attn::GqaSealStep st_seal{
-                .format = st.kv_fmt,
+                .format = kv_.format,
                 .pos = st.step_in_dev->pos,
                 .m = keep_acc + 1,
                 .layers = st.num_dsa,
                 .block_table = bt,
-                .max_pages = bt != nullptr ? st.max_pages_per_slot : 0,
+                .max_pages = bt != nullptr ? slots_.max_pages_per_slot : 0,
                 .shape =
                     kernels::attn::GqaShape{model_.q_heads, model_.kv_heads, model_.head_dim},
             };
-            std::copy_n(st.kv_k, st.num_dsa, st_seal.k_cache);
-            std::copy_n(st.kv_v, st.num_dsa, st_seal.v_cache);
-            std::copy_n(st.kv_aux, st.num_dsa, st_seal.aux_cache);
-            std::copy_n(st.kv_k_win, st.num_dsa, st_seal.k_win);
-            std::copy_n(st.kv_v_win, st.num_dsa, st_seal.v_win);
+            std::copy_n(kv_.k_ptrs.data(), st.num_dsa, st_seal.k_cache);
+            std::copy_n(kv_.v_ptrs.data(), st.num_dsa, st_seal.v_cache);
+            std::copy_n(kv_.aux_ptrs.data(), st.num_dsa, st_seal.aux_cache);
+            std::copy_n(kv_.k_win_ptrs.data(), st.num_dsa, st_seal.k_win);
+            std::copy_n(kv_.v_win_ptrs.data(), st.num_dsa, st_seal.v_win);
             kernels::attn::gqa_seal_step(st_seal, s);
         }
 
@@ -781,7 +796,7 @@ SpecStats NemochonkRuntime::run_spec_decode(
                 have_pending_prop = false;
             } else {
                 const int next_rem_gen = max_new_tokens - (stats.generated_tokens + kept);
-                const int next_rem_ctx = st.max_ctx - (round_pos + committed);
+                const int next_rem_ctx = kv_.max_ctx - (round_pos + committed);
                 const SoloConstraintGate next_gate = eval_solo_constraint_gate(
                     constraint, next_rem_gen, k_nemochonk_max_tree_nodes, 15, k_max_decode_m);
                 sync_tree_mode(eval_tree_hw_ready(tree_hw_cfg, next_gate, next_rem_ctx));
@@ -811,7 +826,7 @@ SpecStats NemochonkRuntime::run_spec_decode(
 
         pos = round_pos + (will_terminate ? (keep_acc + 1) : committed);
         st.cur_pos = pos;
-        if (!st.host_slot_pos.empty()) st.host_slot_pos[0] = pos;
+        if (!slots_.host_slot_pos.empty()) slots_.host_slot_pos[0] = pos;
         anchor = emitted[static_cast<std::size_t>(kept - 1)];
 
         if (k_draft > 0) {
@@ -834,7 +849,7 @@ SpecStats NemochonkRuntime::run_spec_decode(
             stats.finish = FinishReason::length;
             break;
         }
-        if (pos >= st.max_ctx) {
+        if (pos >= kv_.max_ctx) {
             stats.finish = FinishReason::ctx_limit;
             break;
         }

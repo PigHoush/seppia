@@ -18,12 +18,14 @@
 #include "models/common/elastic_vmm.h"
 #include "models/common/graph.h"
 #include "models/common/host_table_uva.h"
+#include "models/common/kv_lifecycle.h"
 #include "models/common/kv_resident.h"
 #include "models/common/model.h"
 #include "models/common/pruned_head.h"
 #include "models/common/sampler.h"
 #include "models/common/spec/policy.h"
 #include "models/common/spill_moe.h"
+#include "models/common/step_graph.h"
 #include "models/qwen4/arch.h"
 #include "models/qwen4/kernels.h"
 #include "models/qwen4/kernels/ple_tree.h"
@@ -95,55 +97,6 @@ struct StepOutDev {
 };
 static_assert(std::is_trivially_copyable_v<StepOutDev>);
 static_assert(!std::is_polymorphic_v<StepOutDev>);
-
-struct StepIoHostBlock {
-    StepInDev in{};
-    StepOutDev out{};
-};
-static_assert(std::is_trivially_copyable_v<StepIoHostBlock>);
-static_assert(!std::is_polymorphic_v<StepIoHostBlock>);
-
-struct StepIoBuffer {
-    cuda::MappedHost mapped;
-    std::vector<std::byte> pageable;
-    StepIoHostBlock* host_block = nullptr;
-    StepIoHostBlock* mapped_dev_block = nullptr;
-    bool is_mapped = false;
-
-    void allocate(bool force_fallback = false) {
-        mapped.reset();
-        pageable.clear();
-        host_block = nullptr;
-        mapped_dev_block = nullptr;
-        is_mapped = false;
-        if (!force_fallback) {
-            if (auto m = cuda::try_map(sizeof(StepIoHostBlock))) {
-                mapped = std::move(*m);
-                host_block = static_cast<StepIoHostBlock*>(mapped.data());
-                mapped_dev_block = static_cast<StepIoHostBlock*>(mapped.device_ptr());
-                *host_block = {};
-                is_mapped = (host_block != nullptr && mapped_dev_block != nullptr);
-                if (is_mapped) return;
-                mapped.reset();
-                host_block = nullptr;
-                mapped_dev_block = nullptr;
-            }
-        }
-        perf::state().note("mapped_io_fallback",
-                           "qwen4: StepIn/StepOut fell back to pageable host memory");
-        pageable.assign(sizeof(StepIoHostBlock), std::byte{0});
-        host_block = reinterpret_cast<StepIoHostBlock*>(pageable.data());
-    }
-
-    StepInDev* in_host() noexcept { return host_block ? &host_block->in : nullptr; }
-    StepOutDev* out_host() noexcept { return host_block ? &host_block->out : nullptr; }
-    const StepInDev* in_mapped_dev() const noexcept {
-        return mapped_dev_block ? &mapped_dev_block->in : nullptr;
-    }
-    StepOutDev* out_mapped_dev() noexcept {
-        return mapped_dev_block ? &mapped_dev_block->out : nullptr;
-    }
-};
 
 class Qwen4L2SuspendGuard {
   public:
@@ -379,37 +332,20 @@ inline kernels::gdn::HeadMap first_gdn_head_map(const Weights& w) noexcept {
 }
 
 struct State {
-    kv::Format kv_fmt = kv::Format::int8;
-    int max_ctx = 0;
-    int mapped_ctx = 0;
-    int init_mapped_ctx = 0;
+    model::PagedKv kv;
+    model::KvSlots slots;
     int max_qsa_blocks = 0;
-    int num_full = 0;
     int num_gdn = 0;
     bool has_ple = false;
     bool kv_grow_active = false;
 
     cuda::Arena kv_fixed_arena;
-    cuda::VmmReservoir kv_reservoir;
-    model::KvResident kv_resident;
     SpillMoe::PrefillGuard* active_spill_prefill = nullptr;
     int pending_spill_settle_rows = 0;
     cuda::DmaBatch park_dma;
-    std::array<cuda::Heap, kv::k_max_full_visits> kv_k_heaps;
-    std::array<cuda::Heap, kv::k_max_full_visits> kv_v_heaps;
-    std::array<cuda::Heap, kv::k_max_full_visits> kv_aux_heaps;
-    void* kv_k[kv::k_max_full_visits]{};
-    void* kv_v[kv::k_max_full_visits]{};
-    void* kv_aux[kv::k_max_full_visits]{};
-    void* kv_k_sink[kv::k_max_full_visits]{};
-    void* kv_v_sink[kv::k_max_full_visits]{};
-    void* kv_k_win[kv::k_max_full_visits]{};
-    void* kv_v_win[kv::k_max_full_visits]{};
 
     cuda::Arena qsa_tail_arena;
-    std::array<cuda::Heap, kv::k_max_full_visits> qsa_pool_heaps;
     float* qsa_k_tail[kv::k_max_full_visits]{};
-    uint8_t* qsa_k_pool[kv::k_max_full_visits]{};
 
     cuda::Arena gdn_arena;
     std::array<std::vector<float*>, 2> gdn_conv{};
@@ -439,28 +375,21 @@ struct State {
     PendingGdnState pending_gdn{};
 
     bool has_solo_stash(int rows) const noexcept {
-        if (rows < 1 || rows > gdn_stash_max_rows || num_full < 1 ||
-            num_full > static_cast<int>(seal_kv_stash.size()) || !dev_block_tables ||
-            max_pages_per_slot < 1 || !dev_flush_gdn_slots || !host_flush_gdn_slots_pinned ||
-            !dev_flush_gdn_accepted || !host_flush_gdn_accepted_pinned) return false;
-        for (int i = 0; i < num_full; ++i) {
+        if (rows < 1 || rows > gdn_stash_max_rows || kv.num_layers < 1 ||
+            kv.num_layers > static_cast<int>(seal_kv_stash.size()) || !slots.dev_block_tables ||
+            slots.max_pages_per_slot < 1 || !dev_flush_gdn_slots ||
+            !host_flush_gdn_slots_pinned || !dev_flush_gdn_accepted ||
+            !host_flush_gdn_accepted_pinned) {
+            return false;
+        }
+        for (int i = 0; i < kv.num_layers; ++i) {
             if (!seal_kv_stash[static_cast<std::size_t>(i)]) return false;
         }
         return true;
     }
 
-    int max_slots = 1;
-    int max_kv_pages = 0;
-    int mapped_kv_pages = 0;
-    int max_pages_per_slot = 0;
     int fitted_spec_verify_rows = 0;
-    int checkpoint_slots = 0;
     bool batch_pool_initialized = false;
-    int64_t kv_k_page_stride = 0;
-    int64_t kv_v_page_stride = 0;
-    int64_t kv_aux_page_stride = 0;
-    int64_t sink_slot_stride = 0;
-    int64_t win_slot_stride = 0;
     int64_t qsa_tail_slot_stride = 0;
     int64_t gdn_conv_slot_stride = 0;
     int64_t gdn_rec_slot_stride = 0;
@@ -482,12 +411,6 @@ struct State {
     std::array<cuda::Event, 2> prefill_tok_done;
     std::array<bool, 2> prefill_tok_in_flight = {false, false};
     int prefill_tok_ring_slot = 0;
-    int block_table_ring_cap = 0;
-    std::array<int32_t*, 2> host_block_table_pinned = {nullptr, nullptr};
-    std::array<cuda::Event, 2> block_table_h2d_done;
-    std::array<bool, 2> block_table_h2d_in_flight = {false, false};
-    int block_table_ring_slot = 0;
-    int32_t* dev_block_tables = nullptr;
     int32_t* dev_slot_ple_prev = nullptr;
     int32_t* dev_batch_tokens = nullptr;
     kernels::TreeSpec* dev_batch_slot_trees = nullptr;
@@ -502,9 +425,7 @@ struct State {
     std::array<float*, kv::k_max_full_visits> mega_qsa_tail_bak{};
     void* mega_seal_win_bak = nullptr;
 
-    std::vector<std::vector<int32_t>> host_slot_pages;
     std::vector<std::array<int32_t, k_max_ple_ngram - 1>> host_slot_ple_prev{1, {-1, -1}};
-    std::vector<int> host_slot_pos{1, 0};
     models::Sampler batch_sampler;
 
     cuda::Arena fixed_io_arena;
@@ -512,8 +433,7 @@ struct State {
     StepInDev* step_in_dev = nullptr;
     StepOutDev* step_out_dev = nullptr;
     kernels::TreeSpec* dev_tree_spec = nullptr;
-    StepIoBuffer step_io;
-    bool step_in_in_flight = false;
+    model::StepIo<StepInDev, StepOutDev> step_io;
     __nv_bfloat16* dev_embed_stage = nullptr;
     __nv_bfloat16* dev_hc_mid = nullptr;
     float* dev_logits = nullptr;
@@ -554,7 +474,6 @@ struct State {
     cuda::OwnedStream draft_bg_stream;
     cuda::Event draft_fork_event;
     cuda::Event draft_join_event;
-    cuda::Event ev_in_consumed;
     cuda::Event ev_flush_gdn_h2d_done;
     bool flush_gdn_h2d_in_flight = false;
     cuda::Event prefill_draft_event;
@@ -616,10 +535,12 @@ inline void fill_ple_prev_slot0(const State& st, const Weights& w, int32_t* dst)
 }
 
 inline void record_host_slot_page(State& st, int slot_id, int logical_page, int page_id) {
-    if (slot_id < 0 || page_id < 0 || logical_page < 0 || logical_page >= st.max_pages_per_slot) {
+    if (slot_id < 0 || page_id < 0 || logical_page < 0 ||
+        logical_page >= st.slots.max_pages_per_slot ||
+        static_cast<std::size_t>(slot_id) >= st.slots.host_slot_pages.size()) {
         return;
     }
-    auto& pages = st.host_slot_pages[static_cast<std::size_t>(slot_id)];
+    auto& pages = st.slots.host_slot_pages[static_cast<std::size_t>(slot_id)];
     if (static_cast<int>(pages.size()) <= logical_page) {
         pages.resize(static_cast<std::size_t>(logical_page + 1), -1);
     }
@@ -629,10 +550,10 @@ inline void record_host_slot_page(State& st, int slot_id, int logical_page, int 
 std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfig& model,
                                       Stream stream);
 
-class Qwen4Runtime final : public ModelRuntime {
+class Model final : public models::Model {
   public:
-    Qwen4Runtime(const RuntimeConfig& cfg, edit::Plan edit_plan);
-    ~Qwen4Runtime() noexcept override;
+    Model(const RuntimeConfig& cfg, edit::Plan edit_plan);
+    ~Model() noexcept override;
 
     const ModelConfig& config() const noexcept override { return model_; }
     const gpu::Facts& facts() const noexcept override { return cfg_.facts; }
@@ -647,11 +568,11 @@ class Qwen4Runtime final : public ModelRuntime {
     std::string_view default_model_id() const noexcept override { return "qwen4-35b-a3b"; }
     FamilyCaps family_caps() const noexcept override { return family().caps; }
     int vocab_size() const noexcept override { return model_.vocab_size; }
-    int max_ctx_tokens() const noexcept override { return state_->max_ctx; }
+    int max_ctx_tokens() const noexcept override { return state_->kv.max_ctx; }
     void clamp_max_ctx_tokens(int new_max_ctx_tokens) override;
-    kv::Format kv_format() const noexcept override { return state_->kv_fmt; }
+    kv::Format kv_format() const noexcept override { return state_->kv.format; }
     std::size_t kv_bytes_for(int ctx_tokens) const noexcept override {
-        return kv_cache_bytes(state_->kv_fmt, ctx_tokens, model_);
+        return kv_cache_bytes(state_->kv.format, ctx_tokens, model_);
     }
     bool has_vision() const noexcept override { return vision_ != nullptr; }
     bool pruned_unembed_active() const noexcept override {
@@ -674,14 +595,16 @@ class Qwen4Runtime final : public ModelRuntime {
     void reset_state() override;
     void reset_slot(int32_t slot_id) override;
     void recover() override;
-    bool sleep_to_ram(std::size_t /*ram_floor_bytes*/) override {
-        flush_pending_gdn_if_needed(stream_.get());
-        return false;
+    bool can_sleep_to_ram() const noexcept override {
+        return weights_ != nullptr && weights_->heap.can_park_to_host();
     }
+    bool sleep_to_ram(std::size_t ram_floor_bytes) override;
+    bool wake_from_ram() override;
 
     BatchSpec batch_spec() const noexcept override;
     std::vector<gpu::Backing> working_arenas() const override {
-        return arena_backings(state_->decode_scratch, state_->prefill_scratch, state_->fixed_io_arena);
+        return arena_backings(state_->decode_scratch, state_->prefill_scratch,
+                              state_->fixed_io_arena);
     }
     void init_batch_pool(const PoolConfig& cfg) override;
     void warm_batch_graphs(std::span<const int> slot_buckets,
@@ -728,7 +651,7 @@ class Qwen4Runtime final : public ModelRuntime {
     std::vector<PrefillResult> prefill_batch(std::span<const PrefillRequest> reqs,
                                              draft::Drafter* drafter = nullptr) override;
     bool supports_paged_solo_spec() const noexcept override {
-        return !(state_ && state_->kv_resident.is_active());
+        return !(state_ && state_->kv.resident.is_active());
     }
 
     SpecStats run_spec_decode(const float* first_logits_dev, int start_pos, int max_new_tokens,
@@ -757,26 +680,32 @@ class Qwen4Runtime final : public ModelRuntime {
         return state_ ? state_->prefill_chunk_cap : 0;
     }
     std::size_t measure_prefill_scratch_bytes(int m_chunk, int hc_mode_tokens = -1) const;
-    std::size_t measure_step_scratch_bytes(const StepGraphKey& key) const;
+    std::size_t measure_step_scratch_bytes(const model::StepKey& key) const;
     KvMemoryStats kv_memory_stats() const noexcept override {
-        KvMemoryStats out{};
-        if (!state_) return out;
-        for (int f = 0; f < state_->num_full; ++f) {
-            const auto fi = static_cast<std::size_t>(f);
-            out.committed_bytes += state_->kv_k_heaps[fi].mapped_bytes() +
-                                   state_->kv_v_heaps[fi].mapped_bytes() +
-                                   state_->kv_aux_heaps[fi].mapped_bytes() +
-                                   state_->qsa_pool_heaps[fi].mapped_bytes();
-            out.reserved_bytes += state_->kv_k_heaps[fi].reserved_bytes() +
-                                  state_->kv_v_heaps[fi].reserved_bytes() +
-                                  state_->kv_aux_heaps[fi].reserved_bytes() +
-                                  state_->qsa_pool_heaps[fi].reserved_bytes();
-        }
-        return out;
+        return state_ ? state_->kv.kv_memory_stats() : KvMemoryStats{};
     }
 
   private:
     friend class MtpDrafter;
+
+    model::StepKey make_step_key(int bucket_rows, uint8_t head_kind, model::StepKind mode,
+                                 uint8_t flags, int bucket_slots = 1,
+                                 uint8_t ple_active_slot = 0) const noexcept {
+        return model::StepKey{
+            .bucket_rows = static_cast<uint16_t>(bucket_rows),
+            .bucket_slots = static_cast<uint16_t>(bucket_slots),
+            .head_kind = head_kind,
+            .step_kind = static_cast<uint8_t>(mode),
+            .kv_format = static_cast<uint8_t>(state_->kv.format),
+            .flags = flags,
+            .kv_generation = state_->kv.generation,
+            .device_index = state_->ple_device_id,
+            .active_lora_hash = weights_ ? weights_->hash : 0u,
+            .edit_plan_hash = edit_plan_.is_active() ? 1u : 0u,
+            .family_bits = static_cast<uint64_t>(ple_active_slot),
+        };
+    }
+    model::ElasticKvArgs make_elastic_kv_args(std::array<Stream, 2>& aux_streams) noexcept;
 
     nn::Linear make_linear(const weights::Dense& w, int chunk_rows = 0,
                            bool allow_native_wide = true) const noexcept;
@@ -801,12 +730,8 @@ class Qwen4Runtime final : public ModelRuntime {
     void allocate_scratch();
     void clear_all_graphs() noexcept { step_graphs_.clear(stream_.get()); }
     bool can_use_pruned_unembed() const noexcept;
-    std::size_t pruned_unembed_reserve_bytes() const noexcept;
     void init_pruned_unembed();
     void ensure_kv_capacity(int needed_tokens);
-    void set_kv_mapped_tokens(int target_tokens);
-    void grow_kv_mapped(int target_tokens, int min_target_tokens = 0);
-    void shrink_kv_mapped(int target_tokens, bool release_to_driver = false);
     void stage_ple_from_slot(int slot, int slot_id, std::span<const int32_t> tokens);
     void stage_ple_rows_deduped(int slot, std::span<const int32_t> row_ids, int n_tokens,
                                 Stream copy_stream);
@@ -913,9 +838,9 @@ class Qwen4Runtime final : public ModelRuntime {
                    HcPrefillCache* hc_cache = nullptr,
                    const HcWeights* next_hc = nullptr) const;
 
-    void forward_step(nn::Ctx& c, const StepGraphKey& key,
+    void forward_step(nn::Ctx& c, const model::StepKey& key,
                       const BatchRequest* batch_req = nullptr) const;
-    model::GraphCaptureResult run_step_graph(const StepGraphKey& key, bool allow_graph,
+    model::GraphCaptureResult run_step_graph(const model::StepKey& key, bool allow_graph,
                                              const BatchRequest* batch_req = nullptr);
     void flush_pending_gdn_if_needed(Stream stream = nullptr);
     void commit_solo_non_gdn_deferred(int keep_tokens, int round_pos, bool compact_tree,
@@ -949,7 +874,7 @@ class Qwen4Runtime final : public ModelRuntime {
     std::vector<int> tap_slot_;
     int num_taps_ = 0;
     bool wants_raw_hc_ = false;
-    model::GraphCache<StepGraphKey, std::monostate, 2 * k_step_graph_cache_cap> step_graphs_;
+    model::StepGraphCache<std::monostate, 2 * k_step_graph_cache_cap> step_graphs_;
     draft::DraftCostModel solo_draft_policy_{};
     std::vector<int> verify_widths_;
     bool graphs_enabled_ = true;

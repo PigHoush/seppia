@@ -11,7 +11,7 @@
 #include "l0_q8.h"
 #include "l0_harness.h"
 #include "models/common/nvfp4_reorder.h"
-#include "models/common/stage.h"
+#include "models/common/loader.h"
 #include "nn/linear.h"
 #include "nn/moe.h"
 #include "seppia/weights.h"

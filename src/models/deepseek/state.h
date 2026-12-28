@@ -12,8 +12,10 @@
 #include "models/common/elastic_vmm.h"
 #include "models/common/graph.h"
 #include "models/common/host_table.h"
+#include "models/common/kv_lifecycle.h"
 #include "models/common/kv_resident.h"
 #include "models/common/pruned_head.h"
+#include "models/common/step_graph.h"
 #include "models/deepseek/arch.h"
 #include "models/deepseek/engram.h"
 #include "models/deepseek/probe.h"
@@ -29,6 +31,7 @@
 #include <memory>
 #include <optional>
 #include <span>
+#include <type_traits>
 #include <variant>
 #include <vector>
 
@@ -36,42 +39,33 @@ namespace seppia::draft {
 class Drafter;
 }
 
-namespace seppia::models {
-struct StateBundle;
-}
-
 namespace seppia::models::deepseek {
 
-struct GraphKey {
-    int width = 1;
-    int pos_mode = 0;
-    int kv_format = 0;
-    int head_mode = 0;
-    int pruned_top_k = 0;
-    uint32_t source_mode_mask = 0;
-    bool record_taps = false;
-    bool record_verify_history = false;
-    int spec_mode = 0;
-    uint64_t active_lora_hash = 0;
-    uint64_t edit_plan_hash = 0;
-    int max_active_experts = 0;
-    bool has_images = false;
-    bool is_paged = false;
-    bool kv_resident_active = false;
-    bool is_multi_slot = false;
-    int batch_bucket_slots = 1;
-    int device_index = 0;
-    int island = -1;
-
-    bool operator==(const GraphKey&) const noexcept = default;
-};
-
 inline constexpr int k_step_batch_tokens = 8;
+inline constexpr int k_max_step_rows =
+    k_max_active_slots > k_step_batch_tokens ? k_max_active_slots : k_step_batch_tokens;
 inline constexpr uint32_t k_state_bundle_magic = 0x44534D4Cu;
 inline constexpr uint32_t k_state_bundle_schema_version = 1u;
 inline constexpr int32_t k_slot_meta_magic = static_cast<int32_t>(k_state_bundle_magic);
 inline constexpr int32_t k_slot_meta_schema_version =
     static_cast<int32_t>(k_state_bundle_schema_version);
+
+struct StepIn {
+    std::array<int32_t, k_max_step_rows> tokens{};
+    std::array<uint8_t, k_max_step_rows> image_mask{};
+    std::array<int32_t, k_max_step_rows> pos{};
+    std::array<int64_t, k_max_step_rows> pos64{};
+    std::array<int32_t, k_max_step_rows> batch_slot_ids{};
+    std::array<kernels::SlotInput, k_max_step_rows> slots{};
+};
+static_assert(std::is_trivially_copyable_v<StepIn>);
+static_assert(!std::is_polymorphic_v<StepIn>);
+
+struct StepOut {
+    int32_t argmax_token = 0;
+};
+static_assert(std::is_trivially_copyable_v<StepOut>);
+static_assert(!std::is_polymorphic_v<StepOut>);
 
 struct RuntimeStateConfig {
     int max_ctx_tokens = 0;
@@ -174,6 +168,7 @@ struct RuntimeState {
     int ring_slots = k_window_ring_slots;
     std::size_t window_slot_stride_bytes = 0;
     int l20_block_mask_stride = 0;
+    uint32_t kv_generation = 0;
 
     cuda::VmmReservoir kv_reservoir;
     std::unique_ptr<model::KvResident> kv_resident;
@@ -195,16 +190,12 @@ struct RuntimeState {
     cuda::Arena scratch;
     cuda::Arena prefill_io_arena;
     cuda::DeviceBuffer block_tables_dev;
-    cuda::DeviceBuffer batch_slot_ids_dev;
-    cuda::DeviceBuffer step_slots_dev;
-    cuda::DeviceBuffer pos_dev;
-    cuda::DeviceBuffer pos_i64_dev;
-    cuda::DeviceBuffer tok_dev;
-    cuda::DeviceBuffer image_mask_dev;
+    model::StepIo<StepIn, StepOut> step_io;
+    cuda::DeviceBuffer step_in_dev;
+    cuda::DeviceBuffer step_out_dev;
     cuda::DeviceBuffer taps_dev;
     cuda::DeviceBuffer logits_dev;
     cuda::DeviceBuffer ckpt_logits_dev;
-    cuda::DeviceBuffer argmax_dev;
     cuda::DeviceBuffer carry_x_dev;
     cuda::DeviceBuffer carry_pre_dev;
     cuda::DeviceBuffer l20_block_mask_dev;
@@ -219,11 +210,10 @@ struct RuntimeState {
     bool nvme_wave_stage_busy = false;
     bool nvme_wave_stage_tried = false;
     cuda::DeviceBuffer nvme_slot_idx_dev;
-    model::GraphCache<GraphKey, std::monostate, 128> graphs;
+    model::StepGraphCache<std::monostate, 128> graphs;
     model::PrunedHead pruned_head;
 
-    std::vector<std::vector<int32_t>> host_slot_pages;
-    std::vector<int> slot_pos;
+    model::KvSlots slots;
     std::vector<std::vector<int32_t>> slot_recent_tokens;
     Stream main_stream = nullptr;
     bool kv_fallback_noted = false;
@@ -234,8 +224,10 @@ struct RuntimeState {
     RuntimeState(const RuntimeState&) = delete;
     RuntimeState& operator=(const RuntimeState&) = delete;
 
+    StepIn* step_in_ptr() const noexcept { return static_cast<StepIn*>(step_in_dev.data()); }
+    StepOut* step_out_ptr() const noexcept { return static_cast<StepOut*>(step_out_dev.data()); }
     int total_slots() const noexcept { return max_slots + checkpoint_slots; }
-    int resolve_phys_slot(SlotRef ref) const;
+    int resolve_phys_slot(SlotRef ref) const { return slots.resolve_phys_slot(ref); }
     void* window_ring_ptr(int layer, int phys_slot) const noexcept;
     const int32_t* slot_block_table_dev(int slot_id) const noexcept;
     bool slot_has_pages(int slot_id) const noexcept;
@@ -271,6 +263,7 @@ struct RuntimeState {
     void stage_nvme_wave_h2d(void* dev_dst, const void* host_src, std::size_t bytes,
                              Stream stream);
 
+    void reset_slot_family(int32_t slot_id, Stream stream);
     void reset_slot(int32_t slot_id, Stream stream);
     void reset(Stream stream);
     void clear_graphs(Stream stream) noexcept { graphs.clear(stream); }

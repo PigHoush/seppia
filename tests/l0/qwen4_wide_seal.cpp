@@ -230,11 +230,15 @@ void kernels_by_width(const GpuContext& gpu, kv::Format fmt, bool graph) {
     constexpr std::array<int, 8> buckets{7, 8, 16, 20, 24, 32, 48, 64};
     for (int live = 7; live <= 64; ++live) {
         const int bucket = *std::lower_bound(buckets.begin(), buckets.end(), live);
-        const q4::StepGraphKey key{q4::pick_solo_verify_rows(live),
-                                   q4::StepHeadKind::pruned_argmax, q4::StepKind::solo_verify_only,
-                                   q4::k_step_flag_paged};
+        const model::StepKey key{
+            .bucket_rows = static_cast<uint16_t>(q4::pick_solo_verify_rows(live)),
+            .bucket_slots = 1,
+            .head_kind = static_cast<uint8_t>(model::StepHeadKind::pruned_argmax),
+            .step_kind = static_cast<uint8_t>(model::StepKind::solo_verify_only),
+            .flags = q4::k_step_flag_paged,
+        };
         SEPPIA_TEST_EQ(key.bucket_rows, bucket);
-        SEPPIA_TEST_EQ(key.uses_solo_stash(fmt, 1), live > 8);
+        SEPPIA_TEST_EQ(q4::step_key_uses_solo_stash(key, fmt, 1), live > 8);
         if (live <= 8) continue;
         const int partial = live == 12 ? 8 : live == 64 ? 14 : live / 2;
         const int pos = live == 64 ? 62 : live == 12 ? 117 : 126 + live % 5;
@@ -300,7 +304,7 @@ models::RuntimeConfig config(const GpuContext& gpu, const std::filesystem::path&
     return cfg;
 }
 
-void run_round(q4::Qwen4Runtime& rt, draft::Drafter& drafter, DeviceArray<float>& first,
+void run_round(q4::Model& rt, draft::Drafter& drafter, DeviceArray<float>& first,
                const Trial& t, bool graph, bool repeat, bool stop) {
     const auto stream = rt.stream();
     std::vector<int32_t> pages(32);
@@ -310,7 +314,7 @@ void run_round(q4::Qwen4Runtime& rt, draft::Drafter& drafter, DeviceArray<float>
     models::StateBundle bundle{};
     SEPPIA_TEST_CHECK(rt.describe_state_bundle({}, models::SlotRef{0}, bundle));
     SEPPIA_TEST_EQ(bundle.vram_segments.segments.size(), 5u);
-    for (int i = 1; i <= 4; ++i) {
+    for (int i = 0; i < 4; ++i) {
         const auto seg = bundle.vram_segments.segments[i];
         CUDA_CHECK(cudaMemsetAsync(seg.ptr, t.poison, seg.bytes, stream));
     }
@@ -349,7 +353,7 @@ void run_round(q4::Qwen4Runtime& rt, draft::Drafter& drafter, DeviceArray<float>
     SEPPIA_TEST_EQ(perf::state().spec_graph.replays.load(), static_cast<int>(graph));
     if (repeat) SEPPIA_TEST_EQ(perf::state().spec_graph.captures.load(), 0);
     for (int i = 0; i < 4; ++i) {
-        const auto seg = bundle.vram_segments.segments[1 + i];
+        const auto seg = bundle.vram_segments.segments[i];
         Words words(seg.bytes / sizeof(uint16_t));
         CUDA_CHECK(cudaMemcpy(words.data(), seg.ptr, seg.bytes, cudaMemcpyDeviceToHost));
         check_cache(t, i, words);
@@ -358,7 +362,7 @@ void run_round(q4::Qwen4Runtime& rt, draft::Drafter& drafter, DeviceArray<float>
 
 void runtime(const GpuContext& gpu, const std::filesystem::path& path,
              const std::filesystem::path& corpus, kv::Format fmt, bool graph) {
-    q4::Qwen4Runtime rt(config(gpu, path, fmt, graph), edit::Plan{});
+    q4::Model rt(config(gpu, path, fmt, graph), edit::Plan{});
     rt.init_batch_pool(models::PoolConfig{
         .max_slots = 2, .reserved_kv_pages = 64, .initial_kv_pages = 64,
         .checkpoint_slots = 1, .max_spec_verify_rows = 64});

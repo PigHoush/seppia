@@ -886,7 +886,7 @@ class LiveEngine final : public Engine {
             park_src_ready_ev_.record(runtime_->stream());
             park_src_ready_ev_.wait(aux);
             struct RestoreInvalidateScope {
-                models::ModelRuntime* rt = nullptr;
+                models::Model* rt = nullptr;
                 std::span<const int32_t> pages{};
                 Stream sync_stream = nullptr;
                 bool* dirty = nullptr;
@@ -1528,7 +1528,7 @@ class LiveEngine final : public Engine {
     perf::EnginePerf engine_perf_{};
     std::unique_ptr<perf::RequestScope> worker_perf_scope_;
     std::unique_ptr<admission::Ledger::Budget> budget_;
-    std::unique_ptr<models::ModelRuntime> runtime_;
+    std::unique_ptr<models::Model> runtime_;
     std::unique_ptr<draft::Drafter> drafter_;
     std::unique_ptr<tier::Store> store_;
     cuda::OwnedStream aux_park_stream_;

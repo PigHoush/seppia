@@ -1,4 +1,5 @@
 #include "core/os.h"
+#include "gguf_writer.h"
 #include "models/inkling2/names.h"
 #include "models/common/qcache.h"
 #include "test_support.h"
@@ -272,6 +273,42 @@ void test_unicode_paths() {
     SEPPIA_TEST_CHECK(fp != 0);
 }
 
+void test_split_gguf_partial_trailing_override() {
+    test::TempDir tmp("qcache_partial_trailing");
+    const auto shard1 = tmp.child("demo-00001-of-00002.gguf");
+    const auto ple_a = tmp.child("ple_a.gguf");
+    const auto ple_b = tmp.child("ple_b.gguf");
+    auto write_min_gguf = [](const std::filesystem::path& p, uint32_t split_count, float val) {
+        test::GgufWriter w;
+        const bool is_split = split_count > 1u;
+        w.header(1, is_split ? 4 : 1);
+        w.kv_str("general.architecture", "qwen35");
+        if (is_split) {
+            w.kv_u32("split.no", 0);
+            w.kv_u32("split.count", split_count);
+            w.kv_u32("split.tensors.count", 2);
+        }
+        const std::array<float, 2> vals = {val, val + 1.0f};
+        w.add_f32_tensor("t0", {2}, vals);
+        w.emit_tensors();
+        w.write_to(p);
+    };
+    write_min_gguf(shard1, 2, 1.0f);
+    write_min_gguf(ple_a, 1, 2.0f);
+    write_min_gguf(ple_b, 1, 3.0f);
+
+    const std::array<std::filesystem::path, 1> extras_a = {ple_a};
+    const std::array<std::filesystem::path, 1> extras_b = {ple_b};
+
+    SEPPIA_TEST_THROWS((void)qcache::fingerprint(shard1, extras_a, false), std::exception);
+    const uint64_t fp_a = qcache::fingerprint(shard1, extras_a, true);
+    const uint64_t fp_a2 = qcache::fingerprint(shard1, extras_a, true);
+    const uint64_t fp_b = qcache::fingerprint(shard1, extras_b, true);
+    SEPPIA_TEST_CHECK(fp_a != 0);
+    SEPPIA_TEST_EQ(fp_a, fp_a2);
+    SEPPIA_TEST_CHECK(fp_a != fp_b);
+}
+
 }
 
 int main() {
@@ -281,5 +318,6 @@ int main() {
         test_invalidation_cases();
         test_readonly_and_env_defaults();
         test_unicode_paths();
+        test_split_gguf_partial_trailing_override();
     });
 }

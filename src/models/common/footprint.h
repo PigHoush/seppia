@@ -7,6 +7,7 @@
 #include "core/math.h"
 #include "core/os.h"
 #include "core/parse.h"
+#include "kernels/attn/gqa_qsa.h"
 #include "kernels/dense/dense.h"
 #include "kernels/head/head.h"
 #include "kernels/head/pruned_unembed.h"
@@ -40,6 +41,8 @@
 
 namespace seppia::models {
 
+std::string detect_hf_prefix(const checkpoint::Bundle& bundle);
+
 constexpr std::size_t sampler_per_slot_state_bytes(int vocab_size) noexcept {
     if (vocab_size <= 0) return 0;
     constexpr std::size_t k_align = 256;
@@ -71,15 +74,42 @@ constexpr int step_down_prefill_chunk(int chunk, int min_chunk) noexcept {
     return std::max(floor_chunk, chunk / 2);
 }
 
+constexpr std::uint32_t kv_format_bit(kv::Format fmt) noexcept {
+    return std::uint32_t{1} << static_cast<unsigned>(fmt);
+}
+
+inline constexpr std::uint32_t k_all_kv_formats_mask =
+    (std::uint32_t{1} << kv::k_format_count) - 1u;
+
+inline constexpr std::uint32_t k_high_bit_kv_formats_mask =
+    kv_format_bit(kv::Format::bf16) | kv_format_bit(kv::Format::fp8) |
+    kv_format_bit(kv::Format::int8);
+
+kv::Format resolve_default_kv_format(const gpu::Facts& facts, const gpu::Profile& profile,
+                                     std::uint32_t supported_kv_mask = k_all_kv_formats_mask) noexcept;
+
+constexpr std::size_t seal_slot_state_bytes(const ModelConfig& cfg,
+                                            std::size_t full_layers) noexcept {
+    return full_layers * 2u *
+           (math::align_up(kv::seal_sink_visit_bytes(cfg), std::size_t{256}) +
+            math::align_up(kv::seal_win_visit_bytes(cfg), std::size_t{256}));
+}
+
 inline void fill_gqa_kv_footprints(const ModelConfig& cfg, gpu::ModelFootprint& fp,
                                    kv::Format default_fmt = kv::Format::fp8,
                                    bool allow_low_bit = true,
-                                   std::size_t extra_bytes_per_token = 0) noexcept {
+                                   std::size_t extra_bytes_per_token = 0,
+                                   std::uint32_t supported_kv_mask = k_all_kv_formats_mask,
+                                   int full_layers_override = -1,
+                                   int page_tokens_override = kernels::attn::k_kv_page_tokens,
+                                   std::size_t extra_bytes_per_page = 0,
+                                   bool use_gqa_qsa_bytes = false) noexcept {
     fp.default_kv_format = default_fmt;
     if (cfg.max_position_embeddings > 0 && fp.max_position_embeddings == 0) {
         fp.max_position_embeddings = cfg.max_position_embeddings;
     }
-    const std::size_t layers = static_cast<std::size_t>(cfg.effective_full_visits());
+    const std::size_t layers = static_cast<std::size_t>(
+        full_layers_override >= 0 ? full_layers_override : cfg.effective_full_visits());
     const std::size_t sampler_slot = sampler_per_slot_state_bytes(cfg.vocab_size);
     const std::size_t base_verify_row =
         sampler_per_verify_row_bytes(cfg.vocab_size) +
@@ -88,23 +118,37 @@ inline void fill_gqa_kv_footprints(const ModelConfig& cfg, gpu::ModelFootprint& 
         const auto fmt = static_cast<kv::Format>(i);
         fp.kv_fallback[i] = default_fmt;
         const kv::Spec sp = kv::spec(fmt, cfg.head_dim);
-        if (!allow_low_bit && sp.is_low_bit) {
+        if ((supported_kv_mask & kv_format_bit(fmt)) == 0u || (!allow_low_bit && sp.is_low_bit)) {
             fp.kv_by_format[i] = gpu::KvFormatFootprint{};
             continue;
         }
-        const int page_tokens = std::max(1, sp.block_tokens);
-        const auto heads = static_cast<std::size_t>(cfg.kv_heads);
+        const int block_tokens = std::max(1, sp.block_tokens);
+        const int page_tokens =
+            std::max(block_tokens, page_tokens_override > 0 ? page_tokens_override : block_tokens);
+        const std::size_t pool_bytes =
+            extra_bytes_per_page > 0
+                ? extra_bytes_per_page
+                : extra_bytes_per_token * static_cast<std::size_t>(page_tokens);
+        std::size_t k_bytes = 0;
+        std::size_t v_bytes = 0;
+        std::size_t aux_bytes = 0;
+        if (use_gqa_qsa_bytes) {
+            k_bytes = kernels::attn::gqa_k_bytes(fmt, page_tokens, cfg.kv_heads, cfg.head_dim);
+            v_bytes = kernels::attn::gqa_v_bytes(fmt, page_tokens, cfg.kv_heads, cfg.head_dim);
+            aux_bytes = kernels::attn::gqa_aux_bytes(fmt, page_tokens, cfg.kv_heads, cfg.head_dim);
+        } else {
+            const auto blocks_per_page =
+                static_cast<std::size_t>(math::ceil_div(page_tokens, block_tokens));
+            const auto heads = static_cast<std::size_t>(cfg.kv_heads);
+            k_bytes = blocks_per_page * heads * sp.k_block_bytes;
+            v_bytes = blocks_per_page * heads * sp.v_block_bytes;
+            aux_bytes = blocks_per_page * heads * sp.aux_block_bytes;
+        }
         auto& layout = fp.kv_by_format[i];
-        layout = gpu::KvFormatFootprint::layered(
-            page_tokens, layers, heads * sp.k_block_bytes, heads * sp.v_block_bytes,
-            heads * sp.aux_block_bytes);
-        layout.index = {extra_bytes_per_token * static_cast<std::size_t>(page_tokens), 1};
+        layout = gpu::KvFormatFootprint::layered(page_tokens, layers, k_bytes, v_bytes, aux_bytes,
+                                                 pool_bytes);
         const bool sealed = kv::is_sealed(fmt);
-        const std::size_t seal_ckpt =
-            sealed ? layers * 2u *
-                         (math::align_up(kv::seal_sink_visit_bytes(cfg), std::size_t{256}) +
-                          math::align_up(kv::seal_win_visit_bytes(cfg), std::size_t{256}))
-                   : std::size_t{0};
+        const std::size_t seal_ckpt = sealed ? seal_slot_state_bytes(cfg, layers) : std::size_t{0};
         layout.has_slot_checkpoints = sealed;
         layout.bytes_per_checkpoint = seal_ckpt;
         layout.bytes_per_slot_state = sampler_slot + seal_ckpt;
@@ -115,11 +159,16 @@ inline void fill_gqa_kv_footprints(const ModelConfig& cfg, gpu::ModelFootprint& 
 
 inline void fill_mla_kv_footprints(const ModelConfig& cfg, gpu::ModelFootprint& fp,
                                    kv::Format default_fmt = kv::Format::fp8,
-                                   bool allow_low_bit = true) noexcept {
+                                   bool allow_low_bit = true,
+                                   std::size_t extra_bytes_per_token = 0,
+                                   std::uint32_t supported_kv_mask = k_all_kv_formats_mask,
+                                   int full_layers_override = -1) noexcept {
     fp.default_kv_format = default_fmt;
     if (cfg.max_position_embeddings > 0 && fp.max_position_embeddings == 0) {
         fp.max_position_embeddings = cfg.max_position_embeddings;
     }
+    const std::size_t layers = static_cast<std::size_t>(
+        full_layers_override >= 0 ? full_layers_override : cfg.effective_full_visits());
     const std::size_t sampler_slot = sampler_per_slot_state_bytes(cfg.vocab_size);
     const std::size_t base_verify_row =
         sampler_per_verify_row_bytes(cfg.vocab_size) +
@@ -128,7 +177,7 @@ inline void fill_mla_kv_footprints(const ModelConfig& cfg, gpu::ModelFootprint& 
         const auto fmt = static_cast<kv::Format>(i);
         fp.kv_fallback[i] = default_fmt;
         const kv::Spec sp = kv::spec(fmt, cfg.head_dim > 0 ? cfg.head_dim : 128);
-        if (!allow_low_bit && sp.is_low_bit) {
+        if ((supported_kv_mask & kv_format_bit(fmt)) == 0u || (!allow_low_bit && sp.is_low_bit)) {
             fp.kv_by_format[i] = gpu::KvFormatFootprint{};
             continue;
         }
@@ -136,9 +185,13 @@ inline void fill_mla_kv_footprints(const ModelConfig& cfg, gpu::ModelFootprint& 
         const auto page = static_cast<std::size_t>(mla.page_tokens);
         auto& layout = fp.kv_by_format[i];
         layout = gpu::KvFormatFootprint::layered(
-            mla.page_tokens, static_cast<std::size_t>(cfg.effective_full_visits()),
-            page * mla.latent_pos_bytes, page * mla.compressed_pos_bytes,
+            mla.page_tokens, layers, page * mla.latent_pos_bytes, page * mla.compressed_pos_bytes,
             page * mla.indexer_pos_bytes);
+        if (extra_bytes_per_token > 0) {
+            layout.index = {vram::sat_add(layout.index.stride_bytes,
+                                          extra_bytes_per_token * page),
+                            std::max<std::size_t>(layout.index.copies, 1u)};
+        }
         layout.has_slot_checkpoints = false;
         layout.bytes_per_checkpoint = 0;
         layout.bytes_per_slot_state = sampler_slot;
@@ -146,6 +199,33 @@ inline void fill_mla_kv_footprints(const ModelConfig& cfg, gpu::ModelFootprint& 
         layout.vmm_grow_chunk_bytes = std::size_t{2} << 20;
     }
 }
+
+enum class KvLayoutKind : std::uint8_t { gqa_qsa, gqa_spec, mla };
+
+struct FamilyFootprintSpec {
+    KvLayoutKind kv_layout = KvLayoutKind::gqa_qsa;
+    std::uint32_t supported_kv_mask = k_all_kv_formats_mask;
+    std::optional<kv::Format> force_default_kv = std::nullopt;
+    bool prefer_default_kv = true;
+    int full_layers = -1;
+    int page_tokens = kernels::attn::k_kv_page_tokens;
+    std::size_t extra_kv_bytes_per_token = 0;
+    std::size_t extra_kv_bytes_per_page = 0;
+    std::size_t base_slot_state_bytes = 0;
+    std::size_t family_checkpoint_bytes = 0;
+    bool family_has_checkpoints = false;
+    std::size_t family_verify_row_bytes = 0;
+    std::size_t seal_verify_row_extra_bytes = 0;
+    std::size_t seal_fixed_extra_bytes = 0;
+    std::size_t base_fixed_bytes = 0;
+    std::size_t vmm_grow_chunk_bytes = std::size_t{2} << 20;
+    int min_prefill_chunk_tokens = 0;
+    int min_verify_rows = 0;
+};
+static_assert(!std::is_polymorphic_v<FamilyFootprintSpec>);
+
+void finalize_family_footprint(gpu::ModelFootprint& fp, const FamilyFootprintSpec& spec,
+                               const FootprintProbeInput& in) noexcept;
 
 using NativeDrafter = draft::Kind (*)(const checkpoint::Bundle&, const ModelConfig&);
 using SidecarDrafter = draft::Kind (*)(const checkpoint::Bundle&);
@@ -844,6 +924,7 @@ struct WordTableConfig {
     bool reload_tied_head = false;
     bool native_host_only = false;
     void (*host_table)(const checkpoint::Bundle&, const ModelConfig&, gpu::ModelFootprint&) = nullptr;
+    ProjectionConfig fold_policy{};
 };
 
 template <class SelectLayout = StackedLayout, class OpenAdapters = std::nullptr_t>
@@ -919,7 +1000,12 @@ inline gpu::ModelFootprint probe_standard_footprint(
     }
     const auto* stack = adapters ? &*adapters : nullptr;
     const auto measure = [&](DenseTensor& tensor) {
-        const auto planes = select(tensor, in, bundle);
+        const auto planes = [&] {
+            if (const auto* target = tensor.folded_linear()) {
+                return folded_layout(tensor, *target, in, bundle, tables.fold_policy);
+            }
+            return select(tensor, in, bundle);
+        }();
         fp.lora_stage_bytes = std::max(fp.lora_stage_bytes, tensor.fold_bytes);
         return planes;
     };

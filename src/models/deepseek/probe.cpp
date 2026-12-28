@@ -471,9 +471,9 @@ Schedule Schedule::from_model_path(const std::filesystem::path& model_path,
     if (model_path.empty()) return Schedule::default_schedule(cfg.num_layers);
     const std::filesystem::path resolved = checkpoint::resolve_model_path(model_path);
     Schedule s{};
-    if (auto pg = checkpoint::open_primary_gguf(resolved)) {
-        const std::string arch(pg->kv_string("general.architecture").value_or("deepseek41"));
-        parse_schedule_gguf(*pg, arch + ".", cfg.num_layers, s);
+    if (auto pg = checkpoint::open_gguf_meta(resolved)) {
+        const std::string arch(pg->gguf->kv_string("general.architecture").value_or("deepseek41"));
+        parse_schedule_gguf(*pg->gguf, arch + ".", cfg.num_layers, s);
         return s;
     }
     if (const auto cfg_text = checkpoint::read_optional_meta_text(resolved, "config.json")) {
@@ -831,11 +831,8 @@ gpu::ModelFootprint probe_deepseek_footprint(const FootprintProbeInput& in) {
     fp.aux_pinned_ram_bytes = std::max(
         fp.aux_pinned_ram_bytes,
         vram::sat_add(std::size_t{64} << 20, vram::sat_add(ws.engram_stage_bytes, nvme_idx_pinned)));
-    fp.default_kv_format = kv::Format::fp8;
     const std::size_t ckpt_logits_bytes =
         static_cast<std::size_t>(std::max(1, cfg.vocab_size)) * sizeof(float);
-    const std::size_t base_verify_row =
-        sampler_per_verify_row_bytes(cfg.vocab_size) + ckpt_logits_bytes;
     const std::size_t sampler_slot = sampler_per_slot_state_bytes(cfg.vocab_size);
     const std::size_t comp_state_bytes =
         static_cast<std::size_t>(num_kv_sources) *
@@ -850,24 +847,35 @@ gpu::ModelFootprint probe_deepseek_footprint(const FootprintProbeInput& in) {
         static_cast<std::size_t>(math::ceil_div(std::max(1, probe_ctx), page_toks)) *
         sizeof(int32_t);
     constexpr std::size_t k_engram_recent_bytes = 8u * sizeof(int32_t);
-    for (std::size_t i = 0; i < kv::k_format_count; ++i) {
-        const auto fmt = static_cast<kv::Format>(i);
+
+    const FamilyFootprintSpec fspec{
+        .kv_layout = KvLayoutKind::mla,
+        .supported_kv_mask = kv_mask(kv::Format::bf16, kv::Format::fp8),
+        .force_default_kv = kv::Format::fp8,
+        .prefer_default_kv = false,
+        .full_layers = num_kv_sources,
+        .family_has_checkpoints = true,
+        .family_verify_row_bytes = ckpt_logits_bytes,
+        .vmm_grow_chunk_bytes = std::size_t{2} << 20,
+    };
+    finalize_family_footprint(fp, fspec, eff);
+
+    for (const kv::Format fmt : {kv::Format::bf16, kv::Format::fp8}) {
+        const std::size_t i = static_cast<std::size_t>(fmt);
         const bool is_16 = (fmt == kv::Format::bf16);
-        const bool supported = is_16 || fmt == kv::Format::fp8;
         fp.kv_fallback[i] = is_16 ? kv::Format::bf16 : kv::Format::fp8;
-        if (!supported) {
-            fp.kv_by_format[i] = gpu::KvFormatFootprint{};
-            continue;
-        }
         const std::size_t comp_row_b = is_16 ? 1024u : 288u;
         const std::size_t idx_row_b = is_16 ? 256u : 80u;
         const std::size_t ring_b = is_16 ? ring_fp16 : ring_fp8;
         const std::size_t draft_bak_b = is_16 ? draft_bak_fp16 : draft_bak_fp8;
         const std::size_t slot_rec_b = ring_b + comp_state_bytes + k_engram_recent_bytes;
         auto& kv_fp = fp.kv_by_format[i];
-        kv_fp = gpu::KvFormatFootprint{};
         kv_fp.page_tokens = page_toks;
         kv_fp.fixed_bytes = 0;
+        kv_fp.keys = {};
+        kv_fp.values = {};
+        kv_fp.auxiliary = {};
+        kv_fp.index = {};
         if (num_ratio_groups > 0) {
             kv_fp.keys = {static_cast<std::size_t>(page_toks / ratio_groups[0].ratio) * comp_row_b,
                           ratio_groups[0].copies};
@@ -889,12 +897,9 @@ gpu::ModelFootprint probe_deepseek_footprint(const FootprintProbeInput& in) {
             const std::size_t bpt = static_cast<std::size_t>(sched.kv_bytes_per_token(is_16));
             kv_fp.keys = {bpt * static_cast<std::size_t>(page_toks), 1u};
         }
-        kv_fp.has_slot_checkpoints = true;
         kv_fp.bytes_per_checkpoint = slot_rec_b + ckpt_logits_bytes;
         kv_fp.bytes_per_slot_state = slot_rec_b + draft_bak_b + active_comp_extra_bytes +
                                      block_table_slot_bytes + ckpt_logits_bytes + sampler_slot;
-        kv_fp.bytes_per_verify_row = base_verify_row;
-        kv_fp.vmm_grow_chunk_bytes = std::size_t{2} << 20;
     }
     const kv::Format probe_kv_fmt =
         (eff.profile.precision.kv == kv::Format::bf16) ? kv::Format::bf16 : kv::Format::fp8;

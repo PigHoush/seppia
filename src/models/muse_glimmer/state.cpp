@@ -1,7 +1,5 @@
 #include "models/muse_glimmer/internal.h"
-#include "models/common/elastic_vmm.h"
 #include "models/common/vision/layout.h"
-#include "models/common/vram_reclaim.h"
 #include "models/muse_glimmer/vision.h"
 
 #include "core/bump.h"
@@ -10,279 +8,181 @@
 #include "core/cuda_check.h"
 #include "core/math.h"
 #include "core/perf.h"
-#include "seppia/vram.h"
 #include "kernels/attn/gqa_qsa.h"
 #include "kernels/dense/dense.h"
 #include "kernels/head/head.h"
 #include "models/common/weight_layout.h"
+#include "seppia/vram.h"
 
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
-#include <stdexcept>
+#include <optional>
 #include <vector>
 
 namespace seppia::models::muse_glimmer {
 namespace {
 
 constexpr std::size_t k_align = model::k_align_bytes;
-
-model::ElasticVmmResult run_muse_elastic_kv(State& st, const ArchParams& arch,
-                                            const RuntimeConfig& cfg, Stream stream,
-                                            draft::Drafter* drafter, int target_pages,
-                                            int min_target_pages, bool is_grow,
-                                            bool release_to_driver,
-                                            std::function<void()> before_remap) {
-    if (st.num_full == 0 || st.kv_k_heaps[0].is_fallback()) {
-        return model::ElasticVmmResult{.mapped_pages = st.mapped_kv_pages};
-    }
-    const int page_tokens = kernels::attn::k_kv_page_tokens;
-    const KvLayerBytes page_bytes = single_full_layer_kv_bytes(st.kv_fmt, page_tokens, arch);
-    std::vector<model::KvVmmPlane> planes;
-    planes.reserve(static_cast<std::size_t>(st.num_full) * 3u);
-    for (int f = 0; f < st.num_full; ++f) {
-        const auto fi = static_cast<std::size_t>(f);
-        planes.push_back({&st.kv_k_heaps[fi], st.kv_k[fi], page_bytes.k});
-        planes.push_back({&st.kv_v_heaps[fi], st.kv_v[fi], page_bytes.v});
-        if (page_bytes.aux > 0) {
-            planes.push_back({&st.kv_aux_heaps[fi], st.kv_aux[fi], page_bytes.aux});
-        }
-    }
-    const std::array<Stream, 1> aux_streams{stream};
-    const bool is_wddm = cfg.facts.is_wddm;
-    const std::optional<std::size_t> retry_floor =
-        cfg.has_user_vram_limit
-            ? std::nullopt
-            : std::optional<std::size_t>{
-                  vram::steady_floor_bytes(is_wddm, cfg.facts.vram_bytes)};
-    const model::ElasticVmmContext ctx{
-        .kv_planes = planes,
-        .reservoir = &st.kv_reservoir,
-        .moe_bank = nullptr,
-        .spill_moe = nullptr,
-        .drafter = drafter,
-        .stream = stream,
-        .aux_sync_streams = aux_streams,
-        .vram_floor_bytes = cfg.vram_floor_bytes,
-        .retry_vram_floor_bytes = retry_floor,
-        .init_mapped_pages = std::max(1, st.init_mapped_pages),
-        .max_pages = st.max_kv_pages,
-        .current_mapped_pages = st.mapped_kv_pages,
-        .min_target_pages = min_target_pages,
-        .is_initial_map = false,
-        .is_wddm = is_wddm,
-        .release_to_driver = release_to_driver,
-        .log_prefix = "muse_glimmer",
-        .before_remap = std::move(before_remap),
-    };
-    return is_grow ? model::elastic_vmm_grow(ctx, target_pages)
-                   : model::elastic_vmm_shrink(ctx, target_pages);
-}
-
-void describe_muse_glimmer_segments(const State& st, const ArchParams& arch,
-                                    std::span<const int32_t> page_ids,
-                                    std::optional<SlotRef> state_slot, cuda::PackPlan& plan) {
-    const KvLayerBytes pb =
-        single_full_layer_kv_bytes(st.kv_fmt, kernels::attn::k_kv_page_tokens, arch);
-    plan.clear();
-    plan.segments.reserve(static_cast<std::size_t>(st.num_full) * 3u +
-                          (state_slot.has_value() ? static_cast<std::size_t>(st.num_swa) * 2u : 0u));
-
-    for (int f = 0; f < st.num_full; ++f) {
-        const auto fi = static_cast<std::size_t>(f);
-        if (pb.k > 0) {
-            cuda::append_coalesced_plane_segments(plan, st.kv_k[fi], pb.k, page_ids,
-                                                  st.mapped_kv_pages);
-        }
-        if (pb.v > 0) {
-            cuda::append_coalesced_plane_segments(plan, st.kv_v[fi], pb.v, page_ids,
-                                                  st.mapped_kv_pages);
-        }
-        if (pb.aux > 0) {
-            cuda::append_coalesced_plane_segments(plan, st.kv_aux[fi], pb.aux, page_ids,
-                                                  st.mapped_kv_pages);
-        }
-    }
-
-    if (state_slot.has_value()) {
-        const int limit =
-            state_slot->kind == SlotKind::checkpoint ? st.checkpoint_slots : st.max_slots;
-        SEPPIA_CHECK(state_slot->id >= 0 && state_slot->id < limit,
-                     "muse_glimmer::describe_state_bundle: state_slot out of range");
-        const int sid = state_slot->kind == SlotKind::checkpoint ? (st.max_slots + state_slot->id)
-                                                                 : state_slot->id;
-        if (st.num_swa > 0 && st.swa_ring_slot_stride_bytes > 0) {
-            const std::size_t ring_b = static_cast<std::size_t>(st.swa_ring_slot_stride_bytes);
-            const std::size_t off = static_cast<std::size_t>(sid) * ring_b;
-            for (int s = 0; s < st.num_swa; ++s) {
-                const auto si = static_cast<std::size_t>(s);
-                plan.push(static_cast<std::byte*>(st.swa_k_ring[si]) + off, ring_b);
-                plan.push(static_cast<std::byte*>(st.swa_v_ring[si]) + off, ring_b);
-            }
-        }
-        if (kv::is_sealed(st.kv_fmt) && st.num_full > 0) {
-            const std::size_t sink_b =
-                kernels::attn::gqa_seal_sink_bytes(arch.kv_heads, arch.head_dim);
-            const std::size_t win_b =
-                kernels::attn::gqa_seal_win_bytes(arch.kv_heads, arch.head_dim);
-            const std::size_t so =
-                static_cast<std::size_t>(sid) * static_cast<std::size_t>(st.sink_slot_stride);
-            const std::size_t wo =
-                static_cast<std::size_t>(sid) * static_cast<std::size_t>(st.win_slot_stride);
-            for (int f = 0; f < st.num_full; ++f) {
-                const auto fi = static_cast<std::size_t>(f);
-                if (st.kv_k_sink[fi] != nullptr && sink_b > 0) {
-                    plan.push(static_cast<std::byte*>(st.kv_k_sink[fi]) + so, sink_b);
-                    plan.push(static_cast<std::byte*>(st.kv_v_sink[fi]) + so, sink_b);
-                }
-                if (st.kv_k_win[fi] != nullptr && win_b > 0) {
-                    plan.push(static_cast<std::byte*>(st.kv_k_win[fi]) + wo, win_b);
-                    plan.push(static_cast<std::byte*>(st.kv_v_win[fi]) + wo, win_b);
-                }
-            }
-        }
-    }
-}
-
 constexpr uint32_t k_state_bundle_magic = 0x4D53474Cu;
 constexpr uint32_t k_state_bundle_schema_version = 1u;
 constexpr std::size_t k_slot_metadata_words = 6u;
 
 }  // namespace
 
-void Runtime::upload_i32_pinned(int32_t* dst_dev, std::span<const int32_t> src_host, Stream s) {
+model::ElasticKvArgs Model::make_elastic_kv_args(std::span<const Stream> aux_streams) {
+    const bool is_wddm = cfg_.facts.is_wddm;
+    const std::optional<std::size_t> retry_floor =
+        cfg_.has_user_vram_limit
+            ? std::nullopt
+            : std::optional<std::size_t>{
+                  vram::steady_floor_bytes(is_wddm, cfg_.facts.vram_bytes)};
+    return model::ElasticKvArgs{
+        .moe_cache = nullptr,
+        .spill_moe = nullptr,
+        .drafter = drafter_,
+        .stream = stream_.get(),
+        .aux_sync_streams = aux_streams,
+        .vram_floor_bytes = cfg_.vram_floor_bytes,
+        .retry_vram_floor_bytes = retry_floor,
+        .elastic_headroom_bytes = 0,
+        .is_wddm = is_wddm,
+        .log_prefix = "muse_glimmer",
+        .on_invalidate_graphs = [this] { invalidate_step_graphs(); },
+    };
+}
+
+void Model::upload_i32_pinned(int32_t* dst_dev, std::span<const int32_t> src_host, Stream s) {
     if (src_host.empty()) return;
-    State& st = *state_;
-    SEPPIA_CHECK(dst_dev != nullptr && st.host_h2d_i32_ring_pinned != nullptr,
+    SEPPIA_CHECK(dst_dev != nullptr && host_h2d_i32_ring_pinned_ != nullptr,
                  "muse_glimmer::upload_i32_pinned: uninitialized staging buffer");
     std::size_t off = 0;
     const std::size_t total = src_host.size();
     while (off < total) {
-        const int take = static_cast<int>(
-            std::min<std::size_t>(total - off, static_cast<std::size_t>(k_pinned_h2d_i32_ring_cap)));
-        if (st.host_h2d_i32_ring_pos + take > k_pinned_h2d_i32_ring_cap) {
+        const int take = static_cast<int>(std::min<std::size_t>(
+            total - off, static_cast<std::size_t>(k_pinned_h2d_i32_ring_cap)));
+        if (host_h2d_i32_ring_pos_ + take > k_pinned_h2d_i32_ring_cap) {
             cuda::sync_download(s);
-            st.host_h2d_i32_ring_pos = 0;
+            host_h2d_i32_ring_pos_ = 0;
         }
-        int32_t* const stage = st.host_h2d_i32_ring_pinned + st.host_h2d_i32_ring_pos;
+        int32_t* const stage = host_h2d_i32_ring_pinned_ + host_h2d_i32_ring_pos_;
         std::copy_n(src_host.data() + off, static_cast<std::size_t>(take), stage);
         CUDA_CHECK(cudaMemcpyAsync(dst_dev + off, stage,
                                    static_cast<std::size_t>(take) * sizeof(int32_t),
                                    cudaMemcpyHostToDevice, s));
-        st.host_h2d_i32_ring_pos += take;
+        host_h2d_i32_ring_pos_ += take;
         off += static_cast<std::size_t>(take);
     }
 }
 
-void Runtime::flush_pending_swa_if_needed(Stream s) {
-    State& st = *state_;
-    if (!st.pending_swa.solo_active && !st.pending_swa.batch_active) return;
-    const ArchParams& arch = weights_->arch;
+void Model::flush_pending_swa_if_needed(Stream s) {
+    if (!pending_swa_.solo_active && !pending_swa_.batch_active) return;
     auto wait_flush_h2d = [&]() {
-        if (st.flush_h2d_in_flight && st.ev_flush_h2d_done) {
-            cuda::sync_stage(st.ev_flush_h2d_done);
-            st.flush_h2d_in_flight = false;
+        if (flush_h2d_in_flight_ && ev_flush_h2d_done_) {
+            cuda::sync_stage(ev_flush_h2d_done_);
+            flush_h2d_in_flight_ = false;
         }
     };
     auto record_flush_h2d = [&]() {
-        if (!st.ev_flush_h2d_done) return;
+        if (!ev_flush_h2d_done_) return;
         try {
-            st.ev_flush_h2d_done.record(s);
-            st.flush_h2d_in_flight = true;
+            ev_flush_h2d_done_.record(s);
+            flush_h2d_in_flight_ = true;
         } catch (...) {
             cuda::drain_teardown(s);
-            st.flush_h2d_in_flight = false;
+            flush_h2d_in_flight_ = false;
             throw;
         }
     };
-    if (st.pending_swa.solo_active) {
-        if (st.pending_swa.solo_commit.count > 0) {
+    if (pending_swa_.solo_active) {
+        if (pending_swa_.solo_commit.count > 0) {
             wait_flush_h2d();
-            *st.host_swa_flush_commit_pinned = st.pending_swa.solo_commit;
-            CUDA_CHECK(cudaMemcpyAsync(st.dev_swa_flush_commit, st.host_swa_flush_commit_pinned,
+            *host_swa_flush_commit_pinned_ = pending_swa_.solo_commit;
+            CUDA_CHECK(cudaMemcpyAsync(dev_swa_flush_commit_, host_swa_flush_commit_pinned_,
                                        sizeof(kernels::TreeCommit), cudaMemcpyHostToDevice, s));
             record_flush_h2d();
             kernels_mg::swa_ring_commit_layers(
-                st.dev_swa_descs, st.num_swa, st.pending_swa.solo_pos0, nullptr,
-                st.pending_swa.solo_count, st.dev_swa_flush_commit, arch.sliding_window_tokens,
-                arch.kv_heads, arch.head_dim, s);
-        } else if (st.pending_swa.solo_count > 0) {
+                dev_swa_descs_, num_swa_, pending_swa_.solo_pos0, nullptr, pending_swa_.solo_count,
+                dev_swa_flush_commit_, arch_.sliding_window_tokens, arch_.kv_heads, arch_.head_dim,
+                s);
+        } else if (pending_swa_.solo_count > 0) {
             kernels_mg::swa_ring_commit_layers(
-                st.dev_swa_descs, st.num_swa, st.pending_swa.solo_pos0, nullptr,
-                st.pending_swa.solo_count, nullptr, arch.sliding_window_tokens, arch.kv_heads,
-                arch.head_dim, s);
+                dev_swa_descs_, num_swa_, pending_swa_.solo_pos0, nullptr, pending_swa_.solo_count,
+                nullptr, arch_.sliding_window_tokens, arch_.kv_heads, arch_.head_dim, s);
         }
-        st.pending_swa.solo_active = false;
+        pending_swa_.solo_active = false;
     }
-    if (st.pending_swa.batch_active) {
+    if (pending_swa_.batch_active) {
         wait_flush_h2d();
-        const int bs = st.pending_swa.batch_bucket_slots;
-        std::copy_n(st.pending_swa.batch_slots.data(), static_cast<std::size_t>(bs),
-                    st.host_swa_flush_slots_pinned);
-        std::copy_n(st.pending_swa.batch_accepted.data(), static_cast<std::size_t>(bs),
-                    st.host_swa_flush_accepted_pinned);
-        std::copy_n(st.pending_swa.batch_commits.data(), static_cast<std::size_t>(bs),
-                    st.host_swa_flush_commits_pinned);
-        CUDA_CHECK(cudaMemcpyAsync(st.dev_swa_flush_slots, st.host_swa_flush_slots_pinned,
+        const int bs = pending_swa_.batch_bucket_slots;
+        std::copy_n(pending_swa_.batch_slots.data(), static_cast<std::size_t>(bs),
+                    host_swa_flush_slots_pinned_);
+        std::copy_n(pending_swa_.batch_accepted.data(), static_cast<std::size_t>(bs),
+                    host_swa_flush_accepted_pinned_);
+        std::copy_n(pending_swa_.batch_commits.data(), static_cast<std::size_t>(bs),
+                    host_swa_flush_commits_pinned_);
+        CUDA_CHECK(cudaMemcpyAsync(dev_swa_flush_slots_, host_swa_flush_slots_pinned_,
                                    static_cast<std::size_t>(bs) * sizeof(kernels::SlotInput),
                                    cudaMemcpyHostToDevice, s));
-        CUDA_CHECK(cudaMemcpyAsync(st.dev_swa_flush_accepted, st.host_swa_flush_accepted_pinned,
+        CUDA_CHECK(cudaMemcpyAsync(dev_swa_flush_accepted_, host_swa_flush_accepted_pinned_,
                                    static_cast<std::size_t>(bs) * sizeof(int32_t),
                                    cudaMemcpyHostToDevice, s));
-        CUDA_CHECK(cudaMemcpyAsync(st.dev_swa_flush_commits, st.host_swa_flush_commits_pinned,
+        CUDA_CHECK(cudaMemcpyAsync(dev_swa_flush_commits_, host_swa_flush_commits_pinned_,
                                    static_cast<std::size_t>(bs) * sizeof(kernels::SlotTreeCommit),
                                    cudaMemcpyHostToDevice, s));
         record_flush_h2d();
         kernels_mg::swa_ring_commit_slots_layers(
-            st.dev_swa_descs, st.num_swa, st.swa_ring_slot_stride_bytes, st.dev_swa_flush_slots,
-            st.dev_swa_flush_accepted, st.dev_swa_flush_commits, bs, st.pending_swa.batch_max_rows,
-            arch.sliding_window_tokens, arch.kv_heads, arch.head_dim, s);
-        st.pending_swa.batch_active = false;
+            dev_swa_descs_, num_swa_, swa_ring_slot_stride_bytes_, dev_swa_flush_slots_,
+            dev_swa_flush_accepted_, dev_swa_flush_commits_, bs, pending_swa_.batch_max_rows,
+            arch_.sliding_window_tokens, arch_.kv_heads, arch_.head_dim, s);
+        pending_swa_.batch_active = false;
     }
 }
 
-void Runtime::allocate_state_core(int max_ctx_tokens, int max_slots, int reserved_kv_pages,
-                                  int initial_kv_pages, int checkpoint_slots, int max_verify_rows) {
-    State& st = *state_;
-    const ArchParams& arch = weights_->arch;
+void Model::allocate_state_core(int max_ctx_tokens, int max_slots, int reserved_kv_pages,
+                                int initial_kv_pages, int checkpoint_slots, int max_verify_rows) {
     const kv::Format fmt = cfg_.profile.precision.kv;
     const int pt = kernels::attn::k_kv_page_tokens;
 
-    st.kv_fmt = fmt;
-    st.num_swa = arch.num_sliding_layers();
-    st.num_full = arch.num_full_layers();
-    SEPPIA_CHECK(st.num_full <= kv::k_max_full_visits,
+    num_swa_ = arch_.num_sliding_layers();
+    const int num_full = arch_.num_full_layers();
+    SEPPIA_CHECK(num_full <= kv::k_max_full_visits,
                  "muse_glimmer::allocate_state_core: num_full exceeds k_max_full_visits");
-    st.max_slots = std::max(1, max_slots);
-    st.checkpoint_slots = std::max(0, checkpoint_slots);
-    const int total_slots = st.max_slots + st.checkpoint_slots;
-    if (cfg_.use_pruned_unembed && model::PrunedHead::supports(weights_->lm_head)) {
-        (void)st.pruned_unembed.init(weights_->lm_head, model_.vocab_size, cfg_.facts,
-                                     stream_.get(), std::size_t{64} << 20,
-                                     "muse_glimmer: pruned unembed skipped (low VRAM)",
-                                     cfg_.vram_floor_bytes);
-    }
+    const int clamped_slots = std::max(1, max_slots);
+    const int clamped_ckpts = std::max(0, checkpoint_slots);
+    const int total_slots = clamped_slots + clamped_ckpts;
+
+    (void)pruned_unembed_.try_init(cfg_.use_pruned_unembed, lm_head_, model_.vocab_size, cfg_.facts,
+                                   stream_.get(), cfg_.vram_floor_bytes,
+                                   "muse_glimmer: pruned unembed skipped (low VRAM)",
+                                   std::size_t{64} << 20);
 
     const bool vmm_ok = cuda::vmm_supported();
     const int res_pages = std::max(1, reserved_kv_pages);
     const int init_pages =
         std::clamp(initial_kv_pages > 0 ? initial_kv_pages : res_pages, 1, res_pages);
-    st.max_kv_pages = res_pages;
-    st.init_mapped_pages = vmm_ok ? init_pages : res_pages;
-    st.mapped_kv_pages = 0;
-    st.max_ctx = max_ctx_tokens;
-    st.mapped_ctx = 0;
-    st.init_mapped_ctx = st.init_mapped_pages * pt;
-    st.max_pages_per_slot = math::ceil_div(st.max_ctx, pt);
-    st.kv_grow_active = cfg_.kv_grow && vmm_ok && (st.init_mapped_pages < res_pages);
-    ++st.kv_generation;
+    const int max_pages_per_slot = math::ceil_div(max_ctx_tokens, pt);
 
-    const KvLayerBytes page_b = single_full_layer_kv_bytes(fmt, pt, arch);
-    st.kv_k_page_stride = static_cast<int64_t>(page_b.k);
-    st.kv_v_page_stride = static_cast<int64_t>(page_b.v);
-    st.kv_aux_page_stride = static_cast<int64_t>(page_b.aux);
+    kv_.format = fmt;
+    kv_.page_tokens = pt;
+    kv_.num_layers = num_full;
+    kv_.max_ctx = max_ctx_tokens;
+    kv_.max_pages = res_pages;
+    kv_.init_mapped_pages = vmm_ok ? init_pages : res_pages;
+    kv_.mapped_pages = 0;
+    kv_.mapped_ctx = 0;
+    kv_.init_mapped_ctx = kv_.init_mapped_pages * pt;
+    ++kv_.generation;
+    kv_grow_active_ = cfg_.kv_grow && vmm_ok && (kv_.init_mapped_pages < res_pages);
+
+    const KvLayerBytes page_b = single_full_layer_kv_bytes(fmt, pt, arch_);
+    kv_.k_page_bytes = page_b.k;
+    kv_.v_page_bytes = page_b.v;
+    kv_.aux_page_bytes = page_b.aux;
+    kv_.index_page_bytes = 0;
 
     const std::size_t res_k_bytes = static_cast<std::size_t>(res_pages) * page_b.k;
     const std::size_t res_v_bytes = static_cast<std::size_t>(res_pages) * page_b.v;
@@ -307,196 +207,199 @@ void Runtime::allocate_state_core(int max_ctx_tokens, int max_slots, int reserve
         return p;
     };
 
-    for (int f = 0; f < kv::k_max_full_visits; ++f) {
-        st.kv_k_heaps[static_cast<std::size_t>(f)] = cuda::Heap{};
-        st.kv_v_heaps[static_cast<std::size_t>(f)] = cuda::Heap{};
-        st.kv_aux_heaps[static_cast<std::size_t>(f)] = cuda::Heap{};
-        st.kv_k[f] = nullptr;
-        st.kv_v[f] = nullptr;
-        st.kv_aux[f] = nullptr;
-    }
-    st.kv_fixed_arena = cuda::Arena{};
-    st.seal_stash_arena = cuda::Arena{};
-    st.seal_kv_stash.fill(nullptr);
-    st.swa_ring_arena = cuda::Arena{};
-    st.swa_stash_arena = cuda::Arena{};
-    st.slot_meta_arena = cuda::Arena{};
-    st.fixed_io_arena = cuda::Arena{};
-    st.decode_scratch = cuda::Arena{};
-    st.prefill_chunk_cap = 0;
+    kv_.k_heaps.clear();
+    kv_.v_heaps.clear();
+    kv_.aux_heaps.clear();
+    kv_.index_heaps.clear();
+    kv_.k_heaps.resize(static_cast<std::size_t>(num_full));
+    kv_.v_heaps.resize(static_cast<std::size_t>(num_full));
+    kv_.aux_heaps.resize(static_cast<std::size_t>(num_full));
+    kv_.k_ptrs.assign(static_cast<std::size_t>(num_full), nullptr);
+    kv_.v_ptrs.assign(static_cast<std::size_t>(num_full), nullptr);
+    kv_.aux_ptrs.assign(static_cast<std::size_t>(num_full), nullptr);
+    kv_.index_ptrs.clear();
 
-    for (int f = 0; f < st.num_full; ++f) {
+    kv_fixed_arena_ = cuda::Arena{};
+    seal_stash_arena_ = cuda::Arena{};
+    seal_kv_stash_.fill(nullptr);
+    swa_ring_arena_ = cuda::Arena{};
+    swa_stash_arena_ = cuda::Arena{};
+    slot_meta_arena_ = cuda::Arena{};
+    fixed_io_arena_ = cuda::Arena{};
+    decode_scratch_ = cuda::Arena{};
+    prefill_chunk_cap_ = 0;
+
+    for (int f = 0; f < num_full; ++f) {
         const auto fi = static_cast<std::size_t>(f);
-        st.kv_k[fi] = init_heap(st.kv_k_heaps[fi], res_k_bytes, init_k_bytes);
-        st.kv_v[fi] = init_heap(st.kv_v_heaps[fi], res_v_bytes, init_v_bytes);
-        st.kv_aux[fi] = init_heap(st.kv_aux_heaps[fi], res_aux_bytes, init_aux_bytes);
+        kv_.k_ptrs[fi] = init_heap(kv_.k_heaps[fi], res_k_bytes, init_k_bytes);
+        kv_.v_ptrs[fi] = init_heap(kv_.v_heaps[fi], res_v_bytes, init_v_bytes);
+        kv_.aux_ptrs[fi] = init_heap(kv_.aux_heaps[fi], res_aux_bytes, init_aux_bytes);
     }
-    st.mapped_kv_pages = st.init_mapped_pages;
-    st.mapped_ctx = std::min(st.max_ctx, st.mapped_kv_pages * pt);
-    if (!st.q8_workspace.data()) {
-        st.q8_workspace = cuda::DeviceBuffer(kernels::dense::q8_workspace_bytes());
-        kernels::dense::init_q8_workspace(st.q8_workspace.data(), st.q8_workspace.bytes(),
+    kv_.mapped_pages = kv_.init_mapped_pages;
+    kv_.mapped_ctx = std::min(kv_.max_ctx, kv_.mapped_pages * pt);
+
+    if (!q8_workspace_.data()) {
+        q8_workspace_ = cuda::DeviceBuffer(kernels::dense::q8_workspace_bytes());
+        kernels::dense::init_q8_workspace(q8_workspace_.data(), q8_workspace_.bytes(),
                                           stream_.get());
     }
 
-    if (kv::is_sealed(fmt) && st.num_full > 0) {
+    kv_.k_sink_ptrs.assign(static_cast<std::size_t>(num_full), nullptr);
+    kv_.v_sink_ptrs.assign(static_cast<std::size_t>(num_full), nullptr);
+    kv_.k_win_ptrs.assign(static_cast<std::size_t>(num_full), nullptr);
+    kv_.v_win_ptrs.assign(static_cast<std::size_t>(num_full), nullptr);
+    kv_.sink_slot_stride_bytes = 0;
+    kv_.win_slot_stride_bytes = 0;
+
+    if (kv::is_sealed(fmt) && num_full > 0) {
         const std::size_t sink_b =
-            kernels::attn::gqa_seal_sink_bytes(arch.kv_heads, arch.head_dim);
+            kernels::attn::gqa_seal_sink_bytes(arch_.kv_heads, arch_.head_dim);
         const std::size_t win_b =
-            kernels::attn::gqa_seal_win_bytes(arch.kv_heads, arch.head_dim);
-        st.sink_slot_stride = static_cast<int64_t>(math::align_up(sink_b, k_align));
-        st.win_slot_stride = static_cast<int64_t>(math::align_up(win_b, k_align));
+            kernels::attn::gqa_seal_win_bytes(arch_.kv_heads, arch_.head_dim);
+        kv_.sink_slot_stride_bytes = math::align_up(sink_b, k_align);
+        kv_.win_slot_stride_bytes = math::align_up(win_b, k_align);
         const std::size_t sb =
-            static_cast<std::size_t>(total_slots) * static_cast<std::size_t>(st.sink_slot_stride);
+            static_cast<std::size_t>(total_slots) * kv_.sink_slot_stride_bytes;
         const std::size_t wb =
-            static_cast<std::size_t>(total_slots) * static_cast<std::size_t>(st.win_slot_stride);
-        const std::size_t total_fixed = static_cast<std::size_t>(st.num_full) * 2u * (sb + wb);
-        st.kv_fixed_arena.resize(total_fixed, stream_.get());
-        CUDA_CHECK(cudaMemsetAsync(st.kv_fixed_arena.data(), 0, total_fixed, stream_.get()));
-        auto* p = static_cast<std::byte*>(st.kv_fixed_arena.data());
-        for (int f = 0; f < st.num_full; ++f) {
-            st.kv_k_sink[f] = p; p += sb;
-            st.kv_v_sink[f] = p; p += sb;
-            st.kv_k_win[f] = p; p += wb;
-            st.kv_v_win[f] = p; p += wb;
+            static_cast<std::size_t>(total_slots) * kv_.win_slot_stride_bytes;
+        const std::size_t total_fixed = static_cast<std::size_t>(num_full) * 2u * (sb + wb);
+        kv_fixed_arena_.resize(total_fixed, stream_.get());
+        CUDA_CHECK(cudaMemsetAsync(kv_fixed_arena_.data(), 0, total_fixed, stream_.get()));
+        auto* p = static_cast<std::byte*>(kv_fixed_arena_.data());
+        for (int f = 0; f < num_full; ++f) {
+            const auto fi = static_cast<std::size_t>(f);
+            kv_.k_sink_ptrs[fi] = p;
+            p += sb;
+            kv_.v_sink_ptrs[fi] = p;
+            p += sb;
+            kv_.k_win_ptrs[fi] = p;
+            p += wb;
+            kv_.v_win_ptrs[fi] = p;
+            p += wb;
         }
         const std::size_t seal_row_bytes =
-            std::size_t{2} * static_cast<std::size_t>(arch.kv_heads) *
-            static_cast<std::size_t>(arch.head_dim) * sizeof(uint16_t);
+            std::size_t{2} * static_cast<std::size_t>(arch_.kv_heads) *
+            static_cast<std::size_t>(arch_.head_dim) * sizeof(uint16_t);
         const std::size_t seal_layer_bytes =
             math::align_up(static_cast<std::size_t>(k_max_step_rows) * seal_row_bytes, k_align);
-        const std::size_t seal_stash_total = estimate_seal_stash_arena_bytes(arch, st.kv_fmt);
-        SEPPIA_CHECK(seal_stash_total == static_cast<std::size_t>(st.num_full) * seal_layer_bytes,
+        const std::size_t seal_stash_total = estimate_seal_stash_arena_bytes(arch_, kv_.format);
+        SEPPIA_CHECK(seal_stash_total == static_cast<std::size_t>(num_full) * seal_layer_bytes,
                      "muse_glimmer: seal_stash_arena SSOT mismatch");
-        st.seal_stash_arena.resize(seal_stash_total, stream_.get());
-        CUDA_CHECK(cudaMemsetAsync(st.seal_stash_arena.data(), 0, seal_stash_total, stream_.get()));
-        auto* sbase = static_cast<std::byte*>(st.seal_stash_arena.data());
-        for (int f = 0; f < st.num_full; ++f) {
-            st.seal_kv_stash[static_cast<std::size_t>(f)] =
+        seal_stash_arena_.resize(seal_stash_total, stream_.get());
+        CUDA_CHECK(cudaMemsetAsync(seal_stash_arena_.data(), 0, seal_stash_total, stream_.get()));
+        auto* sbase = static_cast<std::byte*>(seal_stash_arena_.data());
+        for (int f = 0; f < num_full; ++f) {
+            seal_kv_stash_[static_cast<std::size_t>(f)] =
                 sbase + static_cast<std::size_t>(f) * seal_layer_bytes;
-        }
-    } else {
-        st.kv_fixed_arena = cuda::Arena{};
-        st.seal_stash_arena = cuda::Arena{};
-        st.seal_kv_stash.fill(nullptr);
-        st.sink_slot_stride = 0;
-        st.win_slot_stride = 0;
-        for (int f = 0; f < kv::k_max_full_visits; ++f) {
-            st.kv_k_sink[f] = nullptr;
-            st.kv_v_sink[f] = nullptr;
-            st.kv_k_win[f] = nullptr;
-            st.kv_v_win[f] = nullptr;
         }
     }
 
-    if (st.num_swa > 0) {
-        const std::size_t single_ring_b = static_cast<std::size_t>(arch.sliding_window_tokens) *
-                                          static_cast<std::size_t>(arch.kv_heads) *
-                                          static_cast<std::size_t>(arch.head_dim) *
+    if (num_swa_ > 0) {
+        const std::size_t single_ring_b = static_cast<std::size_t>(arch_.sliding_window_tokens) *
+                                          static_cast<std::size_t>(arch_.kv_heads) *
+                                          static_cast<std::size_t>(arch_.head_dim) *
                                           sizeof(uint16_t);
-        st.swa_ring_slot_stride_bytes = static_cast<int64_t>(single_ring_b);
+        swa_ring_slot_stride_bytes_ = static_cast<int64_t>(single_ring_b);
         const std::size_t per_layer_all_slots =
             static_cast<std::size_t>(total_slots) * single_ring_b;
         const std::size_t total_swa_bytes =
-            static_cast<std::size_t>(st.num_swa) * 2u * per_layer_all_slots;
-        st.swa_ring_arena.resize(total_swa_bytes, stream_.get());
-        CUDA_CHECK(cudaMemsetAsync(st.swa_ring_arena.data(), 0, total_swa_bytes, stream_.get()));
-        st.swa_k_ring.resize(static_cast<std::size_t>(st.num_swa));
-        st.swa_v_ring.resize(static_cast<std::size_t>(st.num_swa));
-        auto* p = static_cast<std::byte*>(st.swa_ring_arena.data());
-        for (int s = 0; s < st.num_swa; ++s) {
-            st.swa_k_ring[static_cast<std::size_t>(s)] = p;
+            static_cast<std::size_t>(num_swa_) * 2u * per_layer_all_slots;
+        swa_ring_arena_.resize(total_swa_bytes, stream_.get());
+        CUDA_CHECK(cudaMemsetAsync(swa_ring_arena_.data(), 0, total_swa_bytes, stream_.get()));
+        swa_k_ring_.resize(static_cast<std::size_t>(num_swa_));
+        swa_v_ring_.resize(static_cast<std::size_t>(num_swa_));
+        auto* p = static_cast<std::byte*>(swa_ring_arena_.data());
+        for (int s = 0; s < num_swa_; ++s) {
+            swa_k_ring_[static_cast<std::size_t>(s)] = p;
             p += per_layer_all_slots;
-            st.swa_v_ring[static_cast<std::size_t>(s)] = p;
+            swa_v_ring_[static_cast<std::size_t>(s)] = p;
             p += per_layer_all_slots;
         }
 
-        st.swa_stash_max_rows = k_max_step_rows;
+        swa_stash_max_rows_ = k_max_step_rows;
         const std::size_t stash_plane_b = math::align_up(
-            static_cast<std::size_t>(st.swa_stash_max_rows) * static_cast<std::size_t>(arch.kv_dim()) *
-                sizeof(uint16_t),
+            static_cast<std::size_t>(swa_stash_max_rows_) *
+                static_cast<std::size_t>(arch_.kv_dim()) * sizeof(uint16_t),
             k_align);
         const std::size_t desc_b = math::align_up(
-            static_cast<std::size_t>(st.num_swa) * sizeof(kernels_mg::SwaLayerRingArgs), k_align);
-        const std::size_t stash_total = estimate_swa_stash_arena_bytes(arch);
+            static_cast<std::size_t>(num_swa_) * sizeof(kernels_mg::SwaLayerRingArgs), k_align);
+        const std::size_t stash_total = estimate_swa_stash_arena_bytes(arch_);
         SEPPIA_CHECK(
             stash_total ==
-                static_cast<std::size_t>(st.num_swa) * 2u * stash_plane_b + desc_b +
+                static_cast<std::size_t>(num_swa_) * 2u * stash_plane_b + desc_b +
                     math::align_up(sizeof(kernels::TreeCommit), k_align) +
                     math::align_up(k_max_active_slots * sizeof(kernels::SlotInput), k_align) +
                     math::align_up(k_max_active_slots * sizeof(int32_t), k_align) +
                     math::align_up(k_max_active_slots * sizeof(kernels::SlotTreeCommit), k_align),
             "muse_glimmer: swa_stash_arena SSOT mismatch");
-        st.swa_stash_arena.resize(stash_total, stream_.get());
-        CUDA_CHECK(cudaMemsetAsync(st.swa_stash_arena.data(), 0, stash_total, stream_.get()));
-        st.swa_k_stash.resize(static_cast<std::size_t>(st.num_swa));
-        st.swa_v_stash.resize(static_cast<std::size_t>(st.num_swa));
-        auto* sp = static_cast<std::byte*>(st.swa_stash_arena.data());
-        for (int s = 0; s < st.num_swa; ++s) {
-            st.swa_k_stash[static_cast<std::size_t>(s)] = sp;
+        swa_stash_arena_.resize(stash_total, stream_.get());
+        CUDA_CHECK(cudaMemsetAsync(swa_stash_arena_.data(), 0, stash_total, stream_.get()));
+        swa_k_stash_.resize(static_cast<std::size_t>(num_swa_));
+        swa_v_stash_.resize(static_cast<std::size_t>(num_swa_));
+        auto* sp = static_cast<std::byte*>(swa_stash_arena_.data());
+        for (int s = 0; s < num_swa_; ++s) {
+            swa_k_stash_[static_cast<std::size_t>(s)] = sp;
             sp += stash_plane_b;
-            st.swa_v_stash[static_cast<std::size_t>(s)] = sp;
+            swa_v_stash_[static_cast<std::size_t>(s)] = sp;
             sp += stash_plane_b;
         }
-        st.dev_swa_descs = reinterpret_cast<kernels_mg::SwaLayerRingArgs*>(sp);
+        dev_swa_descs_ = reinterpret_cast<kernels_mg::SwaLayerRingArgs*>(sp);
         sp += desc_b;
-        st.dev_swa_flush_commit = reinterpret_cast<kernels::TreeCommit*>(sp);
+        dev_swa_flush_commit_ = reinterpret_cast<kernels::TreeCommit*>(sp);
         sp += math::align_up(sizeof(kernels::TreeCommit), k_align);
-        st.dev_swa_flush_slots = reinterpret_cast<kernels::SlotInput*>(sp);
+        dev_swa_flush_slots_ = reinterpret_cast<kernels::SlotInput*>(sp);
         sp += math::align_up(k_max_active_slots * sizeof(kernels::SlotInput), k_align);
-        st.dev_swa_flush_accepted = reinterpret_cast<int32_t*>(sp);
+        dev_swa_flush_accepted_ = reinterpret_cast<int32_t*>(sp);
         sp += math::align_up(k_max_active_slots * sizeof(int32_t), k_align);
-        st.dev_swa_flush_commits = reinterpret_cast<kernels::SlotTreeCommit*>(sp);
+        dev_swa_flush_commits_ = reinterpret_cast<kernels::SlotTreeCommit*>(sp);
 
-        std::vector<kernels_mg::SwaLayerRingArgs> h_descs(static_cast<std::size_t>(st.num_swa));
-        for (int s = 0; s < st.num_swa; ++s) {
+        std::vector<kernels_mg::SwaLayerRingArgs> h_descs(static_cast<std::size_t>(num_swa_));
+        for (int s = 0; s < num_swa_; ++s) {
             const auto si = static_cast<std::size_t>(s);
             h_descs[si] = kernels_mg::SwaLayerRingArgs{
-                .k_stash = st.swa_k_stash[si],
-                .v_stash = st.swa_v_stash[si],
-                .k_ring_base = st.swa_k_ring[si],
-                .v_ring_base = st.swa_v_ring[si],
+                .k_stash = swa_k_stash_[si],
+                .v_stash = swa_v_stash_[si],
+                .k_ring_base = swa_k_ring_[si],
+                .v_ring_base = swa_v_ring_[si],
             };
         }
-        CUDA_CHECK(cudaMemcpyAsync(st.dev_swa_descs, h_descs.data(),
+        CUDA_CHECK(cudaMemcpyAsync(dev_swa_descs_, h_descs.data(),
                                    h_descs.size() * sizeof(kernels_mg::SwaLayerRingArgs),
                                    cudaMemcpyHostToDevice, stream_.get()));
     }
 
     {
-        st.host_slot_pages.assign(static_cast<std::size_t>(st.max_slots), {});
-        st.host_slot_pos.assign(static_cast<std::size_t>(st.max_slots), 0);
-
         Bump mb;
         const std::size_t bt_off = model::bump_offset(
-            mb, static_cast<std::size_t>(st.max_slots) *
-                    static_cast<std::size_t>(st.max_pages_per_slot) * sizeof(int32_t));
+            mb, static_cast<std::size_t>(clamped_slots) *
+                    static_cast<std::size_t>(max_pages_per_slot) * sizeof(int32_t));
         const std::size_t btok_off = model::bump_offset(mb, k_max_step_rows * sizeof(int32_t));
         const std::size_t btree_off =
             model::bump_offset(mb, kernels::k_max_batch_tree_slots * sizeof(kernels::TreeSpec));
         const int bl_rows = static_cast<int>(pick_step_row_bucket(
-            std::clamp(std::max({st.max_slots, max_verify_rows, k_max_decode_m}),
-                       k_max_decode_m, k_max_spec_verify_rows)));
+            std::clamp(std::max({clamped_slots, max_verify_rows, k_max_decode_m}), k_max_decode_m,
+                       k_max_spec_verify_rows)));
         const std::size_t blog_off = model::bump_offset(
             mb, static_cast<std::size_t>(bl_rows) * static_cast<std::size_t>(model_.vocab_size) *
                     sizeof(float));
-        st.slot_meta_arena.resize(mb.offset, stream_.get());
-        CUDA_CHECK(cudaMemsetAsync(st.slot_meta_arena.data(), 0, mb.offset, stream_.get()));
-        auto* base = static_cast<std::byte*>(st.slot_meta_arena.data());
-        st.dev_block_tables = reinterpret_cast<int32_t*>(base + bt_off);
-        st.dev_batch_tokens = reinterpret_cast<int32_t*>(base + btok_off);
-        st.dev_batch_slot_trees = reinterpret_cast<kernels::TreeSpec*>(base + btree_off);
-        st.dev_batch_logits = reinterpret_cast<float*>(base + blog_off);
-        st.batch_logits_rows = bl_rows;
+        slot_meta_arena_.resize(mb.offset, stream_.get());
+        CUDA_CHECK(cudaMemsetAsync(slot_meta_arena_.data(), 0, mb.offset, stream_.get()));
+        auto* base = static_cast<std::byte*>(slot_meta_arena_.data());
+        auto* const dev_bt = reinterpret_cast<int32_t*>(base + bt_off);
+        dev_batch_tokens_ = reinterpret_cast<int32_t*>(base + btok_off);
+        dev_batch_slot_trees_ = reinterpret_cast<kernels::TreeSpec*>(base + btree_off);
+        dev_batch_logits_ = reinterpret_cast<float*>(base + blog_off);
+        batch_logits_rows_ = bl_rows;
+        slots_.init(clamped_slots, clamped_ckpts, max_pages_per_slot, dev_bt);
     }
 
     {
         const int v = model_.vocab_size;
-        st.bitmask_words = math::ceil_div(v, 32);
-        st.bitmask_stride_words = math::align_up(st.bitmask_words, 8);
+        bitmask_words_ = math::ceil_div(v, 32);
+        bitmask_stride_words_ = math::align_up(bitmask_words_, 8);
         const auto head_ws = kernels::head::workspace_bytes(k_max_step_rows);
-        st.head_scratch_bytes = std::max<std::size_t>(head_ws.scratch_bytes, 4096);
-        st.head_counter_bytes = std::max<std::size_t>(head_ws.counter_bytes, 256);
+        head_scratch_bytes_ = std::max<std::size_t>(head_ws.scratch_bytes, 4096);
+        head_counter_bytes_ = std::max<std::size_t>(head_ws.counter_bytes, 256);
 
         Bump fb;
         const std::size_t in_off = model::bump_offset(fb, sizeof(StepInDev));
@@ -518,8 +421,8 @@ void Runtime::allocate_state_core(int max_ctx_tokens, int max_slots, int reserve
             model::bump_offset(fb, static_cast<std::size_t>(k_max_step_rows) *
                                        kernels::head::pruned::k_max_top_k * sizeof(float));
         const std::size_t acc_off = model::bump_offset(fb, sizeof(kernels::head::AcceptResult));
-        const std::size_t hws_off = model::bump_offset(fb, st.head_scratch_bytes);
-        const std::size_t hcnt_off = model::bump_offset(fb, st.head_counter_bytes);
+        const std::size_t hws_off = model::bump_offset(fb, head_scratch_bytes_);
+        const std::size_t hcnt_off = model::bump_offset(fb, head_counter_bytes_);
         const std::size_t vprob_off =
             model::bump_offset(fb, static_cast<std::size_t>(k_max_decode_m) *
                                        static_cast<std::size_t>(v) * sizeof(float));
@@ -529,7 +432,7 @@ void Runtime::allocate_state_core(int max_ctx_tokens, int max_slots, int reserve
             model::bump_offset(fb, static_cast<std::size_t>(k_max_step_rows) * sizeof(int32_t));
         const std::size_t bm_off =
             model::bump_offset(fb, static_cast<std::size_t>(k_max_decode_m) *
-                                       static_cast<std::size_t>(st.bitmask_stride_words) *
+                                       static_cast<std::size_t>(bitmask_stride_words_) *
                                        sizeof(uint32_t));
         const std::size_t pen_off = model::bump_offset(fb, models::penalty_dev_bytes(v));
         const std::size_t tspec_off = model::bump_offset(fb, sizeof(kernels::TreeSpec));
@@ -537,32 +440,32 @@ void Runtime::allocate_state_core(int max_ctx_tokens, int max_slots, int reserve
         const std::size_t temit_off =
             model::bump_offset(fb, kernels::k_max_commit_tokens * sizeof(int32_t));
 
-        SEPPIA_CHECK(fb.offset == estimate_fixed_io_arena_bytes(arch),
+        SEPPIA_CHECK(fb.offset == estimate_fixed_io_arena_bytes(arch_),
                      "muse_glimmer: fixed_io_arena SSOT mismatch");
-        st.fixed_io_arena.resize(fb.offset, stream_.get());
-        CUDA_CHECK(cudaMemsetAsync(st.fixed_io_arena.data(), 0, fb.offset, stream_.get()));
-        auto* base = static_cast<std::byte*>(st.fixed_io_arena.data());
-        st.step_in_dev = reinterpret_cast<StepInDev*>(base + in_off);
-        st.dev_swa_staged_pos = reinterpret_cast<int64_t*>(base + swa_pos_off);
-        st.dev_embed_stage = reinterpret_cast<__nv_bfloat16*>(base + emb_off);
-        st.dev_y_final = reinterpret_cast<__nv_bfloat16*>(base + yf_off);
-        st.dev_logits = reinterpret_cast<float*>(base + log_off);
-        st.dev_argmax = reinterpret_cast<int32_t*>(base + arg_off);
-        st.dev_topk_ids = reinterpret_cast<int32_t*>(base + topk_id_off);
-        st.dev_topk_vals = reinterpret_cast<float*>(base + topk_val_off);
-        st.dev_accept = reinterpret_cast<kernels::head::AcceptResult*>(base + acc_off);
-        st.head_scratch = base + hws_off;
-        st.head_counters = reinterpret_cast<uint32_t*>(base + hcnt_off);
-        st.verify_probs = reinterpret_cast<float*>(base + vprob_off);
-        st.verify_resid = reinterpret_cast<float*>(base + vres_off);
-        st.dev_prop_tokens = reinterpret_cast<int32_t*>(base + prop_off);
-        st.dev_bitmask = reinterpret_cast<uint32_t*>(base + bm_off);
-        models::bind_penalty_dev(base + pen_off, v, st.penalty_buf);
-        st.dev_tree_spec = reinterpret_cast<kernels::TreeSpec*>(base + tspec_off);
-        st.dev_tree_commit = reinterpret_cast<kernels::TreeCommit*>(base + tcom_off);
-        st.dev_tree_emitted = reinterpret_cast<int32_t*>(base + temit_off);
+        fixed_io_arena_.resize(fb.offset, stream_.get());
+        CUDA_CHECK(cudaMemsetAsync(fixed_io_arena_.data(), 0, fb.offset, stream_.get()));
+        auto* base = static_cast<std::byte*>(fixed_io_arena_.data());
+        step_in_dev_ = reinterpret_cast<StepInDev*>(base + in_off);
+        dev_swa_staged_pos_ = reinterpret_cast<int64_t*>(base + swa_pos_off);
+        dev_embed_stage_ = reinterpret_cast<__nv_bfloat16*>(base + emb_off);
+        dev_y_final_ = reinterpret_cast<__nv_bfloat16*>(base + yf_off);
+        dev_logits_ = reinterpret_cast<float*>(base + log_off);
+        dev_argmax_ = reinterpret_cast<int32_t*>(base + arg_off);
+        dev_topk_ids_ = reinterpret_cast<int32_t*>(base + topk_id_off);
+        dev_topk_vals_ = reinterpret_cast<float*>(base + topk_val_off);
+        dev_accept_ = reinterpret_cast<kernels::head::AcceptResult*>(base + acc_off);
+        head_scratch_ = base + hws_off;
+        head_counters_ = reinterpret_cast<uint32_t*>(base + hcnt_off);
+        verify_probs_ = reinterpret_cast<float*>(base + vprob_off);
+        verify_resid_ = reinterpret_cast<float*>(base + vres_off);
+        dev_prop_tokens_ = reinterpret_cast<int32_t*>(base + prop_off);
+        dev_bitmask_ = reinterpret_cast<uint32_t*>(base + bm_off);
+        models::bind_penalty_dev(base + pen_off, v, penalty_buf_);
+        dev_tree_spec_ = reinterpret_cast<kernels::TreeSpec*>(base + tspec_off);
+        dev_tree_commit_ = reinterpret_cast<kernels::TreeCommit*>(base + tcom_off);
+        dev_tree_emitted_ = reinterpret_cast<int32_t*>(base + temit_off);
 
-        st.step_io.allocate(false);
+        step_io_.allocate(false, "muse_glimmer: StepIn/StepOut fell back to pageable host memory");
 
         Bump pb;
         const std::size_t out_tok_off = model::bump_offset(pb, sizeof(int32_t) * k_max_step_rows);
@@ -584,90 +487,88 @@ void Runtime::allocate_state_core(int max_ctx_tokens, int max_slots, int reserve
             model::bump_offset(pb, sizeof(int32_t) * k_pinned_h2d_i32_ring_cap);
         const std::size_t h_bm_off =
             model::bump_offset(pb, static_cast<std::size_t>(k_max_decode_m) *
-                                       static_cast<std::size_t>(st.bitmask_stride_words) *
+                                       static_cast<std::size_t>(bitmask_stride_words_) *
                                        sizeof(uint32_t));
         const std::size_t h_pen_off = model::bump_offset(pb, models::penalty_host_bytes());
-        if (st.flush_h2d_in_flight && st.ev_flush_h2d_done) {
-            cuda::drain_teardown(st.ev_flush_h2d_done);
-            st.flush_h2d_in_flight = false;
+        if (flush_h2d_in_flight_ && ev_flush_h2d_done_) {
+            cuda::drain_teardown(ev_flush_h2d_done_);
+            flush_h2d_in_flight_ = false;
         }
         auto pinned_opt = cuda::try_pin(pb.offset);
         if (!pinned_opt.has_value()) {
             perf::state().note("unpinned_host",
                                "muse_glimmer: IO staging buffer fell back to pageable");
         }
-        st.io_pinned = pinned_opt.has_value() ? std::move(*pinned_opt)
-                                              : cuda::PinnedHost::unpinned(pb.offset);
-        if (!st.ev_flush_h2d_done) st.ev_flush_h2d_done = cuda::Event::create();
-        st.flush_h2d_in_flight = false;
-        auto* hp = static_cast<std::byte*>(st.io_pinned.data());
-        st.host_out_token_pinned = reinterpret_cast<int32_t*>(hp + out_tok_off);
-        st.host_batch_tokens_pinned = reinterpret_cast<int32_t*>(hp + batch_tok_off);
-        st.host_accept_pinned = reinterpret_cast<kernels::head::AcceptResult*>(hp + h_acc_off);
-        st.host_tree_commit_pinned = reinterpret_cast<kernels::TreeCommit*>(hp + h_tcom_off);
-        st.host_tree_emitted_pinned = reinterpret_cast<int32_t*>(hp + h_temit_off);
-        st.host_batch_slot_trees_pinned = reinterpret_cast<kernels::TreeSpec*>(hp + h_btrees_off);
-        st.host_swa_flush_commit_pinned = reinterpret_cast<kernels::TreeCommit*>(hp + h_swa_com_off);
-        st.host_swa_flush_slots_pinned = reinterpret_cast<kernels::SlotInput*>(hp + h_swa_sl_off);
-        st.host_swa_flush_accepted_pinned = reinterpret_cast<int32_t*>(hp + h_swa_acc_off);
-        st.host_swa_flush_commits_pinned =
+        io_pinned_ = pinned_opt.has_value() ? std::move(*pinned_opt)
+                                            : cuda::PinnedHost::unpinned(pb.offset);
+        if (!ev_flush_h2d_done_) ev_flush_h2d_done_ = cuda::Event::create();
+        flush_h2d_in_flight_ = false;
+        auto* hp = static_cast<std::byte*>(io_pinned_.data());
+        host_out_token_pinned_ = reinterpret_cast<int32_t*>(hp + out_tok_off);
+        host_batch_tokens_pinned_ = reinterpret_cast<int32_t*>(hp + batch_tok_off);
+        host_accept_pinned_ = reinterpret_cast<kernels::head::AcceptResult*>(hp + h_acc_off);
+        host_tree_commit_pinned_ = reinterpret_cast<kernels::TreeCommit*>(hp + h_tcom_off);
+        host_tree_emitted_pinned_ = reinterpret_cast<int32_t*>(hp + h_temit_off);
+        host_batch_slot_trees_pinned_ = reinterpret_cast<kernels::TreeSpec*>(hp + h_btrees_off);
+        host_swa_flush_commit_pinned_ = reinterpret_cast<kernels::TreeCommit*>(hp + h_swa_com_off);
+        host_swa_flush_slots_pinned_ = reinterpret_cast<kernels::SlotInput*>(hp + h_swa_sl_off);
+        host_swa_flush_accepted_pinned_ = reinterpret_cast<int32_t*>(hp + h_swa_acc_off);
+        host_swa_flush_commits_pinned_ =
             reinterpret_cast<kernels::SlotTreeCommit*>(hp + h_swa_cms_off);
-        st.host_h2d_i32_ring_pinned = reinterpret_cast<int32_t*>(hp + h_ring_off);
-        st.host_h2d_i32_ring_pos = 0;
-        st.host_bitmask_pinned = reinterpret_cast<uint32_t*>(hp + h_bm_off);
-        models::bind_penalty_host(hp + h_pen_off, st.penalty_buf);
+        host_h2d_i32_ring_pinned_ = reinterpret_cast<int32_t*>(hp + h_ring_off);
+        host_h2d_i32_ring_pos_ = 0;
+        host_bitmask_pinned_ = reinterpret_cast<uint32_t*>(hp + h_bm_off);
+        models::bind_penalty_host(hp + h_pen_off, penalty_buf_);
     }
 
-    st.batch_sampler.init(model_.vocab_size, st.max_slots, st.batch_logits_rows, stream_.get(),
-                          0.0f, kernels::head::pruned::k_max_batch_rows,
-                          kernels::head::pruned::k_max_top_k);
+    batch_sampler_.init(model_.vocab_size, slots_.max_slots, batch_logits_rows_, stream_.get(),
+                        0.0f, kernels::head::pruned::k_max_batch_rows,
+                        kernels::head::pruned::k_max_top_k);
 
     cuda::sync_setup(stream_.get());
     measure_and_alloc_decode_scratch();
     ensure_prefill_scratch(effective_prefill_chunk_tokens());
 }
 
-void Runtime::ensure_mapped_ctx(int needed_tokens) {
-    State& st = *state_;
-    if (needed_tokens <= st.mapped_ctx) return;
-    SEPPIA_CHECK(needed_tokens <= st.max_ctx, "muse_glimmer: sequence exceeds max_ctx_tokens");
+void Model::ensure_mapped_ctx(int needed_tokens) {
+    if (needed_tokens <= kv_.mapped_ctx) return;
+    SEPPIA_CHECK(needed_tokens <= kv_.max_ctx, "muse_glimmer: sequence exceeds max_ctx_tokens");
     const int pt = kernels::attn::k_kv_page_tokens;
-    const int target_pages = std::min(st.max_kv_pages, math::ceil_div(needed_tokens, pt));
+    const int target_pages = std::min(kv_.max_pages, math::ceil_div(needed_tokens, pt));
     (void)grow_kv_pages(target_pages);
 }
 
-BatchSpec Runtime::batch_spec() const noexcept {
-    const State& st = *state_;
-    const ArchParams& arch = weights_->arch;
+BatchSpec Model::batch_spec() const noexcept {
     const int pt = kernels::attn::k_kv_page_tokens;
     const std::size_t page_b =
-        static_cast<std::size_t>(st.num_full) * single_full_layer_kv_bytes(st.kv_fmt, pt, arch).sum();
-    std::size_t ckpt_b = swa_ring_slot_bytes(arch);
-    if (kv::is_sealed(st.kv_fmt)) {
-        ckpt_b += static_cast<std::size_t>(st.num_full) *
-                  (2u * kernels::attn::gqa_seal_sink_bytes(arch.kv_heads, arch.head_dim) +
-                   2u * kernels::attn::gqa_seal_win_bytes(arch.kv_heads, arch.head_dim));
+        static_cast<std::size_t>(kv_.num_layers) *
+        single_full_layer_kv_bytes(kv_.format, pt, arch_).sum();
+    std::size_t ckpt_b = swa_ring_slot_bytes(arch_);
+    if (kv::is_sealed(kv_.format)) {
+        ckpt_b += static_cast<std::size_t>(kv_.num_layers) *
+                  (2u * kernels::attn::gqa_seal_sink_bytes(arch_.kv_heads, arch_.head_dim) +
+                   2u * kernels::attn::gqa_seal_win_bytes(arch_.kv_heads, arch_.head_dim));
     }
     const std::size_t sampler_slot_b = models::Sampler::per_slot_state_bytes(model_.vocab_size);
     const std::size_t bt_b =
-        static_cast<std::size_t>(std::max(1, st.max_pages_per_slot)) * sizeof(int32_t);
+        static_cast<std::size_t>(std::max(1, slots_.max_pages_per_slot)) * sizeof(int32_t);
     const std::size_t logits_b = static_cast<std::size_t>(model_.vocab_size) * sizeof(float);
     const std::size_t slot_b = ckpt_b + sampler_slot_b + bt_b + logits_b;
-    const int reported_max_slots = st.batch_pool_initialized ? st.max_slots : 32;
-    const BranchMode branch_mode = batch_branch_mode(st.num_swa, st.kv_fmt);
+    const int reported_max_slots = batch_pool_initialized_ ? slots_.max_slots : 32;
+    const BranchMode branch_mode = batch_branch_mode(num_swa_, kv_.format);
     const int reported_ckpt_slots = batch_checkpoint_slots(
-        st.batch_pool_initialized, st.checkpoint_slots, st.num_swa, st.kv_fmt);
+        batch_pool_initialized_, slots_.checkpoint_slots, num_swa_, kv_.format);
     const int reported_verify_rows =
-        st.batch_pool_initialized ? std::min(st.batch_logits_rows, k_max_spec_verify_rows)
-                                  : k_max_spec_verify_rows;
+        batch_pool_initialized_ ? std::min(batch_logits_rows_, k_max_spec_verify_rows)
+                                : k_max_spec_verify_rows;
     return BatchSpec{
         .branch_mode = branch_mode,
         .page_tokens = pt,
         .min_prefix_align_tokens = pt,
         .max_slots = reported_max_slots,
         .recommended_max_slots = std::min(reported_max_slots, 32),
-        .max_kv_pages = st.max_kv_pages,
-        .mapped_kv_pages = st.mapped_kv_pages,
+        .max_kv_pages = kv_.max_pages,
+        .mapped_kv_pages = kv_.mapped_pages,
         .checkpoint_slots = reported_ckpt_slots,
         .kv_page_bytes = page_b,
         .slot_state_bytes = slot_b,
@@ -679,16 +580,15 @@ BatchSpec Runtime::batch_spec() const noexcept {
         .spec_verify_row_bytes = models::Sampler::per_verify_row_bytes(model_.vocab_size),
         .packed_prefill_cap_tokens = 0,
         .has_offloaded_experts = false,
-        .supports_device_drafts = (weights_ != nullptr && !weights_->embed_on_host),
-        .supports_batch_trees = (weights_ != nullptr && !weights_->embed_on_host &&
-                                 st.dev_batch_slot_trees != nullptr &&
-                                 (!kv::is_sealed(st.kv_fmt) || st.num_full == 0 ||
-                                  st.seal_kv_stash[0] != nullptr)),
+        .supports_device_drafts = !embed_on_host_,
+        .supports_batch_trees = (!embed_on_host_ && dev_batch_slot_trees_ != nullptr &&
+                                 (!kv::is_sealed(kv_.format) || kv_.num_layers == 0 ||
+                                  seal_kv_stash_[0] != nullptr)),
     };
 }
 
-void Runtime::init_batch_pool(const PoolConfig& cfg) {
-    if (state_->batch_pool_initialized && cfg == cfg_.memory_plan.pool) {
+void Model::init_batch_pool(const PoolConfig& cfg) {
+    if (batch_pool_initialized_ && cfg == cfg_.memory_plan.pool) {
         ensure_taps_buffers();
         ensure_prefill_taps_cap(effective_prefill_chunk_tokens());
         return;
@@ -701,257 +601,143 @@ void Runtime::init_batch_pool(const PoolConfig& cfg) {
     allocate_state_core(bounds.reserved_ctx_tokens, cfg.max_slots, bounds.reserved_kv_pages,
                         bounds.initial_kv_pages, cfg.checkpoint_slots, cfg.max_spec_verify_rows);
     cfg_.memory_plan.pool = cfg;
-    state_->batch_pool_initialized = true;
+    batch_pool_initialized_ = true;
     ensure_taps_buffers();
     ensure_prefill_taps_cap(effective_prefill_chunk_tokens());
 }
 
-void Runtime::ensure_taps_buffers() {
-    if (state_ == nullptr || drafter_ == nullptr || num_taps_ <= 0) return;
-    const int need_rows = std::max(k_max_step_rows, state_->batch_logits_rows);
-    if (state_->dev_taps != nullptr && state_->dev_taps_max_rows >= need_rows &&
-        state_->dev_taps_num_taps == num_taps_) {
+void Model::ensure_taps_buffers() {
+    if (drafter_ == nullptr || num_taps_ <= 0) return;
+    const int need_rows = std::max(k_max_step_rows, batch_logits_rows_);
+    if (dev_taps_ != nullptr && dev_taps_max_rows_ >= need_rows &&
+        dev_taps_num_taps_ == num_taps_) {
         return;
     }
     const std::size_t row_bytes = static_cast<std::size_t>(num_taps_) *
                                   static_cast<std::size_t>(model_.hidden) * sizeof(uint16_t);
     const std::size_t taps_b =
         math::align_up(static_cast<std::size_t>(need_rows) * row_bytes, k_align);
-    state_->taps_arena.resize(taps_b, stream_.get());
-    CUDA_CHECK(cudaMemsetAsync(state_->taps_arena.data(), 0, taps_b, stream_.get()));
-    state_->dev_taps = static_cast<__nv_bfloat16*>(state_->taps_arena.data());
-    state_->dev_taps_max_rows = need_rows;
-    state_->dev_taps_num_taps = num_taps_;
+    taps_arena_.resize(taps_b, stream_.get());
+    CUDA_CHECK(cudaMemsetAsync(taps_arena_.data(), 0, taps_b, stream_.get()));
+    dev_taps_ = static_cast<__nv_bfloat16*>(taps_arena_.data());
+    dev_taps_max_rows_ = need_rows;
+    dev_taps_num_taps_ = num_taps_;
 }
 
-void Runtime::ensure_prefill_taps_cap(int rows) {
-    if (state_ == nullptr || drafter_ == nullptr || num_taps_ <= 0 || rows <= 0) return;
-    if (state_->dev_prefill_taps != nullptr && state_->dev_prefill_taps_cap_rows >= rows) return;
+void Model::ensure_prefill_taps_cap(int rows) {
+    if (drafter_ == nullptr || num_taps_ <= 0 || rows <= 0) return;
+    if (dev_prefill_taps_ != nullptr && dev_prefill_taps_cap_rows_ >= rows) return;
     const auto bytes = checked::mul(checked::mul(rows, num_taps_),
                                     checked::mul(model_.hidden, sizeof(uint16_t)));
-    state_->prefill_taps_arena.resize(bytes, stream_.get());
-    state_->dev_prefill_taps = static_cast<__nv_bfloat16*>(state_->prefill_taps_arena.data());
-    state_->dev_prefill_taps_cap_rows = rows;
+    prefill_taps_arena_.resize(bytes, stream_.get());
+    dev_prefill_taps_ = static_cast<__nv_bfloat16*>(prefill_taps_arena_.data());
+    dev_prefill_taps_cap_rows_ = rows;
 }
 
-int Runtime::grow_kv_pages(int target_pages, int min_target_pages) {
-    State& st = *state_;
-    const model::ElasticVmmResult res = run_muse_elastic_kv(
-        st, weights_->arch, cfg_, stream_.get(), drafter_, target_pages, min_target_pages, true,
-        false, [this, &st] {
-            ++st.kv_generation;
-            invalidate_step_graphs();
-        });
-    st.mapped_kv_pages = res.mapped_pages;
-    st.mapped_ctx = std::min(st.max_ctx, res.mapped_pages * kernels::attn::k_kv_page_tokens);
-    return st.mapped_kv_pages;
+int Model::grow_kv_pages(int target_pages, int min_target_pages) {
+    const std::array<Stream, 1> aux{stream_.get()};
+    return kv_.grow_pages(target_pages, min_target_pages, make_elastic_kv_args(aux)).mapped_pages;
 }
 
-int Runtime::shrink_kv_pages(int target_pages, bool release_to_driver) {
-    State& st = *state_;
+int Model::shrink_kv_pages(int target_pages, bool release_to_driver) {
     flush_pending_swa_if_needed(stream_.get());
-    const model::ElasticVmmResult res = run_muse_elastic_kv(
-        st, weights_->arch, cfg_, stream_.get(), drafter_, target_pages, 0, false,
-        release_to_driver, [this, &st] {
-            ++st.kv_generation;
-            invalidate_step_graphs();
-        });
-    st.mapped_kv_pages = res.mapped_pages;
-    st.mapped_ctx = std::min(st.max_ctx, res.mapped_pages * kernels::attn::k_kv_page_tokens);
-    return st.mapped_kv_pages;
+    const std::array<Stream, 1> aux{stream_.get()};
+    return kv_.shrink_pages(target_pages, release_to_driver, make_elastic_kv_args(aux))
+        .mapped_pages;
 }
 
-void Runtime::clamp_max_ctx_tokens(int new_max_ctx_tokens) {
-    if (!state_ || new_max_ctx_tokens <= 0 || new_max_ctx_tokens >= state_->max_ctx) return;
-    const int pt = kernels::attn::k_kv_page_tokens;
-    State& st = *state_;
-    st.max_ctx = new_max_ctx_tokens;
-    st.max_kv_pages = std::min(st.max_kv_pages, math::ceil_div(st.max_ctx, pt));
-    st.mapped_kv_pages = std::min(st.mapped_kv_pages, st.max_kv_pages);
-    st.mapped_ctx = std::min(st.max_ctx, st.mapped_kv_pages * pt);
-    st.init_mapped_pages = std::min(st.init_mapped_pages, st.max_kv_pages);
-    st.init_mapped_ctx = std::min(st.max_ctx, st.init_mapped_pages * pt);
+void Model::clamp_max_ctx_tokens(int new_max_ctx_tokens) {
+    kv_.clamp_max_ctx(new_max_ctx_tokens);
 }
 
-void Runtime::reset_state() {
+void Model::reset_state() {
     reset_slot(0);
-    state_->cur_pos = 0;
+    cur_pos_ = 0;
 }
 
-void Runtime::reset_slot(int32_t slot_id) {
-    State& st = *state_;
+void Model::reset_slot(int32_t slot_id) {
+    model::reset_slot_lifecycle(
+        kv_, slots_, batch_sampler_, slot_id, stream_.get(),
+        [this](Stream s) { flush_pending_swa_if_needed(s); },
+        [this](int32_t sid, Stream s) {
+            if (num_swa_ > 0 && swa_ring_slot_stride_bytes_ > 0) {
+                const std::size_t ring_b = static_cast<std::size_t>(swa_ring_slot_stride_bytes_);
+                const int64_t off = static_cast<int64_t>(sid) * swa_ring_slot_stride_bytes_;
+                for (int swa = 0; swa < num_swa_; ++swa) {
+                    const auto si = static_cast<std::size_t>(swa);
+                    CUDA_CHECK(cudaMemsetAsync(static_cast<std::byte*>(swa_k_ring_[si]) + off, 0,
+                                               ring_b, s));
+                    CUDA_CHECK(cudaMemsetAsync(static_cast<std::byte*>(swa_v_ring_[si]) + off, 0,
+                                               ring_b, s));
+                }
+            }
+        });
+}
+
+void Model::set_slot_pages(int32_t slot_id, std::span<const int32_t> page_ids) {
+    slots_.set_slot_pages(slot_id, page_ids, stream_.get());
+}
+
+void Model::set_slot_modifiers(int32_t slot_id, const Sampling& sampling,
+                               std::span<const int32_t> history_tokens) {
+    model::set_slot_modifiers(batch_sampler_, slot_id, sampling, history_tokens, stream_.get());
+}
+
+void Model::copy_slot(SlotRef dst, SlotRef src) {
     Stream s = stream_.get();
     flush_pending_swa_if_needed(s);
-    if (slot_id < 0 || slot_id >= st.max_slots + st.checkpoint_slots) return;
-    if (st.num_swa > 0 && st.swa_ring_slot_stride_bytes > 0) {
-        const std::size_t ring_b = static_cast<std::size_t>(st.swa_ring_slot_stride_bytes);
-        const int64_t off = static_cast<int64_t>(slot_id) * st.swa_ring_slot_stride_bytes;
-        for (int swa = 0; swa < st.num_swa; ++swa) {
-            const auto si = static_cast<std::size_t>(swa);
-            CUDA_CHECK(cudaMemsetAsync(static_cast<std::byte*>(st.swa_k_ring[si]) + off, 0, ring_b,
-                                       s));
-            CUDA_CHECK(cudaMemsetAsync(static_cast<std::byte*>(st.swa_v_ring[si]) + off, 0, ring_b,
-                                       s));
-        }
-    }
-    if (kv::is_sealed(st.kv_fmt) && st.num_full > 0) {
-        const ArchParams& arch = weights_->arch;
-        const std::size_t sink_b =
-            kernels::attn::gqa_seal_sink_bytes(arch.kv_heads, arch.head_dim);
-        const std::size_t win_b =
-            kernels::attn::gqa_seal_win_bytes(arch.kv_heads, arch.head_dim);
-        const int64_t so = static_cast<int64_t>(slot_id) * st.sink_slot_stride;
-        const int64_t wo = static_cast<int64_t>(slot_id) * st.win_slot_stride;
-        for (int f = 0; f < st.num_full; ++f) {
-            const auto fi = static_cast<std::size_t>(f);
-            if (st.kv_k_sink[fi] != nullptr && sink_b > 0) {
-                CUDA_CHECK(cudaMemsetAsync(static_cast<std::byte*>(st.kv_k_sink[fi]) + so, 0,
-                                           sink_b, s));
-                CUDA_CHECK(cudaMemsetAsync(static_cast<std::byte*>(st.kv_v_sink[fi]) + so, 0,
-                                           sink_b, s));
-            }
-            if (st.kv_k_win[fi] != nullptr && win_b > 0) {
-                CUDA_CHECK(cudaMemsetAsync(static_cast<std::byte*>(st.kv_k_win[fi]) + wo, 0,
-                                           win_b, s));
-                CUDA_CHECK(cudaMemsetAsync(static_cast<std::byte*>(st.kv_v_win[fi]) + wo, 0,
-                                           win_b, s));
-            }
-        }
-    }
-    if (slot_id < st.max_slots) {
-        st.host_slot_pages[static_cast<std::size_t>(slot_id)].clear();
-        st.host_slot_pos[static_cast<std::size_t>(slot_id)] = 0;
-    }
-}
-
-void Runtime::set_slot_pages(int32_t slot_id, std::span<const int32_t> page_ids) {
-    State& st = *state_;
-    SEPPIA_CHECK(slot_id >= 0 && slot_id < st.max_slots,
-                 "muse_glimmer::set_slot_pages: slot_id out of range");
-    SEPPIA_CHECK(static_cast<int>(page_ids.size()) <= st.max_pages_per_slot,
-                 "muse_glimmer::set_slot_pages: page_ids exceeds max_pages_per_slot");
-    st.host_slot_pages[static_cast<std::size_t>(slot_id)].assign(page_ids.begin(), page_ids.end());
-    if (!page_ids.empty()) {
-        int32_t* dst =
-            st.dev_block_tables + static_cast<int64_t>(slot_id) * st.max_pages_per_slot;
-        upload_i32_pinned(dst, page_ids, stream_.get());
-    }
-}
-
-void Runtime::set_slot_modifiers(int32_t slot_id, const Sampling& sampling,
-                                 std::span<const int32_t> history_tokens) {
-    state_->batch_sampler.set_slot_modifiers(slot_id, sampling, history_tokens, stream_.get());
-}
-
-void Runtime::copy_slot(SlotRef dst, SlotRef src) {
-    State& st = *state_;
-    Stream s = stream_.get();
-    flush_pending_swa_if_needed(s);
-    const int dst_id = dst.kind == SlotKind::checkpoint ? (st.max_slots + dst.id) : dst.id;
-    const int src_id = src.kind == SlotKind::checkpoint ? (st.max_slots + src.id) : src.id;
-    SEPPIA_CHECK(dst_id >= 0 && dst_id < st.max_slots + st.checkpoint_slots && src_id >= 0 &&
-                     src_id < st.max_slots + st.checkpoint_slots,
-                 "muse_glimmer::copy_slot: slot_id out of range");
+    const int dst_id = slots_.resolve_phys_slot(dst);
+    const int src_id = slots_.resolve_phys_slot(src);
     if (dst_id == src_id) return;
-    if (st.num_swa > 0 && st.swa_ring_slot_stride_bytes > 0) {
-        const std::size_t ring_b = static_cast<std::size_t>(st.swa_ring_slot_stride_bytes);
-        const int64_t doff = static_cast<int64_t>(dst_id) * st.swa_ring_slot_stride_bytes;
-        const int64_t soff = static_cast<int64_t>(src_id) * st.swa_ring_slot_stride_bytes;
-        for (int swa = 0; swa < st.num_swa; ++swa) {
+    if (num_swa_ > 0 && swa_ring_slot_stride_bytes_ > 0) {
+        const std::size_t ring_b = static_cast<std::size_t>(swa_ring_slot_stride_bytes_);
+        const int64_t doff = static_cast<int64_t>(dst_id) * swa_ring_slot_stride_bytes_;
+        const int64_t soff = static_cast<int64_t>(src_id) * swa_ring_slot_stride_bytes_;
+        for (int swa = 0; swa < num_swa_; ++swa) {
             const auto si = static_cast<std::size_t>(swa);
-            CUDA_CHECK(cudaMemcpyAsync(static_cast<std::byte*>(st.swa_k_ring[si]) + doff,
-                                       static_cast<const std::byte*>(st.swa_k_ring[si]) + soff,
+            CUDA_CHECK(cudaMemcpyAsync(static_cast<std::byte*>(swa_k_ring_[si]) + doff,
+                                       static_cast<const std::byte*>(swa_k_ring_[si]) + soff,
                                        ring_b, cudaMemcpyDeviceToDevice, s));
-            CUDA_CHECK(cudaMemcpyAsync(static_cast<std::byte*>(st.swa_v_ring[si]) + doff,
-                                       static_cast<const std::byte*>(st.swa_v_ring[si]) + soff,
+            CUDA_CHECK(cudaMemcpyAsync(static_cast<std::byte*>(swa_v_ring_[si]) + doff,
+                                       static_cast<const std::byte*>(swa_v_ring_[si]) + soff,
                                        ring_b, cudaMemcpyDeviceToDevice, s));
         }
     }
-    if (kv::is_sealed(st.kv_fmt) && st.num_full > 0) {
-        const ArchParams& arch = weights_->arch;
-        const std::size_t sink_b =
-            kernels::attn::gqa_seal_sink_bytes(arch.kv_heads, arch.head_dim);
-        const std::size_t win_b =
-            kernels::attn::gqa_seal_win_bytes(arch.kv_heads, arch.head_dim);
-        const int64_t ds = static_cast<int64_t>(dst_id) * st.sink_slot_stride;
-        const int64_t ss = static_cast<int64_t>(src_id) * st.sink_slot_stride;
-        const int64_t dw = static_cast<int64_t>(dst_id) * st.win_slot_stride;
-        const int64_t sw = static_cast<int64_t>(src_id) * st.win_slot_stride;
-        for (int f = 0; f < st.num_full; ++f) {
-            const auto fi = static_cast<std::size_t>(f);
-            if (st.kv_k_sink[fi] != nullptr && sink_b > 0) {
-                CUDA_CHECK(cudaMemcpyAsync(static_cast<std::byte*>(st.kv_k_sink[fi]) + ds,
-                                           static_cast<const std::byte*>(st.kv_k_sink[fi]) + ss,
-                                           sink_b, cudaMemcpyDeviceToDevice, s));
-                CUDA_CHECK(cudaMemcpyAsync(static_cast<std::byte*>(st.kv_v_sink[fi]) + ds,
-                                           static_cast<const std::byte*>(st.kv_v_sink[fi]) + ss,
-                                           sink_b, cudaMemcpyDeviceToDevice, s));
-            }
-            if (st.kv_k_win[fi] != nullptr && win_b > 0) {
-                CUDA_CHECK(cudaMemcpyAsync(static_cast<std::byte*>(st.kv_k_win[fi]) + dw,
-                                           static_cast<const std::byte*>(st.kv_k_win[fi]) + sw,
-                                           win_b, cudaMemcpyDeviceToDevice, s));
-                CUDA_CHECK(cudaMemcpyAsync(static_cast<std::byte*>(st.kv_v_win[fi]) + dw,
-                                           static_cast<const std::byte*>(st.kv_v_win[fi]) + sw,
-                                           win_b, cudaMemcpyDeviceToDevice, s));
-            }
-        }
-    }
+    kv_.copy_seal_slot(dst_id, src_id, s);
+    slots_.copy_slot_meta(dst_id, src_id);
 }
 
-void Runtime::copy_kv_pages(std::span<const int32_t> dst_pages,
-                            std::span<const int32_t> src_pages) {
-    SEPPIA_CHECK(dst_pages.size() == src_pages.size(),
-                 "muse_glimmer::copy_kv_pages: size mismatch");
-    if (dst_pages.empty()) return;
-    State& st = *state_;
-    const KvLayerBytes pb =
-        single_full_layer_kv_bytes(st.kv_fmt, kernels::attn::k_kv_page_tokens, weights_->arch);
-    Stream s = stream_.get();
-    for (std::size_t i = 0; i < dst_pages.size(); ++i) {
-        const int32_t dst_pid = dst_pages[i];
-        const int32_t src_pid = src_pages[i];
-        SEPPIA_CHECK(dst_pid >= 0 && dst_pid < st.mapped_kv_pages && src_pid >= 0 &&
-                         src_pid < st.mapped_kv_pages,
-                     "muse_glimmer::copy_kv_pages: page_id out of range");
-        if (dst_pid == src_pid) continue;
-        const auto du = static_cast<std::size_t>(dst_pid);
-        const auto su = static_cast<std::size_t>(src_pid);
-        for (int f = 0; f < st.num_full; ++f) {
-            const auto fi = static_cast<std::size_t>(f);
-            if (pb.k > 0) {
-                CUDA_CHECK(cudaMemcpyAsync(static_cast<std::byte*>(st.kv_k[fi]) + du * pb.k,
-                                           static_cast<const std::byte*>(st.kv_k[fi]) + su * pb.k,
-                                           pb.k, cudaMemcpyDeviceToDevice, s));
-            }
-            if (pb.v > 0) {
-                CUDA_CHECK(cudaMemcpyAsync(static_cast<std::byte*>(st.kv_v[fi]) + du * pb.v,
-                                           static_cast<const std::byte*>(st.kv_v[fi]) + su * pb.v,
-                                           pb.v, cudaMemcpyDeviceToDevice, s));
-            }
-            if (pb.aux > 0) {
-                CUDA_CHECK(cudaMemcpyAsync(static_cast<std::byte*>(st.kv_aux[fi]) + du * pb.aux,
-                                           static_cast<const std::byte*>(st.kv_aux[fi]) +
-                                               su * pb.aux,
-                                           pb.aux, cudaMemcpyDeviceToDevice, s));
-            }
-        }
-    }
+void Model::copy_kv_pages(std::span<const int32_t> dst_pages, std::span<const int32_t> src_pages) {
+    kv_.copy_kv_pages(dst_pages, src_pages, stream_.get());
 }
 
-void Runtime::prepare_transfer(Stream stream, std::optional<SlotRef> state_slot) {
+void Model::prepare_transfer(Stream stream, std::optional<SlotRef> state_slot) {
     if (state_slot.has_value()) {
         flush_pending_swa_if_needed(stream);
     }
 }
 
-bool Runtime::describe_state_bundle(std::span<const int32_t> page_ids,
-                                    std::optional<SlotRef> state_slot,
-                                    StateBundle& out_bundle) const {
+bool Model::describe_state_bundle(std::span<const int32_t> page_ids,
+                                  std::optional<SlotRef> state_slot,
+                                  StateBundle& out_bundle) const {
     out_bundle = StateBundle{};
-    if (!state_ || !weights_) return false;
-    describe_muse_glimmer_segments(*state_, weights_->arch, page_ids, state_slot,
-                                   out_bundle.vram_segments);
+    std::optional<int> phys_slot;
+    if (state_slot.has_value()) {
+        phys_slot = slots_.resolve_phys_slot(*state_slot);
+    }
+    out_bundle.vram_segments.segments.reserve(
+        static_cast<std::size_t>(kv_.num_layers) * 3u +
+        (phys_slot.has_value() ? static_cast<std::size_t>(num_swa_) * 2u : 0u));
+    kv_.describe_kv_segments(page_ids, phys_slot, out_bundle.vram_segments);
+    if (phys_slot.has_value() && num_swa_ > 0 && swa_ring_slot_stride_bytes_ > 0) {
+        const std::size_t ring_b = static_cast<std::size_t>(swa_ring_slot_stride_bytes_);
+        const std::size_t off = static_cast<std::size_t>(*phys_slot) * ring_b;
+        for (int s = 0; s < num_swa_; ++s) {
+            const auto si = static_cast<std::size_t>(s);
+            out_bundle.vram_segments.push(static_cast<std::byte*>(swa_k_ring_[si]) + off, ring_b);
+            out_bundle.vram_segments.push(static_cast<std::byte*>(swa_v_ring_[si]) + off, ring_b);
+        }
+    }
     out_bundle.host_mirror_bytes = host_kv_pages_bytes(page_ids);
     out_bundle.requires_host_visible_sync = (out_bundle.host_mirror_bytes > 0);
     out_bundle.family_magic = k_state_bundle_magic;
@@ -960,86 +746,75 @@ bool Runtime::describe_state_bundle(std::span<const int32_t> page_ids,
         out_bundle.slot_metadata = {
             static_cast<int32_t>(k_state_bundle_magic),
             static_cast<int32_t>(k_state_bundle_schema_version),
-            static_cast<int32_t>(state_->kv_fmt),
-            state_->num_swa,
-            state_->num_full,
-            weights_->arch.sliding_window_tokens,
+            static_cast<int32_t>(kv_.format),
+            num_swa_,
+            kv_.num_layers,
+            arch_.sliding_window_tokens,
         };
     }
     return !out_bundle.empty();
 }
 
-void Runtime::finalize_unpack(Stream stream, std::optional<SlotRef> state_slot) {
+void Model::finalize_unpack(Stream stream, std::optional<SlotRef> state_slot) {
     (void)stream;
     (void)state_slot;
 }
 
-bool Runtime::apply_slot_metadata(SlotRef state_slot, std::span<const int32_t> metadata) {
-    if (!state_ || !weights_) return false;
-    const State& st = *state_;
+bool Model::apply_slot_metadata(SlotRef state_slot, std::span<const int32_t> metadata) {
     const int limit =
-        state_slot.kind == SlotKind::checkpoint ? st.checkpoint_slots : st.max_slots;
+        state_slot.kind == SlotKind::checkpoint ? slots_.checkpoint_slots : slots_.max_slots;
     if (state_slot.id < 0 || state_slot.id >= limit) {
         return false;
     }
     const bool has_slot_state =
-        batch_branch_mode(st.num_swa, st.kv_fmt) == BranchMode::checkpointed;
+        batch_branch_mode(num_swa_, kv_.format) == BranchMode::checkpointed;
     if (metadata.empty()) return !has_slot_state;
     if (metadata.size() != k_slot_metadata_words) return false;
     if (static_cast<uint32_t>(metadata[0]) != k_state_bundle_magic) return false;
     if (static_cast<uint32_t>(metadata[1]) != k_state_bundle_schema_version) return false;
-    if (metadata[2] != static_cast<int32_t>(st.kv_fmt)) return false;
-    if (metadata[3] != st.num_swa) return false;
-    if (metadata[4] != st.num_full) return false;
-    if (metadata[5] != weights_->arch.sliding_window_tokens) return false;
+    if (metadata[2] != static_cast<int32_t>(kv_.format)) return false;
+    if (metadata[3] != num_swa_) return false;
+    if (metadata[4] != kv_.num_layers) return false;
+    if (metadata[5] != arch_.sliding_window_tokens) return false;
     return true;
 }
 
-bool Runtime::sleep_to_ram(std::size_t ram_floor_bytes) {
-    flush_pending_swa_if_needed(stream_.get());
-    invalidate_step_graphs();
-    if (vision_) vision_->release_scratch();
-    if (!weights_->heap.can_park_to_host()) return false;
-    return weights_->heap.park_to_host(stream_.get(), ram_floor_bytes);
+bool Model::sleep_to_ram(std::size_t ram_floor_bytes) {
+    return model::sleep_heap_to_ram(
+        weight_heap_, ram_floor_bytes, stream_.get(),
+        [this](Stream s) { flush_pending_swa_if_needed(s); },
+        [this] { clear_caches(); });
 }
 
-std::size_t Runtime::vision_encode_scratch_bytes(
-    std::span<const PromptImage> images) const {
+std::size_t Model::vision_encode_scratch_bytes(std::span<const PromptImage> images) const {
     return measure_vision_request(images, vision_.get());
 }
 
-bool Runtime::wake_from_ram() {
-    if (!weights_->heap.is_parked()) return true;
-    return weights_->heap.restore_from_host(stream_.get());
+bool Model::wake_from_ram() {
+    return model::wake_heap_from_ram(weight_heap_, stream_.get());
 }
 
-void Runtime::clear_caches() {
-    invalidate_step_graphs();
-    if (state_) {
-        state_->prefill_io_arena.resize(0, stream_.get());
-        state_->prefill_tok_dev = nullptr;
-        state_->prefill_emb_dev = nullptr;
-        state_->prefill_chunk_cap = 0;
-        state_->prefill_taps_arena.resize(0, stream_.get());
-        state_->dev_prefill_taps = nullptr;
-        state_->dev_prefill_taps_cap_rows = 0;
-    }
-    if (vision_) vision_->release_scratch();
-    if (drafter_) drafter_->clear_caches();
+void Model::clear_caches() {
+    model::clear_runtime_caches(
+        [this] { invalidate_step_graphs(); },
+        [this] {
+            if (vision_) vision_->release_scratch();
+        },
+        drafter_,
+        [this] {
+            prefill_io_arena_.resize(0, stream_.get());
+            prefill_tok_dev_ = nullptr;
+            prefill_emb_dev_ = nullptr;
+            prefill_chunk_cap_ = 0;
+            prefill_taps_arena_.resize(0, stream_.get());
+            dev_prefill_taps_ = nullptr;
+            dev_prefill_taps_cap_rows_ = 0;
+        });
 }
 
-KvMemoryStats Runtime::kv_memory_stats() const noexcept {
-    const State& st = *state_;
-    std::size_t committed = st.swa_ring_arena.capacity_bytes();
-    std::size_t reserved = st.swa_ring_arena.capacity_bytes();
-    for (int f = 0; f < st.num_full; ++f) {
-        const auto fi = static_cast<std::size_t>(f);
-        committed += st.kv_k_heaps[fi].mapped_bytes() + st.kv_v_heaps[fi].mapped_bytes() +
-                     st.kv_aux_heaps[fi].mapped_bytes();
-        reserved += st.kv_k_heaps[fi].reserved_bytes() + st.kv_v_heaps[fi].reserved_bytes() +
-                    st.kv_aux_heaps[fi].reserved_bytes();
-    }
-    return KvMemoryStats{committed, reserved};
+KvMemoryStats Model::kv_memory_stats() const noexcept {
+    const std::size_t swa_bytes = swa_ring_arena_.capacity_bytes();
+    return kv_.kv_memory_stats(swa_bytes, swa_bytes);
 }
 
 }  // namespace seppia::models::muse_glimmer

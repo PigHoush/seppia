@@ -169,7 +169,11 @@ gpu::ModelFootprint probe_footprint(const FootprintProbeInput& in) {
                              eff.weight_policy && eff.weight_policy->is_embed_host);
     };
     gpu::ModelFootprint fp = probe_standard_footprint(
-        eff, k_qwen35_schema, nullptr, select, {.reload_tied_head = true, .native_host_only = true}, adapters);
+        eff, k_qwen35_schema, nullptr, select,
+        {.reload_tied_head = true,
+         .native_host_only = true,
+         .fold_policy = {.native_fp8 = true, .fold_scratch = k_lora_fold_scratch_bytes}},
+        adapters);
     const int eff_prefill_chunk =
         cfg.max_position_embeddings > 0
             ? std::clamp(in.profile.prefill_chunk_tokens, 64,
@@ -184,48 +188,35 @@ gpu::ModelFootprint probe_footprint(const FootprintProbeInput& in) {
         fp.prefill.minimum_bytes,
         estimate_prefill_scratch_bytes(min_prefill_chunk, cfg.hidden));
     fp.prefill = {minimum, std::max(minimum, full_prefill_bytes)};
-    const bool has_fp8 =
-        in.facts.cc_major > 0
-            ? in.facts.has_fp8
-            : (in.profile.precision.kv == kv::Format::fp8 ||
-               in.profile.precision.dense == weights::DenseFormat::fp8 ||
-               in.profile.precision.dense == weights::DenseFormat::mxfp8);
-    const kv::Format default_kv = has_fp8 ? kv::Format::fp8 : kv::Format::int8;
-    fp.default_kv_format = default_kv;
-    fp.prefer_default_kv_format = true;
     fp.kv_backing = gpu::KvBacking::vmm_when_growing;
-    const std::size_t full_layers = static_cast<std::size_t>(full_layer_count(cfg));
-    const std::size_t sampler_slot_bytes = sampler_per_slot_state_bytes(cfg.vocab_size);
-    const std::size_t sampler_verify_row = sampler_per_verify_row_bytes(cfg.vocab_size);
-    for (std::size_t i = 0; i < kv::k_format_count; ++i) {
-        const auto fmt = static_cast<kv::Format>(i);
-        fp.kv_fallback[i] = default_kv;
-        if (!supports_kv_format(fmt)) {
-            fp.kv_by_format[i] = gpu::KvFormatFootprint{};
-            continue;
-        }
-        const int page_tokens = kernels::attn::k_kv_page_tokens;
-        const KvPlaneBytes page_pb = layer_kv_bytes(fmt, page_tokens, cfg);
-        auto& kv_fp = fp.kv_by_format[i];
-        kv_fp = gpu::KvFormatFootprint::layered(
-            page_tokens, full_layers, page_pb.k, page_pb.v, page_pb.aux);
-        const std::size_t fmt_ckpt_bytes = estimate_checkpoint_state_bytes(cfg, fmt);
-        const bool fmt_has_ckpt = gdn_layer_count(cfg) > 0 || kv::is_sealed(fmt);
-        kv_fp.has_slot_checkpoints = fmt_has_ckpt;
-        kv_fp.bytes_per_checkpoint = fmt_has_ckpt ? fmt_ckpt_bytes : std::size_t{0};
-        kv_fp.bytes_per_slot_state =
-            std::max(fp.bytes_per_slot_state, fmt_ckpt_bytes) + sampler_slot_bytes;
-        kv_fp.bytes_per_verify_row =
-            estimate_spec_verify_row_bytes(cfg, fmt, fp.drafter.tap_count) + sampler_verify_row;
-        kv_fp.vmm_grow_chunk_bytes = std::size_t{2} << 20;
-    }
+    const int full_layers = full_layer_count(cfg);
+    const std::size_t gdn_ckpt_bytes =
+        static_cast<std::size_t>(std::max(0, gdn_layer_count(cfg))) *
+        (2u * math::align_up(gdn_conv_elems(cfg), std::size_t{64}) +
+         math::align_up(gdn_rec_elems(cfg), std::size_t{64})) *
+        sizeof(float);
+    const std::size_t seal_verify_extra =
+        static_cast<std::size_t>(std::max(0, full_layers)) * 2u *
+        static_cast<std::size_t>(cfg.kv_heads * cfg.head_dim) * sizeof(uint16_t);
+    models::finalize_family_footprint(
+        fp,
+        models::FamilyFootprintSpec{
+            .kv_layout = models::KvLayoutKind::gqa_qsa,
+            .supported_kv_mask = static_cast<std::uint32_t>(k_gqa_kv_mask),
+            .prefer_default_kv = true,
+            .full_layers = full_layers,
+            .page_tokens = kernels::attn::k_kv_page_tokens,
+            .family_checkpoint_bytes = gdn_ckpt_bytes,
+            .family_has_checkpoints = gdn_layer_count(cfg) > 0,
+            .family_verify_row_bytes =
+                estimate_spec_verify_row_bytes(cfg, kv::Format::bf16, fp.drafter.tap_count),
+            .seal_verify_row_extra_bytes = seal_verify_extra,
+            .vmm_grow_chunk_bytes = std::size_t{2} << 20,
+            .min_prefill_chunk_tokens = min_prefill_chunk,
+        },
+        eff);
     const kv::Format probe_kv_fmt =
         supports_kv_format(in.profile.precision.kv) ? in.profile.precision.kv : fp.default_kv_format;
-    const auto& probe_kv = fp.kv_by_format[static_cast<std::size_t>(probe_kv_fmt)];
-    fp.has_slot_checkpoints = probe_kv.has_slot_checkpoints.value_or(false);
-    fp.bytes_per_checkpoint = probe_kv.bytes_per_checkpoint;
-    fp.bytes_per_slot_state = probe_kv.bytes_per_slot_state;
-    fp.bytes_per_verify_row = probe_kv.bytes_per_verify_row;
     if (cfg.has_mtp && in.has_drafter && fp.drafter.native == draft::Kind::mtp) {
         const int page_toks = kernels::attn::k_kv_page_tokens;
         const KvPlaneBytes mtp_pb = layer_kv_bytes(probe_kv_fmt, page_toks, cfg);

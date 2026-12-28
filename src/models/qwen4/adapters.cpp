@@ -1,10 +1,13 @@
 #include "models/qwen4/adapters.h"
 
 #include "core/checked.h"
+#include "models/common/adapter_stage.h"
 #include "models/common/exl3_host.h"
+#include "models/common/footprint.h"
 #include "models/common/weight_layout.h"
 #include "models/qwen4/arch.h"
 
+#include <initializer_list>
 #include <optional>
 #include <utility>
 #include <vector>
@@ -16,20 +19,12 @@ bool has_hf_linear(const checkpoint::Bundle& bundle, std::string_view weight_nam
            model::has_exl3_module(bundle, lora::strip_weight_suffix(weight_name));
 }
 
-std::string detect_hf_prefix(const checkpoint::Bundle& bundle) {
-    if (bundle.container() == weights::Container::gguf) return {};
-    return has_hf_linear(bundle, "model.language_model.embed_tokens.weight")
-               ? "model.language_model." : "model.";
-}
-
 namespace {
 
-struct LoraMap {
-    const checkpoint::Bundle* bundle = nullptr;
-    bool is_gguf = false;
-    std::string hf_prefix;
-    std::string embed_name;
-    std::string head_name;
+constexpr std::uint32_t k_layer_full = 1u << 0;
+constexpr std::uint32_t k_layer_gdn = 1u << 1;
+
+struct AdapterDims {
     int num_layers = 0;
     int full_iv = 0;
     int q_rows = 0;
@@ -41,150 +36,130 @@ struct LoraMap {
     int hc_lowrank = 0;
 };
 
-std::optional<lora::Alias> resolve_lora_alias(const void* ctx, std::string_view raw_key) {
-    const auto& m = *static_cast<const LoraMap*>(ctx);
-    const std::string_view key = lora::strip_weight_suffix(raw_key);
-
-    if (key == "lm_head" || key == "output") return lora::Alias{m.head_name, 0, false};
-    if (key == "embed_tokens" || key == "token_embd") return lora::Alias{m.embed_name, 0, false};
-    if (key == "output_hc_up" || key == "hyper_connection_mixer.input_mix_weight_up") {
-        return lora::Alias{m.is_gguf ? std::string("output_hc_up.weight")
-                                     : (m.hf_prefix + "hyper_connection_mixer.input_mix_weight_up.weight"),
-                           0, false};
-    }
-    if (key == "output_hc_down" || key == "hyper_connection_mixer.input_mix_weight_down") {
-        return lora::Alias{m.is_gguf ? std::string("output_hc_down.weight")
-                                     : (m.hf_prefix + "hyper_connection_mixer.input_mix_weight_down.weight"),
-                           0, false};
-    }
-
+std::optional<lora::Alias> resolve_qwen4_alias(const void* ctx, std::string_view raw_key) {
+    const auto& table = *static_cast<const lora::AliasTable*>(ctx);
+    const std::string_view key = lora::strip_prefixes(lora::strip_weight_suffix(raw_key));
     int il = 0;
     std::string_view part;
-    if (!lora::parse_layer_key(key, m.num_layers, il, part)) return std::nullopt;
-    const std::string gp = "blk." + std::to_string(il) + ".";
-    const std::string hp = m.hf_prefix + "layers." + std::to_string(il) + ".";
-    auto target = [&](std::string_view g, std::string_view h) -> std::string {
-        return m.is_gguf ? (gp + std::string(g)) : (hp + std::string(h));
-    };
-
-    if (is_full_attn(il, m.full_iv)) {
-        const bool fused_qkv = m.is_gguf && m.bundle->contains(gp + "attn_qkv.weight");
-        if (part == "attn_q" || part == "self_attn.q_proj") {
-            return lora::Alias{fused_qkv ? (gp + "attn_qkv.weight")
-                                         : target("attn_q.weight", "self_attn.q_proj.weight"),
-                               0, false};
+    if (lora::parse_layer_key(key, table.num_layers, il, part)) {
+        const std::string gp = "blk." + std::to_string(il) + ".";
+        if (part == "ffn_gate_exps" || part == "mlp.experts.gate_proj" ||
+            part == "mlp.experts.w1") {
+            return lora::Alias{gp + "ffn_gate_exps.weight", 0, false};
         }
-        if (part == "attn_k" || part == "self_attn.k_proj") {
-            return lora::Alias{fused_qkv ? (gp + "attn_qkv.weight")
-                                         : target("attn_k.weight", "self_attn.k_proj.weight"),
-                               fused_qkv ? m.q_rows : 0, false};
+        if (part == "ffn_up_exps" || part == "mlp.experts.up_proj" || part == "mlp.experts.w3") {
+            return lora::Alias{gp + "ffn_up_exps.weight", 0, false};
         }
-        if (part == "attn_v" || part == "self_attn.v_proj") {
-            return lora::Alias{fused_qkv ? (gp + "attn_qkv.weight")
-                                         : target("attn_v.weight", "self_attn.v_proj.weight"),
-                               fused_qkv ? (m.q_rows + m.kv_rows) : 0, false};
-        }
-        if (part == "attn_output" || part == "self_attn.o_proj") {
-            return lora::Alias{target("attn_output.weight", "self_attn.o_proj.weight"), 0, false};
-        }
-        if (part == "indexer.q_proj" || part == "self_attn.indexer.q_proj") {
-            return lora::Alias{target("indexer.q_proj.weight", "self_attn.indexer.index_qk_proj.weight"),
-                               0, false};
-        }
-        if (part == "indexer.k_proj" || part == "self_attn.indexer.k_proj") {
-            return lora::Alias{target("indexer.k_proj.weight", "self_attn.indexer.index_qk_proj.weight"),
-                               m.is_gguf ? 0 : m.idx_q_rows, false};
-        }
-    } else {
-        const bool fused_qkv_z = m.is_gguf && m.bundle->contains(gp + "attn_qkv_gate.weight");
-        const bool fused_ba = m.is_gguf && m.bundle->contains(gp + "ssm_beta_alpha.weight");
-        if (part == "attn_qkv" || part == "linear_attn.in_proj_qkv") {
-            return lora::Alias{fused_qkv_z ? (gp + "attn_qkv_gate.weight")
-                                           : target("attn_qkv.weight", "linear_attn.in_proj_qkv.weight"),
-                               0, false};
-        }
-        if (part == "attn_gate" || part == "linear_attn.in_proj_z") {
-            return lora::Alias{fused_qkv_z ? (gp + "attn_qkv_gate.weight")
-                                           : target("attn_gate.weight", "linear_attn.in_proj_z.weight"),
-                               fused_qkv_z ? m.gdn_qkv_dim : 0, false};
-        }
-        if (part == "linear_attn.in_proj_qkvz" && fused_qkv_z) {
-            return lora::Alias{gp + "attn_qkv_gate.weight", 0, false};
-        }
-        if (part == "ssm_beta" || part == "linear_attn.in_proj_b") {
-            return lora::Alias{fused_ba ? (gp + "ssm_beta_alpha.weight")
-                                        : target("ssm_beta.weight", "linear_attn.in_proj_b.weight"),
-                               0, false};
-        }
-        if (part == "ssm_alpha" || part == "linear_attn.in_proj_a") {
-            return lora::Alias{fused_ba ? (gp + "ssm_beta_alpha.weight")
-                                        : target("ssm_alpha.weight", "linear_attn.in_proj_a.weight"),
-                               fused_ba ? m.gdn_v_heads : 0, false};
-        }
-        if (part == "ssm_out" || part == "linear_attn.out_proj") {
-            return lora::Alias{target("ssm_out.weight", "linear_attn.out_proj.weight"), 0, false};
+        if (part == "ffn_down_exps" || part == "mlp.experts.down_proj" ||
+            part == "mlp.experts.w2") {
+            return lora::Alias{gp + "ffn_down_exps.weight", 0, false};
         }
     }
-
-    if (part == "ffn_gate_shexp" || part == "mlp.shared_expert.gate_proj" ||
-        part == "mlp.gate_proj") {
-        return lora::Alias{target("ffn_gate_shexp.weight", "mlp.shared_expert.gate_proj.weight"),
-                           0, false};
-    }
-    if (part == "ffn_up_shexp" || part == "mlp.shared_expert.up_proj" || part == "mlp.up_proj") {
-        return lora::Alias{target("ffn_up_shexp.weight", "mlp.shared_expert.up_proj.weight"),
-                           0, false};
-    }
-    if (part == "ffn_down_shexp" || part == "mlp.shared_expert.down_proj" ||
-        part == "mlp.down_proj") {
-        return lora::Alias{target("ffn_down_shexp.weight", "mlp.shared_expert.down_proj.weight"),
-                           0, false};
-    }
-    if (part == "ffn_gate_inp_shexp" || part == "mlp.shared_expert_gate") {
-        return lora::Alias{target("ffn_gate_inp_shexp.weight", "mlp.shared_expert_gate.weight"),
-                           0, false};
-    }
-    if (part == "ffn_gate_exps" || part == "mlp.experts.gate_proj" || part == "mlp.experts.w1") {
-        return lora::Alias{gp + "ffn_gate_exps.weight", 0, false};
-    }
-    if (part == "ffn_up_exps" || part == "mlp.experts.up_proj" || part == "mlp.experts.w3") {
-        return lora::Alias{gp + "ffn_up_exps.weight", 0, false};
-    }
-    if (part == "ffn_down_exps" || part == "mlp.experts.down_proj" || part == "mlp.experts.w2") {
-        return lora::Alias{gp + "ffn_down_exps.weight", 0, false};
-    }
-    auto map_hc = [&](std::string_view g_pfx, std::string_view h_pfx) -> std::optional<lora::Alias> {
-        const std::string fused_name = gp + std::string(g_pfx) + "_down_inject.weight";
-        const bool fused_di = m.is_gguf && m.bundle->contains(fused_name);
-        if (part == std::string(g_pfx) + "_up" ||
-            part == std::string(h_pfx) + ".input_mix_weight_up") {
-            return lora::Alias{target(std::string(g_pfx) + "_up.weight",
-                                      std::string(h_pfx) + ".input_mix_weight_up.weight"),
-                               0, false};
-        }
-        if (part == std::string(g_pfx) + "_down" ||
-            part == std::string(h_pfx) + ".input_mix_weight_down") {
-            return lora::Alias{fused_di ? fused_name
-                                        : target(std::string(g_pfx) + "_down.weight",
-                                                 std::string(h_pfx) + ".input_mix_weight_down.weight"),
-                               0, false};
-        }
-        if (part == std::string(g_pfx) + "_inject" ||
-            part == std::string(h_pfx) + ".block_inject_weight") {
-            return lora::Alias{fused_di ? fused_name
-                                        : target(std::string(g_pfx) + "_inject.weight",
-                                                 std::string(h_pfx) + ".block_inject_weight.weight"),
-                               fused_di ? m.hc_lowrank : 0, false};
-        }
-        return std::nullopt;
-    };
-    if (auto a = map_hc("hc_attn", "attn_hyper_connection")) return a;
-    if (auto a = map_hc("hc_ffn", "mlp_hyper_connection")) return a;
-    return std::nullopt;
+    return table.resolve(raw_key);
 }
 
-std::vector<lora::Linear> collect_dense_linears(const LoraMap& m, const ModelConfig& model,
-                                                bool is_embed_host) {
+lora::AliasTable build_alias_table(const checkpoint::Bundle& bundle, bool is_gguf,
+                                   const std::string& hf_prefix, const std::string& embed_name,
+                                   const std::string& head_name, const AdapterDims& d) {
+    lora::AliasTable t{};
+    t.bundle = &bundle;
+    t.is_gguf = is_gguf;
+    t.hf_prefix = hf_prefix;
+    t.num_layers = d.num_layers;
+    t.layer_kind_bit = [iv = d.full_iv](int il) noexcept -> std::uint32_t {
+        return is_full_attn(il, iv) ? k_layer_full : k_layer_gdn;
+    };
+
+    const std::string hc_up =
+        is_gguf ? std::string("output_hc_up.weight")
+                : (hf_prefix + "hyper_connection_mixer.input_mix_weight_up.weight");
+    const std::string hc_dn =
+        is_gguf ? std::string("output_hc_down.weight")
+                : (hf_prefix + "hyper_connection_mixer.input_mix_weight_down.weight");
+    t.globals = {
+        {"lm_head", head_name, 0, false},
+        {"output", head_name, 0, false},
+        {"embed_tokens", embed_name, 0, false},
+        {"token_embd", embed_name, 0, false},
+        {"output_hc_up", hc_up, 0, false},
+        {"hyper_connection_mixer.input_mix_weight_up", hc_up, 0, false},
+        {"output_hc_down", hc_dn, 0, false},
+        {"hyper_connection_mixer.input_mix_weight_down", hc_dn, 0, false},
+    };
+
+    auto add_rules = [&](std::initializer_list<std::string_view> aliases, std::string_view gguf_n,
+                         std::string_view hf_n, std::uint32_t mask, std::string_view fused = {},
+                         int fused_off = 0, bool fuse_gguf = true, bool fuse_hf = false) {
+        for (std::string_view a : aliases) {
+            t.layer_rules.push_back(lora::LayerAliasRule{
+                .alias = std::string(a),
+                .gguf_name = std::string(gguf_n),
+                .hf_name = std::string(hf_n),
+                .fused_name = std::string(fused),
+                .fused_row_offset = fused_off,
+                .fuse_on_gguf = fuse_gguf,
+                .fuse_on_hf = fuse_hf,
+                .layer_mask_bit = mask,
+            });
+        }
+    };
+
+    add_rules({"attn_q", "self_attn.q_proj"}, "attn_q.weight", "self_attn.q_proj.weight",
+              k_layer_full, "attn_qkv.weight", 0);
+    add_rules({"attn_k", "self_attn.k_proj"}, "attn_k.weight", "self_attn.k_proj.weight",
+              k_layer_full, "attn_qkv.weight", d.q_rows);
+    add_rules({"attn_v", "self_attn.v_proj"}, "attn_v.weight", "self_attn.v_proj.weight",
+              k_layer_full, "attn_qkv.weight", d.q_rows + d.kv_rows);
+    add_rules({"attn_output", "self_attn.o_proj"}, "attn_output.weight", "self_attn.o_proj.weight",
+              k_layer_full);
+    add_rules({"indexer.q_proj", "self_attn.indexer.q_proj"}, "indexer.q_proj.weight",
+              "self_attn.indexer.index_qk_proj.weight", k_layer_full);
+    add_rules({"indexer.k_proj", "self_attn.indexer.k_proj"}, "indexer.k_proj.weight",
+              "self_attn.indexer.index_qk_proj.weight", k_layer_full,
+              "self_attn.indexer.index_qk_proj.weight", d.idx_q_rows, false, true);
+
+    add_rules({"attn_qkv", "linear_attn.in_proj_qkv"}, "attn_qkv.weight",
+              "linear_attn.in_proj_qkv.weight", k_layer_gdn, "attn_qkv_gate.weight", 0);
+    add_rules({"attn_gate", "linear_attn.in_proj_z"}, "attn_gate.weight",
+              "linear_attn.in_proj_z.weight", k_layer_gdn, "attn_qkv_gate.weight", d.gdn_qkv_dim);
+    add_rules({"linear_attn.in_proj_qkvz"}, "", "", k_layer_gdn, "attn_qkv_gate.weight", 0);
+    add_rules({"ssm_beta", "linear_attn.in_proj_b"}, "ssm_beta.weight",
+              "linear_attn.in_proj_b.weight", k_layer_gdn, "ssm_beta_alpha.weight", 0);
+    add_rules({"ssm_alpha", "linear_attn.in_proj_a"}, "ssm_alpha.weight",
+              "linear_attn.in_proj_a.weight", k_layer_gdn, "ssm_beta_alpha.weight", d.gdn_v_heads);
+    add_rules({"ssm_out", "linear_attn.out_proj"}, "ssm_out.weight", "linear_attn.out_proj.weight",
+              k_layer_gdn);
+
+    add_rules({"ffn_gate_shexp", "mlp.shared_expert.gate_proj", "mlp.gate_proj"},
+              "ffn_gate_shexp.weight", "mlp.shared_expert.gate_proj.weight", 0u);
+    add_rules({"ffn_up_shexp", "mlp.shared_expert.up_proj", "mlp.up_proj"}, "ffn_up_shexp.weight",
+              "mlp.shared_expert.up_proj.weight", 0u);
+    add_rules({"ffn_down_shexp", "mlp.shared_expert.down_proj", "mlp.down_proj"},
+              "ffn_down_shexp.weight", "mlp.shared_expert.down_proj.weight", 0u);
+    add_rules({"ffn_gate_inp_shexp", "mlp.shared_expert_gate"}, "ffn_gate_inp_shexp.weight",
+              "mlp.shared_expert_gate.weight", 0u);
+
+    auto add_hc = [&](std::string_view g_pfx, std::string_view h_pfx) {
+        const std::string gp(g_pfx);
+        const std::string hp(h_pfx);
+        const std::string fused = gp + "_down_inject.weight";
+        add_rules({gp + "_up", hp + ".input_mix_weight_up"}, gp + "_up.weight",
+                  hp + ".input_mix_weight_up.weight", 0u);
+        add_rules({gp + "_down", hp + ".input_mix_weight_down"}, gp + "_down.weight",
+                  hp + ".input_mix_weight_down.weight", 0u, fused, 0);
+        add_rules({gp + "_inject", hp + ".block_inject_weight"}, gp + "_inject.weight",
+                  hp + ".block_inject_weight.weight", 0u, fused, d.hc_lowrank);
+    };
+    add_hc("hc_attn", "attn_hyper_connection");
+    add_hc("hc_ffn", "mlp_hyper_connection");
+    return t;
+}
+
+std::vector<lora::Linear> collect_dense_linears(const checkpoint::Bundle& bundle, bool is_gguf,
+                                                const std::string& hf_prefix,
+                                                const std::string& embed_name,
+                                                const std::string& head_name, const AdapterDims& d,
+                                                const ModelConfig& model, bool is_embed_host) {
     const int hidden = model.hidden;
     const int vocab = model.vocab_size;
     const int hc_count = model.hc_count > 0 ? model.hc_count : k_hc_count;
@@ -197,103 +172,104 @@ std::vector<lora::Linear> collect_dense_linears(const LoraMap& m, const ModelCon
     const int ple_embed_dim = model.ple_embed_dim > 0 ? model.ple_embed_dim : k_ple_embed_dim;
 
     std::vector<lora::Linear> out;
-    out.reserve(static_cast<std::size_t>(m.num_layers) * 16 + 8);
-    if (!is_embed_host || m.head_name == m.embed_name) {
-        out.push_back({m.embed_name, vocab, hidden});
+    out.reserve(static_cast<std::size_t>(d.num_layers) * 16 + 8);
+    if (!is_embed_host || head_name == embed_name) {
+        out.push_back({embed_name, vocab, hidden});
     }
-    if (m.head_name != m.embed_name) {
-        out.push_back({m.head_name, vocab, hidden});
+    if (head_name != embed_name) {
+        out.push_back({head_name, vocab, hidden});
     }
-    if (m.is_gguf) {
-        out.push_back({"output_hc_up.weight", hc_dim, m.hc_lowrank});
-        out.push_back({"output_hc_down.weight", m.hc_lowrank, hc_dim});
+    if (is_gguf) {
+        out.push_back({"output_hc_up.weight", hc_dim, d.hc_lowrank});
+        out.push_back({"output_hc_down.weight", d.hc_lowrank, hc_dim});
     } else {
-        out.push_back({m.hf_prefix + "hyper_connection_mixer.input_mix_weight_up.weight", hc_dim,
-                       m.hc_lowrank});
-        out.push_back({m.hf_prefix + "hyper_connection_mixer.input_mix_weight_down.weight",
-                       m.hc_lowrank, hc_dim});
+        out.push_back({hf_prefix + "hyper_connection_mixer.input_mix_weight_up.weight", hc_dim,
+                       d.hc_lowrank});
+        out.push_back({hf_prefix + "hyper_connection_mixer.input_mix_weight_down.weight",
+                       d.hc_lowrank, hc_dim});
     }
 
-    for (int il = 0; il < m.num_layers; ++il) {
+    for (int il = 0; il < d.num_layers; ++il) {
         const std::string gp = "blk." + std::to_string(il) + ".";
-        const std::string hp = m.hf_prefix + "layers." + std::to_string(il) + ".";
+        const std::string hp = hf_prefix + "layers." + std::to_string(il) + ".";
         auto add_hc = [&](std::string_view g_pfx, std::string_view h_pfx) {
-            if (m.is_gguf) {
+            if (is_gguf) {
                 const std::string p = gp + std::string(g_pfx);
-                out.push_back({p + "_up.weight", hc_dim, m.hc_lowrank});
-                if (m.bundle->contains(p + "_down_inject.weight")) {
-                    out.push_back({p + "_down_inject.weight", m.hc_lowrank + hc_count, hc_dim});
+                out.push_back({p + "_up.weight", hc_dim, d.hc_lowrank});
+                if (bundle.contains(p + "_down_inject.weight")) {
+                    out.push_back({p + "_down_inject.weight", d.hc_lowrank + hc_count, hc_dim});
                 } else {
-                    out.push_back({p + "_down.weight", m.hc_lowrank, hc_dim});
+                    out.push_back({p + "_down.weight", d.hc_lowrank, hc_dim});
                     out.push_back({p + "_inject.weight", hc_count, hc_dim});
                 }
             } else {
                 const std::string p = hp + std::string(h_pfx) + ".";
-                out.push_back({p + "input_mix_weight_up.weight", hc_dim, m.hc_lowrank});
-                out.push_back({p + "input_mix_weight_down.weight", m.hc_lowrank, hc_dim});
+                out.push_back({p + "input_mix_weight_up.weight", hc_dim, d.hc_lowrank});
+                out.push_back({p + "input_mix_weight_down.weight", d.hc_lowrank, hc_dim});
                 out.push_back({p + "block_inject_weight.weight", hc_count, hc_dim});
             }
         };
         add_hc("hc_attn", "attn_hyper_connection");
         add_hc("hc_ffn", "mlp_hyper_connection");
 
-        if (is_full_attn(il, m.full_iv)) {
-            if (m.is_gguf) {
-                if (m.bundle->contains(gp + "attn_qkv.weight")) {
-                    out.push_back({gp + "attn_qkv.weight", m.q_rows + 2 * m.kv_rows, hidden});
+        if (is_full_attn(il, d.full_iv)) {
+            if (is_gguf) {
+                if (bundle.contains(gp + "attn_qkv.weight")) {
+                    out.push_back({gp + "attn_qkv.weight", d.q_rows + 2 * d.kv_rows, hidden});
                 } else {
-                    out.push_back({gp + "attn_q.weight", m.q_rows, hidden});
-                    out.push_back({gp + "attn_k.weight", m.kv_rows, hidden});
-                    out.push_back({gp + "attn_v.weight", m.kv_rows, hidden});
+                    out.push_back({gp + "attn_q.weight", d.q_rows, hidden});
+                    out.push_back({gp + "attn_k.weight", d.kv_rows, hidden});
+                    out.push_back({gp + "attn_v.weight", d.kv_rows, hidden});
                 }
                 out.push_back({gp + "attn_output.weight", hidden, q_heads * head_dim});
-                out.push_back({gp + "indexer.q_proj.weight", m.idx_q_rows, hidden});
+                out.push_back({gp + "indexer.q_proj.weight", d.idx_q_rows, hidden});
                 out.push_back({gp + "indexer.k_proj.weight", idx_kv_heads * idx_hd, hidden});
             } else {
                 const std::string ap = hp + "self_attn.";
-                out.push_back({ap + "q_proj.weight", m.q_rows, hidden});
-                out.push_back({ap + "k_proj.weight", m.kv_rows, hidden});
-                out.push_back({ap + "v_proj.weight", m.kv_rows, hidden});
+                out.push_back({ap + "q_proj.weight", d.q_rows, hidden});
+                out.push_back({ap + "k_proj.weight", d.kv_rows, hidden});
+                out.push_back({ap + "v_proj.weight", d.kv_rows, hidden});
                 out.push_back({ap + "o_proj.weight", hidden, q_heads * head_dim});
                 out.push_back({ap + "indexer.index_qk_proj.weight",
-                               m.idx_q_rows + idx_kv_heads * idx_hd, hidden});
+                               d.idx_q_rows + idx_kv_heads * idx_hd, hidden});
             }
         } else {
-            if (m.is_gguf) {
-                if (m.bundle->contains(gp + "attn_qkv_gate.weight")) {
-                    out.push_back({gp + "attn_qkv_gate.weight", m.gdn_qkv_dim + m.gdn_val_dim, hidden});
+            if (is_gguf) {
+                if (bundle.contains(gp + "attn_qkv_gate.weight")) {
+                    out.push_back(
+                        {gp + "attn_qkv_gate.weight", d.gdn_qkv_dim + d.gdn_val_dim, hidden});
                 } else {
-                    out.push_back({gp + "attn_qkv.weight", m.gdn_qkv_dim, hidden});
-                    out.push_back({gp + "attn_gate.weight", m.gdn_val_dim, hidden});
+                    out.push_back({gp + "attn_qkv.weight", d.gdn_qkv_dim, hidden});
+                    out.push_back({gp + "attn_gate.weight", d.gdn_val_dim, hidden});
                 }
-                if (m.bundle->contains(gp + "ssm_beta_alpha.weight")) {
-                    out.push_back({gp + "ssm_beta_alpha.weight", 2 * m.gdn_v_heads, hidden});
+                if (bundle.contains(gp + "ssm_beta_alpha.weight")) {
+                    out.push_back({gp + "ssm_beta_alpha.weight", 2 * d.gdn_v_heads, hidden});
                 } else {
-                    out.push_back({gp + "ssm_beta.weight", m.gdn_v_heads, hidden});
-                    out.push_back({gp + "ssm_alpha.weight", m.gdn_v_heads, hidden});
+                    out.push_back({gp + "ssm_beta.weight", d.gdn_v_heads, hidden});
+                    out.push_back({gp + "ssm_alpha.weight", d.gdn_v_heads, hidden});
                 }
-                out.push_back({gp + "ssm_out.weight", hidden, m.gdn_val_dim});
+                out.push_back({gp + "ssm_out.weight", hidden, d.gdn_val_dim});
             } else {
                 const std::string lp = hp + "linear_attn.";
-                out.push_back({lp + "in_proj_qkv.weight", m.gdn_qkv_dim, hidden});
-                out.push_back({lp + "in_proj_z.weight", m.gdn_val_dim, hidden});
-                out.push_back({lp + "in_proj_b.weight", m.gdn_v_heads, hidden});
-                out.push_back({lp + "in_proj_a.weight", m.gdn_v_heads, hidden});
-                out.push_back({lp + "out_proj.weight", hidden, m.gdn_val_dim});
+                out.push_back({lp + "in_proj_qkv.weight", d.gdn_qkv_dim, hidden});
+                out.push_back({lp + "in_proj_z.weight", d.gdn_val_dim, hidden});
+                out.push_back({lp + "in_proj_b.weight", d.gdn_v_heads, hidden});
+                out.push_back({lp + "in_proj_a.weight", d.gdn_v_heads, hidden});
+                out.push_back({lp + "out_proj.weight", hidden, d.gdn_val_dim});
             }
         }
 
         if (il == model.ple_layer_idx) {
-            if (m.is_gguf && m.bundle->contains(gp + "ple_key.weight")) {
+            if (is_gguf && bundle.contains(gp + "ple_key.weight")) {
                 out.push_back({gp + "ple_key.weight", hc_dim, ple_embed_dim});
                 out.push_back({gp + "ple_value.weight", hidden, ple_embed_dim});
-            } else if (!m.is_gguf && has_hf_linear(*m.bundle, hp + "ple.key_proj.weight")) {
+            } else if (!is_gguf && has_hf_linear(bundle, hp + "ple.key_proj.weight")) {
                 out.push_back({hp + "ple.key_proj.weight", hc_dim, ple_embed_dim});
                 out.push_back({hp + "ple.value_proj.weight", hidden, ple_embed_dim});
             }
         }
 
-        if (m.is_gguf) {
+        if (is_gguf) {
             out.push_back({gp + "ffn_gate_shexp.weight", sh_inter, hidden});
             out.push_back({gp + "ffn_up_shexp.weight", sh_inter, hidden});
             out.push_back({gp + "ffn_down_shexp.weight", hidden, sh_inter});
@@ -307,12 +283,9 @@ std::vector<lora::Linear> collect_dense_linears(const LoraMap& m, const ModelCon
         }
         if (model.experts > 0) {
             const int moe_inter = model.inter_size > 0 ? model.inter_size : k_moe_inter;
-            out.push_back({gp + "ffn_gate_exps.weight", moe_inter, hidden, 0, false,
-                           model.experts});
-            out.push_back({gp + "ffn_up_exps.weight", moe_inter, hidden, 0, false,
-                           model.experts});
-            out.push_back({gp + "ffn_down_exps.weight", hidden, moe_inter, 0, false,
-                           model.experts});
+            out.push_back({gp + "ffn_gate_exps.weight", moe_inter, hidden, 0, false, model.experts});
+            out.push_back({gp + "ffn_up_exps.weight", moe_inter, hidden, 0, false, model.experts});
+            out.push_back({gp + "ffn_down_exps.weight", hidden, moe_inter, 0, false, model.experts});
         }
     }
     return out;
@@ -323,7 +296,11 @@ std::vector<lora::Linear> collect_dense_linears(const LoraMap& m, const ModelCon
 lora::Stack open_adapters(const checkpoint::Bundle& bundle, const ModelConfig& model,
                           lora::AdapterFiles files, bool embed_host) {
     const bool gguf = bundle.container() == weights::Container::gguf;
-    const auto prefix = gguf ? std::string{} : detect_hf_prefix(bundle);
+    std::string prefix = gguf ? std::string{} : models::detect_hf_prefix(bundle);
+    if (!gguf && prefix.empty() && !has_hf_linear(bundle, "embed_tokens.weight") &&
+        !bundle.contains("layers.0.input_layernorm.weight")) {
+        prefix = "model.";
+    }
     const auto embed = gguf ? std::string("token_embd.weight") : prefix + "embed_tokens.weight";
     const auto head = model::output_weight_name(
         gguf, prefix, embed, [&](std::string_view name) { return has_hf_linear(bundle, name); });
@@ -333,12 +310,7 @@ lora::Stack open_adapters(const checkpoint::Bundle& bundle, const ModelConfig& m
     const auto gdn_heads = checked::add(checked::mul(2, gdn_k), gdn_v);
     const int idx_q = model.indexer_q_heads > 0 ? model.indexer_q_heads : k_idx_q_heads;
     const int idx_hd = model.indexer_head_dim > 0 ? model.indexer_head_dim : k_idx_head_dim;
-    const LoraMap aliases{
-        .bundle = &bundle,
-        .is_gguf = gguf,
-        .hf_prefix = prefix,
-        .embed_name = embed,
-        .head_name = head,
+    const AdapterDims dims{
         .num_layers = model.num_layers,
         .full_iv = model.full_attn_interval > 0 ? model.full_attn_interval : k_full_interval,
         .q_rows = checked::narrow<int>(checked::mul(2, checked::mul(model.q_heads, model.head_dim))),
@@ -349,10 +321,13 @@ lora::Stack open_adapters(const checkpoint::Bundle& bundle, const ModelConfig& m
         .idx_q_rows = checked::narrow<int>(checked::mul(idx_q, idx_hd)),
         .hc_lowrank = model.hc_lowrank > 0 ? model.hc_lowrank : k_hc_lowrank,
     };
-    const auto linears = collect_dense_linears(aliases, model, embed_host);
+    const lora::AliasTable aliases =
+        build_alias_table(bundle, gguf, prefix, embed, head, dims);
+    const auto linears =
+        collect_dense_linears(bundle, gguf, prefix, embed, head, dims, model, embed_host);
     lora::KeyOps policy{};
     policy.ctx = &aliases;
-    policy.alias = &resolve_lora_alias;
+    policy.alias = &resolve_qwen4_alias;
     if (const auto* file = bundle.gguf()) {
         policy.expected_arch = file->kv_string("general.architecture").value_or("");
     }

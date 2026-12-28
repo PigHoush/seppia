@@ -24,8 +24,6 @@ void gate_inputs(const kernels::dense::GateRows& rows, int num_gates, int tokens
 void gate_apply(const float* h, const float* msg, const float* f, const float* g,
                 const float* norm_w, int tokens, int hidden, void* out_bf16, Stream stream);
 
-void softcap_inplace(float* logits, std::size_t elems, float cap, Stream stream);
-
 void put_rows(const void* src_bf16, int count, int hidden, float* dst_f32, Stream stream);
 
 void store_tap(const float* src_f32, int tokens, int hidden, void* out_bf16, int64_t out_stride,

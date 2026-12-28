@@ -13,6 +13,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <variant>
 #include <vector>
 
 namespace seppia::pack {
@@ -44,23 +45,40 @@ std::vector<std::filesystem::path> discover_sidecar_ggufs(
     bool (*matcher)(std::string_view lower_filename) noexcept,
     bool search_parent = true);
 
-struct PrimaryGguf {
+struct GgufMeta {
+    std::filesystem::path path;
     std::unique_ptr<pack::PackFile> pack;
     std::unique_ptr<gguf::File> gguf;
 
-    PrimaryGguf() noexcept;
-    ~PrimaryGguf() noexcept;
-    PrimaryGguf(const PrimaryGguf&) = delete;
-    PrimaryGguf& operator=(const PrimaryGguf&) = delete;
-    PrimaryGguf(PrimaryGguf&&) noexcept;
-    PrimaryGguf& operator=(PrimaryGguf&&) noexcept;
+    GgufMeta(std::filesystem::path path_in, std::unique_ptr<pack::PackFile> pack_in,
+             std::unique_ptr<gguf::File> gguf_in);
+    ~GgufMeta() noexcept;
+    GgufMeta(const GgufMeta&) = delete;
+    GgufMeta& operator=(const GgufMeta&) = delete;
+    GgufMeta(GgufMeta&&) noexcept;
+    GgufMeta& operator=(GgufMeta&&) noexcept;
 
-    explicit operator bool() const noexcept { return gguf != nullptr; }
-    const gguf::File& operator*() const { return *gguf; }
+    const gguf::File& operator*() const noexcept { return *gguf; }
     const gguf::File* operator->() const noexcept { return gguf.get(); }
 };
 
-PrimaryGguf open_primary_gguf(const std::filesystem::path& resolved);
+struct JsonMeta {
+    std::filesystem::path path;
+    std::string text;
+};
+
+using Meta = std::variant<GgufMeta, JsonMeta>;
+
+inline constexpr std::array<std::string_view, 1> k_default_meta_files = {"config.json"};
+
+std::optional<GgufMeta> open_gguf_meta(const std::filesystem::path& resolved);
+
+std::optional<Meta> try_read_meta(
+    const std::filesystem::path& path,
+    std::span<const std::string_view> meta_files = k_default_meta_files);
+
+Meta read_meta(const std::filesystem::path& path,
+               std::span<const std::string_view> meta_files = k_default_meta_files);
 
 std::optional<std::string> read_optional_meta_text(const std::filesystem::path& resolved,
                                                    std::string_view filename);

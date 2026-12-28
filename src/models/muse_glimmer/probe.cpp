@@ -169,68 +169,26 @@ gpu::ModelFootprint compute_footprint(const FootprintProbeInput& in) {
     const auto adapters = [&](const checkpoint::Bundle& bundle) {
         return open_adapters(arch, WeightNames(bundle, arch), eff.loras);
     };
-    gpu::ModelFootprint fp =
-        probe_standard_footprint(eff, k_muse_glimmer_schema, nullptr, select, {}, adapters);
+    gpu::ModelFootprint fp = probe_standard_footprint(
+        eff, k_muse_glimmer_schema, nullptr, select, {.fold_policy = {.native_fp8 = true}},
+        adapters);
     fp.supports_nvme_experts = false;
 
-    const bool has_fp8 =
-        in.facts.cc_major > 0
-            ? in.facts.has_fp8
-            : (in.profile.precision.kv == kv::Format::fp8 ||
-               in.profile.precision.dense == weights::DenseFormat::fp8 ||
-               in.profile.precision.dense == weights::DenseFormat::mxfp8);
-    const kv::Format def_kv = default_kv_format(has_fp8);
-    fp.default_kv_format = def_kv;
-    fp.prefer_default_kv_format = true;
-
-    const std::size_t full_layers = static_cast<std::size_t>(arch.num_full_layers());
-    const int page_tokens = kernels::attn::k_kv_page_tokens;
     const std::size_t swa_bytes = swa_ring_slot_bytes(arch);
-    const std::size_t sampler_slot_bytes = sampler_per_slot_state_bytes(arch.vocab_size);
-    const std::size_t verify_row_bytes =
-        sampler_per_verify_row_bytes(arch.vocab_size) +
-        static_cast<std::size_t>(std::max(0, arch.vocab_size)) * sizeof(float);
-    for (std::size_t i = 0; i < kv::k_format_count; ++i) {
-        const auto fmt = static_cast<kv::Format>(i);
-        fp.kv_fallback[i] = def_kv;
-        if (!is_supported_kv_format(fmt)) {
-            fp.kv_by_format[i] = gpu::KvFormatFootprint{};
-            continue;
-        }
-        auto& kv_fp = fp.kv_by_format[i];
-        kv_fp = gpu::KvFormatFootprint::layered(
-            page_tokens, full_layers,
-            kernels::attn::gqa_k_bytes(fmt, page_tokens, arch.kv_heads, arch.head_dim),
-            kernels::attn::gqa_v_bytes(fmt, page_tokens, arch.kv_heads, arch.head_dim),
-            kernels::attn::gqa_aux_bytes(fmt, page_tokens, arch.kv_heads, arch.head_dim));
-        kv_fp.fixed_bytes = estimate_seal_stash_arena_bytes(arch, fmt);
-        const std::size_t fmt_seal_bytes =
-            kv::is_sealed(fmt)
-                ? full_layers * std::size_t{2} *
-                      (math::align_up(
-                           kernels::attn::gqa_seal_sink_bytes(arch.kv_heads, arch.head_dim),
-                           std::size_t{256}) +
-                       math::align_up(
-                           kernels::attn::gqa_seal_win_bytes(arch.kv_heads, arch.head_dim),
-                           std::size_t{256}))
-                : std::size_t{0};
-        const std::size_t fmt_ckpt_bytes = swa_bytes + fmt_seal_bytes;
-        kv_fp.has_slot_checkpoints = (fmt_ckpt_bytes > 0);
-        kv_fp.bytes_per_checkpoint = fmt_ckpt_bytes;
-        kv_fp.bytes_per_slot_state =
-            std::max(fp.bytes_per_slot_state, fmt_ckpt_bytes) + sampler_slot_bytes;
-        kv_fp.bytes_per_verify_row = verify_row_bytes;
-        kv_fp.vmm_grow_chunk_bytes = std::size_t{2} << 20;
-    }
+    const FamilyFootprintSpec spec{
+        .kv_layout = KvLayoutKind::gqa_qsa,
+        .supported_kv_mask = static_cast<std::uint32_t>(k_gqa_kv_mask),
+        .prefer_default_kv = true,
+        .full_layers = arch.num_full_layers(),
+        .page_tokens = kernels::attn::k_kv_page_tokens,
+        .family_checkpoint_bytes = swa_bytes,
+        .family_has_checkpoints = (swa_bytes > 0),
+        .seal_fixed_extra_bytes = estimate_seal_stash_arena_bytes(arch, kv::Format::seal4),
+        .vmm_grow_chunk_bytes = std::size_t{2} << 20,
+        .min_verify_rows = k_max_decode_m,
+    };
+    finalize_family_footprint(fp, spec, eff);
 
-    const kv::Format probe_kv_fmt =
-        is_supported_kv_format(in.profile.precision.kv) ? in.profile.precision.kv : def_kv;
-    const auto& probe_kv = fp.kv_by_format[static_cast<std::size_t>(probe_kv_fmt)];
-    fp.bytes_per_slot_state = probe_kv.bytes_per_slot_state;
-    fp.has_slot_checkpoints = probe_kv.has_slot_checkpoints.value_or(false);
-    fp.bytes_per_checkpoint = probe_kv.bytes_per_checkpoint;
-    fp.bytes_per_verify_row = verify_row_bytes;
-    fp.min_verify_rows = k_max_decode_m;
     fp.aliases_prefill_decode_scratch = true;
     const int eff_chunk = std::max(1, in.profile.prefill_chunk_tokens);
     const std::size_t q8_ws_bytes = kernels::dense::q8_workspace_bytes();
@@ -397,10 +355,11 @@ ArchParams parse_arch_gguf(const gguf::File& file, std::string_view prefix) {
 
 ArchParams load_arch_params(const std::filesystem::path& model_path) {
     const std::filesystem::path resolved = checkpoint::resolve_model_path(model_path);
-    if (auto pg = checkpoint::open_primary_gguf(resolved)) {
-        const std::string arch_name(pg->kv_string("general.architecture").value_or("muse-glimmer"));
+    if (auto pg = checkpoint::open_gguf_meta(resolved)) {
+        const std::string arch_name(
+            pg->gguf->kv_string("general.architecture").value_or("muse-glimmer"));
         const std::string pfx = arch_name.empty() ? std::string() : arch_name + ".";
-        return parse_arch_gguf(*pg, pfx);
+        return parse_arch_gguf(*pg->gguf, pfx);
     }
     if (const auto cfg_text = checkpoint::read_optional_meta_text(resolved, "config.json")) {
         const nlohmann::json root = parse::json_checked<nlohmann::json>(*cfg_text);
@@ -507,8 +466,8 @@ VisionConfig parse_vision_config(const std::filesystem::path& vision_path,
     if (!vision_path.empty()) {
         const std::filesystem::path resolved = checkpoint::try_resolve_model_path(vision_path);
         const std::filesystem::path probe_path = resolved.empty() ? vision_path : resolved;
-        if (auto pg = checkpoint::open_primary_gguf(probe_path)) {
-            apply_vision_gguf(*pg, cfg);
+        if (auto pg = checkpoint::open_gguf_meta(probe_path)) {
+            apply_vision_gguf(*pg->gguf, cfg);
         }
     }
     return cfg;
