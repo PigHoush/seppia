@@ -543,9 +543,11 @@ inline spec::GqaCommitTarget make_gqa_commit_target(const State& st,
         .kv_v_sink = st.kv.v_sink_ptrs.data(),
         .kv_k_win = st.kv.k_win_ptrs.data(),
         .kv_v_win = st.kv.v_win_ptrs.data(),
+        .seal_kv_stash = kv::is_sealed(st.kv.format) ? st.seal_kv_stash.data() : nullptr,
         .k_page_stride_bytes = static_cast<int64_t>(st.kv.k_page_bytes),
         .v_page_stride_bytes = static_cast<int64_t>(st.kv.v_page_bytes),
         .aux_page_stride_bytes = static_cast<int64_t>(st.kv.aux_page_bytes),
+        .sink_slot_stride_bytes = static_cast<int64_t>(st.kv.sink_slot_stride_bytes),
         .win_slot_stride_bytes = static_cast<int64_t>(st.kv.win_slot_stride_bytes),
     };
 }
@@ -637,6 +639,10 @@ class Model final : public models::Model {
                                        const uint32_t* bitmask_host = nullptr,
                                        int bitmask_stride_words = 0) override;
     BatchResult step_batch(const BatchRequest& req) override;
+    BatchResult step_solo_linear_t1(const BatchRequest& req, bool use_uva_ple);
+    void stage_batch_ple(const spec::BatchStepPlan& plan, std::span<const SlotInput> active_slots,
+                         bool use_uva_ple, Stream stream);
+    void advance_batch_slots(const BatchRequest& req, const BatchResult& result);
     void prepare_transfer(Stream stream, std::optional<SlotRef> state_slot) override;
     bool describe_state_bundle(std::span<const int32_t> page_ids,
                                std::optional<SlotRef> state_slot,

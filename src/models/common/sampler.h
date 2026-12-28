@@ -48,64 +48,6 @@ void prepare_verify(Model& runtime, int slots, int rows, bool fast_head, bool re
 void prepare_solo(Model& runtime, int rows,
                   const std::function<void(std::span<const int32_t>)>& dispatch);
 
-struct PenaltyBuf {
-    uint32_t* counts_dev = nullptr;
-    int32_t* tokens_dev = nullptr;
-    int32_t* bias_ids_dev = nullptr;
-    float* bias_vals_dev = nullptr;
-    int32_t* tokens_host = nullptr;
-    int32_t* bias_ids_host = nullptr;
-    float* bias_vals_host = nullptr;
-    int vocab = 0;
-};
-
-inline void bind_penalty_dev(void* base, int vocab, PenaltyBuf& out) noexcept {
-    auto* p = static_cast<std::byte*>(base);
-    out.vocab = vocab;
-    out.counts_dev = reinterpret_cast<uint32_t*>(p);
-    p += math::align_up(static_cast<std::size_t>(vocab) * sizeof(uint32_t), k_penalty_align_bytes);
-    out.tokens_dev = reinterpret_cast<int32_t*>(p);
-    p += math::align_up(static_cast<std::size_t>(k_penalty_chunk_tokens) * sizeof(int32_t),
-                        k_penalty_align_bytes);
-    out.bias_ids_dev = reinterpret_cast<int32_t*>(p);
-    p += math::align_up(static_cast<std::size_t>(k_max_logit_bias) * sizeof(int32_t),
-                        k_penalty_align_bytes);
-    out.bias_vals_dev = reinterpret_cast<float*>(p);
-}
-
-inline void bind_penalty_host(void* base, PenaltyBuf& out) noexcept {
-    auto* p = static_cast<std::byte*>(base);
-    out.tokens_host = reinterpret_cast<int32_t*>(p);
-    p += math::align_up(static_cast<std::size_t>(k_penalty_chunk_tokens) * sizeof(int32_t),
-                        k_penalty_align_bytes);
-    out.bias_ids_host = reinterpret_cast<int32_t*>(p);
-    p += math::align_up(static_cast<std::size_t>(k_max_logit_bias) * sizeof(int32_t),
-                        k_penalty_align_bytes);
-    out.bias_vals_host = reinterpret_cast<float*>(p);
-}
-
-class LogitModifier {
-  public:
-    void begin(const PenaltyBuf& buf, const Sampling& sampling,
-               std::span<const int32_t> prompt_ids, Stream stream);
-    bool is_active() const noexcept { return has_penalties_ || num_biases_ > 0; }
-    bool has_penalties() const noexcept { return has_penalties_; }
-    const float* apply(const float* logits_dev, float* dst_logits_dev,
-                       const int32_t* draft_tokens_dev, int rows, int64_t logits_stride_elems,
-                       Stream stream) const;
-    void commit(std::span<const int32_t> tokens, Stream stream);
-
-  private:
-    PenaltyBuf buf_{};
-    kernels::head::PenaltyParams params_{};
-    bool has_penalties_ = false;
-    int repeat_last_n_ = 0;
-    int tokens_host_pos_ = 0;
-    int num_biases_ = 0;
-    std::vector<int32_t> ring_;
-    std::size_t ring_head_ = 0;
-};
-
 struct BitmaskBuf {
     uint32_t* host_words = nullptr;
     uint32_t* dev_words = nullptr;

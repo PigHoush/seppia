@@ -538,7 +538,7 @@ void test_pending_commits_two_bank_folding() {
     SEPPIA_TEST_CHECK(!moved.has_pending());
 }
 
-void test_batch_step_plan() {
+void test_batch_step_plan_and_packed_draft_inputs() {
     BatchRequest req{};
     req.active_slots = 3;
     req.total_rows = 12;
@@ -554,6 +554,71 @@ void test_batch_step_plan() {
     SEPPIA_TEST_CHECK(plan.use_batch_tree);
     SEPPIA_TEST_CHECK(plan.use_device_trees);
     SEPPIA_TEST_CHECK(!plan.use_device_drafts);
+
+    BatchRequest bucket_req{};
+    bucket_req.bucket_slots = 4;
+    bucket_req.active_slots = 2;
+    bucket_req.total_rows = 2;
+    const BatchStepPlan bucket_plan = plan_batch_step(bucket_req, 4, 8, false, false);
+    SEPPIA_TEST_EQ(bucket_plan.capture_slots, 4);
+    SEPPIA_TEST_EQ(bucket_plan.exec_rows, 4);
+
+    std::array<SlotInput, 2> linear_slots{};
+    linear_slots[0] = SlotInput{.slot_id = 0, .token_id = 100, .draft_tokens = 3, .offset_rows = 0};
+    linear_slots[1] = SlotInput{.slot_id = 1, .token_id = 200, .draft_tokens = 2, .offset_rows = 4};
+    const std::array<int32_t, 5> packed_drafts{101, 102, 103, 201, 202};
+    BatchRequest lin_req{};
+    lin_req.active_slots = 2;
+    lin_req.total_rows = 7;
+    lin_req.verify_bucket_rows = 8;
+    lin_req.slots = linear_slots;
+    lin_req.draft_token_ids = packed_drafts;
+
+    const BatchStepPlan lin_plan = plan_batch_step(lin_req, 8, 32, false, false, buckets);
+    std::array<int32_t, 16> host_tokens{};
+    const bool uploaded_trees =
+        fill_batch_step_host_inputs(lin_plan, host_tokens.data(), nullptr, 8);
+    SEPPIA_TEST_CHECK(!uploaded_trees);
+    SEPPIA_TEST_EQ(host_tokens[0], 100);
+    SEPPIA_TEST_EQ(host_tokens[1], 101);
+    SEPPIA_TEST_EQ(host_tokens[2], 102);
+    SEPPIA_TEST_EQ(host_tokens[3], 103);
+    SEPPIA_TEST_EQ(host_tokens[4], 200);
+    SEPPIA_TEST_EQ(host_tokens[5], 201);
+    SEPPIA_TEST_EQ(host_tokens[6], 202);
+    SEPPIA_TEST_EQ(host_tokens[7], 0);
+
+    kernels::TreeSpec host_tree0 = kernels::make_linear_tree_spec(4);
+    host_tree0.tokens[0] = 999;
+    host_tree0.tokens[1] = 111;
+    host_tree0.tokens[2] = 112;
+    host_tree0.tokens[3] = 113;
+    std::array<kernels::TreeSpec, 1> slot_trees{host_tree0};
+    BatchRequest tree_req = lin_req;
+    tree_req.slot_trees = slot_trees;
+    tree_req.dev_drafts.use_trees = true;
+    tree_req.dev_drafts.slot_trees_dev = &dummy_tree;
+    tree_req.dev_drafts.slot_src_idx.fill(-1);
+    tree_req.dev_drafts.slot_src_idx[0] = 0;
+
+    const BatchStepPlan tree_plan = plan_batch_step(tree_req, 8, 32, true, false, buckets);
+    std::array<kernels::TreeSpec, 4> staged_trees{};
+    const bool need_tree_upload =
+        fill_batch_step_host_inputs(tree_plan, host_tokens.data(), staged_trees.data(), 8);
+    SEPPIA_TEST_CHECK(need_tree_upload);
+    SEPPIA_TEST_EQ(host_tokens[0], 100);
+    SEPPIA_TEST_EQ(host_tokens[1], 111);
+    SEPPIA_TEST_EQ(host_tokens[2], 112);
+    SEPPIA_TEST_EQ(host_tokens[3], 113);
+    SEPPIA_TEST_EQ(host_tokens[4], 200);
+    SEPPIA_TEST_EQ(host_tokens[5], 201);
+    SEPPIA_TEST_EQ(host_tokens[6], 202);
+    SEPPIA_TEST_EQ(staged_trees[0].tokens[0], 100);
+    SEPPIA_TEST_EQ(staged_trees[0].tokens[1], 111);
+    SEPPIA_TEST_EQ(staged_trees[1].num_nodes, 3);
+    SEPPIA_TEST_EQ(staged_trees[1].tokens[0], 200);
+    SEPPIA_TEST_EQ(staged_trees[1].tokens[1], 201);
+    SEPPIA_TEST_EQ(staged_trees[1].tokens[2], 202);
 }
 
 void test_mtp_kv_scratch_probe_tokens_complete() {
@@ -571,7 +636,6 @@ void test_suffix_hybrid_drafter_unified() {
     draft::Settings settings{};
     HybridConfig hcfg{};
     hcfg.use_cost_bypass = true;
-    hcfg.use_tail_extension = true;
 
     SuffixHybridDrafter<HostMockDrafter> hybrid("test hybrid", "seppia.test.hybrid.v1", hcfg,
                                                 settings, 256, 0);
@@ -582,7 +646,6 @@ void test_suffix_hybrid_drafter_unified() {
     hybrid.note_prompt(prompt, nullptr, 0, nullptr);
     const draft::Proposal p = hybrid.propose(1, 12, 0.0f, 42ULL, nullptr);
     SEPPIA_TEST_CHECK(p.host_count > 0);
-    SEPPIA_TEST_CHECK(hybrid.last_used_suffix_bypass());
     SEPPIA_TEST_EQ(hybrid.inner().override_calls, 1);
 }
 
@@ -596,7 +659,7 @@ int main() {
     seppia::test_tree_meta_ema_and_two_pass_cascade();
     seppia::test_cancel_token_unwinds_cleanly();
     seppia::test_pending_commits_two_bank_folding();
-    seppia::test_batch_step_plan();
+    seppia::test_batch_step_plan_and_packed_draft_inputs();
     seppia::test_mtp_kv_scratch_probe_tokens_complete();
     seppia::test_suffix_hybrid_drafter_unified();
     return 0;

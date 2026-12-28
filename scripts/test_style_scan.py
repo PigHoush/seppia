@@ -58,7 +58,7 @@ CASES = (
     Case("shared-family-bad", "shared_family_bad", ("--strict",), 1, ("shared_family_filename",)),
     Case("shared-family-ok", "shared_family_ok", ("--strict",), 0, ("2_models_nn_text", "0 /   3 dirty files")),
     Case("model-subdir-bad", "model_subdir_bad", ("--strict",), 1, ("model_family_allowlist",)),
-    Case("model-subdir-ok", "model_subdir_ok", ("--strict",), 0, ("2_models_nn_text", "0 /   6 dirty files")),
+    Case("model-subdir-ok", "model_subdir_ok", ("--strict",), 0, ("2_models_nn_text", "0 /   5 dirty files")),
     Case("large-file-advisory-ok", "large_file_advisory", ("--strict",), 0, ("Large files (advisory only",)),
     Case("ctest-labels-ok", "ctest_labels_ok", ("--strict",), 0, ("4_tests_build_docs",)),
     Case("ctest-missing-mt-bad", "ctest_missing_mt_bad", ("--strict",), 1, ("ctest_missing_mt",)),
@@ -239,7 +239,6 @@ def make_repo(root: Path, layout: str) -> Path:
         for rel in (
             "src/models/alpha/mtp/load.cpp",
             "src/models/alpha/mtp/forward.cpp",
-            "src/models/alpha/mtp/slots.cpp",
             "src/models/alpha/dspark/load.cpp",
             "src/models/alpha/dspark/forward.cpp",
             "src/models/alpha/kernels/ops.cu",
@@ -1417,6 +1416,67 @@ def main() -> int:
         )
         print(f"{'PASS' if c1a_ok else 'FAIL'} c1a-family-ratchets: rules={c1a_rc}")
         if not c1a_ok:
+            failures += 1
+
+        # Wave C1-B ratchets: no_family_mtp_slots_file, family_solo_sampler_fork, family_spec_batch_ceiling
+        checks += 1
+        c1b_repo = base / "c1b-ratchets"
+        (c1b_repo / "src" / "models" / "zebra" / "mtp").mkdir(parents=True, exist_ok=True)
+        (c1b_repo / "CMakeLists.txt").write_text(
+            "set(SEPPIA_RUNTIME_FAMILIES zebra)\n"
+            "add_library(z STATIC src/models/zebra/bad.cpp src/models/zebra/big.cpp "
+            "src/models/zebra/ok.cpp src/models/zebra/mtp/slots.cpp)\n",
+            encoding="utf-8",
+        )
+        (c1b_repo / "src" / "models" / "zebra" / "mtp" / "slots.cpp").write_text(
+            "namespace seppia::zebra {\n}\n",
+            encoding="utf-8",
+        )
+        (c1b_repo / "src" / "models" / "zebra" / "bad.cpp").write_text(
+            "struct TreeModeResetGuard {};\n"
+            "struct PendingGdnState {};\n"
+            "class ZebraHybridMtpDrafter {};\n"
+            "void f() {\n"
+            "    models::LogitModifier m{};\n"
+            "    (void)sample_token_host();\n"
+            "    (void)m;\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        big_lines = "\n".join("    x += 1;" for _ in range(125))
+        (c1b_repo / "src" / "models" / "zebra" / "big.cpp").write_text(
+            "void Model::run_spec_decode(int x) {\n"
+            f"{big_lines}\n"
+            "}\n"
+            "void Model::step_batch(int x) {\n"
+            f"{big_lines}\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        (c1b_repo / "src" / "models" / "zebra" / "ok.cpp").write_text(
+            "void Model::run_spec_decode(int x) {\n"
+            "    (void)x;\n"
+            "}\n"
+            "void Model::step_batch(int x) {\n"
+            "    (void)x;\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        c1b_rep = ss.scan_repo(c1b_repo)
+        c1b_rc = c1b_rep.get("rule_counts", {})
+        c1b_files = {
+            e["file"]: [h["rule"] for h in e["hits"]]
+            for files in c1b_rep.get("slices", {}).values()
+            for e in files
+        }
+        c1b_ok = (
+            c1b_rc.get("no_family_mtp_slots_file", 0) == 1
+            and c1b_rc.get("family_solo_sampler_fork", 0) == 5
+            and c1b_rc.get("family_spec_batch_ceiling", 0) == 2
+            and "src/models/zebra/ok.cpp" not in c1b_files
+        )
+        print(f"{'PASS' if c1b_ok else 'FAIL'} c1b-family-ratchets: rules={c1b_rc}")
+        if not c1b_ok:
             failures += 1
 
     print(f"\n{checks - failures}/{checks} checks passed")

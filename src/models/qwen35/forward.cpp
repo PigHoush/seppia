@@ -1310,30 +1310,12 @@ void Model::forward_step(nn::Ctx& c, const model::StepKey& key, const BatchStepS
     if (!c.is_measuring() && is_batch_verify && bs != nullptr && num_full_ > 0) {
         const kernels::SlotTreeCommit* const commits_dev =
             (bs->slot_trees_dev != nullptr) ? sampler_.slot_tree_commits_dev() : nullptr;
+        static_assert(k_max_spec_verify_rows <=
+                      kv::k_seal_eff_tail_tokens - kv::k_seal_block_tokens + 1);
         spec::commit_gqa_batch(gqa_commit_target(), bs->slots_dev,
                                sampler_.slot_accepted_tokens_dev(), commits_dev, bs->bucket_slots,
-                               !kv::is_sealed(kv_.format) && commits_dev != nullptr,
-                               dev_block_tables_, slots_.max_pages_per_slot, c.stream);
-        if (kv::is_sealed(kv_.format)) {
-            static_assert(k_max_spec_verify_rows <=
-                          kv::k_seal_eff_tail_tokens - kv::k_seal_block_tokens + 1);
-            kernels::attn::GqaSealCommitSlots scargs{
-                .layers = num_full_,
-                .slots_dev = bs->slots_dev,
-                .slot_accepted_dev = sampler_.slot_accepted_tokens_dev(),
-                .slot_commits_dev = commits_dev,
-                .bucket_slots = bs->bucket_slots,
-                .sink_slot_stride_bytes = static_cast<int64_t>(kv_.sink_slot_stride_bytes),
-                .win_slot_stride_bytes = static_cast<int64_t>(kv_.win_slot_stride_bytes),
-                .shape = kernels::attn::GqaShape{model_.q_heads, model_.kv_heads, model_.head_dim},
-            };
-            std::copy_n(seal_kv_stash_.data(), num_full_, scargs.seal_kv_stash);
-            std::copy_n(kv_.k_sink_ptrs.data(), num_full_, scargs.k_sink_base);
-            std::copy_n(kv_.v_sink_ptrs.data(), num_full_, scargs.v_sink_base);
-            std::copy_n(kv_.k_win_ptrs.data(), num_full_, scargs.k_win_base);
-            std::copy_n(kv_.v_win_ptrs.data(), num_full_, scargs.v_win_base);
-            kernels::attn::gqa_seal_commit_slots(scargs, c.stream);
-        }
+                               commits_dev != nullptr, dev_block_tables_,
+                               slots_.max_pages_per_slot, c.stream);
     }
 
     if (!c.is_measuring() && is_solo_mega && solo_tree_spec != nullptr) {

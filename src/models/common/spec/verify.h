@@ -162,7 +162,6 @@ struct VerifyStepOutcome {
     bool emitted_filled = false;
     kernels::TreeCommit commit{};
     const uint16_t* taps_dev = nullptr;
-    int ctx_preproj_rows = 0;
     uint64_t rng_counter_after = 0;
     bool was_graph_capture = false;
     bool used_device_overlap = false;
@@ -249,13 +248,15 @@ struct GqaCommitTarget {
     void* const* kv_k = nullptr;
     void* const* kv_v = nullptr;
     void* const* kv_aux = nullptr;
-    void* const* kv_k_sink = nullptr;  // dead-wiring-ok: stage2-family-api
-    void* const* kv_v_sink = nullptr;  // dead-wiring-ok: stage2-family-api
-    void* const* kv_k_win = nullptr;   // dead-wiring-ok: stage2-family-api
-    void* const* kv_v_win = nullptr;   // dead-wiring-ok: stage2-family-api
+    void* const* kv_k_sink = nullptr;
+    void* const* kv_v_sink = nullptr;
+    void* const* kv_k_win = nullptr;
+    void* const* kv_v_win = nullptr;
+    void* const* seal_kv_stash = nullptr;
     int64_t k_page_stride_bytes = 0;
     int64_t v_page_stride_bytes = 0;
     int64_t aux_page_stride_bytes = 0;
+    int64_t sink_slot_stride_bytes = 0;
     int64_t win_slot_stride_bytes = 0;
 };
 static_assert(std::is_trivially_copyable_v<GqaCommitTarget>);
@@ -289,8 +290,8 @@ struct BatchStepPlan {
     int exec_rows = 1;
     int capture_slots = 1;
     bool use_batch_tree = false;
-    bool use_device_trees = false;   // dead-wiring-ok: stage2-family-api
-    bool use_device_drafts = false;  // dead-wiring-ok: stage2-family-api
+    bool use_device_trees = false;
+    bool use_device_drafts = false;
     BatchRequest effective_req{};
 };
 static_assert(!std::is_polymorphic_v<BatchStepPlan>);
@@ -303,17 +304,20 @@ struct BatchStepStage {
     models::Sampler* sampler = nullptr;
     Stream stream = nullptr;
     int32_t* host_tokens_pinned = nullptr;
-    int32_t* dev_tokens = nullptr;                             // dead-wiring-ok: stage2-family-api
-    kernels::TreeSpec* host_trees_pinned = nullptr;            // dead-wiring-ok: stage2-family-api
-    kernels::TreeSpec* dev_trees = nullptr;                    // dead-wiring-ok: stage2-family-api
-    const int32_t* const* dev_src_tokens_ptr = nullptr;        // dead-wiring-ok: stage2-family-api
-    const int32_t* dev_src_stride = nullptr;                   // dead-wiring-ok: stage2-family-api
-    const kernels::TreeSpec* const* dev_src_trees_ptr = nullptr;  // dead-wiring-ok: stage2-family-api
-    const int8_t* dev_src_slot_idx = nullptr;                  // dead-wiring-ok: stage2-family-api
+    int32_t* dev_tokens = nullptr;
+    kernels::TreeSpec* host_trees_pinned = nullptr;
+    kernels::TreeSpec* dev_trees = nullptr;
+    const int32_t* const* dev_src_tokens_ptr = nullptr;
+    const int32_t* dev_src_stride = nullptr;
+    const kernels::TreeSpec* const* dev_src_trees_ptr = nullptr;
+    const int8_t* dev_src_slot_idx = nullptr;
     int max_tree_nodes = kernels::k_max_tree_nodes;
 };
 static_assert(std::is_trivially_copyable_v<BatchStepStage>);
 static_assert(!std::is_polymorphic_v<BatchStepStage>);
+
+bool fill_batch_step_host_inputs(const BatchStepPlan& plan, int32_t* host_tokens,
+                                 kernels::TreeSpec* host_trees, int max_tree_nodes) noexcept;
 
 void stage_batch_step_inputs(const BatchStepPlan& plan, const BatchStepStage& stage);
 

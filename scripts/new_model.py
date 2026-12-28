@@ -362,6 +362,8 @@ def _internal_h(spec: ScaffoldSpec) -> str:
         incs.append("nn/mlp.h")
     if spec.drafter in ("mtp", "dspark"):
         incs.append(f"models/{f}/{spec.drafter}.h")
+    if spec.has_spec:
+        incs.extend(["models/common/spec/pending_commits.h", "models/common/spec/verify.h"])
     if spec.vision:
         incs.append(f"models/{f}/vision.h")
     incs.sort()
@@ -370,9 +372,9 @@ def _internal_h(spec: ScaffoldSpec) -> str:
     state_extra: list[str] = []
     if spec.is_moe:
         state_extra.extend(["    MoeSpillPlan spill_plan{};", "    std::unique_ptr<SpillMoe> spill_moe;"])
-    if spec.drafter == "mtp":
-        state_extra.append("    std::unique_ptr<MtpDrafter> mtp;")
-    elif spec.drafter == "dspark":
+    if spec.has_spec:
+        state_extra.append("    spec::PendingCommits pending_commits{};")
+    if spec.drafter == "dspark":
         state_extra.append("    std::unique_ptr<DsparkDrafter> dspark;")
     if spec.vision:
         state_extra.append("    std::unique_ptr<VisionEncoder> vision;")
@@ -383,6 +385,22 @@ def _internal_h(spec: ScaffoldSpec) -> str:
         "        draft::Kind kind, const draft::Settings& settings, int max_ctx_tokens) override;"
         if spec.has_spec
         else ""
+    )
+    run_spec_decl = (
+        "    SpecStats run_spec_decode(\n"
+        "        const float* first_logits_dev, int prompt_tokens, int max_new_tokens,\n"
+        "        const Sampling& sampling, std::span<const int32_t> stop_ids,\n"
+        "        draft::Drafter& drafter,\n"
+        "        const std::function<bool(std::span<const int32_t>)>& on_tokens,\n"
+        "        CancelToken cancel, std::span<const int32_t> prompt_tokens_vec = {},\n"
+        "        const SpecRoundHook* hook = nullptr) override;\n"
+        if spec.has_spec
+        else "    SpecStats run_spec_decode(\n"
+        "        const float*, int, int, const Sampling&, std::span<const int32_t>, draft::Drafter&,\n"
+        "        const std::function<bool(std::span<const int32_t>)>&, CancelToken,\n"
+        "        std::span<const int32_t> = {}, const SpecRoundHook* = nullptr) override {\n"
+        "        return {};\n"
+        "    }\n"
     )
 
     body = (
@@ -459,12 +477,7 @@ def _internal_h(spec: ScaffoldSpec) -> str:
         "    const float* run_step(int) override { return nullptr; }\n"
         "    const float* run_step_eager(int) override { return nullptr; }\n"
         "    void run_greedy_step1() override {}\n"
-        "    SpecStats run_spec_decode(\n"
-        "        const float*, int, int, const Sampling&, std::span<const int32_t>, draft::Drafter&,\n"
-        "        const std::function<bool(std::span<const int32_t>)>&, CancelToken,\n"
-        "        std::span<const int32_t> = {}, const SpecRoundHook* = nullptr) override {\n"
-        "        return {};\n"
-        "    }\n"
+        f"{run_spec_decl}"
         "    void copy_logits_to_host(const float*, std::span<float>) const override {}\n"
         "    void clear_caches() override {\n"
         "        state_.step_graphs.clear(stream_.get());\n"
@@ -653,93 +666,126 @@ def _prefill_cpp(spec: ScaffoldSpec) -> str:
 
 
 def _drafter_h(spec: ScaffoldSpec, kind: str) -> str:
-    is_mtp = kind == "mtp"
-    cls = "MtpDrafter" if is_mtp else "DsparkDrafter"
-    arg = "model_path" if is_mtp else "drafter_path"
-    incs = ["models/common/spec/mtp_pool.h", "nn/ctx.h", "seppia/types.h"] if is_mtp else ["nn/ctx.h"]
-    std_incs = ["cstdint", "filesystem"] if is_mtp else ["filesystem"]
-    slot_decl = (
-        "\n    draft::SlotCaps slot_caps() const noexcept { return slot_pool_.slot_caps(); }\n"
-        "    void reset_slot(int32_t slot_id, Stream stream);\n"
-        "    void retain_slot_prefix(\n"
-        "        int32_t slot_id, int prefix_tokens, const uint16_t* last_h_bf16_dev, Stream stream);\n\n"
-        "  private:\n"
-        "    models::MtpSlotPool slot_pool_{};\n"
-        "    models::MtpBatchStaging batch_staging_{};"
-        if is_mtp
-        else ""
-    )
+    if kind == "mtp":
+        incs = [
+            "models/common/spec/mtp.h",
+            "models/common/spec/suffix_hybrid.h",
+            "nn/ctx.h",
+            "seppia/draft.h",
+        ]
+        body = (
+            "class Model;\n\n"
+            "class MtpBackend {\n"
+            "  public:\n"
+            "    void load_weights(const std::filesystem::path& model_path);\n"
+            "    void forward_step(nn::Ctx& c, int rows);\n"
+            "    spec::MtpOps make_ops() noexcept;\n"
+            "};\n\n"
+            "std::unique_ptr<draft::Drafter> make_mtp_drafter(\n"
+            "    Model& rt, const draft::Settings& settings, int max_ctx_tokens);\n"
+            "std::unique_ptr<draft::Drafter> make_mtp_hybrid_drafter(\n"
+            "    Model& rt, const draft::Settings& settings, int max_ctx_tokens);"
+        )
+        return _unit(incs, ["filesystem", "memory"], spec.family, body, header=True)
+
     body = (
-        f"class {cls} {{\n"
+        "class DsparkDrafter {\n"
         "  public:\n"
-        f"    void load_weights(const std::filesystem::path& {arg});\n"
-        f"    void forward_step(nn::Ctx& c, int rows);\n"
-        f"    void clear_caches();{slot_decl}\n"
+        "    void load_weights(const std::filesystem::path& drafter_path);\n"
+        "    void forward_step(nn::Ctx& c, int rows);\n"
+        "    void clear_caches();\n"
         "};"
     )
-    return _unit(incs, std_incs, spec.family, body, header=True)
+    return _unit(["nn/ctx.h"], ["filesystem"], spec.family, body, header=True)
 
 
 def _drafter_load_cpp(spec: ScaffoldSpec, kind: str) -> str:
     f = spec.family
-    cls = "MtpDrafter" if kind == "mtp" else "DsparkDrafter"
-    arg = "model_path" if kind == "mtp" else "drafter_path"
+    if kind == "mtp":
+        body = (
+            "void MtpBackend::load_weights(const std::filesystem::path& model_path) {\n"
+            f'    SEPPIA_CHECK(!model_path.empty(), "{f}: empty mtp model_path");\n'
+            "    for (int m : spec::mtp_kv_scratch_probe_tokens(k_mtp_max_batch_observe_rows)) {\n"
+            "        nn::Ctx mc = nn::Ctx::measure();\n"
+            "        forward_step(mc, m);\n"
+            "    }\n"
+            "}"
+        )
+        return _unit([f"models/{f}/mtp.h", "core/check.h"], [], f, body)
+
     body = (
-        f"void {cls}::load_weights(const std::filesystem::path& {arg}) {{\n"
-        f'    SEPPIA_CHECK(!{arg}.empty(), "{f}: empty {kind} {arg}");\n'
+        "void DsparkDrafter::load_weights(const std::filesystem::path& drafter_path) {\n"
+        f'    SEPPIA_CHECK(!drafter_path.empty(), "{f}: empty dspark drafter_path");\n'
         "}\n\n"
-        f"void {cls}::clear_caches() {{\n"
+        "void DsparkDrafter::clear_caches() {\n"
         "}"
     )
-    return _unit([f"models/{f}/{kind}.h", "core/check.h"], [], f, body)
+    return _unit([f"models/{f}/dspark.h", "core/check.h"], [], f, body)
 
 
 def _drafter_forward_cpp(spec: ScaffoldSpec, kind: str) -> str:
     f = spec.family
-    cls = "MtpDrafter" if kind == "mtp" else "DsparkDrafter"
+    if kind == "mtp":
+        body = (
+            "void MtpBackend::forward_step(nn::Ctx& c, int rows) {\n"
+            f'    SEPPIA_CHECK(rows > 0, "{f}: mtp forward_step requires positive rows");\n'
+            "    auto scope = c.scope();\n"
+            "    (void)scope;\n"
+            "}\n\n"
+            "spec::MtpOps MtpBackend::make_ops() noexcept {\n"
+            "    spec::MtpOps ops{};\n"
+            "    ops.self = this;\n"
+            "    ops.destroy = [](void* self) noexcept { delete static_cast<MtpBackend*>(self); };\n"
+            "    return ops;\n"
+            "}\n\n"
+            "std::unique_ptr<draft::Drafter> make_mtp_drafter(\n"
+            "    Model& rt, const draft::Settings&, int max_ctx_tokens) {\n"
+            "    auto backend = std::make_unique<MtpBackend>();\n"
+            "    spec::MtpOps ops = backend->make_ops();\n"
+            "    backend.release();\n"
+            "    return std::make_unique<spec::MtpHost>(ops, max_ctx_tokens, rt.stream());\n"
+            "}\n\n"
+            "std::unique_ptr<draft::Drafter> make_mtp_hybrid_drafter(\n"
+            "    Model& rt, const draft::Settings& settings, int max_ctx_tokens) {\n"
+            "    constexpr spec::HybridConfig k_cfg{.use_cost_bypass = true};\n"
+            "    auto backend = std::make_unique<MtpBackend>();\n"
+            "    spec::MtpOps ops = backend->make_ops();\n"
+            "    backend.release();\n"
+            "    return std::make_unique<spec::SuffixHybridDrafter<spec::MtpHost>>(\n"
+            f'        "{f} MTP+Suffix", "{f}_mtp_hybrid", k_cfg, settings, max_ctx_tokens, 0,\n'
+            "        ops, max_ctx_tokens, rt.stream());\n"
+            "}"
+        )
+        return _unit([f"models/{f}/internal.h", f"models/{f}/mtp.h", "core/check.h"], ["memory"], f, body)
+
     body = (
-        f"void {cls}::forward_step(nn::Ctx& c, int rows) {{\n"
-        f'    SEPPIA_CHECK(rows > 0, "{f}: {kind} forward_step requires positive rows");\n'
+        "void DsparkDrafter::forward_step(nn::Ctx& c, int rows) {\n"
+        f'    SEPPIA_CHECK(rows > 0, "{f}: dspark forward_step requires positive rows");\n'
         "    auto scope = c.scope();\n"
         "    (void)scope;\n"
         "}"
     )
-    return _unit([f"models/{f}/{kind}.h", "core/check.h"], [], f, body)
-
-
-def _mtp_slots_cpp(spec: ScaffoldSpec) -> str:
-    f = spec.family
-    body = f"""\
-        void MtpDrafter::reset_slot(int32_t slot_id, Stream stream) {{
-            SEPPIA_CHECK(slot_id >= 0, "{f}: mtp negative slot_id");
-            slot_pool_.reset_slot(slot_id, stream);
-        }}
-
-        void MtpDrafter::retain_slot_prefix(
-            int32_t slot_id, int prefix_tokens, const uint16_t* last_h_bf16_dev, Stream stream) {{
-            SEPPIA_CHECK(slot_id >= 0, "{f}: mtp negative slot_id");
-            slot_pool_.retain_slot_prefix(slot_id, prefix_tokens, last_h_bf16_dev, stream);
-        }}
-    """
-    return _unit([f"models/{f}/mtp.h", "core/check.h"], [], f, body)
+    return _unit([f"models/{f}/dspark.h", "core/check.h"], [], f, body)
 
 
 def _spec_cpp(spec: ScaffoldSpec) -> str:
     f = spec.family
-    incs = [f"models/{f}/internal.h"]
+    incs = [f"models/{f}/internal.h", "models/common/spec/verify.h"]
     if spec.drafter == "dflash2":
         incs.append("models/common/dflash2.h")
-        init_body = "    return nullptr;"
+        init_body = "    (void)kind;\n    (void)settings;\n    (void)max_ctx_tokens;\n    return nullptr;"
     elif spec.drafter == "mtp":
         init_body = (
-            "    if (!state_.mtp) {\n"
-            "        state_.mtp = std::make_unique<MtpDrafter>();\n"
-            "        state_.mtp->load_weights(cfg_.model_path);\n"
+            "    if (kind == draft::Kind::hybrid) {\n"
+            "        return make_mtp_hybrid_drafter(*this, settings, max_ctx_tokens);\n"
             "    }\n"
-            "    return nullptr;"
+            "    return make_mtp_drafter(*this, settings, max_ctx_tokens);"
         )
     else:
         init_body = (
+            "    (void)kind;\n"
+            "    (void)settings;\n"
+            "    (void)max_ctx_tokens;\n"
             "    if (!state_.dspark) {\n"
             "        state_.dspark = std::make_unique<DsparkDrafter>();\n"
             "        state_.dspark->load_weights(cfg_.model_path);\n"
@@ -748,11 +794,30 @@ def _spec_cpp(spec: ScaffoldSpec) -> str:
         )
     body = (
         "std::unique_ptr<draft::Drafter> Model::make_native_drafter(\n"
-        "    draft::Kind, const draft::Settings&, int) {\n"
+        "    draft::Kind kind, const draft::Settings& settings, int max_ctx_tokens) {\n"
         f"{init_body}\n"
+        "}\n\n"
+        "SpecStats Model::run_spec_decode(\n"
+        "    const float* first_logits_dev, int prompt_tokens, int max_new_tokens,\n"
+        "    const Sampling& sampling, std::span<const int32_t> stop_ids,\n"
+        "    draft::Drafter& drafter,\n"
+        "    const std::function<bool(std::span<const int32_t>)>& on_tokens,\n"
+        "    CancelToken cancel, std::span<const int32_t> prompt_tokens_vec,\n"
+        "    const SpecRoundHook* hook) {\n"
+        "    spec::Target target{};\n"
+        "    target.self = this;\n"
+        "    target.stream = stream_.get();\n"
+        "    target.vocab_size = cfg_.model.vocab_size;\n"
+        "    target.max_ctx_tokens = state_.max_ctx_tokens;\n"
+        "    target.decode_single_logits = [](void* s, int32_t tok, int pos) -> const float* {\n"
+        "        return static_cast<Model*>(s)->decode_logits(tok, pos);\n"
+        "    };\n"
+        "    return spec::Verify::run(target, first_logits_dev, prompt_tokens, max_new_tokens,\n"
+        "                             sampling, stop_ids, drafter, on_tokens, cancel,\n"
+        "                             prompt_tokens_vec, hook);\n"
         "}"
     )
-    return _unit(incs, ["memory"], f, body)
+    return _unit(incs, ["functional", "memory", "span"], f, body)
 
 
 def _vision_h(spec: ScaffoldSpec) -> str:
@@ -859,7 +924,6 @@ def plan_files(spec: ScaffoldSpec) -> dict[str, str]:
         files[f"{base}/mtp.h"] = _drafter_h(spec, "mtp")
         files[f"{base}/mtp/load.cpp"] = _drafter_load_cpp(spec, "mtp")
         files[f"{base}/mtp/forward.cpp"] = _drafter_forward_cpp(spec, "mtp")
-        files[f"{base}/mtp/slots.cpp"] = _mtp_slots_cpp(spec)
         files[f"{base}/spec.cpp"] = _spec_cpp(spec)
     elif spec.drafter == "dspark":
         files[f"{base}/dspark.h"] = _drafter_h(spec, "dspark")
@@ -898,7 +962,6 @@ def format_registration_snippets(spec: ScaffoldSpec) -> str:
         cuda_srcs.extend([
             f"     src/models/{f}/mtp/load.cpp",
             f"     src/models/{f}/mtp/forward.cpp",
-            f"     src/models/{f}/mtp/slots.cpp",
             f"     src/models/{f}/spec.cpp",
         ])
     elif spec.drafter == "dspark":

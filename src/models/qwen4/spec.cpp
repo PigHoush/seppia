@@ -169,23 +169,6 @@ void commit_solo_seal_wide_slots(State& st, const ModelConfig& model, int keep_t
     spec::commit_gqa_batch(make_gqa_commit_target(st, model), st.dev_flush_gdn_slots,
                            st.dev_flush_gdn_accepted, nullptr, 1, false, st.slots.dev_block_tables,
                            st.slots.max_pages_per_slot, stream);
-    const int n_full = st.kv.num_layers;
-    kernels::attn::GqaSealCommitSlots seal_commit{
-        .layers = n_full,
-        .slots_dev = st.dev_flush_gdn_slots,
-        .slot_accepted_dev = st.dev_flush_gdn_accepted,
-        .slot_commits_dev = nullptr,
-        .bucket_slots = 1,
-        .sink_slot_stride_bytes = static_cast<int64_t>(st.kv.sink_slot_stride_bytes),
-        .win_slot_stride_bytes = static_cast<int64_t>(st.kv.win_slot_stride_bytes),
-        .shape = {.q_heads = model.q_heads, .kv_heads = model.kv_heads, .head_dim = model.head_dim},
-    };
-    std::copy_n(st.seal_kv_stash.data(), n_full, seal_commit.seal_kv_stash);
-    std::copy_n(st.kv.k_sink_ptrs.data(), n_full, seal_commit.k_sink_base);
-    std::copy_n(st.kv.v_sink_ptrs.data(), n_full, seal_commit.v_sink_base);
-    std::copy_n(st.kv.k_win_ptrs.data(), n_full, seal_commit.k_win_base);
-    std::copy_n(st.kv.v_win_ptrs.data(), n_full, seal_commit.v_win_base);
-    kernels::attn::gqa_seal_commit_slots(seal_commit, stream);
 }
 
 }  // namespace

@@ -237,25 +237,4 @@ struct BatchResult {
 inline constexpr int k_penalty_chunk_tokens = 1024;
 inline constexpr std::size_t k_penalty_align_bytes = 256;
 
-constexpr std::size_t penalty_dev_bytes(int vocab) noexcept {
-    if (vocab <= 0) return 0;
-    return math::align_up(static_cast<std::size_t>(vocab) * sizeof(uint32_t),
-                          k_penalty_align_bytes) +
-           math::align_up(static_cast<std::size_t>(k_penalty_chunk_tokens) * sizeof(int32_t),
-                          k_penalty_align_bytes) +
-           math::align_up(static_cast<std::size_t>(k_max_logit_bias) * sizeof(int32_t),
-                          k_penalty_align_bytes) +
-           math::align_up(static_cast<std::size_t>(k_max_logit_bias) * sizeof(float),
-                          k_penalty_align_bytes);
-}
-
-constexpr std::size_t penalty_host_bytes() noexcept {
-    return math::align_up(static_cast<std::size_t>(k_penalty_chunk_tokens) * sizeof(int32_t),
-                          k_penalty_align_bytes) +
-           math::align_up(static_cast<std::size_t>(k_max_logit_bias) * sizeof(int32_t),
-                          k_penalty_align_bytes) +
-           math::align_up(static_cast<std::size_t>(k_max_logit_bias) * sizeof(float),
-                          k_penalty_align_bytes);
-}
-
 }  // namespace seppia::models

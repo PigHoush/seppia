@@ -23,94 +23,6 @@ namespace {
 constexpr int k_graph_top_k = kernels::head::pruned::k_max_top_k;
 constexpr std::array<uint8_t, 12> k_row_buckets{1, 2, 4, 8, 12, 16, 24, 32, 48, 64, 96, 128};
 
-void stage_host_batch_drafts(const spec::BatchStepPlan& plan, const spec::BatchStepStage& stage) {
-    const BatchRequest& req = plan.effective_req;
-    auto s = static_cast<cudaStream_t>(stage.stream);
-    std::fill_n(stage.host_tokens_pinned, plan.exec_rows, 0);
-    for (int b = 0; b < req.active_slots; ++b) {
-        const SlotInput& si = req.slots[static_cast<std::size_t>(b)];
-        if (si.slot_id < 0 || si.offset_rows < 0 || si.offset_rows >= plan.exec_rows) continue;
-        stage.host_tokens_pinned[si.offset_rows] = si.token_id;
-        const int draft_base = si.offset_rows - b;
-        if (plan.use_batch_tree && static_cast<std::size_t>(b) < req.slot_trees.size()) {
-            const kernels::TreeSpec& ts = req.slot_trees[static_cast<std::size_t>(b)];
-            const int n_nodes = std::min(ts.num_nodes, 1 + si.draft_tokens);
-            for (int j = 1; j < n_nodes; ++j) {
-                if (si.offset_rows + j < plan.exec_rows) {
-                    stage.host_tokens_pinned[si.offset_rows + j] = ts.tokens[j];
-                }
-            }
-        } else if (!req.draft_token_ids.empty()) {
-            for (int d = 0; d < si.draft_tokens; ++d) {
-                const int r = si.offset_rows + 1 + d;
-                if (r < plan.exec_rows && draft_base + d >= 0 &&
-                    static_cast<std::size_t>(draft_base + d) < req.draft_token_ids.size()) {
-                    stage.host_tokens_pinned[r] =
-                        req.draft_token_ids[static_cast<std::size_t>(draft_base + d)];
-                }
-            }
-        }
-    }
-    CUDA_CHECK(cudaMemcpyAsync(stage.dev_tokens, stage.host_tokens_pinned,
-                               static_cast<std::size_t>(plan.exec_rows) * sizeof(int32_t),
-                               cudaMemcpyHostToDevice, s));
-    if (!plan.use_batch_tree || plan.use_device_trees || stage.host_trees_pinned == nullptr ||
-        stage.dev_trees == nullptr) {
-        return;
-    }
-    for (int b = 0; b < plan.capture_slots; ++b) {
-        if (b < req.active_slots && static_cast<std::size_t>(b) < req.slot_trees.size()) {
-            kernels::TreeSpec ts = req.slot_trees[static_cast<std::size_t>(b)];
-            ts.tokens[0] = req.slots[static_cast<std::size_t>(b)].token_id;
-            stage.host_trees_pinned[b] = ts;
-        } else if (b < req.active_slots) {
-            const SlotInput& si = req.slots[static_cast<std::size_t>(b)];
-            kernels::TreeSpec ts = kernels::make_linear_tree_spec(
-                std::min(1 + std::max(0, si.draft_tokens), stage.max_tree_nodes));
-            ts.tokens[0] = si.token_id;
-            const int draft_base = si.offset_rows - b;
-            for (int j = 1; j < ts.num_nodes; ++j) {
-                if (draft_base + j - 1 >= 0 &&
-                    static_cast<std::size_t>(draft_base + j - 1) < req.draft_token_ids.size()) {
-                    ts.tokens[j] =
-                        req.draft_token_ids[static_cast<std::size_t>(draft_base + j - 1)];
-                }
-            }
-            stage.host_trees_pinned[b] = ts;
-        } else {
-            stage.host_trees_pinned[b] = kernels::make_linear_tree_spec(1);
-        }
-    }
-    CUDA_CHECK(cudaMemcpyAsync(
-        stage.dev_trees, stage.host_trees_pinned,
-        static_cast<std::size_t>(plan.capture_slots) * sizeof(kernels::TreeSpec),
-        cudaMemcpyHostToDevice, s));
-}
-
-void emit_seal_commit_slots(const ArchParams& arch, const model::PagedKv& kv,
-                            const std::array<void*, kv::k_max_full_visits>& seal_stash,
-                            const models::Sampler& sampler, int capture_slots, bool use_batch_tree,
-                            Stream stream) {
-    static_assert(k_max_spec_verify_rows <=
-                  kv::k_seal_eff_tail_tokens - kv::k_seal_block_tokens + 1);
-    kernels::attn::GqaSealCommitSlots commit{
-        .layers = kv.num_layers,
-        .slots_dev = sampler.slot_inputs_dev(),
-        .slot_accepted_dev = sampler.slot_accepted_tokens_dev(),
-        .slot_commits_dev = use_batch_tree ? sampler.slot_tree_commits_dev() : nullptr,
-        .bucket_slots = capture_slots,
-        .sink_slot_stride_bytes = static_cast<int64_t>(kv.sink_slot_stride_bytes),
-        .win_slot_stride_bytes = static_cast<int64_t>(kv.win_slot_stride_bytes),
-        .shape = kernels::attn::GqaShape{arch.q_heads, arch.kv_heads, arch.head_dim},
-    };
-    std::copy_n(seal_stash.data(), kv.num_layers, commit.seal_kv_stash);
-    std::copy_n(kv.k_sink_ptrs.data(), kv.num_layers, commit.k_sink_base);
-    std::copy_n(kv.v_sink_ptrs.data(), kv.num_layers, commit.v_sink_base);
-    std::copy_n(kv.k_win_ptrs.data(), kv.num_layers, commit.k_win_base);
-    std::copy_n(kv.v_win_ptrs.data(), kv.num_layers, commit.v_win_base);
-    kernels::attn::gqa_seal_commit_slots(commit, stream);
-}
-
 bool record_batch_pages(model::KvSlots& slots, const BatchRequest& req) {
     bool any_draft = false;
     for (int i = 0; i < req.active_slots; ++i) {
@@ -240,11 +152,7 @@ BatchResult Model::step_batch(const BatchRequest& req) {
         .dev_src_slot_idx = step_in_dev_->draft_src_idx,
         .max_tree_nodes = kernels::k_max_tree_nodes,
     };
-    if (!plan.use_device_drafts && !plan.use_device_trees && (any_draft || plan.use_batch_tree)) {
-        stage_host_batch_drafts(plan, stage);
-    } else {
-        spec::stage_batch_step_inputs(plan, stage);
-    }
+    spec::stage_batch_step_inputs(plan, stage);
     if (plan.use_device_trees || plan.use_device_drafts) {
         step_io_.wait_in_consumed();
         fill_device_draft_step_in(*step_io_.in_host(), plan, req);
@@ -299,12 +207,8 @@ BatchResult Model::step_batch(const BatchRequest& req) {
         spec::commit_gqa_batch(make_gqa_commit_target(), batch_sampler_.slot_inputs_dev(),
                                batch_sampler_.slot_accepted_tokens_dev(),
                                batch_sampler_.slot_tree_commits_dev(), plan.capture_slots,
-                               plan.use_batch_tree && !kv::is_sealed(kv_.format),
-                               slots_.dev_block_tables, slots_.max_pages_per_slot, stream);
-        if (kv::is_sealed(kv_.format)) {
-            emit_seal_commit_slots(arch_, kv_, seal_kv_stash_, batch_sampler_, plan.capture_slots,
-                                   plan.use_batch_tree, stream);
-        }
+                               plan.use_batch_tree, slots_.dev_block_tables,
+                               slots_.max_pages_per_slot, stream);
     }
     attach_batch_taps(res, req, record_dflash_taps, dev_taps_, dev_y_final_, num_taps_,
                       model_.hidden);

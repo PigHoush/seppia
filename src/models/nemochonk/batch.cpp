@@ -20,6 +20,79 @@
 namespace seppia::models::nemochonk {
 namespace {
 
+struct BatchSlotFlags {
+    bool any_sparse = false;
+    bool any_draft = false;
+};
+
+BatchSlotFlags record_batch_slot_pages(model::KvSlots& slots, const BatchRequest& req,
+                                       int indexer_budget) {
+    BatchSlotFlags out{};
+    for (int i = 0; i < req.active_slots; ++i) {
+        const SlotInput& si = req.slots[static_cast<std::size_t>(i)];
+        if (si.slot_id < 0) continue;
+        if (si.new_page_id >= 0 && si.new_logical_page >= 0) {
+            slots.record_page(si.slot_id, si.new_logical_page, si.new_page_id);
+        }
+        if (si.seq_tokens + 1 + std::max(0, si.draft_tokens) > indexer_budget) {
+            out.any_sparse = true;
+        }
+        if (si.draft_tokens > 0) out.any_draft = true;
+    }
+    return out;
+}
+
+void finish_batch_gdp_and_positions(State& st, model::KvSlots& slots, SpillMoe* spill,
+                                    const BatchRequest& req, const BatchResult& res,
+                                    int capture_slots, int exec_rows, bool defer_gdp) {
+    if (spill != nullptr && st.pending_spill_settle_rows > 0) {
+        int total_acc = 0;
+        for (int i = 0; i < req.active_slots; ++i) {
+            if (i < static_cast<int>(res.slot_accepted_tokens.size())) {
+                total_acc += std::max<int>(0, res.slot_accepted_tokens[static_cast<std::size_t>(i)]);
+            }
+        }
+        spill->settle_accepted(total_acc > 0 ? total_acc : st.pending_spill_settle_rows);
+        st.pending_spill_settle_rows = 0;
+    }
+    if (defer_gdp) {
+        std::array<kernels::SlotInput, k_max_active_slots> b_slots{};
+        std::array<int32_t, k_max_active_slots> b_acc{};
+        std::array<kernels::SlotTreeCommit, k_max_active_slots> b_commits{};
+        for (int i = 0; i < req.active_slots; ++i) {
+            b_slots[static_cast<std::size_t>(i)] = req.slots[static_cast<std::size_t>(i)];
+            const int32_t acc = i < static_cast<int>(res.slot_accepted_tokens.size())
+                                    ? res.slot_accepted_tokens[static_cast<std::size_t>(i)]
+                                    : 0;
+            b_acc[static_cast<std::size_t>(i)] = acc;
+            kernels::SlotTreeCommit lin{};
+            lin.count = static_cast<int8_t>(std::clamp(acc, 0, k_nemochonk_max_tree_nodes));
+            for (int j = 0; j < static_cast<int>(lin.count); ++j) lin.path[j] = static_cast<int8_t>(j);
+            b_commits[static_cast<std::size_t>(i)] = lin;
+        }
+        const auto n = static_cast<std::size_t>(capture_slots);
+        st.pending_gdp.arm_batch(
+            0, capture_slots, req.active_slots, true, exec_rows,
+            std::span<const kernels::SlotInput>(b_slots.data(), n),
+            std::span<const int32_t>(b_acc.data(), n),
+            std::span<const kernels::SlotTreeCommit>(b_commits.data(), n));
+    }
+    for (int i = 0; i < req.active_slots; ++i) {
+        const SlotInput& si = req.slots[static_cast<std::size_t>(i)];
+        if (si.slot_id < 0 || si.slot_id >= slots.max_slots) continue;
+        const int32_t acc = i < static_cast<int>(res.slot_accepted_tokens.size())
+                                ? res.slot_accepted_tokens[static_cast<std::size_t>(i)]
+                                : 0;
+        if (acc > 0) {
+            slots.host_slot_pos[static_cast<std::size_t>(si.slot_id)] = si.seq_tokens + acc;
+            if (si.slot_id == 0) st.cur_pos = si.seq_tokens + acc;
+        }
+    }
+}
+
+}  // namespace
+namespace {
+
 constexpr int k_graph_top_k = kernels::head::pruned::k_max_top_k;
 
 }  // namespace
@@ -64,19 +137,10 @@ BatchResult Model::step_batch(const BatchRequest& req) {
                      exec_rows <= state_->batch_logits_rows,
                  "nemochonk::step_batch: bucket dimensions out of range");
 
-    bool any_sparse = false;
-    bool any_draft = false;
-    for (int i = 0; i < req.active_slots; ++i) {
-        const SlotInput& si = req.slots[static_cast<std::size_t>(i)];
-        if (si.slot_id < 0) continue;
-        if (si.new_page_id >= 0 && si.new_logical_page >= 0) {
-            slots_.record_page(si.slot_id, si.new_logical_page, si.new_page_id);
-        }
-        if (si.seq_tokens + 1 + std::max(0, si.draft_tokens) > model_.indexer_budget) {
-            any_sparse = true;
-        }
-        if (si.draft_tokens > 0) any_draft = true;
-    }
+    const BatchSlotFlags slot_flags =
+        record_batch_slot_pages(slots_, req, model_.indexer_budget);
+    const bool any_sparse = slot_flags.any_sparse;
+    const bool any_draft = slot_flags.any_draft;
 
     const bool has_pruned =
         pruned_head_.ready && exec_rows <= kernels::head::pruned::k_max_rows;
@@ -94,28 +158,7 @@ BatchResult Model::step_batch(const BatchRequest& req) {
         .dev_tokens = state_->dev_batch_tokens,
         .max_tree_nodes = k_nemochonk_max_tree_nodes,
     };
-    if (any_draft && !plan.use_batch_tree && !plan.use_device_drafts &&
-        !req.draft_token_ids.empty()) {
-        std::array<int32_t, k_max_step_rows> row_drafts{};
-        for (int i = 0; i < req.active_slots; ++i) {
-            const SlotInput& si = req.slots[static_cast<std::size_t>(i)];
-            const int draft_base = si.offset_rows - i;
-            for (int d = 0; d < si.draft_tokens; ++d) {
-                const int r = si.offset_rows + 1 + d;
-                if (r >= 0 && r < exec_rows && draft_base + d >= 0 &&
-                    draft_base + d < static_cast<int>(req.draft_token_ids.size())) {
-                    row_drafts[static_cast<std::size_t>(r)] =
-                        req.draft_token_ids[static_cast<std::size_t>(draft_base + d)];
-                }
-            }
-        }
-        spec::BatchStepPlan stage_plan = plan;
-        stage_plan.effective_req.draft_token_ids =
-            std::span<const int32_t>(row_drafts.data(), static_cast<std::size_t>(exec_rows));
-        spec::stage_batch_step_inputs(stage_plan, stage);
-    } else {
-        spec::stage_batch_step_inputs(plan, stage);
-    }
+    spec::stage_batch_step_inputs(plan, stage);
     spec::emit_batch_step_patch(plan, stage);
 
     if (weights_->embed_on_host) {
@@ -175,17 +218,6 @@ BatchResult Model::step_batch(const BatchRequest& req) {
                            sampler_.slot_accepted_tokens_dev(), nullptr, capture_slots, false,
                            slots_.dev_block_tables, slots_.max_pages_per_slot, stream);
 
-    if (weights_->spill_moe != nullptr && state_->pending_spill_settle_rows > 0) {
-        int total_acc = 0;
-        for (int i = 0; i < req.active_slots; ++i) {
-            if (i < static_cast<int>(res.slot_accepted_tokens.size())) {
-                total_acc += std::max<int>(0, res.slot_accepted_tokens[static_cast<std::size_t>(i)]);
-            }
-        }
-        weights_->spill_moe->settle_accepted(
-            total_acc > 0 ? total_acc : state_->pending_spill_settle_rows);
-        state_->pending_spill_settle_rows = 0;
-    }
     res.was_graph_capture = was_capture;
     if (record_dflash_taps) {
         res.verified_taps_bf16_dev = reinterpret_cast<const uint16_t*>(state_->dev_taps);
@@ -194,41 +226,8 @@ BatchResult Model::step_batch(const BatchRequest& req) {
         res.verified_taps_bf16_dev = reinterpret_cast<const uint16_t*>(state_->dev_y_final);
         res.tap_row_stride_elems = model_.hidden;
     }
-
-    if (defer_gdp) {
-        std::array<kernels::SlotInput, k_max_active_slots> b_slots{};
-        std::array<int32_t, k_max_active_slots> b_acc{};
-        std::array<kernels::SlotTreeCommit, k_max_active_slots> b_commits{};
-        for (int i = 0; i < req.active_slots; ++i) {
-            b_slots[static_cast<std::size_t>(i)] = req.slots[static_cast<std::size_t>(i)];
-            const int32_t acc = i < static_cast<int>(res.slot_accepted_tokens.size())
-                                    ? res.slot_accepted_tokens[static_cast<std::size_t>(i)]
-                                    : 0;
-            b_acc[static_cast<std::size_t>(i)] = acc;
-            kernels::SlotTreeCommit lin{};
-            lin.count = static_cast<int8_t>(std::clamp(acc, 0, k_nemochonk_max_tree_nodes));
-            for (int j = 0; j < static_cast<int>(lin.count); ++j) lin.path[j] = static_cast<int8_t>(j);
-            b_commits[static_cast<std::size_t>(i)] = lin;
-        }
-        const auto n = static_cast<std::size_t>(capture_slots);
-        state_->pending_gdp.arm_batch(
-            0, capture_slots, req.active_slots, true, exec_rows,
-            std::span<const kernels::SlotInput>(b_slots.data(), n),
-            std::span<const int32_t>(b_acc.data(), n),
-            std::span<const kernels::SlotTreeCommit>(b_commits.data(), n));
-    }
-
-    for (int i = 0; i < req.active_slots; ++i) {
-        const SlotInput& si = req.slots[static_cast<std::size_t>(i)];
-        if (si.slot_id < 0 || si.slot_id >= slots_.max_slots) continue;
-        const int32_t acc = i < static_cast<int>(res.slot_accepted_tokens.size())
-                                ? res.slot_accepted_tokens[static_cast<std::size_t>(i)]
-                                : 0;
-        if (acc > 0) {
-            slots_.host_slot_pos[static_cast<std::size_t>(si.slot_id)] = si.seq_tokens + acc;
-            if (si.slot_id == 0) state_->cur_pos = si.seq_tokens + acc;
-        }
-    }
+    finish_batch_gdp_and_positions(*state_, slots_, weights_->spill_moe.get(), req, res,
+                                   capture_slots, exec_rows, defer_gdp);
     if (kv_.resident.is_active()) kv_.resident.poll_stats(stream);
     return res;
 }

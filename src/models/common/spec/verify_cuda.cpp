@@ -23,22 +23,24 @@ namespace seppia::models::spec {
 namespace {
 
 struct Slot0SamplerHooks {
-    static void begin_modifiers(const Target& tgt, const Sampling& sampling,  // dead-wiring-ok: stage2-family-api
+    static void begin_modifiers(const Target& tgt, const Sampling& sampling,
                                 std::span<const int32_t> prompt_ids) {
         SEPPIA_CHECK(tgt.sampler != nullptr, "spec::bind_sampler_slot0: missing sampler");
-        tgt.sampler->set_slot_modifiers(0, sampling, prompt_ids, tgt.stream);
+        const std::span<const int32_t> seed_hist =
+            (sampling.repeat_last_n == -1) ? prompt_ids : std::span<const int32_t>{};
+        tgt.sampler->set_slot_modifiers(0, sampling, seed_hist, tgt.stream);
     }
 
-    static bool has_active_modifiers(const Target& tgt) noexcept {  // dead-wiring-ok: stage2-family-api
+    static bool has_active_modifiers(const Target& tgt) noexcept {
         return tgt.sampler != nullptr && tgt.sampler->slot_has_modifiers(0);
     }
 
-    static void commit_modifiers(const Target& tgt, std::span<const int32_t> tokens) {  // dead-wiring-ok: stage2-family-api
+    static void commit_modifiers(const Target& tgt, std::span<const int32_t> tokens) {
         if (tgt.sampler == nullptr || tokens.empty()) return;
         tgt.sampler->commit_slot_tokens(0, tokens, tgt.stream);
     }
 
-    static int32_t sample_single(const Target& tgt, const float* logits_dev,  // dead-wiring-ok: stage2-family-api
+    static int32_t sample_single(const Target& tgt, const float* logits_dev,
                                  const kernels::head::SamplingParams& sp,
                                  kernels::head::SamplerRng& rng, TokenConstraint* constraint,
                                  bool has_modifiers) {
@@ -74,7 +76,7 @@ struct Slot0SamplerHooks {
 
 }  // namespace
 
-void bind_sampler_slot0(Target& target, models::Sampler& sampler, int64_t logits_stride_elems) {  // dead-wiring-ok: stage2-family-api
+void bind_sampler_slot0(Target& target, models::Sampler& sampler, int64_t logits_stride_elems) {
     target.sampler = &sampler;
     target.logits_stride_elems = logits_stride_elems;
     target.sample_single_commits_modifiers = true;
@@ -84,7 +86,7 @@ void bind_sampler_slot0(Target& target, models::Sampler& sampler, int64_t logits
     target.sample_single = &Slot0SamplerHooks::sample_single;
 }
 
-void commit_gqa_solo(const GqaCommitTarget& tgt, int64_t pos0, const int64_t* pos_dev,  // dead-wiring-ok: stage2-family-api
+void commit_gqa_solo(const GqaCommitTarget& tgt, int64_t pos0, const int64_t* pos_dev,
                      int keep_rows, bool compact_tree, bool seal_step,
                      const kernels::TreeCommit* tc_dev, const int32_t* bt_dev, int max_pages,
                      Stream stream) {
@@ -128,7 +130,7 @@ void commit_gqa_solo(const GqaCommitTarget& tgt, int64_t pos0, const int64_t* po
     }
 }
 
-void commit_gqa_batch(const GqaCommitTarget& tgt, const kernels::SlotInput* slots_dev,  // dead-wiring-ok: stage2-family-api
+void commit_gqa_batch(const GqaCommitTarget& tgt, const kernels::SlotInput* slots_dev,
                       const int32_t* accepted_dev, const kernels::SlotTreeCommit* commits_dev,
                       int bucket_slots, bool use_batch_tree, const int32_t* bt_dev, int max_pages,
                       Stream stream) {
@@ -136,7 +138,7 @@ void commit_gqa_batch(const GqaCommitTarget& tgt, const kernels::SlotInput* slot
     SEPPIA_CHECK(tgt.num_full_layers <= kv::k_max_full_visits,
                  "spec::commit_gqa_batch: num_full_layers exceeds k_max_full_visits");
     const int n = tgt.num_full_layers;
-    if (use_batch_tree && commits_dev != nullptr) {
+    if (use_batch_tree && !kv::is_sealed(tgt.format) && commits_dev != nullptr) {
         kernels::attn::GqaCompactKvSlots ck{};
         ck.format = tgt.format;
         ck.layers = n;
@@ -174,6 +176,24 @@ void commit_gqa_batch(const GqaCommitTarget& tgt, const kernels::SlotInput* slot
         if (tgt.kv_k_win != nullptr) std::copy_n(tgt.kv_k_win, n, ss.k_win_base);
         if (tgt.kv_v_win != nullptr) std::copy_n(tgt.kv_v_win, n, ss.v_win_base);
         kernels::attn::gqa_seal_step_slots(ss, stream);
+
+        if (tgt.seal_kv_stash != nullptr) {
+            kernels::attn::GqaSealCommitSlots sc{};
+            sc.layers = n;
+            sc.slots_dev = slots_dev;
+            sc.slot_accepted_dev = accepted_dev;
+            sc.slot_commits_dev = use_batch_tree ? commits_dev : nullptr;
+            sc.bucket_slots = bucket_slots;
+            sc.sink_slot_stride_bytes = tgt.sink_slot_stride_bytes;
+            sc.win_slot_stride_bytes = tgt.win_slot_stride_bytes;
+            sc.shape = tgt.shape;
+            std::copy_n(tgt.seal_kv_stash, n, sc.seal_kv_stash);
+            if (tgt.kv_k_sink != nullptr) std::copy_n(tgt.kv_k_sink, n, sc.k_sink_base);
+            if (tgt.kv_v_sink != nullptr) std::copy_n(tgt.kv_v_sink, n, sc.v_sink_base);
+            if (tgt.kv_k_win != nullptr) std::copy_n(tgt.kv_k_win, n, sc.k_win_base);
+            if (tgt.kv_v_win != nullptr) std::copy_n(tgt.kv_v_win, n, sc.v_win_base);
+            kernels::attn::gqa_seal_commit_slots(sc, stream);
+        }
     }
 }
 
@@ -216,55 +236,17 @@ int init_wide_verify(const WideVerifyPlan& plan, Stream stream, cuda::DeviceBuff
     return 0;
 }
 
-void stage_batch_step_inputs(const BatchStepPlan& plan, const BatchStepStage& stage) {  // dead-wiring-ok: stage2-family-api
-    const BatchRequest& req = plan.effective_req;
+void stage_batch_step_inputs(const BatchStepPlan& plan, const BatchStepStage& stage) {
     auto s = static_cast<cudaStream_t>(stage.stream);
-    if (stage.host_tokens_pinned != nullptr && stage.dev_tokens != nullptr) {
-        std::fill_n(stage.host_tokens_pinned, plan.exec_rows, 0);
-        for (int b = 0; b < req.active_slots; ++b) {
-            const SlotInput& sl = req.slots[static_cast<std::size_t>(b)];
-            const int off = sl.offset_rows;
-            if (off >= 0 && off < plan.exec_rows) {
-                stage.host_tokens_pinned[off] = sl.token_id;
-            }
-            if (!plan.use_batch_tree && !plan.use_device_drafts && sl.draft_tokens > 0) {
-                for (int d = 0; d < sl.draft_tokens; ++d) {
-                    const int row = off + 1 + d;
-                    if (row >= 0 && row < plan.exec_rows &&
-                        static_cast<std::size_t>(row) < req.draft_token_ids.size()) {
-                        stage.host_tokens_pinned[row] =
-                            req.draft_token_ids[static_cast<std::size_t>(row)];
-                    }
-                }
-            }
-        }
+    const bool upload_trees = fill_batch_step_host_inputs(
+        plan, stage.host_tokens_pinned, stage.host_trees_pinned, stage.max_tree_nodes);
+    if (stage.host_tokens_pinned != nullptr && stage.dev_tokens != nullptr && plan.exec_rows > 0) {
         CUDA_CHECK(cudaMemcpyAsync(stage.dev_tokens, stage.host_tokens_pinned,
                                    static_cast<std::size_t>(plan.exec_rows) * sizeof(int32_t),
                                    cudaMemcpyHostToDevice, s));
     }
-
-    if (plan.use_batch_tree && !plan.use_device_trees && stage.host_trees_pinned != nullptr &&
-        stage.dev_trees != nullptr) {
-        for (int b = 0; b < plan.capture_slots; ++b) {
-            if (b < req.active_slots && static_cast<std::size_t>(b) < req.slot_trees.size()) {
-                stage.host_trees_pinned[b] = req.slot_trees[static_cast<std::size_t>(b)];
-            } else if (b < req.active_slots) {
-                const SlotInput& sl = req.slots[static_cast<std::size_t>(b)];
-                const int nodes = std::clamp(sl.draft_tokens + 1, 1, stage.max_tree_nodes);
-                kernels::TreeSpec linear = kernels::make_linear_tree_spec(nodes);
-                linear.tokens[0] = sl.token_id;
-                for (int d = 1; d < nodes; ++d) {
-                    const int row = sl.offset_rows + d;
-                    linear.tokens[d] =
-                        (row >= 0 && static_cast<std::size_t>(row) < req.draft_token_ids.size())
-                            ? req.draft_token_ids[static_cast<std::size_t>(row)]
-                            : 0;
-                }
-                stage.host_trees_pinned[b] = linear;
-            } else {
-                stage.host_trees_pinned[b] = kernels::make_linear_tree_spec(1);
-            }
-        }
+    if (upload_trees && stage.host_trees_pinned != nullptr && stage.dev_trees != nullptr &&
+        plan.capture_slots > 0) {
         CUDA_CHECK(cudaMemcpyAsync(
             stage.dev_trees, stage.host_trees_pinned,
             static_cast<std::size_t>(plan.capture_slots) * sizeof(kernels::TreeSpec),
@@ -272,7 +254,7 @@ void stage_batch_step_inputs(const BatchStepPlan& plan, const BatchStepStage& st
     }
 }
 
-void emit_batch_step_patch(const BatchStepPlan& plan, const BatchStepStage& stage) {  // dead-wiring-ok: stage2-family-api
+void emit_batch_step_patch(const BatchStepPlan& plan, const BatchStepStage& stage) {
     SEPPIA_CHECK(stage.sampler != nullptr, "spec::emit_batch_step_patch: missing sampler");
     auto s = static_cast<cudaStream_t>(stage.stream);
     if (plan.use_device_trees && stage.dev_tokens != nullptr && stage.dev_trees != nullptr &&
@@ -291,7 +273,7 @@ void emit_batch_step_patch(const BatchStepPlan& plan, const BatchStepStage& stag
     }
 }
 
-BatchResult finalize_batch_step(const BatchStepPlan& plan, models::Sampler& sampler,  // dead-wiring-ok: stage2-family-api
+BatchResult finalize_batch_step(const BatchStepPlan& plan, models::Sampler& sampler,
                                 HeadPath head_path, const int32_t* argmax_dev,
                                 const int32_t* topk_ids_dev, const float* topk_vals_dev, int top_k,
                                 float* logits_dev, int64_t logits_stride_elems, bool has_modifiers,

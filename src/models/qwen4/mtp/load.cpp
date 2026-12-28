@@ -312,7 +312,7 @@ void MtpState::allocate_scratch(const MtpSlotPool& pool) {
         std::max({m_greedy.total_bytes(), m_stoch.total_bytes(), std::size_t{4096}});
     const int slots_n = std::max(1, pool.slot_count());
     const int max_exec = bucket_mtp_batch_slots(std::min(slots_n, k_mtp_max_batch_slots));
-    for (int exec_m : {1, 2, 4, 8, 12, 16, 24, 32, 48, 64}) {
+    for (int exec_m : k_mtp_batch_slot_buckets) {
         if (exec_m > max_exec) continue;
         for (bool stoch : {false, true}) {
             nn::Ctx m_b = nn::Ctx::measure();

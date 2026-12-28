@@ -860,7 +860,7 @@ struct MtpBackend {
         }
         if (n_slots > 1) {
             const int max_exec = bucket_mtp_batch_slots(std::min(n_slots, k_mtp_max_batch_slots));
-            for (int exec_m : {1, 2, 4, 8, 12, 16, 24, 32, 48, 64}) {
+            for (int exec_m : k_mtp_batch_slot_buckets) {
                 if (exec_m > max_exec) continue;
                 for (bool sparse : {false, true}) {
                     if (sparse && !weights->has_indexer) continue;
@@ -1057,6 +1057,12 @@ struct MtpBackend {
             b.shortlist_escalated_128k = false;
         };
         ops.destroy_self = [](void* self) noexcept { delete static_cast<MtpBackend*>(self); };
+        ops.spill_moe = [](void* self) noexcept -> models::SpillMoe* {
+            const auto& b = *static_cast<const MtpBackend*>(self);
+            return (b.weights != nullptr && b.weights->moe.spill_index >= 0)
+                       ? b.rt.weights().spill_moe.get()
+                       : nullptr;
+        };
         return ops;
     }
 };
@@ -1079,7 +1085,6 @@ std::unique_ptr<draft::Drafter> make_mtp_hybrid_drafter(Model& rt, const draft::
                                                         int max_ctx_tokens) {
     constexpr spec::HybridConfig k_hybrid_cfg{
         .use_cost_bypass = true,
-        .use_tail_extension = false,
         .suffix_max_tokens = k_max_decode_m - 1,
     };
     auto backend = std::make_unique<MtpBackend>(rt, settings, max_ctx_tokens);

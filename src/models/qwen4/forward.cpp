@@ -555,9 +555,6 @@ void emit_batch_deferred_commit(const State& st, const Weights& w, const ModelCo
 
     const int n_full = st.kv.num_layers;
     const QsaDims d = qsa_dims_of(model);
-    const kernels::attn::GqaShape shape = gqa_shape_of(model);
-    const auto sink_stride = static_cast<int64_t>(st.kv.sink_slot_stride_bytes);
-    const auto win_stride = static_cast<int64_t>(st.kv.win_slot_stride_bytes);
     kernels::attn::QsaIndexAppendSlots append_args{
         .layers = n_full, .tail_slot_stride_elems = st.qsa_tail_slot_stride,
         .block_tables = st.slots.dev_block_tables,
@@ -570,25 +567,10 @@ void emit_batch_deferred_commit(const State& st, const Weights& w, const ModelCo
     std::copy_n(st.qsa_k_tail, n_full, append_args.k_raw_tail_base);
     kernels::attn::qsa_index_append_slots(append_args, stream);
 
-    const bool sealed = kv::is_sealed(st.kv.format);
     static_assert(k_max_spec_verify_rows <= kv::k_seal_eff_tail_tokens - kv::k_seal_block_tokens + 1);
     spec::commit_gqa_batch(make_gqa_commit_target(st, model), slots_dev, accepted_dev,
-                           sealed ? nullptr : slot_commits_dev, capture_slots,
-                           !sealed && slot_commits_dev != nullptr, st.slots.dev_block_tables,
-                           st.slots.max_pages_per_slot, stream);
-    if (!sealed) return;
-
-    kernels::attn::GqaSealCommitSlots seal_commit{
-        .layers = n_full, .slots_dev = slots_dev, .slot_accepted_dev = accepted_dev,
-        .slot_commits_dev = slot_commits_dev, .bucket_slots = capture_slots,
-        .sink_slot_stride_bytes = sink_stride, .win_slot_stride_bytes = win_stride,
-        .shape = shape};
-    std::copy_n(st.seal_kv_stash.data(), n_full, seal_commit.seal_kv_stash);
-    std::copy_n(st.kv.k_sink_ptrs.data(), n_full, seal_commit.k_sink_base);
-    std::copy_n(st.kv.v_sink_ptrs.data(), n_full, seal_commit.v_sink_base);
-    std::copy_n(st.kv.k_win_ptrs.data(), n_full, seal_commit.k_win_base);
-    std::copy_n(st.kv.v_win_ptrs.data(), n_full, seal_commit.v_win_base);
-    kernels::attn::gqa_seal_commit_slots(seal_commit, stream);
+                           slot_commits_dev, capture_slots, slot_commits_dev != nullptr,
+                           st.slots.dev_block_tables, st.slots.max_pages_per_slot, stream);
 }
 
 kernels::gdn::DeferredConvBufs make_gdn_deferred_banks(const State& st, int gdn_idx,

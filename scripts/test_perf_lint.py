@@ -2327,6 +2327,71 @@ def test_c1a_family_collapse_rules() -> None:
         assert not any(f.rule == "graph-live-capture-post-seal" for f in perf_lint.scan_file(p5_ok, root=root))
 
 
+def test_c1b_spec_drafter_rules() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        # 1. deferred-flush-unpinned-h2d
+        p1_bad = write_case(
+            root,
+            "src/models/nemochonk/state.cpp",
+            "void flush(cudaStream_t s) {\n"
+            "    cudaMemcpyAsync(dst, &pending_gdn_commit_, sizeof(int), cudaMemcpyHostToDevice, s);\n"
+            "    cudaMemcpyAsync(dst, pending_slots_.data(), 16, cudaMemcpyHostToDevice, s);\n"
+            "}\n",
+        )
+        r1 = [f for f in perf_lint.scan_file(p1_bad, root=root) if f.rule == "deferred-flush-unpinned-h2d"]
+        assert len(r1) == 2, f"expected 2 deferred-flush-unpinned-h2d findings, got {r1}"
+        p1_ok = write_case(
+            root,
+            "src/models/common/spec/pending_commits.cpp",
+            "void flush(cudaStream_t s) {\n"
+            "    cudaMemcpyAsync(dst, &pending_staging_, sizeof(int), cudaMemcpyHostToDevice, s);\n"
+            "}\n",
+        )
+        assert not any(f.rule == "deferred-flush-unpinned-h2d" for f in perf_lint.scan_file(p1_ok, root=root))
+
+        # 2. stale-slot-cap-literal
+        p2_bad = write_case(
+            root,
+            "src/models/common/spec/mtp.cpp",
+            'void f(int active_slots) {\n'
+            '    if (active_slots > 16) perf::state().note("mtp_slots_exceeded_16: exceeded 16");\n'
+            '}\n',
+        )
+        r2 = [f for f in perf_lint.scan_file(p2_bad, root=root) if f.rule == "stale-slot-cap-literal"]
+        assert len(r2) == 2, f"expected 2 stale-slot-cap-literal findings, got {r2}"
+        p2_ok = write_case(
+            root,
+            "src/models/common/spec/mtp.cpp",
+            'void f(int active_slots) {\n'
+            '    if (active_slots > k_mtp_max_batch_slots) perf::state().note("mtp_slots_cap");\n'
+            '}\n',
+        )
+        assert not any(f.rule == "stale-slot-cap-literal" for f in perf_lint.scan_file(p2_ok, root=root))
+
+        # 3. sparse-scratch-probe-list
+        p3_bad = write_case(
+            root,
+            "src/models/qwen4/mtp/load.cpp",
+            "void alloc() {\n"
+            "    for (int m : {1, 2, 4, 8, 16, 32}) { (void)m; }\n"
+            "    constexpr int probe_rows[] = {8, 16, 32};\n"
+            "    (void)probe_rows;\n"
+            "}\n",
+        )
+        r3 = [f for f in perf_lint.scan_file(p3_bad, root=root) if f.rule == "sparse-scratch-probe-list"]
+        assert len(r3) == 2, f"expected 2 sparse-scratch-probe-list findings, got {r3}"
+        p3_ok = write_case(
+            root,
+            "src/models/qwen4/mtp/load.cpp",
+            "void alloc() {\n"
+            "    for (int m : spec::mtp_kv_scratch_probe_tokens(128)) { (void)m; }\n"
+            "    for (int b : k_mtp_batch_slot_buckets) { (void)b; }\n"
+            "}\n",
+        )
+        assert not any(f.rule == "sparse-scratch-probe-list" for f in perf_lint.scan_file(p3_ok, root=root))
+
+
 def test_live_repo_clean() -> None:
     findings, counts = perf_lint.scan_tree(perf_lint.ROOT)
     assert not findings, f"live repo has perf_lint findings: {findings}"
@@ -2378,8 +2443,9 @@ def main() -> int:
     test_c4b_numerics_quant_switch_rules()
     test_c3_kv_tier_rules()
     test_c1a_family_collapse_rules()
+    test_c1b_spec_drafter_rules()
     test_live_repo_clean()
-    print("PASS test_perf_lint (43/43)")
+    print("PASS test_perf_lint (44/44)")
     return 0
 
 

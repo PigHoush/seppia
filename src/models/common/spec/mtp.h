@@ -102,8 +102,8 @@ class MtpHost final : public draft::Drafter {
     bool has_pending_h(int abs_pos0) const noexcept;
     bool in_window(int abs_pos0) const noexcept;
     int active_steps() const noexcept { return max_tokens(); }
-    const MtpSlotPool& slot_pool() const noexcept { return slot_pool_; }  // dead-wiring-ok: stage2-family-api
-    const MtpBatchStaging& batch_staging() const noexcept { return batch_staging_; }  // dead-wiring-ok: stage2-family-api
+    const MtpSlotPool& slot_pool() const noexcept { return slot_pool_; }
+    const MtpBatchStaging& batch_staging() const noexcept { return batch_staging_; }
     MtpOps& ops() noexcept { return ops_; }
     const MtpOps& ops() const noexcept { return ops_; }
 

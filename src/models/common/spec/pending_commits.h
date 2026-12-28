@@ -61,19 +61,10 @@ class PendingCommits {
     int cur_bank() const noexcept { return cur_bank_; }
     int next_bank() const noexcept { return cur_bank_ ^ 1; }
     int batch_bucket_slots() const noexcept { return batch_bucket_slots_; }
-    int batch_active_count() const noexcept { return batch_active_count_; }
-    int batch_max_rows() const noexcept { return batch_max_rows_; }
-    int64_t solo_pos0() const noexcept { return solo_pos0_; }
     const kernels::TreeCommit& solo_commit() const noexcept { return solo_commit_; }
 
     std::span<const kernels::SlotInput> batch_slots() const noexcept {
         return {batch_slots_.data(), static_cast<std::size_t>(batch_bucket_slots_)};
-    }
-    std::span<const int32_t> batch_accepted() const noexcept {
-        return {batch_accepted_.data(), static_cast<std::size_t>(batch_bucket_slots_)};
-    }
-    std::span<const kernels::SlotTreeCommit> batch_commits() const noexcept {
-        return {batch_commits_.data(), static_cast<std::size_t>(batch_bucket_slots_)};
     }
 
     bool can_fold_batch(std::span<const kernels::SlotInput> next_slots, bool next_has_trees,

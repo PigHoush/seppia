@@ -7,6 +7,7 @@
 #include "models/common/hybrid.h"
 #include "models/common/sampler.h"
 #include "models/common/spec/round.h"
+#include "models/common/spec/verify.h"
 #include "models/inkling2/arch.h"
 #include "nn/head.h"
 
@@ -805,9 +806,23 @@ bool test_penalties_bias_and_counts(GpuContext& ctx, Rng& rng) {
     const std::vector<float> bias_vals = {-100.0f, 3.5f, 100.0f};
     DeviceArray<int32_t> d_bids(bias_ids);
     DeviceArray<float> d_bvals(bias_vals);
-    head::apply_penalties(d_logits.get(), d_counts.get(), d_draft.get(), k_rows, k_v, k_stride, pp, ctx.stream.get());
-    head::apply_logit_bias(d_logits.get(), d_bids.get(), d_bvals.get(),
-                           static_cast<int>(bias_ids.size()), k_rows, k_v, k_stride, ctx.stream.get());
+    const std::vector<kernels::SlotInput> h_slot_spec{
+        kernels::SlotInput{.slot_id = 0, .token_id = 0, .seq_tokens = 1, .draft_tokens = k_rows - 1, .offset_rows = 0},
+    };
+    const std::vector<head::SlotModifierArgs> h_mod_both{
+        head::SlotModifierArgs{
+            .counts_dev = d_counts.get(),
+            .bias_ids_dev = d_bids.get(),
+            .bias_vals_dev = d_bvals.get(),
+            .penalties = pp,
+            .num_biases = static_cast<int32_t>(bias_ids.size()),
+            .has_penalties = true,
+        },
+    };
+    DeviceArray<kernels::SlotInput> d_slot_spec(h_slot_spec);
+    DeviceArray<head::SlotModifierArgs> d_mod_both(h_mod_both);
+    head::apply_slot_modifiers_slots(d_logits.get(), 1, k_v, k_stride, d_slot_spec.get(),
+                                     d_mod_both.get(), d_draft.get(), ctx.stream.get());
     ctx.sync();
     const auto got_logits = d_logits.download();
     bool math_ok = true;
@@ -823,12 +838,23 @@ bool test_penalties_bias_and_counts(GpuContext& ctx, Rng& rng) {
             math_ok &= (std::fabs(got_logits[sz(r, k_stride) + sz(v)] - ref) <= 1e-5f);
         }
     }
-    std::printf("%s apply_penalties + apply_logit_bias exact oracle\n", math_ok ? "PASS" : "FAIL");
+    std::printf("%s apply_slot_modifiers_slots penalties + bias exact oracle\n",
+                math_ok ? "PASS" : "FAIL");
 
     HeadWs hws(k_rows);
     DeviceArray<float> d_spec_logits(h_orig), d_spec_probs(sz(k_rows, k_v));
     const head::SamplingParams sp{0.9f, 0, 1.0f, 0.0f, 0.05f};
-    head::apply_penalties(d_spec_logits.get(), d_counts.get(), d_draft.get(), k_rows, k_v, k_stride, pp, ctx.stream.get());
+    const std::vector<head::SlotModifierArgs> h_mod_pen{
+        head::SlotModifierArgs{
+            .counts_dev = d_counts.get(),
+            .penalties = pp,
+            .num_biases = 0,
+            .has_penalties = true,
+        },
+    };
+    DeviceArray<head::SlotModifierArgs> d_mod_pen(h_mod_pen);
+    head::apply_slot_modifiers_slots(d_spec_logits.get(), 1, k_v, k_stride, d_slot_spec.get(),
+                                     d_mod_pen.get(), d_draft.get(), ctx.stream.get());
     head::sampling_probs(d_spec_logits.get(), k_rows, k_v, k_stride, sp, d_spec_probs.get(), hws.view(), ctx.stream.get());
     ctx.sync();
     const auto spec_probs = d_spec_probs.download();
@@ -836,11 +862,25 @@ bool test_penalties_bias_and_counts(GpuContext& ctx, Rng& rng) {
     DeviceArray<uint32_t> d_seq_counts(h_counts);
     DeviceArray<float> d_row(k_v), d_row_probs(k_v);
     DeviceArray<int32_t> d_one_tok(1), d_one_arg(1);
+    const std::vector<kernels::SlotInput> h_slot_one{
+        kernels::SlotInput{.slot_id = 0, .token_id = 0, .seq_tokens = 1, .draft_tokens = 0, .offset_rows = 0},
+    };
+    const std::vector<head::SlotModifierArgs> h_mod_seq{
+        head::SlotModifierArgs{
+            .counts_dev = d_seq_counts.get(),
+            .penalties = pp,
+            .num_biases = 0,
+            .has_penalties = true,
+        },
+    };
+    DeviceArray<kernels::SlotInput> d_slot_one(h_slot_one);
+    DeviceArray<head::SlotModifierArgs> d_mod_seq(h_mod_seq);
     std::vector<int32_t> seq_argmax(k_rows, -1);
     bool equiv_ok = true;
     for (int r = 0; r < k_rows; ++r) {
         d_row.upload(std::span<const float>(&h_orig[sz(r, k_stride)], k_v));
-        head::apply_penalties(d_row.get(), d_seq_counts.get(), nullptr, 1, k_v, k_v, pp, ctx.stream.get());
+        head::apply_slot_modifiers_slots(d_row.get(), 1, k_v, k_v, d_slot_one.get(),
+                                         d_mod_seq.get(), nullptr, ctx.stream.get());
         head::sampling_probs(d_row.get(), 1, k_v, k_v, sp, d_row_probs.get(), hws.view(), ctx.stream.get());
         head::argmax(d_row.get(), 1, k_v, k_v, d_one_arg.get(), hws.view(), ctx.stream.get());
         ctx.sync();
@@ -873,13 +913,14 @@ bool test_penalties_bias_and_counts(GpuContext& ctx, Rng& rng) {
                 equiv_ok ? "PASS" : "FAIL");
 
     constexpr int k_mod_v = 256;
-    DeviceArray<std::byte> d_pen(models::penalty_dev_bytes(k_mod_v));
-    std::vector<std::byte> h_pen(models::penalty_host_bytes());
-    models::PenaltyBuf pbuf{};
-    models::bind_penalty_dev(d_pen.get(), k_mod_v, pbuf);
-    models::bind_penalty_host(h_pen.data(), pbuf);
     const std::vector<int32_t> prompt_ids = {10, 10, 20};
-    DeviceArray<float> d_src(std::vector<float>(k_mod_v, 2.0f)), d_dst(k_mod_v);
+    models::Sampler sampler;
+    sampler.init(k_mod_v, 1, 1, ctx.stream.get());
+    models::spec::Target slot0_target{};
+    slot0_target.stream = ctx.stream.get();
+    slot0_target.vocab_size = k_mod_v;
+    models::spec::bind_sampler_slot0(slot0_target, sampler, k_mod_v);
+    DeviceArray<float> d_dst(std::vector<float>(k_mod_v, 2.0f));
 
     struct ModCase {
         int rln;
@@ -898,15 +939,30 @@ bool test_penalties_bias_and_counts(GpuContext& ctx, Rng& rng) {
         sp_cfg.frequency_penalty = 0.5f;
         sp_cfg.repeat_penalty = 1.0f;
         sp_cfg.repeat_last_n = mc.rln;
-        models::LogitModifier mod;
-        mod.begin(pbuf, sp_cfg, prompt_ids, ctx.stream.get());
-        for (int32_t tok : mc.gen) { const int32_t one[1] = {tok}; mod.commit(one, ctx.stream.get()); }
-        (void)mod.apply(d_src.get(), d_dst.get(), nullptr, 1, k_mod_v, ctx.stream.get());
+        slot0_target.begin_modifiers(slot0_target, sp_cfg, prompt_ids);
+        for (int32_t tok : mc.gen) {
+            const int32_t one[1] = {tok};
+            slot0_target.commit_modifiers(slot0_target, std::span<const int32_t>(one, 1));
+        }
+        d_dst.upload(std::vector<float>(k_mod_v, 2.0f));
+        const std::array<models::SlotInput, 1> sin{
+            models::SlotInput{.slot_id = 0, .token_id = 0, .seq_tokens = 1, .draft_tokens = 0, .offset_rows = 0},
+        };
+        std::array<models::SlotSampling, 1> ssamp{};
+        ssamp[0].has_modifiers = true;
+        models::BatchRequest breq{};
+        breq.bucket_slots = 1;
+        breq.active_slots = 1;
+        breq.total_rows = 1;
+        breq.slots = sin;
+        breq.sampling = ssamp;
+        sampler.stage_request(breq, ctx.stream.get());
+        sampler.emit_apply_and_sample(d_dst.get(), k_mod_v, breq, ctx.stream.get(), true);
         ctx.sync();
         const auto out = d_dst.download();
         for (const auto& [tok, want] : mc.expect) rln_ok &= (std::fabs(out[sz(tok)] - want) < 1e-5f);
     }
-    std::printf("%s LogitModifier repeat_last_n={0, 2, -1} semantics\n", rln_ok ? "PASS" : "FAIL");
+    std::printf("%s bind_sampler_slot0 repeat_last_n={0, 2, -1} semantics\n", rln_ok ? "PASS" : "FAIL");
     return counts_ok && math_ok && equiv_ok && rln_ok;
 }
 

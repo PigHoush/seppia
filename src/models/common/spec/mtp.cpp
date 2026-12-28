@@ -7,6 +7,7 @@
 #include "core/os.h"
 #include "core/perf.h"
 #include "models/common/spec/suffix.h"
+#include "models/common/step_graph.h"
 #include "models/common/weight_layout.h"
 
 #include <cuda_bf16.h>
@@ -199,6 +200,19 @@ void MtpHost::warm_slots(std::span<const int> slot_counts, int verify_row_cap, S
         ops_.graph_flags_for != nullptr
             ? ops_.graph_flags_for(ops_.self, steps, false, steps, draft_vocab, extra_bucket)
             : uint64_t{0};
+    models::SpillMoe* const spill = ops_.spill_moe != nullptr ? ops_.spill_moe(ops_.self) : nullptr;
+    struct SpillWarmSettle {
+        models::SpillMoe* spill = nullptr;
+        ~SpillWarmSettle() noexcept {
+            if (spill != nullptr) {
+                try {
+                    spill->settle_accepted(0);
+                } catch (...) {
+                }
+            }
+        }
+    } spill_settle{spill};
+    spill::Window spill_win(spill, stream);
     batch_staging_.warm_batch_graphs(
         draft_graphs_, slot_counts, k_base_buckets, slot_pool_, steps, vram_floor_bytes, stream,
         [&](int exec_slots) {
@@ -210,6 +224,7 @@ void MtpHost::warm_slots(std::span<const int> slot_counts, int verify_row_cap, S
             nn::Ctx ctx = ops_.scratch_ctx(ops_.self, stream);
             emit_batch_propose(ctx, exec_slots, steps, draft_vocab, false, gflags);
         });
+    spill_win.commit(0);
 }
 
 void MtpHost::reset(Stream stream) {
@@ -541,6 +556,8 @@ draft::BatchProposeHandle MtpHost::propose_slots_begin(draft::Source source,
                                    max_end_cell, draft_vocab, extra_bucket)
             : uint64_t{0};
 
+    models::SpillMoe* const spill = ops_.spill_moe != nullptr ? ops_.spill_moe(ops_.self) : nullptr;
+    spill::Window spill_win(spill, stream);
     if (c.embed_on_host) {
         SEPPIA_CHECK(ops_.stage_host_embed != nullptr && ops_.dev_embed_stage != nullptr,
                      "spec::MtpHost: embed_on_host requires stage_host_embed and dev_embed_stage");
@@ -605,6 +622,7 @@ draft::BatchProposeHandle MtpHost::propose_slots_begin(draft::Source source,
         }
     }
 
+    spill_win.commit(0);
     return batch_staging_.launch_d2h_and_build_handle(batch, stream);
 }
 
@@ -719,9 +737,12 @@ draft::Proposal MtpHost::run_chain(int32_t anchor_token, int abs_pos0,
     int32_t* const draft_toks =
         ops_.dev_draft_tokens != nullptr ? ops_.dev_draft_tokens(ops_.self) : nullptr;
 
+    models::SpillMoe* const spill = ops_.spill_moe != nullptr ? ops_.spill_moe(ops_.self) : nullptr;
+    spill::Window spill_win(spill, stream);
     if (!c.embed_on_host) {
         nn::Ctx ctx = ops_.scratch_ctx(ops_.self, stream);
         emit_chain(ctx, 0, steps, first_h, draft_vocab, stochastic, gflags);
+        spill_win.commit(0);
         return build_proposal(steps, stochastic, draft_vocab);
     }
 
@@ -745,6 +766,7 @@ draft::Proposal MtpHost::run_chain(int32_t anchor_token, int abs_pos0,
             cur_tok = maybe_sanitize(*host_step_tok_, c);
         }
     }
+    spill_win.commit(0);
     return build_proposal(steps, stochastic, draft_vocab);
 }
 
@@ -786,6 +808,9 @@ draft::Proposal MtpHost::propose(int32_t anchor_token, int token_pos, float temp
                               stochastic,
                               static_cast<uint16_t>(gflags & 0xFFFFu),
                               extra_bucket};
+        models::SpillMoe* const spill =
+            ops_.spill_moe != nullptr ? ops_.spill_moe(ops_.self) : nullptr;
+        spill::Window spill_win(spill, stream);
         model::replay_or_emit(draft_graphs_, key, stream, perf::state().spec_graph,
                               "mtp_graph_fallback", "spec::MtpHost: solo propose graph failed",
                               [&] {
@@ -793,6 +818,7 @@ draft::Proposal MtpHost::propose(int32_t anchor_token, int token_pos, float temp
                                   emit_chain(ctx, 0, steps, pending_h, draft_vocab, stochastic,
                                              gflags);
                               });
+        spill_win.commit(0);
         return build_proposal(steps, stochastic, draft_vocab);
     }
 
@@ -860,6 +886,9 @@ draft::Proposal MtpHost::advance(std::span<const int32_t> verified_tokens, const
                               static_cast<uint16_t>(gflags & 0xFFFFu),
                               extra_bucket,
                               anchor_h.data};
+        models::SpillMoe* const spill =
+            ops_.spill_moe != nullptr ? ops_.spill_moe(ops_.self) : nullptr;
+        spill::Window spill_win(spill, stream);
         model::replay_or_emit(
             draft_graphs_, key, stream, perf::state().spec_graph, "mtp_graph_fallback",
             "spec::MtpHost: solo advance graph failed", [&] {
@@ -871,6 +900,7 @@ draft::Proposal MtpHost::advance(std::span<const int32_t> verified_tokens, const
                 }
                 emit_chain(ctx, 0, steps, anchor_h, draft_vocab, stochastic, gflags);
             });
+        spill_win.commit(0);
         return build_proposal(steps, stochastic, draft_vocab);
     }
 

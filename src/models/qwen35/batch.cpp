@@ -38,34 +38,51 @@ void record_slot_page_update(model::KvSlots& slots, int32_t slot_id, int32_t log
     bt[idx] = page_id;
 }
 
-void stage_batch_tree_fallback(const BatchRequest& req, int capture_slots,
-                               kernels::TreeSpec* host_trees, kernels::TreeSpec* dev_trees,
-                               Stream stream) {
-    for (int s = 0; s < capture_slots; ++s) {
-        if (s < req.active_slots && s < static_cast<int>(req.slot_trees.size())) {
-            kernels::TreeSpec ts = req.slot_trees[static_cast<std::size_t>(s)];
-            ts.tokens[0] = req.slots[static_cast<std::size_t>(s)].token_id;
-            host_trees[s] = ts;
-        } else if (s < req.active_slots) {
-            const SlotInput& slot = req.slots[static_cast<std::size_t>(s)];
-            kernels::TreeSpec ts = kernels::make_linear_tree_spec(
-                std::min(1 + std::max(0, slot.draft_tokens), k_qwen35_max_tree_nodes));
-            ts.tokens[0] = slot.token_id;
-            const int draft_base = slot.offset_rows - s;
-            for (int j = 1; j < ts.num_nodes; ++j) {
-                if (draft_base + j - 1 < static_cast<int>(req.draft_token_ids.size())) {
-                    ts.tokens[j] =
-                        req.draft_token_ids[static_cast<std::size_t>(draft_base + j - 1)];
-                }
-            }
-            host_trees[s] = ts;
-        } else {
-            host_trees[s] = kernels::make_linear_tree_spec(1);
+void patch_batch_page_updates(model::KvSlots& slots, const BatchRequest& req,
+                              int32_t* dev_block_tables, int32_t* host_page_updates,
+                              Stream stream) {
+    for (int i = 0; i < req.active_slots; ++i) {
+        const SlotInput& slot = req.slots[static_cast<std::size_t>(i)];
+        if (slot.slot_id >= 0 && slot.slot_id < slots.max_slots && slot.new_page_id >= 0 &&
+            slot.new_logical_page >= 0 && slot.new_logical_page < slots.max_pages_per_slot) {
+            record_slot_page_update(slots, slot.slot_id, slot.new_logical_page, slot.new_page_id);
+            host_page_updates[i] = slot.new_page_id;
+            CUDA_CHECK(cudaMemcpyAsync(
+                dev_block_tables +
+                    static_cast<std::size_t>(slot.slot_id) * slots.max_pages_per_slot +
+                    slot.new_logical_page,
+                host_page_updates + i, sizeof(int32_t), cudaMemcpyHostToDevice, stream));
         }
     }
-    CUDA_CHECK(cudaMemcpyAsync(dev_trees, host_trees,
-                               static_cast<std::size_t>(capture_slots) * sizeof(kernels::TreeSpec),
-                               cudaMemcpyHostToDevice, stream));
+}
+
+StepInDev build_batch_step_in(const spec::BatchStepPlan& plan, const spec::PendingCommits& gdn,
+                              int next_gdn_bank, std::span<const int64_t> rope_pos_delta) {
+    const BatchRequest& req = plan.effective_req;
+    StepInDev in{};
+    in.cur_gdn_bank = next_gdn_bank;
+    in.active_rows = req.total_rows > 0 ? req.total_rows : plan.exec_rows;
+    in.active_slots = req.active_slots;
+    if (plan.use_device_trees) {
+        in.dev_draft_slot_trees = req.dev_drafts.slot_trees_dev;
+        std::ranges::copy(req.dev_drafts.slot_src_idx, in.draft_src_idx);
+    } else if (plan.use_device_drafts) {
+        in.dev_draft_tokens = req.dev_drafts.tokens_dev;
+        in.dev_draft_stride = req.dev_drafts.stride_tokens;
+        std::ranges::copy(req.dev_drafts.slot_src_idx, in.draft_src_idx);
+    } else {
+        std::ranges::fill(in.draft_src_idx, -1);
+    }
+    gdn.fill_folded_batch_inputs(in.prev_slot_offsets, in.prev_slot_accepted, in.prev_slot_commits,
+                                 k_qwen35_max_tree_nodes);
+    for (int i = 0; i < req.active_slots; ++i) {
+        const SlotInput& slot = req.slots[static_cast<std::size_t>(i)];
+        if (slot.slot_id >= 0 && slot.slot_id < k_max_active_slots) {
+            in.slot_rope_deltas[slot.slot_id] = rope_pos_delta[static_cast<std::size_t>(slot.slot_id)];
+        }
+    }
+    (void)spec::fill_batch_step_host_inputs(plan, in.tokens, nullptr, k_qwen35_max_tree_nodes);
+    return in;
 }
 
 }  // namespace
@@ -311,82 +328,19 @@ BatchResult Model::step_batch(const BatchRequest& req) {
 
     const int next_gdn_bank = pending_gdn_.next_bank();
     step_io_.wait_in_consumed();
-
-    for (int i = 0; i < req.active_slots; ++i) {
-        const SlotInput& slot = req.slots[static_cast<std::size_t>(i)];
-        if (slot.slot_id >= 0 && slot.slot_id < slots_.max_slots && slot.new_page_id >= 0 &&
-            slot.new_logical_page >= 0 && slot.new_logical_page < slots_.max_pages_per_slot) {
-            record_slot_page_update(slots_, slot.slot_id, slot.new_logical_page, slot.new_page_id);
-            host_page_updates_[i] = slot.new_page_id;
-            CUDA_CHECK(cudaMemcpyAsync(
-                dev_block_tables_ +
-                    static_cast<std::size_t>(slot.slot_id) * slots_.max_pages_per_slot +
-                    slot.new_logical_page,
-                host_page_updates_ + i, sizeof(int32_t), cudaMemcpyHostToDevice, stream));
-        }
-    }
-
-    StepInDev in{};
-    in.cur_gdn_bank = next_gdn_bank;
-    in.active_rows = req.total_rows > 0 ? req.total_rows : exec_rows;
-    in.active_slots = req.active_slots;
-    if (plan.use_device_trees) {
-        in.dev_draft_slot_trees = req.dev_drafts.slot_trees_dev;
-        std::ranges::copy(req.dev_drafts.slot_src_idx, in.draft_src_idx);
-    } else if (plan.use_device_drafts) {
-        in.dev_draft_tokens = req.dev_drafts.tokens_dev;
-        in.dev_draft_stride = req.dev_drafts.stride_tokens;
-        std::ranges::copy(req.dev_drafts.slot_src_idx, in.draft_src_idx);
-    } else {
-        std::ranges::fill(in.draft_src_idx, -1);
-    }
-    pending_gdn_.fill_folded_batch_inputs(in.prev_slot_offsets, in.prev_slot_accepted,
-                                          in.prev_slot_commits, k_qwen35_max_tree_nodes);
-
-    for (int slot_idx = 0; slot_idx < req.active_slots; ++slot_idx) {
-        const SlotInput& slot = req.slots[static_cast<std::size_t>(slot_idx)];
-        if (slot.slot_id >= 0 && slot.slot_id < k_max_active_slots) {
-            in.slot_rope_deltas[slot.slot_id] =
-                rope_pos_delta_[static_cast<std::size_t>(slot.slot_id)];
-        }
-        if (slot.slot_id < 0 || slot.offset_rows < 0 || slot.offset_rows >= exec_rows) continue;
-        in.tokens[slot.offset_rows] = slot.token_id;
-        const int draft_base = slot.offset_rows - slot_idx;
-        if (plan.use_batch_tree && slot_idx < static_cast<int>(req.slot_trees.size())) {
-            const kernels::TreeSpec& ts = req.slot_trees[static_cast<std::size_t>(slot_idx)];
-            const int n_nodes = std::min(ts.num_nodes, 1 + slot.draft_tokens);
-            for (int j = 1; j < n_nodes && slot.offset_rows + j < exec_rows; ++j) {
-                in.tokens[slot.offset_rows + j] = ts.tokens[j];
-            }
-        } else if (!req.draft_token_ids.empty()) {
-            for (int j = 0; j < slot.draft_tokens && slot.offset_rows + 1 + j < exec_rows; ++j) {
-                if (draft_base + j < static_cast<int>(req.draft_token_ids.size())) {
-                    in.tokens[slot.offset_rows + 1 + j] =
-                        req.draft_token_ids[static_cast<std::size_t>(draft_base + j)];
-                }
-            }
-        }
-    }
+    patch_batch_page_updates(slots_, req, dev_block_tables_, host_page_updates_, stream);
+    const StepInDev in = build_batch_step_in(plan, pending_gdn_, next_gdn_bank, rope_pos_delta_);
     *step_io_.in_host() = in;
 
     if (plan.use_batch_tree) {
-        const bool all_host_trees =
-            !plan.use_device_trees && static_cast<int>(req.slot_trees.size()) >= req.active_slots;
-        const bool any_missing_dev = std::any_of(
-            in.draft_src_idx, in.draft_src_idx + capture_slots, [](int8_t idx) { return idx < 0; });
-        if (all_host_trees) {
-            const spec::BatchStepStage stage{
-                .sampler = &sampler_,
-                .stream = stream,
-                .host_trees_pinned = host_batch_trees_,
-                .dev_trees = dev_batch_trees_,
-                .max_tree_nodes = k_qwen35_max_tree_nodes,
-            };
-            spec::stage_batch_step_inputs(plan, stage);
-        } else if (!req.slot_trees.empty() || !plan.use_device_trees || any_missing_dev) {
-            stage_batch_tree_fallback(req, capture_slots, host_batch_trees_, dev_batch_trees_,
-                                      stream);
-        }
+        spec::stage_batch_step_inputs(
+            plan, spec::BatchStepStage{
+                      .sampler = &sampler_,
+                      .stream = stream,
+                      .host_trees_pinned = host_batch_trees_,
+                      .dev_trees = dev_batch_trees_,
+                      .max_tree_nodes = k_qwen35_max_tree_nodes,
+                  });
     }
 
     stage_embed_if_host(std::span<const int32_t>(in.tokens, static_cast<std::size_t>(exec_rows)),

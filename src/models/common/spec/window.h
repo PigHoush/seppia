@@ -51,6 +51,10 @@ struct MtpGraphKey {
     bool operator==(const MtpGraphKey&) const noexcept = default;
 };
 
+inline constexpr std::array<int, 10> k_mtp_batch_slot_buckets = {
+    1, 2, 4, 8, 12, 16, 24, 32, 48, k_mtp_max_batch_slots,
+};
+
 constexpr int bucket_mtp_batch_slots(int active) noexcept {
     if (active <= 1) return 1;
     if (active <= 2) return 2;

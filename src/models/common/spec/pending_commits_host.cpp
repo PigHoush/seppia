@@ -65,7 +65,7 @@ void PendingCommits::reset() noexcept {
     solo_commit_ = {};
 }
 
-bool PendingCommits::can_fold_batch(std::span<const kernels::SlotInput> next_slots,  // dead-wiring-ok: stage2-family-api
+bool PendingCommits::can_fold_batch(std::span<const kernels::SlotInput> next_slots,
                                     bool next_has_trees, int max_tree_nodes) const noexcept {
     if (!batch_active_) return true;
     if (batch_has_trees_ && !next_has_trees) return false;
@@ -99,7 +99,7 @@ bool PendingCommits::can_fold_batch(std::span<const kernels::SlotInput> next_slo
     return true;
 }
 
-void PendingCommits::arm_solo(int bank, const kernels::TreeCommit& commit, int64_t pos0) noexcept {  // dead-wiring-ok: stage2-family-api
+void PendingCommits::arm_solo(int bank, const kernels::TreeCommit& commit, int64_t pos0) noexcept {
     solo_active_ = commit.count > 0;
     batch_active_ = false;
     batch_has_trees_ = false;
@@ -111,7 +111,7 @@ void PendingCommits::arm_solo(int bank, const kernels::TreeCommit& commit, int64
     solo_commit_ = commit;
 }
 
-void PendingCommits::arm_batch(int bank, int bucket_slots, int active_count, bool has_trees,  // dead-wiring-ok: stage2-family-api
+void PendingCommits::arm_batch(int bank, int bucket_slots, int active_count, bool has_trees,
                                int max_rows, std::span<const kernels::SlotInput> slots,
                                std::span<const int32_t> accepted,
                                std::span<const kernels::SlotTreeCommit> commits) noexcept {
@@ -134,7 +134,7 @@ void PendingCommits::arm_batch(int bank, int bucket_slots, int active_count, boo
     }
 }
 
-void PendingCommits::fill_folded_batch_inputs(int32_t* prev_offsets, int32_t* prev_accepted,  // dead-wiring-ok: stage2-family-api
+void PendingCommits::fill_folded_batch_inputs(int32_t* prev_offsets, int32_t* prev_accepted,
                                               kernels::SlotTreeCommit* prev_commits,
                                               int max_tree_nodes) const noexcept {
     if (!batch_active_) return;

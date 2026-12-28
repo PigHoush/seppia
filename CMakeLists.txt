@@ -871,7 +871,6 @@ if(SEPPIA_ENABLE_CUDA)
     src/models/qwen35/load.cpp
     src/models/qwen35/mtp/forward.cpp
     src/models/qwen35/mtp/load.cpp
-    src/models/qwen35/mtp/slots.cpp
     src/models/qwen35/qwen35.cpp
     src/models/qwen35/state.cpp
   )
@@ -894,7 +893,6 @@ if(SEPPIA_ENABLE_CUDA)
     src/models/qwen4/load.cpp
     src/models/qwen4/mtp/forward.cpp
     src/models/qwen4/mtp/load.cpp
-    src/models/qwen4/mtp/slots.cpp
     src/models/qwen4/qwen4.cpp
     src/models/qwen4/spec.cpp
   )
@@ -936,7 +934,6 @@ if(SEPPIA_ENABLE_CUDA)
     src/models/nemochonk/load.cpp
     src/models/nemochonk/mtp/forward.cpp
     src/models/nemochonk/mtp/load.cpp
-    src/models/nemochonk/mtp/slots.cpp
     src/models/nemochonk/nemochonk.cpp
     src/models/nemochonk/prefill.cpp
     src/models/nemochonk/spec.cpp
@@ -964,7 +961,6 @@ if(SEPPIA_ENABLE_CUDA)
     src/models/muse_glimmer/kernels/ops.cu
     src/models/muse_glimmer/load.cpp
     src/models/muse_glimmer/muse_glimmer.cpp
-    src/models/muse_glimmer/spec.cpp
     src/models/muse_glimmer/state.cpp
     src/models/muse_glimmer/vision.cpp
   )

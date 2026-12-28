@@ -572,79 +572,6 @@ concat_bf16_rows_kernel(const uint2* __restrict__ a, const uint2* __restrict__ b
         kernels::pdl_load_gpu_relaxed_u2(b + src_off);
 }
 
-__global__ void __launch_bounds__(k_wr_nt, 2)
-argmax_and_max_prob_kernel(const float* __restrict__ logits, int vocab, int32_t* __restrict__ out_id,
-                           float* __restrict__ out_prob) {
-    __shared__ float s_max[k_wr_nw];
-    __shared__ int32_t s_id[k_wr_nw];
-    __shared__ float s_sum[k_wr_nw];
-
-    const int tid = static_cast<int>(threadIdx.x);
-    const int warp = tid >> 5;
-    const int lane = tid & 31;
-
-    float best_v = -3.402823466e+38f;
-    int32_t best_i = 0;
-    for (int i = tid; i < vocab; i += k_wr_nt) {
-        const float v = kernels::pdl_load_gpu_relaxed_f32(logits + i);
-        if (v > best_v) {
-            best_v = v;
-            best_i = i;
-        }
-    }
-#pragma unroll
-    for (int off = 16; off > 0; off >>= 1) {
-        const float ov = __shfl_xor_sync(0xFFFFFFFFu, best_v, off);
-        const int32_t oi = __shfl_xor_sync(0xFFFFFFFFu, best_i, off);
-        if (ov > best_v || (ov == best_v && oi < best_i)) {
-            best_v = ov;
-            best_i = oi;
-        }
-    }
-    if (lane == 0) {
-        s_max[warp] = best_v;
-        s_id[warp] = best_i;
-    }
-    __syncthreads();
-
-    if (warp == 0) {
-        float wv = (lane < k_wr_nw) ? s_max[lane] : -3.402823466e+38f;
-        int32_t wi = (lane < k_wr_nw) ? s_id[lane] : 0;
-#pragma unroll
-        for (int off = 16; off > 0; off >>= 1) {
-            const float ov = __shfl_xor_sync(0xFFFFFFFFu, wv, off);
-            const int32_t oi = __shfl_xor_sync(0xFFFFFFFFu, wi, off);
-            if (ov > wv || (ov == wv && oi < wi)) {
-                wv = ov;
-                wi = oi;
-            }
-        }
-        if (lane == 0) {
-            s_max[0] = wv;
-            s_id[0] = wi;
-        }
-    }
-    __syncthreads();
-
-    const float gmax = s_max[0];
-    float sum_exp = 0.0f;
-    for (int i = tid; i < vocab; i += k_wr_nt) {
-        sum_exp += expf(kernels::pdl_load_gpu_relaxed_f32(logits + i) - gmax);
-    }
-    sum_exp = wr_warp_sum(sum_exp);
-    if (lane == 0) s_sum[warp] = sum_exp;
-    __syncthreads();
-
-    if (warp == 0) {
-        float ws = (lane < k_wr_nw) ? s_sum[lane] : 0.0f;
-        ws = wr_warp_sum(ws);
-        if (lane == 0) {
-            *out_id = s_id[0];
-            *out_prob = ws > 0.0f ? (1.0f / ws) : 0.0f;
-        }
-    }
-}
-
 template <bool HasWrite, bool DualOut, bool EmitQ8, bool NeedsSum, bool HasTap>
 void dispatch_wide_res_fused_one(dim3 grid, dim3 block, std::size_t dyn_smem, cudaStream_t s,
                                  bool enable_pdl, float4* streams4, const float* mix_w3,
@@ -1064,15 +991,6 @@ void concat_bf16_rows(const void* a_bf16, const void* b_bf16, void* dst_bf16, in
     concat_bf16_rows_kernel<<<grid, k_wr_nt, 0, static_cast<cudaStream_t>(stream)>>>(
         static_cast<const uint2*>(a_bf16), static_cast<const uint2*>(b_bf16),
         static_cast<uint2*>(dst_bf16), n_vec);
-    CUDA_CHECK(cudaGetLastError());
-}
-
-void argmax_and_max_prob_f32(const float* logits_f32, int vocab, int32_t* out_id, float* out_prob,
-                             Stream stream) {
-    SEPPIA_CHECK(logits_f32 != nullptr && out_id != nullptr && out_prob != nullptr && vocab > 0,
-                 "argmax_and_max_prob_f32: invalid arguments");
-    argmax_and_max_prob_kernel<<<1, k_wr_nt, 0, static_cast<cudaStream_t>(stream)>>>(
-        logits_f32, vocab, out_id, out_prob);
     CUDA_CHECK(cudaGetLastError());
 }
 

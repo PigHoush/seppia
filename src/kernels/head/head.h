@@ -263,14 +263,6 @@ constexpr int bitmask_stride_words(int vocab) noexcept {
 void apply_bitmask(float* logits, const uint32_t* bitmask, int rows, int vocab,
                    int64_t logits_stride_elems, int bitmask_stride_words, Stream stream);
 
-void apply_penalties(float* logits, const uint32_t* counts, const int32_t* draft_tokens, int rows,
-                     int vocab, int64_t logits_stride_elems, const PenaltyParams& params,
-                     Stream stream);
-
-void apply_logit_bias(float* logits, const int32_t* bias_ids, const float* bias_vals,
-                      int num_biases, int rows, int vocab, int64_t logits_stride_elems,
-                      Stream stream);
-
 void update_token_counts(uint32_t* counts, const int32_t* tokens, int count_tokens, int delta,
                          int vocab, Stream stream);
 

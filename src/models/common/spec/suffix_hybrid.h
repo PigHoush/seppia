@@ -316,7 +316,6 @@ namespace spec {
 struct HybridConfig {
     bool use_d1_consensus = false;
     bool use_cost_bypass = false;
-    bool use_tail_extension = false;
     bool allow_stochastic_suffix = false;
     int min_d1_suffix_tokens = 2;
     int min_t1_suffix_len = 14;
@@ -324,7 +323,6 @@ struct HybridConfig {
     int suffix_max_tokens = draft::k_suffix_max_tokens;
     double default_suf_ms = 1.0;
     double default_neural_ms = 1.35;
-    double tail_ext_cost_ratio = 1.05;
     draft::Kind kind = draft::Kind::hybrid;
 };
 static_assert(std::is_trivially_copyable_v<HybridConfig>);
@@ -366,17 +364,10 @@ class SuffixHybridDrafter final : public SuffixHybridMixin<Inner> {
         return this->inner_.emit_graph_draft_step(io, stream);
     }
 
-    void reset(Stream stream) override {
-        Base::reset(stream);
-        last_used_suffix_bypass_ = false;
-        t_suf_ms_ = 0.0;
-        t_neural_ms_ = 0.0;
-        p_neural_ema_ = 0.55;
-    }
+    void reset(Stream stream) override { Base::reset(stream); }
 
     draft::Proposal propose(int32_t anchor_token, int token_pos, float temperature, uint64_t seed,
                             Stream stream) override {
-        last_used_suffix_bypass_ = false;
         const int32_t safe_anchor = draft::sanitize_token_id(anchor_token, this->placeholder_id_);
         this->solo_suffix().append(token_pos, std::span<const int32_t>(&safe_anchor, 1));
         const bool stochastic = temperature > 0.0f;
@@ -384,7 +375,6 @@ class SuffixHybridDrafter final : public SuffixHybridMixin<Inner> {
         const draft::SuffixMatch m = this->solo_suffix().lookup(lookup_cap);
 
         if (is_strong_override(m, stochastic)) {
-            last_used_suffix_bypass_ = true;
             if constexpr (requires(Inner& in) {
                               in.commit_pending_kv(anchor_token, token_pos - 1, stream);
                           }) {
@@ -400,10 +390,8 @@ class SuffixHybridDrafter final : public SuffixHybridMixin<Inner> {
 
         if (cfg_.use_cost_bypass && !stochastic && m.count >= 2) {
             const int neural_kd = active_neural_steps();
-            const double t_suf = t_suf_ms_ > 0.0 ? t_suf_ms_ : cfg_.default_suf_ms;
-            const double t_neu = t_neural_ms_ > 0.0 ? t_neural_ms_ : cfg_.default_neural_ms;
-            if (this->should_bypass_with_suffix(m, p_neural_ema_, neural_kd, t_suf, t_neu)) {
-                last_used_suffix_bypass_ = true;
+            if (this->should_bypass_with_suffix(m, 0.55, neural_kd, cfg_.default_suf_ms,
+                                                cfg_.default_neural_ms)) {
                 if constexpr (requires(Inner& in, std::span<const int32_t> toks) {
                                   in.override_proposal(toks, stream);
                               }) {
@@ -520,27 +508,6 @@ class SuffixHybridDrafter final : public SuffixHybridMixin<Inner> {
                                     first_verified_pos, temperature, seed, stream);
     }
 
-    bool last_used_suffix_bypass() const noexcept { return last_used_suffix_bypass_; }
-
-    int extend_draft_with_suffix(std::span<const int32_t> neural_draft, int max_add,
-                                 std::span<int32_t> out_extra) const noexcept {
-        if (!cfg_.use_tail_extension) return 0;
-        const double t_base = t_neural_ms_ > 0.0 ? t_neural_ms_ : cfg_.default_neural_ms;
-        const double t_ext = t_base * cfg_.tail_ext_cost_ratio;
-        return this->extend_neural_draft(neural_draft, max_add, p_neural_ema_, t_base, t_ext,
-                                         out_extra);
-    }
-
-    void observe_round_timing(bool used_suffix_bypass, double p_neural, double round_ms) noexcept {
-        p_neural_ema_ = std::clamp(p_neural, 0.0, 1.0);
-        if (!(round_ms > 0.0)) return;
-        if (used_suffix_bypass) {
-            t_suf_ms_ = t_suf_ms_ > 0.0 ? (0.8 * t_suf_ms_ + 0.2 * round_ms) : round_ms;
-        } else {
-            t_neural_ms_ = t_neural_ms_ > 0.0 ? (0.8 * t_neural_ms_ + 0.2 * round_ms) : round_ms;
-        }
-    }
-
     const HybridConfig& config() const noexcept { return cfg_; }
     Inner& inner() noexcept { return this->inner_; }
     const Inner& inner() const noexcept { return this->inner_; }
@@ -561,10 +528,6 @@ class SuffixHybridDrafter final : public SuffixHybridMixin<Inner> {
 
     std::string_view display_name_{};
     HybridConfig cfg_{};
-    bool last_used_suffix_bypass_ = false;
-    double t_suf_ms_ = 0.0;
-    double t_neural_ms_ = 0.0;
-    double p_neural_ema_ = 0.55;
 };
 
 }  // namespace spec

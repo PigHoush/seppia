@@ -112,9 +112,11 @@ spec::GqaCommitTarget Model::make_gqa_commit_target() const noexcept {
         .kv_v_sink = kv_.v_sink_ptrs.data(),
         .kv_k_win = kv_.k_win_ptrs.data(),
         .kv_v_win = kv_.v_win_ptrs.data(),
+        .seal_kv_stash = kv::is_sealed(kv_.format) ? seal_kv_stash_.data() : nullptr,
         .k_page_stride_bytes = static_cast<int64_t>(kv_.k_page_bytes),
         .v_page_stride_bytes = static_cast<int64_t>(kv_.v_page_bytes),
         .aux_page_stride_bytes = static_cast<int64_t>(kv_.aux_page_bytes),
+        .sink_slot_stride_bytes = static_cast<int64_t>(kv_.sink_slot_stride_bytes),
         .win_slot_stride_bytes = static_cast<int64_t>(kv_.win_slot_stride_bytes),
     };
 }

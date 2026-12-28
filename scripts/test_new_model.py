@@ -167,9 +167,16 @@ def assert_template_invariants(
         assert "k_max_decode_m" not in fwd_src
     if drafter == "mtp":
         mtp_h = (fam_dir / "mtp.h").read_text(encoding="utf-8")
-        assert "models::MtpSlotPool" in mtp_h and "models::MtpBatchStaging" in mtp_h
-        slots_cpp = (fam_dir / "mtp" / "slots.cpp").read_text(encoding="utf-8")
-        assert "slot_pool_.reset_slot(" in slots_cpp and "slot_pool_.retain_slot_prefix(" in slots_cpp
+        assert "models/common/spec/mtp.h" in mtp_h and "spec::MtpOps" in mtp_h
+        assert not (fam_dir / "mtp" / "slots.cpp").exists()
+        mtp_load = (fam_dir / "mtp" / "load.cpp").read_text(encoding="utf-8")
+        assert "spec::mtp_kv_scratch_probe_tokens(" in mtp_load
+        mtp_fwd = (fam_dir / "mtp" / "forward.cpp").read_text(encoding="utf-8")
+        assert "spec::MtpHost" in mtp_fwd and "spec::SuffixHybridDrafter<spec::MtpHost>" in mtp_fwd
+    if drafter != "none":
+        assert "spec::PendingCommits" in internal_h
+        spec_cpp = (fam_dir / "spec.cpp").read_text(encoding="utf-8")
+        assert "spec::Verify::run(" in spec_cpp and "spec::Target" in spec_cpp
 
 
 def test_scaffold_combinations_and_linters() -> None:
@@ -220,7 +227,6 @@ def test_scaffold_combinations_and_linters() -> None:
                 "src/models/helios/mtp.h",
                 "src/models/helios/mtp/load.cpp",
                 "src/models/helios/mtp/forward.cpp",
-                "src/models/helios/mtp/slots.cpp",
                 "src/models/helios/spec.cpp",
                 "src/models/helios/vision.h",
                 "src/models/helios/vision.cpp",

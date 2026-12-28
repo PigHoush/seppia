@@ -16,6 +16,7 @@
 
 namespace seppia::models {
 class MtpSlotPool;
+class SpillMoe;
 }
 
 namespace seppia::models::spec {
@@ -86,6 +87,7 @@ struct MtpOps {
     void (*on_reset)(void* self, Stream s) noexcept = nullptr;
     void (*on_clear_caches)(void* self) noexcept = nullptr;
     void (*destroy_self)(void* self) noexcept = nullptr;
+    models::SpillMoe* (*spill_moe)(void* self) noexcept = nullptr;
 };
 static_assert(!std::is_polymorphic_v<MtpOps>);
 
