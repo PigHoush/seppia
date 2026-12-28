@@ -245,7 +245,6 @@ void Model::invalidate_kv_graphs() {
     dflash_tree_.warmed = false;
     dflash_tree_.bound_tree_spec = nullptr;
     step_graphs_.clear(stream_.get());
-    step_graphs_.unseal();
 }
 
 bool Model::can_sleep_to_ram() const noexcept {

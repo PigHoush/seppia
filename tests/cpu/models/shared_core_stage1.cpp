@@ -131,14 +131,7 @@ void test_step_key_and_seal() {
 
     const auto post_clear = model::capture_or_replay(cache, a, nullptr, [&] { ++body_runs; });
     SEPPIA_TEST_CHECK(post_clear.status == model::GraphReplay::captured);
-
-    cache.unseal();
-    SEPPIA_TEST_CHECK(!cache.is_sealed());
-    model::StepKey third = a;
-    third.bucket_rows = 16;
-    const auto live = model::capture_or_replay(cache, third, nullptr, [&] { ++body_runs; });
-    SEPPIA_TEST_CHECK(live.status == model::GraphReplay::captured);
-    SEPPIA_TEST_CHECK(cache.contains(third));
+    SEPPIA_TEST_CHECK(cache.contains(a));
 }
 
 void test_lora_alias_table() {

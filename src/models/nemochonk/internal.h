@@ -620,7 +620,6 @@ class Model final : public models::Model {
     void flush_pending_gdp_if_needed(Stream s);
     void invalidate_step_graphs() noexcept {
         step_graphs_.clear(stream_.get());
-        step_graphs_.unseal();
         mtp_graphs_.clear(stream_.get());
     }
 

@@ -148,8 +148,8 @@ def assert_template_invariants(
     state_cpp = (fam_dir / "state.cpp").read_text(encoding="utf-8")
     assert "slot_caps().max_neural_slots" in state_cpp, f"{family}: batch_spec must query dynamic slot_caps"
     assert "void Model::warm_batch_graphs(" in state_cpp, f"{family}: state.cpp must implement warm_batch_graphs"
-    assert "model::warm_runtime_graphs(" in state_cpp and ".seal_after = true" in state_cpp, (
-        f"{family}: warm_batch_graphs must use model::warm_runtime_graphs with seal_after = true"
+    assert "model::warm_runtime_graphs(" in state_cpp and ".seal_after_warm = true" in state_cpp, (
+        f"{family}: warm_batch_graphs must use model::warm_runtime_graphs with seal_after_warm = true"
     )
     prompt_cpp = (fam_dir / "prompt.cpp").read_text(encoding="utf-8")
     assert "text::ChatDialect d{};" in prompt_cpp, f"{family}: avoid -Wmissing-field-initializers on ChatDialect"

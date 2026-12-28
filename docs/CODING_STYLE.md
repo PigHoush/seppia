@@ -76,7 +76,7 @@ core/ -> kernels/ -> lora/ -> nn/ -> models/{common,<family>}/ -> engine/ -> ser
 
        | Canonical Slot | Purpose & CMake Target |
        | :--- | :--- |
-       | `<family>.{h,cpp}` | Public `ModelRuntime` factory & lifecycle (CUDA) |
+       | `<family>.{h,cpp}` | Public `models::Model` factory & lifecycle (CUDA) |
        | `arch.h` | Architecture constants & config structs (`_host`) |
        | `internal.h` | Private runtime/state header shared across family TUs |
        | `probe.{h,cpp}` | Checkpoint / config probe (`_host`, CPU-only) |

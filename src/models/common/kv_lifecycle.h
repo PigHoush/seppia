@@ -129,6 +129,7 @@ struct KvSlots {
               std::int32_t* dev_block_tables_in);
     void set_slot_pages(std::int32_t slot_id, std::span<const std::int32_t> page_ids,
                         Stream stream);
+    void record_page(int slot_id, int logical_page, int phys_page);
     void clear_slot(std::int32_t slot_id) noexcept;
     void copy_slot_meta(int dst_slot, int src_slot) noexcept;
     int resolve_phys_slot(models::SlotRef ref) const;
@@ -147,17 +148,26 @@ struct KvSlots {
 static_assert(!std::is_polymorphic_v<KvSlots>);
 
 template <class FlushDeferredFn, class FamilyResetFn>
-void reset_slot_lifecycle(PagedKv& kv, KvSlots& slots, models::Sampler& sampler,
+void reset_slot_lifecycle(PagedKv* kv, KvSlots& slots, models::Sampler& sampler,
                           std::int32_t slot_id, Stream stream, FlushDeferredFn&& flush_deferred,
                           FamilyResetFn&& family_reset) {
     flush_deferred(stream);
     if (slot_id < 0 || slot_id >= slots.max_slots + slots.checkpoint_slots) return;
-    kv.reset_seal_slot(slot_id, stream);
+    if (kv != nullptr) kv->reset_seal_slot(slot_id, stream);
     family_reset(slot_id, stream);
     slots.clear_slot(slot_id);
     if (slot_id < slots.max_slots && sampler.is_initialized()) {
         sampler.reset_slot(slot_id, stream);
     }
+}
+
+template <class FlushDeferredFn, class FamilyResetFn>
+void reset_slot_lifecycle(PagedKv& kv, KvSlots& slots, models::Sampler& sampler,
+                          std::int32_t slot_id, Stream stream, FlushDeferredFn&& flush_deferred,
+                          FamilyResetFn&& family_reset) {
+    reset_slot_lifecycle(&kv, slots, sampler, slot_id, stream,
+                         std::forward<FlushDeferredFn>(flush_deferred),
+                         std::forward<FamilyResetFn>(family_reset));
 }
 
 template <class FlushDeferredFn, class ClearCachesFn>

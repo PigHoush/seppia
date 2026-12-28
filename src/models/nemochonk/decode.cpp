@@ -192,7 +192,6 @@ void Model::stage_step_in(Stream s) {
     } else {
         step_io_.stage_in(state_->step_in_dev, s);
     }
-    step_io_.in_flight = true;
 }
 
 void Model::maybe_dump(int block_idx, std::string_view tag, const void* dev_ptr, std::size_t bytes,

@@ -379,7 +379,7 @@ void Model::reset_slot(int32_t slot_id) {
     }
     if (slot_id < 0 || slot_id >= state_->max_slots) return;
     model::reset_slot_lifecycle(
-        state_->paged_kv, state_->slots, batch_sampler_, slot_id, stream_.get(), [](Stream) {},
+        nullptr, state_->slots, batch_sampler_, slot_id, stream_.get(), [](Stream) {},
         [this](int32_t sid, Stream s) { state_->reset_slot_family(sid, s); });
     if (slot_id == 0) {
         pending_tokens_.clear();

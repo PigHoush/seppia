@@ -171,7 +171,6 @@ struct RuntimeState {
     uint32_t kv_generation = 0;
 
     cuda::VmmReservoir kv_reservoir;
-    model::PagedKv paged_kv;
     std::unique_ptr<model::KvResident> kv_resident;
 
     std::vector<cuda::DeviceBuffer> window_rings;
@@ -267,10 +266,7 @@ struct RuntimeState {
     void reset_slot_family(int32_t slot_id, Stream stream);
     void reset_slot(int32_t slot_id, Stream stream);
     void reset(Stream stream);
-    void clear_graphs(Stream stream) noexcept {
-        graphs.clear(stream);
-        graphs.unseal();
-    }
+    void clear_graphs(Stream stream) noexcept { graphs.clear(stream); }
 };
 
 }  // namespace seppia::models::deepseek

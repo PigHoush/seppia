@@ -462,6 +462,18 @@ void KvSlots::set_slot_pages(std::int32_t slot_id, std::span<const std::int32_t>
     CUDA_CHECK(cudaMemcpyAsync(dst, page_ids.data(), bytes, cudaMemcpyHostToDevice, stream));
 }
 
+void KvSlots::record_page(int slot_id, int logical_page, int phys_page) {
+    if (slot_id < 0 || slot_id >= max_slots || logical_page < 0 ||
+        logical_page >= max_pages_per_slot || phys_page < 0) {
+        return;
+    }
+    auto& pages = host_slot_pages[static_cast<std::size_t>(slot_id)];
+    if (static_cast<int>(pages.size()) <= logical_page) {
+        pages.resize(static_cast<std::size_t>(logical_page + 1), 0);
+    }
+    pages[static_cast<std::size_t>(logical_page)] = phys_page;
+}
+
 void KvSlots::clear_slot(std::int32_t slot_id) noexcept {
     if (slot_id < 0) return;
     const auto idx = static_cast<std::size_t>(slot_id);

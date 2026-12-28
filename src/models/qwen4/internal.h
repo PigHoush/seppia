@@ -728,10 +728,7 @@ class Model final : public models::Model {
     void allocate_gdn_stash(int max_rows);
     void populate_gdn_commit_descs();
     void allocate_scratch();
-    void clear_all_graphs() noexcept {
-        step_graphs_.unseal();
-        step_graphs_.clear(stream_.get());
-    }
+    void clear_all_graphs() noexcept { step_graphs_.clear(stream_.get()); }
     bool can_use_pruned_unembed() const noexcept;
     void init_pruned_unembed();
     void ensure_kv_capacity(int needed_tokens);

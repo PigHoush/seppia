@@ -125,7 +125,7 @@ def install():
                 raise
     Probe("seppia::kernels::blas::prewarm", lambda: log("blas", device=reg("edi")))
     Probe("seppia::engine::Loop::worker_main", lambda: log("worker"))
-    Probe("seppia::models::nemochonk::NemochonkRuntime::prefill", prefill)
+    Probe("seppia::models::nemochonk::Model::prefill", prefill)
     Probe("seppia::models::nemochonk::kernels_nc::wide_res_init", wide_res_init)
     Probe("seppia::models::deepseek::run_forward", deepseek_forward)
     Probe("seppia::models::ExpertTier::resolve_and_fetch_nvme", expert_lookup)

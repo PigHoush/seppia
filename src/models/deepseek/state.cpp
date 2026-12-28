@@ -245,9 +245,6 @@ RuntimeState::RuntimeState(const ModelConfig& c, const Schedule& sched, kv::Form
     ckpt_logits_dev = cuda::DeviceBuffer(static_cast<std::size_t>(std::max(1, checkpoint_slots)) *
                                          static_cast<std::size_t>(cfg.vocab_size) * sizeof(float));
 
-    paged_kv.format = req_fmt;
-    paged_kv.page_tokens = page_tokens;
-    paged_kv.num_layers = 0;
     slots.init(max_slots, checkpoint_slots, max_pages_per_slot,
                static_cast<int32_t*>(block_tables_dev.data()));
     slot_recent_tokens.resize(static_cast<std::size_t>(tot_slots));

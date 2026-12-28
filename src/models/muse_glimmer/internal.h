@@ -212,10 +212,7 @@ class Model final : public models::Model {
     KvMemoryStats kv_memory_stats() const noexcept override;
 
     void flush_pending_swa_if_needed(Stream s);
-    void invalidate_step_graphs() noexcept {
-        step_graphs_.clear(stream_.get());
-        step_graphs_.unseal();
-    }
+    void invalidate_step_graphs() noexcept { step_graphs_.clear(stream_.get()); }
     uint64_t step_graph_captures() const noexcept { return step_graph_captures_; }
     std::size_t step_graph_cache_size() const noexcept { return step_graphs_.entries.size(); }
 

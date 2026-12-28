@@ -119,7 +119,6 @@ struct BasicGraphCache {
     BasicGraphCache& operator=(const BasicGraphCache&) = delete;
 
     void seal() noexcept { sealed_ = true; }
-    void unseal() noexcept { sealed_ = false; }
     bool is_sealed() const noexcept { return sealed_; }
 
     template <class Fn>

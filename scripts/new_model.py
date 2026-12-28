@@ -561,32 +561,15 @@ def _state_cpp(spec: ScaffoldSpec) -> str:
         void Model::warm_batch_graphs(std::span<const int> slot_buckets,
                                       std::span<const int> verify_row_buckets,
                                       std::size_t vram_floor_bytes) {{
-            (void)verify_row_buckets;
-            if (!cfg_.use_cuda_graphs) return;
-            const Stream s = stream_.get();
-            std::vector<model::StepKey> keys;
-            keys.reserve(slot_buckets.size());
-            for (int bucket : slot_buckets) {{
-                if (bucket <= 0) continue;
-                keys.push_back(model::StepKey{{
-                    .bucket_rows = static_cast<uint16_t>(bucket),
-                    .bucket_slots = static_cast<uint16_t>(bucket),
-                    .head_kind = static_cast<uint8_t>(model::StepHeadKind::dense_logits),
-                    .step_kind = static_cast<uint8_t>(model::StepKind::linear_decode),
-                    .kv_format = static_cast<uint8_t>(state_.kv.format),
-                    .kv_generation = state_.kv.generation,
-                }});
-            }}
             const model::WarmGraphPlan plan{{
+                .graphs_enabled = cfg_.use_cuda_graphs,
+                .pool_initialized = true,
+                .max_slots = 1,
                 .vram_floor_bytes = vram_floor_bytes,
-                .keys = keys,
-                .seal_after = true,
+                .seal_after_warm = true,
             }};
-            model::warm_runtime_graphs(state_.step_graphs, plan, s, [&](const model::StepKey& k) {{
-                nn::Ctx ctx =
-                    nn::Ctx::over(state_.scratch.at(0), state_.scratch.capacity_bytes(), s);
-                forward_step(ctx, static_cast<int>(k.bucket_rows));
-            }});
+            model::warm_runtime_graphs(*this, state_.step_graphs, plan, slot_buckets,
+                                       verify_row_buckets);
         }}
 
         void Model::reset_slot(int32_t slot_id) {{
@@ -594,7 +577,7 @@ def _state_cpp(spec: ScaffoldSpec) -> str:
             state_.slots.clear_slot(slot_id);
         }}
     """
-    return _unit([f"models/{f}/internal.h", "core/check.h"], ["algorithm", "vector"], f, body)
+    return _unit([f"models/{f}/internal.h", "core/check.h"], ["algorithm"], f, body)
 
 
 def _forward_step_fn(spec: ScaffoldSpec) -> str:
@@ -615,8 +598,8 @@ def _forward_step_fn(spec: ScaffoldSpec) -> str:
         "nn::LmHead Model::make_lm_head() const noexcept {\n"
         "    return nn::LmHead{\n"
         "        .w = weights_.lm_head,\n"
-        "        .facts = cfg_.facts,\n"
-        "        .paths = cfg_.profile.precision.paths,\n"
+        "        .facts = &cfg_.facts,\n"
+        "        .paths = &cfg_.profile.precision.paths,\n"
         "    };\n"
         "}\n\n"
         "void Model::forward_step(nn::Ctx& c, int rows) {\n"

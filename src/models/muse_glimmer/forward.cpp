@@ -60,7 +60,6 @@ void Model::stage_step_in(Stream s) {
     } else {
         step_io_.stage_in(step_in_dev_, s);
     }
-    step_io_.in_flight = true;
 }
 
 void Model::embed_tokens_to_bf16(nn::Ctx& c, const int32_t* tok_dev,

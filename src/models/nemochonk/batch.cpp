@@ -22,18 +22,6 @@ namespace {
 
 constexpr int k_graph_top_k = kernels::head::pruned::k_max_top_k;
 
-void record_slot_new_page(model::KvSlots& slots, int slot_id, int logical_page, int phys_page) {
-    if (slot_id < 0 || slot_id >= slots.max_slots || logical_page < 0 ||
-        logical_page >= slots.max_pages_per_slot || phys_page < 0) {
-        return;
-    }
-    auto& pages = slots.host_slot_pages[static_cast<std::size_t>(slot_id)];
-    if (static_cast<int>(pages.size()) <= logical_page) {
-        pages.resize(static_cast<std::size_t>(logical_page + 1), 0);
-    }
-    pages[static_cast<std::size_t>(logical_page)] = phys_page;
-}
-
 }  // namespace
 
 SlotSampleResult Model::sample_slot_logits(int32_t slot_id, const SlotSampling& sampling,
@@ -88,7 +76,7 @@ BatchResult Model::step_batch(const BatchRequest& req) {
         const SlotInput& si = req.slots[static_cast<std::size_t>(i)];
         if (si.slot_id < 0) continue;
         if (si.new_page_id >= 0 && si.new_logical_page >= 0) {
-            record_slot_new_page(slots_, si.slot_id, si.new_logical_page, si.new_page_id);
+            slots_.record_page(si.slot_id, si.new_logical_page, si.new_page_id);
         }
         const int next_len = si.seq_tokens + 1 + std::max(0, si.draft_tokens);
         if (next_len > model_.indexer_budget) any_sparse = true;

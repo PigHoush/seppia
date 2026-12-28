@@ -278,10 +278,7 @@ model::StepKey Model::make_step_key(uint16_t bucket_rows, uint16_t bucket_slots,
     };
 }
 
-void Model::clear_all_graphs() noexcept {
-    step_graphs_.clear(stream_.get());
-    step_graphs_.unseal();
-}
+void Model::clear_all_graphs() noexcept { step_graphs_.clear(stream_.get()); }
 
 void Model::set_l2_window_suspended(bool suspend) noexcept {
     l2_persist_.set_suspended(suspend, stream_.get(), aux_stream_ ? aux_stream_.get() : nullptr);
