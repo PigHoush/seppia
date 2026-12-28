@@ -311,4 +311,262 @@ class SuffixHybridMixin : public Base {
     bool tree_mode_enabled_ = false;
 };
 
+namespace spec {
+
+struct HybridConfig {
+    bool use_d1_consensus = false;
+    bool use_cost_bypass = false;
+    bool use_tail_extension = false;
+    bool allow_stochastic_suffix = false;
+    int min_d1_suffix_tokens = 2;
+    int min_t1_suffix_len = 14;
+    float d1_t1_min_conf = 0.65f;
+    int suffix_max_tokens = draft::k_suffix_max_tokens;
+    double default_suf_ms = 1.0;
+    double default_neural_ms = 1.35;
+    double tail_ext_cost_ratio = 1.05;
+    draft::Kind kind = draft::Kind::hybrid;
+};
+static_assert(std::is_trivially_copyable_v<HybridConfig>);
+static_assert(!std::is_polymorphic_v<HybridConfig>);
+
+template <class Inner>
+class SuffixHybridDrafter final : public SuffixHybridMixin<Inner> {
+    using Base = SuffixHybridMixin<Inner>;
+
+  public:
+    template <class... Args>
+    SuffixHybridDrafter(std::string_view display_name, std::string_view fp_tag,
+                        const HybridConfig& cfg, const draft::Settings& settings,
+                        int max_ctx_tokens, int32_t placeholder_id, Args&&... inner_args)
+        : Base(fp_tag, settings, max_ctx_tokens, placeholder_id,
+               std::forward<Args>(inner_args)...),
+          display_name_(display_name),
+          cfg_(cfg) {}
+
+    draft::Kind kind() const noexcept override { return cfg_.kind; }
+    std::string_view display_name() const noexcept override { return display_name_; }
+
+    void set_sampling(int32_t top_k, float top_p) noexcept override {
+        this->inner_.set_sampling(top_k, top_p);
+    }
+
+    int last_tap_layer() const noexcept override { return this->inner_.last_tap_layer(); }
+    bool supports_bg_context_proj(int rows) const noexcept override {
+        return this->inner_.supports_bg_context_proj(rows);
+    }
+    void emit_graph_context_proj(const uint16_t* taps_dev, int rows, Stream bg_stream) override {
+        this->inner_.emit_graph_context_proj(taps_dev, rows, bg_stream);
+    }
+    void note_context_preprojected(const uint16_t* taps_dev, int rows,
+                                   std::span<const int16_t> row_indices = {}) noexcept override {
+        this->inner_.note_context_preprojected(taps_dev, rows, row_indices);
+    }
+    bool emit_graph_draft_step(const draft::GraphStepIo& io, Stream stream) override {
+        return this->inner_.emit_graph_draft_step(io, stream);
+    }
+
+    void reset(Stream stream) override {
+        Base::reset(stream);
+        last_used_suffix_bypass_ = false;
+        t_suf_ms_ = 0.0;
+        t_neural_ms_ = 0.0;
+        p_neural_ema_ = 0.55;
+    }
+
+    draft::Proposal propose(int32_t anchor_token, int token_pos, float temperature, uint64_t seed,
+                            Stream stream) override {
+        last_used_suffix_bypass_ = false;
+        const int32_t safe_anchor = draft::sanitize_token_id(anchor_token, this->placeholder_id_);
+        this->solo_suffix().append(token_pos, std::span<const int32_t>(&safe_anchor, 1));
+        const bool stochastic = temperature > 0.0f;
+        const int lookup_cap = std::min(cfg_.suffix_max_tokens, draft::k_suffix_max_tokens);
+        const draft::SuffixMatch m = this->solo_suffix().lookup(lookup_cap);
+
+        if (is_strong_override(m, stochastic)) {
+            last_used_suffix_bypass_ = true;
+            if constexpr (requires(Inner& in) {
+                              in.commit_pending_kv(anchor_token, token_pos - 1, stream);
+                          }) {
+                this->inner_.commit_pending_kv(anchor_token, token_pos - 1, stream);
+            }
+            if constexpr (requires(Inner& in, std::span<const int32_t> toks) {
+                              in.override_proposal(toks, stream);
+                          }) {
+                return this->inner_.override_proposal(
+                    std::span<const int32_t>(m.tokens, static_cast<std::size_t>(m.count)), stream);
+            }
+        }
+
+        if (cfg_.use_cost_bypass && !stochastic && m.count >= 2) {
+            const int neural_kd = active_neural_steps();
+            const double t_suf = t_suf_ms_ > 0.0 ? t_suf_ms_ : cfg_.default_suf_ms;
+            const double t_neu = t_neural_ms_ > 0.0 ? t_neural_ms_ : cfg_.default_neural_ms;
+            if (this->should_bypass_with_suffix(m, p_neural_ema_, neural_kd, t_suf, t_neu)) {
+                last_used_suffix_bypass_ = true;
+                if constexpr (requires(Inner& in, std::span<const int32_t> toks) {
+                                  in.override_proposal(toks, stream);
+                              }) {
+                    return this->inner_.override_proposal(
+                        std::span<const int32_t>(m.tokens, static_cast<std::size_t>(m.count)),
+                        stream);
+                }
+            }
+        }
+
+        if constexpr (requires(Inner& in, float* c) {
+                          in.has_pending_h(token_pos - 1);
+                          in.in_window(token_pos - 1);
+                          in.propose_d1(anchor_token, token_pos, temperature, seed, c, stream);
+                          in.continue_after_d1(token_pos - 1, stochastic, 1.0f, stream);
+                          in.override_proposal(std::span<const int32_t>{}, stream);
+                      }) {
+            const int abs_pos0 = token_pos - 1;
+            if (cfg_.use_d1_consensus && m.is_d1_candidate(cfg_.min_d1_suffix_tokens) &&
+                this->inner_.has_pending_h(abs_pos0) && this->inner_.in_window(abs_pos0)) {
+                float conf0 = 1.0f;
+                const int32_t d1 = this->inner_.propose_d1(anchor_token, token_pos, temperature,
+                                                           seed, &conf0, stream);
+                if (d1 == m.tokens[0] && (!stochastic || conf0 >= cfg_.d1_t1_min_conf)) {
+                    if (!stochastic) {
+                        return this->inner_.override_proposal(
+                            std::span<const int32_t>(m.tokens, static_cast<std::size_t>(m.count)),
+                            stream);
+                    }
+                    if constexpr (requires(Inner& in, std::span<const int32_t> toks) {
+                                      in.append_suffix_slots(1, toks, true, stream);
+                                  }) {
+                        return this->inner_.append_suffix_slots(
+                            1,
+                            std::span<const int32_t>(m.tokens + 1,
+                                                     static_cast<std::size_t>(m.count - 1)),
+                            true, stream);
+                    }
+                }
+                return this->inner_.continue_after_d1(abs_pos0, stochastic, conf0, stream);
+            }
+        }
+
+        return this->inner_.propose(anchor_token, token_pos, temperature, seed, stream);
+    }
+
+    draft::Proposal advance(std::span<const int32_t> verified_tokens,
+                            const int32_t* verified_tokens_dev,
+                            const uint16_t* verified_taps_bf16_dev, int first_verified_pos,
+                            float temperature, uint64_t seed, Stream stream) override {
+        if (!verified_tokens.empty()) {
+            this->solo_suffix().append(first_verified_pos, verified_tokens);
+        }
+        const bool stochastic = temperature > 0.0f;
+        const int lookup_cap = std::min(cfg_.suffix_max_tokens, draft::k_suffix_max_tokens);
+        const draft::SuffixMatch m = this->solo_suffix().lookup(lookup_cap);
+
+        if (is_strong_override(m, stochastic)) {
+            if constexpr (requires(Inner& in) {
+                              in.commit_verified_kv(verified_tokens, verified_taps_bf16_dev,
+                                                    first_verified_pos - 1, stream);
+                          }) {
+                this->inner_.commit_verified_kv(verified_tokens, verified_taps_bf16_dev,
+                                                first_verified_pos - 1, stream);
+            }
+            if constexpr (requires(Inner& in, std::span<const int32_t> toks) {
+                              in.override_proposal(toks, stream);
+                          }) {
+                return this->inner_.override_proposal(
+                    std::span<const int32_t>(m.tokens, static_cast<std::size_t>(m.count)), stream);
+            }
+        }
+
+        if constexpr (requires(Inner& in, float* c) {
+                          in.in_window(first_verified_pos);
+                          in.advance_d1(verified_tokens, verified_taps_bf16_dev, first_verified_pos,
+                                        temperature, seed, c, stream);
+                          in.continue_after_d1(first_verified_pos, stochastic, 1.0f, stream);
+                          in.override_proposal(std::span<const int32_t>{}, stream);
+                      }) {
+            if (cfg_.use_d1_consensus && m.is_d1_candidate(cfg_.min_d1_suffix_tokens) &&
+                !verified_tokens.empty()) {
+                const int accepted = static_cast<int>(verified_tokens.size()) - 1;
+                const int pos_anchor = first_verified_pos - 1 + accepted;
+                if (this->inner_.in_window(pos_anchor)) {
+                    float conf0 = 1.0f;
+                    const int32_t d1 =
+                        this->inner_.advance_d1(verified_tokens, verified_taps_bf16_dev,
+                                                first_verified_pos, temperature, seed, &conf0,
+                                                stream);
+                    if (d1 == m.tokens[0] && (!stochastic || conf0 >= cfg_.d1_t1_min_conf)) {
+                        if (!stochastic) {
+                            return this->inner_.override_proposal(
+                                std::span<const int32_t>(m.tokens,
+                                                         static_cast<std::size_t>(m.count)),
+                                stream);
+                        }
+                        if constexpr (requires(Inner& in, std::span<const int32_t> toks) {
+                                          in.append_suffix_slots(1, toks, true, stream);
+                                      }) {
+                            return this->inner_.append_suffix_slots(
+                                1,
+                                std::span<const int32_t>(m.tokens + 1,
+                                                         static_cast<std::size_t>(m.count - 1)),
+                                true, stream);
+                        }
+                    }
+                    return this->inner_.continue_after_d1(pos_anchor, stochastic, conf0, stream);
+                }
+            }
+        }
+
+        return this->inner_.advance(verified_tokens, verified_tokens_dev, verified_taps_bf16_dev,
+                                    first_verified_pos, temperature, seed, stream);
+    }
+
+    bool last_used_suffix_bypass() const noexcept { return last_used_suffix_bypass_; }
+
+    int extend_draft_with_suffix(std::span<const int32_t> neural_draft, int max_add,
+                                 std::span<int32_t> out_extra) const noexcept {
+        if (!cfg_.use_tail_extension) return 0;
+        const double t_base = t_neural_ms_ > 0.0 ? t_neural_ms_ : cfg_.default_neural_ms;
+        const double t_ext = t_base * cfg_.tail_ext_cost_ratio;
+        return this->extend_neural_draft(neural_draft, max_add, p_neural_ema_, t_base, t_ext,
+                                         out_extra);
+    }
+
+    void observe_round_timing(bool used_suffix_bypass, double p_neural, double round_ms) noexcept {
+        p_neural_ema_ = std::clamp(p_neural, 0.0, 1.0);
+        if (!(round_ms > 0.0)) return;
+        if (used_suffix_bypass) {
+            t_suf_ms_ = t_suf_ms_ > 0.0 ? (0.8 * t_suf_ms_ + 0.2 * round_ms) : round_ms;
+        } else {
+            t_neural_ms_ = t_neural_ms_ > 0.0 ? (0.8 * t_neural_ms_ + 0.2 * round_ms) : round_ms;
+        }
+    }
+
+    const HybridConfig& config() const noexcept { return cfg_; }
+    Inner& inner() noexcept { return this->inner_; }
+    const Inner& inner() const noexcept { return this->inner_; }
+
+  private:
+    bool is_strong_override(const draft::SuffixMatch& m, bool stochastic) const noexcept {
+        if (!stochastic) return m.is_strong();
+        return cfg_.allow_stochastic_suffix && m.count >= 2 &&
+               m.match_len >= cfg_.min_t1_suffix_len;
+    }
+
+    int active_neural_steps() const noexcept {
+        if constexpr (requires(const Inner& in) { in.active_steps(); }) {
+            return this->inner_.active_steps();
+        }
+        return this->inner_.max_tokens();
+    }
+
+    std::string_view display_name_{};
+    HybridConfig cfg_{};
+    bool last_used_suffix_bypass_ = false;
+    double t_suf_ms_ = 0.0;
+    double t_neural_ms_ = 0.0;
+    double p_neural_ema_ = 0.55;
+};
+
+}  // namespace spec
+
 }  // namespace seppia::models
