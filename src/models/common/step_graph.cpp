@@ -34,8 +34,8 @@ Window::~Window() noexcept {
 
 void Window::commit(int next_pending_settle_rows) {
     if (spill_ == nullptr || committed_) return;
-    committed_ = true;
     spill_->after_graph_launch(stream_);
+    committed_ = true;
     if (pending_settle_rows_ != nullptr && next_pending_settle_rows > 0) {
         *pending_settle_rows_ = next_pending_settle_rows;
     }

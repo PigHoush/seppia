@@ -370,6 +370,31 @@ void test_probe_standard_footprint_unconditional_folded_layout() {
     SEPPIA_TEST_CHECK(fp.static_dense_bytes > 0u);
 }
 
+void test_gguf_meta_move_assign() {
+    test::TempDir tmp("shared_core_gguf_meta_move");
+    const auto p_a = tmp.child("a.gguf");
+    const auto p_b = tmp.child("b.gguf");
+    auto write_one = [](const std::filesystem::path& p, std::string_view arch) {
+        test::GgufWriter w;
+        w.header(1, 1);
+        w.kv_str("general.architecture", arch);
+        const std::array<float, 2> vals = {1.0f, 2.0f};
+        w.add_f32_tensor("t0", {2}, vals);
+        w.emit_tensors();
+        w.write_to(p);
+    };
+    write_one(p_a, "arch_a");
+    write_one(p_b, "arch_b");
+
+    auto ma = checkpoint::open_gguf_meta(p_a);
+    auto mb = checkpoint::open_gguf_meta(p_b);
+    SEPPIA_TEST_CHECK(ma.has_value() && mb.has_value());
+    SEPPIA_TEST_EQ((*ma)->kv_string("general.architecture").value_or(""), std::string("arch_a"));
+    *ma = std::move(*mb);
+    SEPPIA_TEST_EQ(ma->path, p_b);
+    SEPPIA_TEST_EQ((*ma)->kv_string("general.architecture").value_or(""), std::string("arch_b"));
+}
+
 }  // namespace
 }  // namespace seppia
 
@@ -380,5 +405,6 @@ int main() {
         seppia::test_footprint_finalizer_and_kv_mask();
         seppia::test_head_policy_extended_paths();
         seppia::test_probe_standard_footprint_unconditional_folded_layout();
+        seppia::test_gguf_meta_move_assign();
     });
 }

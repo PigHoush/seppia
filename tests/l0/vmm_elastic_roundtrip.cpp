@@ -17,6 +17,7 @@
 #include "models/common/elastic_vmm.h"
 #include "models/common/graph.h"
 #include "models/common/spill_moe.h"
+#include "models/common/step_graph.h"
 #include "models/common/vram_reclaim.h"
 #include "models/inkling2/internal.h"
 #include "seppia/kv.h"
@@ -1665,6 +1666,64 @@ void test_vmm_ram_park_roundtrip(const GpuContext& ctx) {
     vram.check_clean("vmm_ram_park_roundtrip");
 }
 
+void test_step_io_in_flight_arming_and_teardown(const GpuContext& ctx) {
+    struct TestIn {
+        int32_t x = 0;
+        int32_t y = 0;
+    };
+    struct TestOut {
+        int32_t sum = 0;
+        int32_t prod = 0;
+    };
+
+    VramScope vram;
+    {
+        DeviceArray<TestIn> d_in(1);
+        DeviceArray<TestOut> d_out(1);
+        const TestOut init_out{.sum = 42, .prod = 99};
+        CUDA_CHECK(cudaMemcpyAsync(d_out.get(), &init_out, sizeof(TestOut), cudaMemcpyHostToDevice,
+                                   ctx.stream.get()));
+
+        model::StepIo<TestIn, TestOut> pageable_io;
+        pageable_io.allocate(true, "test pageable StepIo");
+        SEPPIA_TEST_CHECK(!pageable_io.is_mapped);
+        SEPPIA_TEST_CHECK(!pageable_io.in_flight);
+        SEPPIA_TEST_CHECK(!pageable_io.out_in_flight);
+        pageable_io.in_host()->x = 7;
+        pageable_io.in_host()->y = 6;
+        pageable_io.stage_in(d_in.get(), ctx.stream.get());
+        SEPPIA_TEST_CHECK(pageable_io.in_flight);
+        pageable_io.stage_out(d_out.get(), ctx.stream.get());
+        SEPPIA_TEST_CHECK(pageable_io.out_in_flight);
+        pageable_io.wait_in_consumed();
+        SEPPIA_TEST_CHECK(!pageable_io.in_flight);
+        SEPPIA_TEST_CHECK(pageable_io.out_in_flight);
+
+        model::StepIo<TestIn, TestOut> mapped_io;
+        mapped_io.allocate(false, "test mapped StepIo");
+        if (mapped_io.is_mapped) {
+            SEPPIA_TEST_CHECK(!mapped_io.in_flight);
+            SEPPIA_TEST_CHECK(!mapped_io.out_in_flight);
+            mapped_io.in_host()->x = 13;
+            mapped_io.in_host()->y = 14;
+            mapped_io.emit_mapped_in(d_in.get(), ctx.stream.get());
+            SEPPIA_TEST_CHECK(mapped_io.in_flight);
+            mapped_io.emit_mapped_out(d_out.get(), ctx.stream.get());
+            SEPPIA_TEST_CHECK(mapped_io.out_in_flight);
+            mapped_io.wait_in_consumed();
+            SEPPIA_TEST_CHECK(!mapped_io.in_flight);
+            SEPPIA_TEST_CHECK(mapped_io.out_in_flight);
+        }
+
+        pageable_io = std::move(mapped_io);
+        pageable_io.allocate(true, "test reallocate drains");
+        SEPPIA_TEST_CHECK(!pageable_io.in_flight);
+        SEPPIA_TEST_CHECK(!pageable_io.out_in_flight);
+        ctx.sync();
+    }
+    vram.check_clean("step_io_in_flight_arming_and_teardown");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1690,6 +1749,7 @@ int main(int argc, char** argv) {
         test_transition_faults_bind_experts_and_warm_reservoir(ctx);
         test_m2_moe_cache_bank_commit_slots_direct_recovery_and_rollback(ctx);
         test_vmm_ram_park_roundtrip(ctx);
+        test_step_io_in_flight_arming_and_teardown(ctx);
         ctx.sync();
     });
 }

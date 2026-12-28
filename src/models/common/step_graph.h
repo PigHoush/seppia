@@ -75,11 +75,16 @@ struct StepIo {
     HostBlock* host_block = nullptr;
     HostBlock* mapped_dev_block = nullptr;
     cuda::Event ev_in_consumed;
+    cuda::Event ev_out_done;
     bool is_mapped = false;
     bool in_flight = false;
+    bool out_in_flight = false;
 
     StepIo() = default;
-    ~StepIo() noexcept { detail::drain_step_io_event(ev_in_consumed, in_flight); }
+    ~StepIo() noexcept {
+        detail::drain_step_io_event(ev_in_consumed, in_flight);
+        detail::drain_step_io_event(ev_out_done, out_in_flight);
+    }
     StepIo(const StepIo&) = delete;
     StepIo& operator=(const StepIo&) = delete;
     StepIo(StepIo&& other) noexcept
@@ -88,30 +93,37 @@ struct StepIo {
           host_block(std::exchange(other.host_block, nullptr)),
           mapped_dev_block(std::exchange(other.mapped_dev_block, nullptr)),
           ev_in_consumed(std::move(other.ev_in_consumed)),
+          ev_out_done(std::move(other.ev_out_done)),
           is_mapped(std::exchange(other.is_mapped, false)),
-          in_flight(std::exchange(other.in_flight, false)) {}
+          in_flight(std::exchange(other.in_flight, false)),
+          out_in_flight(std::exchange(other.out_in_flight, false)) {}
     StepIo& operator=(StepIo&& other) noexcept {
         if (this == &other) return *this;
         detail::drain_step_io_event(ev_in_consumed, in_flight);
+        detail::drain_step_io_event(ev_out_done, out_in_flight);
         mapped = std::move(other.mapped);
         pageable = std::move(other.pageable);
         host_block = std::exchange(other.host_block, nullptr);
         mapped_dev_block = std::exchange(other.mapped_dev_block, nullptr);
         ev_in_consumed = std::move(other.ev_in_consumed);
+        ev_out_done = std::move(other.ev_out_done);
         is_mapped = std::exchange(other.is_mapped, false);
         in_flight = std::exchange(other.in_flight, false);
+        out_in_flight = std::exchange(other.out_in_flight, false);
         return *this;
     }
 
     void allocate(bool force_fallback = false,
                   const char* fallback_note = "StepIn/StepOut fell back to pageable host memory") {
         detail::drain_step_io_event(ev_in_consumed, in_flight);
+        detail::drain_step_io_event(ev_out_done, out_in_flight);
         mapped.reset();
         pageable.clear();
         host_block = nullptr;
         mapped_dev_block = nullptr;
         is_mapped = false;
         if (!ev_in_consumed) ev_in_consumed = cuda::Event::create();
+        if (!ev_out_done) ev_out_done = cuda::Event::create();
         if (!force_fallback) {
             if (auto m = cuda::try_map(sizeof(HostBlock))) {
                 mapped = std::move(*m);
@@ -137,6 +149,7 @@ struct StepIo {
             detail::memcpy_step_io_async(in_dev, in_host(), sizeof(In), cudaMemcpyHostToDevice,
                                          stream);
             ev_in_consumed.record(stream);
+            in_flight = true;
         }
     }
 
@@ -145,13 +158,16 @@ struct StepIo {
             detail::memcpy_step_io_async(in_dev, in_mapped_dev(), sizeof(In), cudaMemcpyDefault,
                                          stream);
             detail::record_step_io_event(ev_in_consumed, stream);
+            in_flight = true;
         }
     }
 
-    void emit_mapped_out(const Out* out_dev, Stream stream) const {
+    void emit_mapped_out(const Out* out_dev, Stream stream) {
         if (is_mapped && out_dev != nullptr && out_mapped_dev() != nullptr) {
-            detail::memcpy_step_io_async(const_cast<Out*>(out_mapped_dev()), out_dev, sizeof(Out),
-                                         cudaMemcpyDefault, stream);
+            detail::memcpy_step_io_async(out_mapped_dev(), out_dev, sizeof(Out), cudaMemcpyDefault,
+                                         stream);
+            detail::record_step_io_event(ev_out_done, stream);
+            out_in_flight = true;
         }
     }
 
@@ -159,8 +175,14 @@ struct StepIo {
         if (!is_mapped && out_dev != nullptr && out_host() != nullptr) {
             detail::memcpy_step_io_async(out_host(), out_dev, sizeof(Out), cudaMemcpyDeviceToHost,
                                          stream);
+            ev_out_done.record(stream);
+            out_in_flight = true;
+            return;
         }
-        in_flight = true;
+        if (is_mapped) {
+            in_flight = true;
+            if (out_dev != nullptr) out_in_flight = true;
+        }
     }
 
     In* in_host() noexcept { return host_block ? &host_block->in : nullptr; }

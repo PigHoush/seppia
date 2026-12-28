@@ -311,7 +311,15 @@ GgufMeta::GgufMeta(std::filesystem::path path_in, std::unique_ptr<pack::PackFile
 }
 GgufMeta::~GgufMeta() noexcept = default;
 GgufMeta::GgufMeta(GgufMeta&&) noexcept = default;
-GgufMeta& GgufMeta::operator=(GgufMeta&&) noexcept = default;
+GgufMeta& GgufMeta::operator=(GgufMeta&& other) noexcept {
+    if (this != &other) {
+        gguf.reset();
+        path = std::move(other.path);
+        pack = std::move(other.pack);
+        gguf = std::move(other.gguf);
+    }
+    return *this;
+}
 
 bool is_gguf_file(const std::filesystem::path& path) {
     std::error_code ec;
