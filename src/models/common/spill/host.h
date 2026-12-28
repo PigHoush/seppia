@@ -3,7 +3,8 @@
 #include "core/checked.h"
 #include "core/os.h"
 #include "mem/layout.h"
-#include "seppia/expert_types.h"
+#include "seppia/weights.h"
+#include "weights/repack.h"
 #include "seppia/weights.h"
 
 #include <array>
@@ -33,7 +34,7 @@ inline constexpr int k_spill_prefill_stage_wave_slots = 48;
 inline constexpr std::size_t k_spill_pe128_tail_tokens = 256;
 inline constexpr std::size_t k_spill_planes = 8;
 
-constexpr const void* expert_plane_ptr(const kernels::Expert& ex, std::size_t plane) noexcept {
+constexpr const void* expert_plane_ptr(const weights::Expert& ex, std::size_t plane) noexcept {
     switch (plane) {
         case 0: return ex.w13;
         case 1: return ex.w13_scale;
@@ -47,7 +48,7 @@ constexpr const void* expert_plane_ptr(const kernels::Expert& ex, std::size_t pl
     }
 }
 
-constexpr void set_expert_plane_ptr(kernels::Expert& ex, std::size_t plane,
+constexpr void set_expert_plane_ptr(weights::Expert& ex, std::size_t plane,
                                     const void* ptr) noexcept {
     switch (plane) {
         case 0: ex.w13 = ptr; break;
@@ -62,53 +63,65 @@ constexpr void set_expert_plane_ptr(kernels::Expert& ex, std::size_t plane,
     }
 }
 
-constexpr bool is_shared_exl3_w13_suh(const kernels::Expert& ex) noexcept {
-    return ex.w13_format == weights::ExpertFormat::exl3 &&
+constexpr bool is_shared_exl3_w13_suh(const weights::Expert& ex) noexcept {
+    return ex.w13_format == weights::QuantFormat::exl3 &&
            (ex.exl3_flags & weights::k_exl3_flag_shared_w13_suh) != 0u;
 }
 
-constexpr bool supports_cpu_miss_compute_format(weights::ExpertFormat fmt,
+constexpr bool supports_cpu_miss_compute_format(weights::QuantFormat fmt,
                                                 weights::ExpertLayout layout) noexcept {
     switch (fmt) {
-        case weights::ExpertFormat::mxfp4:
+        case weights::QuantFormat::mxfp4:
             return layout == weights::ExpertLayout::row_major ||
                    layout == weights::ExpertLayout::mxfp4_col_g32;
-        case weights::ExpertFormat::nvfp4:
-        case weights::ExpertFormat::mxfp8:
-        case weights::ExpertFormat::bf16:
-        case weights::ExpertFormat::fp8:
-        case weights::ExpertFormat::fp8_block:
-        case weights::ExpertFormat::int8:
-        case weights::ExpertFormat::q4_0:
-        case weights::ExpertFormat::q5_0:
-        case weights::ExpertFormat::q8_0:
-        case weights::ExpertFormat::q2_k:
-        case weights::ExpertFormat::q3_k:
-        case weights::ExpertFormat::q4_k:
-        case weights::ExpertFormat::q5_k:
-        case weights::ExpertFormat::q6_k:
-        case weights::ExpertFormat::iq4_nl:
-        case weights::ExpertFormat::iq4_xs:
-        case weights::ExpertFormat::exl3:
-        case weights::ExpertFormat::q4_1:
-        case weights::ExpertFormat::q5_1:
-        case weights::ExpertFormat::q2_0:
-        case weights::ExpertFormat::iq1_s:
-        case weights::ExpertFormat::iq1_m:
-        case weights::ExpertFormat::iq2_xxs:
-        case weights::ExpertFormat::iq2_xs:
-        case weights::ExpertFormat::iq2_s:
-        case weights::ExpertFormat::iq3_xxs:
-        case weights::ExpertFormat::iq3_s:
-        case weights::ExpertFormat::mxfp8_block32:
+        case weights::QuantFormat::nvfp4:
+        case weights::QuantFormat::mxfp8:
+        case weights::QuantFormat::bf16:
+        case weights::QuantFormat::fp8:
+        case weights::QuantFormat::fp8_block:
+        case weights::QuantFormat::int8:
+        case weights::QuantFormat::q4_0:
+        case weights::QuantFormat::q5_0:
+        case weights::QuantFormat::q8_0:
+        case weights::QuantFormat::q2_k:
+        case weights::QuantFormat::q3_k:
+        case weights::QuantFormat::q4_k:
+        case weights::QuantFormat::q5_k:
+        case weights::QuantFormat::q6_k:
+        case weights::QuantFormat::iq4_nl:
+        case weights::QuantFormat::iq4_xs:
+        case weights::QuantFormat::exl3:
+        case weights::QuantFormat::q4_1:
+        case weights::QuantFormat::q5_1:
+        case weights::QuantFormat::q2_0:
+        case weights::QuantFormat::iq1_s:
+        case weights::QuantFormat::iq1_m:
+        case weights::QuantFormat::iq2_xxs:
+        case weights::QuantFormat::iq2_xs:
+        case weights::QuantFormat::iq2_s:
+        case weights::QuantFormat::iq3_xxs:
+        case weights::QuantFormat::iq3_s:
+        case weights::QuantFormat::mxfp8_block32:
             return layout == weights::ExpertLayout::row_major;
+        case weights::QuantFormat::f32:
+        case weights::QuantFormat::f16:
+        case weights::QuantFormat::fp8_e5m2:
+        case weights::QuantFormat::mxfp6_e3m2:
+        case weights::QuantFormat::mxfp6_e2m3:
+        case weights::QuantFormat::int4:
+        case weights::QuantFormat::aqlm:
+        case weights::QuantFormat::tq1_0:
+        case weights::QuantFormat::tq2_0:
+        case weights::QuantFormat::q8_1:
+        case weights::QuantFormat::q8_k:
+            return false;
     }
     return false;
 }
 
-constexpr bool supports_cpu_miss_compute_layer(weights::ExpertFormat w13_fmt,
+constexpr bool supports_cpu_miss_compute_layer(weights::QuantFormat w13_fmt,
                                                weights::ExpertLayout w13_layout,
-                                               weights::ExpertFormat w2_fmt,
+                                               weights::QuantFormat w2_fmt,
                                                weights::ExpertLayout w2_layout,
                                                weights::GateUpLayout gate_up, int hidden,
                                                int inter, uint8_t exl3_w13_bits = 0,
@@ -123,7 +136,7 @@ constexpr bool supports_cpu_miss_compute_layer(weights::ExpertFormat w13_fmt,
     }
     if (w13_layout == weights::ExpertLayout::mxfp4_col_g32) return false;
     if (w2_layout == weights::ExpertLayout::mxfp4_col_g32 &&
-        (w13_fmt != weights::ExpertFormat::mxfp4 || (hidden % 64) != 0 || (inter % 32) != 0)) {
+        (w13_fmt != weights::QuantFormat::mxfp4 || (hidden % 64) != 0 || (inter % 32) != 0)) {
         return false;
     }
     const uint8_t exl3_req_flags =
@@ -131,17 +144,17 @@ constexpr bool supports_cpu_miss_compute_layer(weights::ExpertFormat w13_fmt,
             ? static_cast<uint8_t>(weights::k_exl3_flag_moe_strips |
                                    weights::k_exl3_flag_shared_w13_suh)
             : weights::k_exl3_flag_moe_strips;
-    const auto check_matrix = [&](weights::ExpertFormat fmt, bool is_w13, int rows, int cols,
+    const auto check_matrix = [&](weights::QuantFormat fmt, bool is_w13, int rows, int cols,
                                   uint8_t exl3_bits) noexcept -> bool {
-        const weights::FormatSpec spec = weights::expert_spec(fmt);
+        const weights::FormatSpec spec = weights::format_spec(fmt);
         if (spec.qk <= 0 || spec.group_rows <= 0) return false;
         if ((cols % spec.qk) != 0 || (rows % spec.group_rows) != 0) return false;
-        if (fmt == weights::ExpertFormat::fp8_block ||
-            fmt == weights::ExpertFormat::mxfp8_block32) {
+        if (fmt == weights::QuantFormat::fp8_block ||
+            fmt == weights::QuantFormat::mxfp8_block32) {
             if ((hidden % spec.group_rows) != 0 || (inter % spec.group_rows) != 0) return false;
             if (is_w13 && gate_up != weights::GateUpLayout::split) return false;
         }
-        if (fmt == weights::ExpertFormat::exl3) {
+        if (fmt == weights::QuantFormat::exl3) {
             if ((hidden % 128) != 0 || (inter % 128) != 0) return false;
             if (exl3_bits != 2u && exl3_bits != 3u && exl3_bits != 4u) return false;
             if (exl3_codebook != static_cast<uint8_t>(weights::Exl3Codebook::mcg)) return false;
@@ -149,7 +162,7 @@ constexpr bool supports_cpu_miss_compute_layer(weights::ExpertFormat w13_fmt,
         }
         return true;
     };
-    const int up_rows = kernels::w13_rows(gate_up, inter);
+    const int up_rows = weights::w13_rows(gate_up, inter);
     return check_matrix(w13_fmt, true, up_rows, hidden, exl3_w13_bits) &&
            check_matrix(w2_fmt, false, hidden, inter, exl3_w2_bits);
 }
@@ -343,12 +356,30 @@ std::pair<int, int> partition_rows_quarter_tail(int total_rows, int parts, int p
                                                 int row_align = 1) noexcept;
 
 void convert_row_bf16(const float* src, int cols, uint16_t* dst) noexcept;
-float eval_up_act_host(kernels::UpActMode mode, float gate, float up, float swiglu_limit,
+
+enum class UpActMode : uint8_t {
+    nongated_sqrelu_tanh = 0,
+    gated_interleaved = 1,
+    gated_interleaved_softcap = 2,
+    gated_split = 3,
+    gated_split_softcap = 4,
+};
+
+constexpr UpActMode resolve_up_act_mode(weights::GateUpLayout layout,
+                                        const weights::MoeShape& shape) noexcept {
+    if (layout == weights::GateUpLayout::nongated) return UpActMode::nongated_sqrelu_tanh;
+    if (layout == weights::GateUpLayout::split) {
+        return shape.softcap_act ? UpActMode::gated_split_softcap : UpActMode::gated_split;
+    }
+    return shape.softcap_act ? UpActMode::gated_interleaved_softcap : UpActMode::gated_interleaved;
+}
+
+float eval_up_act_host(UpActMode mode, float gate, float up, float swiglu_limit,
                        float act_clamp, bool is_exl3 = false) noexcept;
 
-std::size_t required_expert_plane_bytes(const kernels::Expert& ex, const kernels::MoeShape& shape,
+std::size_t required_expert_plane_bytes(const weights::Expert& ex, const weights::MoeShape& shape,
                                         std::size_t plane) noexcept;
-void validate_expert_planes(const kernels::Expert& ex, const kernels::MoeShape& shape,
+void validate_expert_planes(const weights::Expert& ex, const weights::MoeShape& shape,
                             const std::array<std::size_t, k_spill_planes>& plane_strides,
                             bool require_shared_w13_suh);
 
@@ -360,16 +391,13 @@ struct HostSpanMapping {
 static_assert(std::is_trivially_copyable_v<HostSpanMapping>);
 
 bool resolve_host_expert_planes(std::span<const HostSpanMapping> mappings,
-                                const kernels::Expert& dev_expert, const kernels::MoeShape& shape,
-                                kernels::Expert& host_expert_out,
+                                const weights::Expert& dev_expert, const weights::MoeShape& shape,
+                                weights::Expert& host_expert_out,
                                 std::array<std::size_t, k_spill_planes>& plane_strides_out);
 
-void repack_mxfp4_row_to_col_g32(const uint8_t* src_row_major, uint8_t* dst_col_g32, int hidden,
-                                 int inter);
-void repack_mxfp4_even_odd_to_col_g32(const uint8_t* raw_u8, const uint8_t* raw_sc,
-                                      uint8_t* dst_col_g32, int hidden, int inter);
-void repack_mxfp4_experts_col_g32_inplace(uint8_t* base, int experts, int hidden, int inter,
-                                          int threads);
+using weights::repack_mxfp4_even_odd_to_col_g32;
+using weights::repack_mxfp4_experts_col_g32_inplace;
+using weights::repack_mxfp4_row_to_col_g32;
 
 namespace detail {
 
@@ -461,7 +489,7 @@ void mxfp4_matvec_avx512_f32(const uint8_t* w_base, int row_begin, int row_end, 
 void mxfp4_matvec_avx512_bf16(const uint8_t* w_base, int row_begin, int row_end, int cols,
                               const uint16_t* x_bf16, int nt, float* y_out,
                               int y_stride) noexcept;
-void eval_up_act_row_avx2(kernels::UpActMode mode, const float* gate, const float* up, int count,
+void eval_up_act_row_avx2(UpActMode mode, const float* gate, const float* up, int count,
                           float swiglu_limit, float act_clamp, float* dst) noexcept;
 
 void fused_sqrelu_mxfp4_col_g32_scalar(const uint8_t* w1_e, const uint8_t* w2_e, int hidden,
@@ -503,11 +531,11 @@ class ExpertPool {
     ExpertPool(ExpertPool&&) = delete;
     ExpertPool& operator=(ExpertPool&&) = delete;
 
-    void run_layer(const kernels::Expert& host_expert, const kernels::MoeShape& shape,
+    void run_layer(const weights::Expert& host_expert, const weights::MoeShape& shape,
                    const std::array<std::size_t, k_spill_planes>& plane_strides, int rows,
                    std::span<const int32_t> ids_host, std::span<const float> x_host,
                    std::span<float> out_host);
-    void run_layer(const kernels::Expert& host_expert, const kernels::MoeShape& shape,
+    void run_layer(const weights::Expert& host_expert, const weights::MoeShape& shape,
                    std::size_t w13_stride_bytes, std::size_t w2_stride_bytes, int rows,
                    std::span<const int32_t> ids_host, std::span<const float> x_host,
                    std::span<float> out_host);

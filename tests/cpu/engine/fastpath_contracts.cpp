@@ -101,27 +101,27 @@ void test_registered_model_family_contracts() {
             }
             {
                 gpu::MemoryPlan empty_plan{};
-                weights::Policy pol = weights::resolve(weights::DenseFormat::fp8, false, {}, cfg);
-                pol.wproj[0] = weights::DenseFormat::int8;
+                weights::Policy pol = weights::resolve(weights::QuantFormat::fp8, false, {}, cfg);
+                pol.wproj[0] = weights::QuantFormat::int8;
                 if (fam.caps.supports_per_layer_policy) {
                     models::validate_family_plan(fam.id, empty_plan, pol,
-                                                 weights::DenseFormat::fp8);
+                                                 weights::QuantFormat::fp8);
                 } else {
                     SEPPIA_TEST_THROWS(
                         models::validate_family_plan(fam.id, empty_plan, pol,
-                                                     weights::DenseFormat::fp8),
+                                                     weights::QuantFormat::fp8),
                         std::invalid_argument);
                 }
                 weights::Policy ep_pol =
-                    weights::resolve(weights::DenseFormat::fp8, false, {}, cfg);
-                ep_pol.embed = weights::DenseFormat::int8;
+                    weights::resolve(weights::QuantFormat::fp8, false, {}, cfg);
+                ep_pol.embed = weights::QuantFormat::int8;
                 if (fam.caps.supports_embed_policy) {
                     models::validate_family_plan(fam.id, empty_plan, ep_pol,
-                                                 weights::DenseFormat::fp8);
+                                                 weights::QuantFormat::fp8);
                 } else {
                     SEPPIA_TEST_THROWS(
                         models::validate_family_plan(fam.id, empty_plan, ep_pol,
-                                                     weights::DenseFormat::fp8),
+                                                     weights::QuantFormat::fp8),
                         std::invalid_argument);
                 }
             }
@@ -131,7 +131,7 @@ void test_registered_model_family_contracts() {
     SEPPIA_TEST_CHECK(checked_default_cfgs >= 5);
 
     {
-        edit::Plan empty_edit{};
+        weights::edit::Plan empty_edit{};
         SEPPIA_TEST_EQ(models::deepseek::validate_runtime_contract(kv::Format::fp8, empty_edit),
                        kv::Format::fp8);
         SEPPIA_TEST_EQ(models::deepseek::validate_runtime_contract(kv::Format::bf16, empty_edit),
@@ -142,8 +142,8 @@ void test_registered_model_family_contracts() {
         SEPPIA_TEST_THROWS(
             (void)models::deepseek::validate_runtime_contract(kv::Format::k8v4, empty_edit),
             std::invalid_argument);
-        edit::Plan ablate_edit{};
-        ablate_edit.kind = edit::Kind::ablation;
+        weights::edit::Plan ablate_edit{};
+        ablate_edit.kind = weights::edit::Kind::ablation;
         SEPPIA_TEST_THROWS(
             (void)models::deepseek::validate_runtime_contract(kv::Format::fp8, ablate_edit),
             std::invalid_argument);

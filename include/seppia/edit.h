@@ -13,7 +13,7 @@
 #include <utility>
 #include <vector>
 
-namespace seppia::edit {
+namespace seppia::weights::edit {
 
 enum class Kind : uint8_t {
     none,
@@ -90,9 +90,4 @@ struct Plan {
     }
 };
 
-#if defined(SEPPIA_HAS_CUDA)
-Plan load(const Settings& settings, Stream stream,
-          const ModelConfig& cfg = ModelConfig::inkling2_mini());
-#endif
-
-}
+}  // namespace seppia::weights::edit

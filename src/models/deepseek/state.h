@@ -11,7 +11,7 @@
 #include "models/common/batch.h"
 #include "models/common/elastic.h"
 #include "models/common/graph.h"
-#include "models/common/host_table.h"
+#include "weights/host_table.h"
 #include "models/common/kv_lifecycle.h"
 #include "models/common/kv_resident.h"
 #include "models/common/pruned_head.h"
@@ -59,13 +59,11 @@ struct StepIn {
     std::array<kernels::SlotInput, k_max_step_rows> slots{};
 };
 static_assert(std::is_trivially_copyable_v<StepIn>);
-static_assert(!std::is_polymorphic_v<StepIn>);
 
 struct StepOut {
     int32_t argmax_token = 0;
 };
 static_assert(std::is_trivially_copyable_v<StepOut>);
-static_assert(!std::is_polymorphic_v<StepOut>);
 
 struct RuntimeStateConfig {
     int max_ctx_tokens = 0;
@@ -178,6 +176,7 @@ struct RuntimeState {
     std::vector<EngramStageBuffer> engram_stages;
 
     cuda::OwnedStream side_stream;
+    cuda::DeviceBuffer side_q8_workspace;
     cuda::Event fork_ev;
     cuda::Event join_ev;
     cuda::Event shared_fork_ev;
@@ -185,7 +184,7 @@ struct RuntimeState {
     std::array<cuda::Event, k_default_engram_layers.size()> engram_ready_ev;
     std::array<cuda::Event, k_default_engram_layers.size()> engram_consumed_ev;
     std::array<bool, k_default_engram_layers.size()> engram_consumed_armed{};
-    HostTablePrefetchWorker engram_worker;
+    weights::HostTablePrefetchWorker engram_worker;
 
     cuda::Arena scratch;
     cuda::Arena prefill_io_arena;

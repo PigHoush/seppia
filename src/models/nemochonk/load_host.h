@@ -1,12 +1,12 @@
 #pragma once
 
-#include "core/checkpoint.h"
+#include "weights/io/checkpoint.h"
 #include "core/math.h"
 #include "core/os.h"
 #include "seppia/vram.h"
 #include "lora/lora.h"
-#include "models/common/weight_layout.h"
-#include "seppia/expert_types.h"
+#include "weights/layout.h"
+#include "seppia/weights.h"
 #include "models/nemochonk/arch.h"
 #include "mem/layout.h"
 
@@ -21,7 +21,7 @@
 
 namespace seppia::models::nemochonk {
 
-lora::Stack open_adapters(const ArchConfig& arch, lora::AdapterFiles files);
+lora::Stack open_adapters(const ArchConfig& arch, std::span<const lora::File> files);
 
 inline constexpr std::array<float, 28> k_moe_miss_weights = {
     1.412f, 1.412f, 1.412f, 1.353f, 1.324f, 1.265f, 1.059f, 1.059f, 1.059f, 1.059f,
@@ -40,11 +40,11 @@ struct MoeSpillSlotPlan {
 };
 
 struct MtpBodyPack {
-    weights::DenseFormat format;
-    model::DensePlanes planes;
+    weights::QuantFormat format;
+    weights::DensePlanes planes;
 };
 
-model::DensePlanes mtp_native_planes(const weights::Dense& src, std::size_t raw_bytes);
+weights::DensePlanes mtp_native_planes(const weights::Dense& src, std::size_t raw_bytes);
 std::optional<MtpBodyPack> mtp_body_pack(const weights::Dense& src, const gpu::Facts& facts);
 
 struct MtpMxfp4Layout {
@@ -54,18 +54,18 @@ struct MtpMxfp4Layout {
 
 class MtpSource {
   public:
-    MtpSource(const checkpoint::Bundle& target,
+    MtpSource(const weights::checkpoint::Bundle& target,
               const std::optional<std::filesystem::path>& drafter_path);
     bool embedded() const noexcept { return !sidecar_; }
-    const checkpoint::Bundle& bundle() const noexcept { return sidecar_ ? *sidecar_ : target_; }
+    const weights::checkpoint::Bundle& bundle() const noexcept { return sidecar_ ? *sidecar_ : target_; }
     MtpMxfp4Layout tierable_mxfp4(int trunk_blocks) const;
     std::size_t tierable_mxfp4_bytes(int trunk_blocks) const {
         return tierable_mxfp4(trunk_blocks).expert_file_bytes;
     }
 
   private:
-    const checkpoint::Bundle& target_;
-    std::optional<checkpoint::Bundle> sidecar_;
+    const weights::checkpoint::Bundle& target_;
+    std::optional<weights::checkpoint::Bundle> sidecar_;
 };
 
 bool same_checkpoint_path(const std::filesystem::path& a,
@@ -76,7 +76,7 @@ struct alignas(4096) RepackedMxfp4Header {
     uint32_t version = 2;
     uint32_t num_layers = 0;
     uint32_t experts = 0;
-    uint32_t w2_layout = static_cast<uint32_t>(kernels::ExpertLayout::mxfp4_col_g32);
+    uint32_t w2_layout = static_cast<uint32_t>(weights::ExpertLayout::mxfp4_col_g32);
     uint64_t fingerprint = 0;
     uint64_t blocks_hash = 0;
     uint64_t w1_stride_bytes = 0;
@@ -88,9 +88,9 @@ struct alignas(4096) RepackedMxfp4Header {
 };
 static_assert(sizeof(RepackedMxfp4Header) == 4096);
 
-kernels::ExpertLayout resolve_spilled_mxfp4_w2_layout(bool is_gguf, bool is_file_mmap,
-                                                      kernels::ExpertFormat w13_format,
-                                                      kernels::ExpertFormat w2_format, int hidden,
+weights::ExpertLayout resolve_spilled_mxfp4_w2_layout(bool is_gguf, bool is_file_mmap,
+                                                      weights::QuantFormat w13_format,
+                                                      weights::QuantFormat w2_format, int hidden,
                                                       int inter,
                                                       bool& noted_gguf_mmap_fallback) noexcept;
 
@@ -132,9 +132,6 @@ void wide_mix_from_retention_logit(const float* logits, float* out, int n, float
 void wide_mix_from_gguf_matrix(const float* mat3x3, float* out_diag3);
 
 void gdp_neg_exp_a_log(const float* a_log, float* out, int n);
-
-void repack_mxfp4_even_odd_to_split_half(const uint8_t* w_u8, const uint8_t* scale_e8m0,
-                                         void* dst_blocks, int rows, int cols);
 
 void quantize_bf16_mxfp8(const uint16_t* w_bf16, const float* qscale_f32_or_null, uint8_t* dst_fp8,
                          uint8_t* dst_e8m0, int rows, int cols);

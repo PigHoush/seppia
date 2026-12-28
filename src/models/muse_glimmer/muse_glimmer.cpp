@@ -29,7 +29,7 @@
 namespace seppia::models::muse_glimmer {
 namespace {
 
-std::unique_ptr<models::Model> make_model(const RuntimeConfig& cfg, edit::Plan edit_plan) {
+std::unique_ptr<models::Model> make_model(const RuntimeConfig& cfg, weights::edit::Plan edit_plan) {
     return std::make_unique<Model>(cfg, std::move(edit_plan));
 }
 
@@ -55,14 +55,14 @@ int pick_solo_tree_nodes(const draft::Drafter& drafter) noexcept {
 
 void register_family() { models::register_factory(ArchFamily::muse_glimmer, &make_model); }
 
-Model::Model(const RuntimeConfig& cfg, edit::Plan edit_plan)
+Model::Model(const RuntimeConfig& cfg, weights::edit::Plan edit_plan)
     : cfg_(cfg),
       model_(cfg.model.hidden > 0 ? cfg.model : default_model_config()),
       edit_plan_(std::move(edit_plan)),
       stream_(cuda::OwnedStream::create(true)),
       graphs_enabled_(cfg.use_cuda_graphs) {
     (void)require_kv_format(cfg_.profile.precision.kv);
-    cfg_.profile.precision.paths.pdl = gpu::PdlMode::off;
+    cfg_.profile.precision.paths.pdl = false;
     CUDA_CHECK(cudaGetDevice(&device_index_));
 
     load_weights();
@@ -156,7 +156,7 @@ void Model::bind_drafter(draft::Drafter* drafter) {
         return;
     }
     if (embed_on_host_ && drafter_->kind() == draft::Kind::dflash2) {
-        SEPPIA_CHECK(embed_.format == weights::DenseFormat::bf16,
+        SEPPIA_CHECK(embed_.format == weights::QuantFormat::bf16,
                      "muse_glimmer::bind_drafter: DFlash2 with pinned host-staged embed requires "
                      "BF16 or UVA-mapped embed_tokens");
     }
@@ -413,7 +413,7 @@ SpecStats Model::run_spec_decode(const float* first_logits_dev, int start_pos, i
                                  CancelToken cancel, std::span<const int32_t> prompt_ids,
                                  const SpecRoundHook* hook) {
     const bool is_nvfp4 =
-        !blocks_.empty() && blocks_[0].mlp.fc2.w.format == weights::DenseFormat::nvfp4;
+        !blocks_.empty() && blocks_[0].mlp.fc2.w.format == weights::QuantFormat::nvfp4;
     const int max_wide_rows =
         kv::is_sealed(kv_.format)
             ? k_max_decode_m

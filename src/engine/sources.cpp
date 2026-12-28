@@ -1,6 +1,6 @@
 #include "engine/sources.h"
 
-#include "core/checkpoint.h"
+#include "weights/io/checkpoint.h"
 #include "core/math.h"
 #include "core/os.h"
 #include "engine/options.h"
@@ -48,8 +48,8 @@ void observe(const Input& input, std::vector<Artifact>& files) {
         if (fs::is_regular_file(config)) add(config);
         return;
     }
-    const auto resolved = checkpoint::resolve_model_path(input.path);
-    const auto sources = checkpoint::collect_fingerprint_sources(
+    const auto resolved = weights::checkpoint::resolve_model_path(input.path);
+    const auto sources = weights::checkpoint::collect_fingerprint_sources(
         resolved, input.origin == Origin::overridden);
     if (sources.files.empty()) {
         throw std::runtime_error(os::path_utf8(resolved) + ": no checkpoint files");
@@ -58,7 +58,7 @@ void observe(const Input& input, std::vector<Artifact>& files) {
     for (const auto* name : {"config.json", "params.json", "generation_config.json",
                              "tokenizer_config.json", "tokenizer.json", "tiktoken.model",
                              "tekken.json", "chat_template.jinja"}) {
-        const auto path = checkpoint::find_meta_file(resolved, name);
+        const auto path = weights::checkpoint::find_meta_file(resolved, name);
         if (path && std::find(sources.files.begin(), sources.files.end(), *path) == sources.files.end()) {
             add(*path);
         }
@@ -84,7 +84,7 @@ Sources Sources::capture(const ResolvedOptions& resolved,
     for (const auto& path : probe.extra_weights) add(path, Origin::weights);
     if (probe.ple_path) add(*probe.ple_path, Origin::weights);
     if (vision.path && *vision.path != probe.model_path) add(*vision.path, Origin::weights);
-    for (const auto& adapter : probe.loras) add(adapter.first, Origin::adapter);
+    for (const auto& adapter : probe.loras) add(adapter.path, Origin::adapter);
     const auto& edit = resolved.options.edit;
     if (edit.ablation_path) add(*edit.ablation_path, Origin::file);
     if (edit.steer_path) add(*edit.steer_path, Origin::file);

@@ -1,9 +1,9 @@
-#include "core/safetensors.h"
+#include "weights/io/safetensors.h"
 #include "gguf_writer.h"
-#include "kernels/common/iq_grids.h"
+#include "weights/iq_grids.h"
 #include "models/common/footprint.h"
-#include "models/common/nvfp4_reorder.h"
-#include "models/common/weight_layout.h"
+#include "weights/nvfp4_reorder.h"
+#include "weights/layout.h"
 #include "test_support.h"
 
 #include <bit>
@@ -18,7 +18,7 @@
 namespace {
 
 using namespace seppia;
-using namespace seppia::model;
+using namespace seppia::weights;
 
 void check_bits_eq(float a, float b, int line) {
     const uint32_t ua = std::bit_cast<uint32_t>(a);
@@ -374,7 +374,7 @@ uint64_t fnv64_bytes(const void* data, std::size_t n) {
 }
 
 void test_iq_codebook_hashes() {
-    namespace iq = seppia::kernels::iq_tables;
+    namespace iq = seppia::weights::iq_tables;
     SEPPIA_TEST_EQ(fnv64_bytes(iq::k_kmask_iq2xs, sizeof(iq::k_kmask_iq2xs)),
                    uint64_t{0x0AF7003A53C25E16ULL});
     SEPPIA_TEST_EQ(fnv64_bytes(iq::k_ksigns_iq2xs, sizeof(iq::k_ksigns_iq2xs)),
@@ -626,7 +626,7 @@ void test_modelopt_nvfp4_planes_and_detection() {
     const std::vector<uint8_t> fp8_w(16 * 16, 0x38u);
     const float fp8_sc = 1.0f;
 
-    const std::vector<safetensors::WriteTensor> tensors = {
+    const std::vector<weights::safetensors::WriteTensor> tensors = {
         {"model.language_model.layers.0.mlp.experts.0.gate_proj.weight",
          weights::Storage::u8, {16, 8}, as_bytes(codes.data(), codes.size())},
         {"model.language_model.layers.0.mlp.experts.0.gate_proj.weight_scale",
@@ -648,8 +648,8 @@ void test_modelopt_nvfp4_planes_and_detection() {
         {"model.layers.3.mlp.experts.0.gate_proj.weight_scale",
          weights::Storage::fp8_e4m3, {16, 1}, as_bytes(scales.data(), scales.size())},
     };
-    safetensors::write_file(tmp.child("model.safetensors"), tensors);
-    checkpoint::Bundle bundle(tmp.path());
+    weights::safetensors::write_file(tmp.child("model.safetensors"), tensors);
+    weights::checkpoint::Bundle bundle(tmp.path());
 
     SEPPIA_TEST_CHECK(
         has_modelopt_nvfp4_experts(bundle, "model.language_model.layers.0.mlp.experts."));
@@ -766,9 +766,9 @@ void test_modelopt_nvfp4_pack_roundtrip() {
     }
 }
 
-void test_detect_ct_nvfp4() {
-    SEPPIA_TEST_CHECK(!storage_to_dense(weights::Storage::u8).has_value());
-    SEPPIA_TEST_CHECK(!storage_to_expert(weights::Storage::u8).has_value());
+void test_probe_ct_nvfp4() {
+    SEPPIA_TEST_CHECK(!storage_to_quant_format(weights::Storage::u8).has_value());
+    SEPPIA_TEST_CHECK(!storage_to_quant_format(weights::Storage::u8).has_value());
 
     seppia::test::TempDir tmp("seppia_ct_nvfp4_detect");
     auto as_bytes = [](const void* p, std::size_t n) {
@@ -783,7 +783,7 @@ void test_detect_ct_nvfp4() {
     const uint8_t bad_gs_u8 = 127u;
     const std::vector<uint16_t> bf16_w(16 * 16, 0x3F80u);
 
-    const std::vector<safetensors::WriteTensor> tensors = {
+    const std::vector<weights::safetensors::WriteTensor> tensors = {
         {"model.layers.0.mlp.experts.0.gate_proj.weight_packed",
          weights::Storage::u8, {16, 8}, as_bytes(codes.data(), codes.size())},
         {"model.layers.0.mlp.experts.0.gate_proj.weight_scale",
@@ -831,36 +831,36 @@ void test_detect_ct_nvfp4() {
         {"model.layers.4.mlp.e8m0_only.weight_scale",
          weights::Storage::u8, {16, 1}, as_bytes(e8m0_scales.data(), e8m0_scales.size())},
     };
-    safetensors::write_file(tmp.child("model.safetensors"), tensors);
-    checkpoint::Bundle bundle(tmp.path());
+    weights::safetensors::write_file(tmp.child("model.safetensors"), tensors);
+    weights::checkpoint::Bundle bundle(tmp.path());
 
-    const auto hit_no_dot = detect_ct_nvfp4(bundle, "model.layers.0.mlp.experts.0.gate_proj");
+    const auto hit_no_dot = probe_ct_nvfp4(bundle, "model.layers.0.mlp.experts.0.gate_proj");
     SEPPIA_TEST_CHECK(hit_no_dot.has_value());
-    SEPPIA_TEST_EQ(hit_no_dot->weight_packed,
+    SEPPIA_TEST_EQ(hit_no_dot->weight,
                    std::string("model.layers.0.mlp.experts.0.gate_proj.weight_packed"));
     SEPPIA_TEST_EQ(hit_no_dot->weight_scale,
                    std::string("model.layers.0.mlp.experts.0.gate_proj.weight_scale"));
     SEPPIA_TEST_EQ(hit_no_dot->weight_global_scale,
                    std::string("model.layers.0.mlp.experts.0.gate_proj.weight_global_scale"));
 
-    const auto hit_dot = detect_ct_nvfp4(bundle, "model.layers.0.self_attn.q_proj.");
+    const auto hit_dot = probe_ct_nvfp4(bundle, "model.layers.0.self_attn.q_proj.");
     SEPPIA_TEST_CHECK(hit_dot.has_value());
-    SEPPIA_TEST_EQ(hit_dot->weight_packed,
+    SEPPIA_TEST_EQ(hit_dot->weight,
                    std::string("model.layers.0.self_attn.q_proj.weight_packed"));
     SEPPIA_TEST_EQ(hit_dot->weight_scale,
                    std::string("model.layers.0.self_attn.q_proj.weight_scale"));
     SEPPIA_TEST_EQ(hit_dot->weight_global_scale,
                    std::string("model.layers.0.self_attn.q_proj.weight_global_scale"));
 
-    SEPPIA_TEST_CHECK(!detect_ct_nvfp4(bundle, "").has_value());
-    SEPPIA_TEST_CHECK(!detect_ct_nvfp4(bundle, "model.layers.99.mlp.down_proj").has_value());
-    SEPPIA_TEST_CHECK(!detect_ct_nvfp4(bundle, "model.layers.1.mlp.missing_global").has_value());
-    SEPPIA_TEST_CHECK(!detect_ct_nvfp4(bundle, "model.layers.1.mlp.missing_scale").has_value());
-    SEPPIA_TEST_CHECK(!detect_ct_nvfp4(bundle, "model.layers.2.mlp.e8m0_u8").has_value());
-    SEPPIA_TEST_CHECK(!detect_ct_nvfp4(bundle, "model.layers.2.mlp.e8m0_typed").has_value());
-    SEPPIA_TEST_CHECK(!detect_ct_nvfp4(bundle, "model.layers.3.mlp.bad_packed").has_value());
-    SEPPIA_TEST_CHECK(!detect_ct_nvfp4(bundle, "model.layers.3.mlp.bad_global").has_value());
-    SEPPIA_TEST_CHECK(!detect_ct_nvfp4(bundle, "model.layers.4.mlp.e8m0_only").has_value());
+    SEPPIA_TEST_CHECK(!probe_ct_nvfp4(bundle, "").has_value());
+    SEPPIA_TEST_CHECK(!probe_ct_nvfp4(bundle, "model.layers.99.mlp.down_proj").has_value());
+    SEPPIA_TEST_CHECK(!probe_ct_nvfp4(bundle, "model.layers.1.mlp.missing_global").has_value());
+    SEPPIA_TEST_CHECK(!probe_ct_nvfp4(bundle, "model.layers.1.mlp.missing_scale").has_value());
+    SEPPIA_TEST_CHECK(!probe_ct_nvfp4(bundle, "model.layers.2.mlp.e8m0_u8").has_value());
+    SEPPIA_TEST_CHECK(!probe_ct_nvfp4(bundle, "model.layers.2.mlp.e8m0_typed").has_value());
+    SEPPIA_TEST_CHECK(!probe_ct_nvfp4(bundle, "model.layers.3.mlp.bad_packed").has_value());
+    SEPPIA_TEST_CHECK(!probe_ct_nvfp4(bundle, "model.layers.3.mlp.bad_global").has_value());
+    SEPPIA_TEST_CHECK(!probe_ct_nvfp4(bundle, "model.layers.4.mlp.e8m0_only").has_value());
 }
 
 void test_nvfp4_dense_scales_and_swizzle_policy() {
@@ -886,7 +886,7 @@ void test_nvfp4_dense_scales_and_swizzle_policy() {
     const float two_f32[2] = {1.0f, 2.0f};
     const uint8_t bad_in_u8 = 7u;
 
-    std::vector<safetensors::WriteTensor> tensors;
+    std::vector<weights::safetensors::WriteTensor> tensors;
     auto add_mo = [&](const std::string& pfx, const float& w2, const float* in_ptr,
                       std::vector<int64_t> w2_shape = {}) {
         tensors.push_back({pfx + ".weight", weights::Storage::u8, {16, 16},
@@ -929,10 +929,10 @@ void test_nvfp4_dense_scales_and_swizzle_policy() {
     add_mo("bad.vec_in", mo_w2, nullptr);
     tensors.push_back({"bad.vec_in.input_scale", weights::Storage::f32, {2},
                        as_bytes(two_f32, sizeof(two_f32))});
-    safetensors::write_file(tmp.child("model.safetensors"), tensors);
-    checkpoint::Bundle bundle(tmp.path());
+    weights::safetensors::write_file(tmp.child("model.safetensors"), tensors);
+    weights::checkpoint::Bundle bundle(tmp.path());
 
-    const auto mo = detect_nvfp4_dense(bundle, "shared.gate");
+    const auto mo = probe_nvfp4_dense(bundle, "shared.gate");
     SEPPIA_TEST_CHECK(mo.has_value());
     SEPPIA_TEST_CHECK(!mo->invert_global);
     SEPPIA_TEST_EQ(mo->input_scale, std::string("shared.gate.input_scale"));
@@ -952,23 +952,23 @@ void test_nvfp4_dense_scales_and_swizzle_policy() {
     const float y_lt = (mo_s.global_scale * mo_s.act_scale) * (q_x * raw_sc) * (q_w * sw);
     SEPPIA_TEST_NEAR(y_lt, x_val * w_val, 1e-4f);
 
-    const auto mo_no_in = detect_nvfp4_dense(bundle, "shared.no_in");
+    const auto mo_no_in = probe_nvfp4_dense(bundle, "shared.no_in");
     SEPPIA_TEST_CHECK(mo_no_in.has_value());
     SEPPIA_TEST_CHECK(mo_no_in->input_scale.empty());
     const Nvfp4DenseScales no_in_s = read_nvfp4_dense_scales(bundle, *mo_no_in);
     SEPPIA_TEST_NEAR(no_in_s.global_scale, mo_w2, 1e-10f);
     SEPPIA_TEST_EQ(no_in_s.act_scale, 0.0f);
 
-    const auto mo_zero_in = detect_nvfp4_dense(bundle, "shared.zero_in");
+    const auto mo_zero_in = probe_nvfp4_dense(bundle, "shared.zero_in");
     SEPPIA_TEST_CHECK(mo_zero_in.has_value());
     SEPPIA_TEST_EQ(read_nvfp4_dense_scales(bundle, *mo_zero_in).act_scale, 0.0f);
 
-    const auto mo_u8_in = detect_nvfp4_dense(bundle, "shared.u8_in");
+    const auto mo_u8_in = probe_nvfp4_dense(bundle, "shared.u8_in");
     SEPPIA_TEST_CHECK(mo_u8_in.has_value());
     SEPPIA_TEST_CHECK(mo_u8_in->input_scale.empty());
     SEPPIA_TEST_EQ(read_nvfp4_dense_scales(bundle, *mo_u8_in).act_scale, 0.0f);
 
-    const auto ct = detect_nvfp4_dense(bundle, "ct.with_in");
+    const auto ct = probe_nvfp4_dense(bundle, "ct.with_in");
     SEPPIA_TEST_CHECK(ct.has_value());
     SEPPIA_TEST_CHECK(ct->invert_global);
     SEPPIA_TEST_EQ(ct->input_scale, std::string("ct.with_in.input_global_scale"));
@@ -976,7 +976,7 @@ void test_nvfp4_dense_scales_and_swizzle_policy() {
     SEPPIA_TEST_NEAR(ct_s.global_scale, mo_w2, 1e-8f);
     SEPPIA_TEST_NEAR(ct_s.act_scale, mo_in, 1e-8f);
 
-    const auto ct_no_in = detect_nvfp4_dense(bundle, "ct.no_in");
+    const auto ct_no_in = probe_nvfp4_dense(bundle, "ct.no_in");
     SEPPIA_TEST_CHECK(ct_no_in.has_value());
     SEPPIA_TEST_CHECK(ct_no_in->input_scale.empty());
     SEPPIA_TEST_EQ(read_nvfp4_dense_scales(bundle, *ct_no_in).act_scale, 0.0f);
@@ -984,17 +984,17 @@ void test_nvfp4_dense_scales_and_swizzle_policy() {
     for (const char* bad_prefix :
          {"bad.zero_w2", "bad.neg_in", "bad.subnormal_in", "bad.nan_in", "bad.inf_in",
           "bad.vec_in"}) {
-        const auto bad = detect_nvfp4_dense(bundle, bad_prefix);
+        const auto bad = probe_nvfp4_dense(bundle, bad_prefix);
         SEPPIA_TEST_CHECK(bad.has_value());
         SEPPIA_TEST_THROWS((void)read_nvfp4_dense_scales(bundle, *bad);, std::runtime_error);
     }
 
-    using Mode = weights::Nvfp4ActMode;
+    using Mode = weights::ActMode;
     SEPPIA_TEST_CHECK(should_swizzle_nvfp4_dense(512, 2048, mo_in, Mode::auto_pick, true));
     SEPPIA_TEST_CHECK(should_swizzle_nvfp4_dense(2048, 512, mo_in, Mode::auto_pick, true));
     SEPPIA_TEST_CHECK(!should_swizzle_nvfp4_dense(512, 2048, mo_in, Mode::auto_pick, false));
     SEPPIA_TEST_CHECK(!should_swizzle_nvfp4_dense(512, 2048, 0.0f, Mode::auto_pick, true));
-    SEPPIA_TEST_CHECK(!should_swizzle_nvfp4_dense(512, 2048, mo_in, Mode::a16_only, true));
+    SEPPIA_TEST_CHECK(!should_swizzle_nvfp4_dense(512, 2048, mo_in, Mode::a16, true));
     SEPPIA_TEST_CHECK(!should_swizzle_nvfp4_dense(24, 2048, mo_in, Mode::auto_pick, true));
     SEPPIA_TEST_CHECK(!should_swizzle_nvfp4_dense(512, 16, mo_in, Mode::auto_pick, true));
 }
@@ -1262,7 +1262,7 @@ void test_gguf_nvfp4_scale_readers_and_unhappy_paths() {
     const float exp4_neg[4] = {0.1f, -0.2f, 0.3f, 0.4f};
     const float exp4_inf[4] = {0.1f, 0.2f, inf_s, 0.4f};
 
-    const std::vector<safetensors::WriteTensor> tensors = {
+    const std::vector<weights::safetensors::WriteTensor> tensors = {
         {"dense.ok0d.scale", weights::Storage::f32, {}, as_bytes(&ok_s, sizeof(ok_s))},
         {"dense.ok1d.scale", weights::Storage::f32, {1}, as_bytes(&ok_s, sizeof(ok_s))},
         {"dense.zero.scale", weights::Storage::f32, {1}, as_bytes(&zero_s, sizeof(zero_s))},
@@ -1277,8 +1277,8 @@ void test_gguf_nvfp4_scale_readers_and_unhappy_paths() {
         {"exp.neg.scale", weights::Storage::f32, {4}, as_bytes(exp4_neg, sizeof(exp4_neg))},
         {"exp.inf.scale", weights::Storage::f32, {4}, as_bytes(exp4_inf, sizeof(exp4_inf))},
     };
-    safetensors::write_file(st_path, tensors);
-    checkpoint::Bundle bundle(st_path);
+    weights::safetensors::write_file(st_path, tensors);
+    weights::checkpoint::Bundle bundle(st_path);
 
     SEPPIA_TEST_EQ(read_gguf_nvfp4_dense_scale(bundle, "dense.absent.weight"), 1.0f);
     SEPPIA_TEST_EQ(read_gguf_nvfp4_dense_scale(bundle, "dense.ok0d.scale"), 1.0f);
@@ -1360,7 +1360,7 @@ void test_footprint_nvfp4_and_alphabetical_ordering() {
             math::align_up(2u * exp_raw.size() + 2u * 4u * sizeof(float), std::size_t{256});
         SEPPIA_TEST_EQ(fp.moe_layers[0].expert_slab_bytes, math::ceil_div(expect_layer, 4u));
         const weights::Dense head{.rows = cfg.vocab_size, .cols = cfg.hidden,
-                                  .format = weights::DenseFormat::nvfp4};
+                                  .format = weights::QuantFormat::nvfp4};
         SEPPIA_TEST_EQ(fp.pruned_unembed_bytes,
                        kernels::head::pruned::reserve_bytes(head, cfg.vocab_size));
     }
@@ -1375,7 +1375,7 @@ void test_footprint_nvfp4_and_alphabetical_ordering() {
         const std::vector<uint8_t> exp_sc(64u * 8u, 0x38u);
         const float s2 = 0.002f;
         const float in_s = 0.5f;
-        std::vector<safetensors::WriteTensor> tensors = {
+        std::vector<weights::safetensors::WriteTensor> tensors = {
             {"lm_head.input_scale", weights::Storage::f32, {}, as_bytes(&in_s, sizeof(in_s))},
             {"lm_head.weight", weights::Storage::bf16, {64, 128},
              as_bytes(bf16_head.data(), bf16_head.size() * sizeof(uint16_t))},
@@ -1393,7 +1393,7 @@ void test_footprint_nvfp4_and_alphabetical_ordering() {
             tensors.push_back({p + "weight_scale_2", weights::Storage::f32, {},
                                as_bytes(&s2, sizeof(s2))});
         }
-        safetensors::write_file(st_path, tensors);
+        weights::safetensors::write_file(st_path, tensors);
 
         models::FootprintProbeInput in{};
         in.model_path = st_path;
@@ -1409,7 +1409,7 @@ void test_footprint_nvfp4_and_alphabetical_ordering() {
         SEPPIA_TEST_EQ(fp.moe_layers[0].expert_slab_bytes,
                        math::ceil_div(math::align_up(raw_layer, std::size_t{256}), 4u));
         const weights::Dense head{.rows = cfg.vocab_size, .cols = cfg.hidden,
-                                  .format = weights::DenseFormat::bf16};
+                                  .format = weights::QuantFormat::bf16};
         SEPPIA_TEST_EQ(fp.pruned_unembed_bytes,
                        kernels::head::pruned::reserve_bytes(head, cfg.vocab_size));
     }
@@ -1449,7 +1449,7 @@ int main() {
         test_f32_to_fp8_e4m3_exhaustive();
         test_modelopt_nvfp4_planes_and_detection();
         test_modelopt_nvfp4_pack_roundtrip();
-        test_detect_ct_nvfp4();
+        test_probe_ct_nvfp4();
         test_nvfp4_dense_scales_and_swizzle_policy();
         test_dequant_q4_0();
         test_dequant_q4_1();

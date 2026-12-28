@@ -1,6 +1,6 @@
-#include "core/checkpoint.h"
+#include "weights/io/checkpoint.h"
 #include "core/os.h"
-#include "core/safetensors.h"
+#include "weights/io/safetensors.h"
 #include "engine/options.h"
 #include "gguf_writer.h"
 #include "plan_fixtures.h"
@@ -21,12 +21,12 @@ enum class Role { target, overlay, drafter };
 void write_tensor(const fs::path& path, Role role, bool reshaped, float value) {
     const std::vector<float> payload(256, value);
     if (role == Role::overlay) {
-        const safetensors::WriteTensor tensor{
+        const weights::safetensors::WriteTensor tensor{
             .name = "blk.0.attn_q.weight",
             .storage = weights::Storage::f32,
             .shape = reshaped ? std::vector<int64_t>{4, 64} : std::vector<int64_t>{8, 32},
             .data = std::as_bytes(std::span(payload))};
-        safetensors::write_file(path, std::span(&tensor, 1));
+        weights::safetensors::write_file(path, std::span(&tensor, 1));
         return;
     }
     const bool is_target = role == Role::target;
@@ -111,7 +111,7 @@ void test_side_inputs() {
     probe.has_drafter = true;
     const auto weights = file("adapter/adapter_model.safetensors");
     const auto config = file("adapter/adapter_config.json");
-    probe.loras.emplace_back(adapter, 1.0f);
+    probe.loras.push_back({adapter, 1.0f});
     models::VisionSource vision;
     vision.path = file("vision.gguf");
     for (const auto& path : {*vision.path, *probe.ple_path, weights, config,

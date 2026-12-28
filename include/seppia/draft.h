@@ -36,7 +36,6 @@ struct TreeConfig {
     int max_width = 4;
 };
 static_assert(std::is_trivially_copyable_v<TreeConfig>);
-static_assert(!std::is_polymorphic_v<TreeConfig>);
 
 enum class Kind : uint8_t {
     none,
@@ -86,7 +85,6 @@ struct SlotCaps {
     }
 };
 static_assert(std::is_trivially_copyable_v<SlotCaps>);
-static_assert(!std::is_polymorphic_v<SlotCaps>);
 
 struct ProposeSlot {
     int32_t slot_id = -1;
@@ -104,7 +102,6 @@ struct ProposeSlot {
     bool want_tree = false;
 };
 static_assert(std::is_trivially_copyable_v<ProposeSlot>);
-static_assert(!std::is_polymorphic_v<ProposeSlot>);
 
 struct ObserveSlot {
     int32_t slot_id = -1;
@@ -115,7 +112,6 @@ struct ObserveSlot {
     std::array<int8_t, k_max_tree_nodes> tree_path{};
 };
 static_assert(std::is_trivially_copyable_v<ObserveSlot>);
-static_assert(!std::is_polymorphic_v<ObserveSlot>);
 
 inline constexpr int k_max_handle_slots = 64;
 
@@ -133,11 +129,10 @@ struct BatchProposeHandle {
     bool has_slot_draft_counts = false;
 };
 static_assert(std::is_trivially_copyable_v<BatchProposeHandle>);
-static_assert(!std::is_polymorphic_v<BatchProposeHandle>);
 
 struct Placement {
-    weights::DenseFormat format = weights::DenseFormat::bf16;
-    weights::DenseFormat codebook_format = weights::DenseFormat::bf16;
+    weights::QuantFormat format = weights::QuantFormat::bf16;
+    weights::QuantFormat codebook_format = weights::QuantFormat::bf16;
     bool host_codebooks = false;
     int compact_tier = -1;
     int full_ring_cap = 0;
@@ -151,7 +146,6 @@ struct Placement {
     constexpr bool operator==(const Placement&) const noexcept = default;
 };
 static_assert(std::is_trivially_copyable_v<Placement>);
-static_assert(!std::is_polymorphic_v<Placement>);
 
 struct Settings {
     float min_confidence = 0.8f;
@@ -165,7 +159,7 @@ struct Settings {
     TreeMode tree_mode = TreeMode::auto_pick;
     int tree_nodes = 0;
     int initial_mtp_depth = 0;
-    weights::DenseFormat weight_format = weights::DenseFormat::bf16;
+    weights::QuantFormat weight_format = weights::QuantFormat::bf16;
     bool weight_format_explicit = false;
     std::optional<bool> host_codebooks;
     bool has_dflash2_suffix = true;
@@ -186,7 +180,6 @@ struct TreeDraftMeta {
     int32_t spine_tokens[k_max_tree_nodes]{};
 };
 static_assert(std::is_trivially_copyable_v<TreeDraftMeta>);
-static_assert(!std::is_polymorphic_v<TreeDraftMeta>);
 
 struct Proposal {
     Mode mode = Mode::greedy_only;
@@ -243,7 +236,6 @@ struct GraphStepIo {
     bool skip_draft = false;
 };
 static_assert(std::is_trivially_copyable_v<GraphStepIo>);
-static_assert(!std::is_polymorphic_v<GraphStepIo>);
 
 class Drafter {
   public:

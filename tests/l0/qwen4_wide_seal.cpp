@@ -288,15 +288,15 @@ models::RuntimeConfig config(const GpuContext& gpu, const std::filesystem::path&
     cfg.model_path = path;
     cfg.facts = gpu.facts;
     gpu::Overrides o{};
-    o.dense = weights::DenseFormat::bf16;
+    o.dense = weights::QuantFormat::bf16;
     o.kv = fmt;
     cfg.profile = gpu::pick(cfg.facts, gpu::Preset::auto_pick, o, m);
     cfg.profile.prefill_chunk_tokens = 128;
-    cfg.policy.wproj.assign(1, weights::DenseFormat::bf16);
+    cfg.policy.wproj.assign(1, weights::QuantFormat::bf16);
     cfg.policy.wo = cfg.policy.wproj;
-    cfg.policy.w13_expert.assign(1, weights::ExpertFormat::q8_0);
+    cfg.policy.w13_expert.assign(1, weights::QuantFormat::q8_0);
     cfg.policy.w2_expert = cfg.policy.w13_expert;
-    cfg.policy.head = cfg.policy.embed = weights::DenseFormat::bf16;
+    cfg.policy.head = cfg.policy.embed = weights::QuantFormat::bf16;
     cfg.max_ctx_tokens = cfg.cap_ctx_tokens = 1024;
     cfg.use_cuda_graphs = graph;
     cfg.use_pruned_unembed = true;
@@ -362,7 +362,7 @@ void run_round(q4::Model& rt, draft::Drafter& drafter, DeviceArray<float>& first
 
 void runtime(const GpuContext& gpu, const std::filesystem::path& path,
              const std::filesystem::path& corpus, kv::Format fmt, bool graph) {
-    q4::Model rt(config(gpu, path, fmt, graph), edit::Plan{});
+    q4::Model rt(config(gpu, path, fmt, graph), weights::edit::Plan{});
     rt.init_batch_pool(models::PoolConfig{
         .max_slots = 2, .reserved_kv_pages = 64, .initial_kv_pages = 64,
         .checkpoint_slots = 1, .max_spec_verify_rows = 64});

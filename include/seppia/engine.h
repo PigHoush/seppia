@@ -143,9 +143,7 @@ struct GridSpec {
 };
 
 static_assert(std::is_trivially_copyable_v<GridDims>);
-static_assert(!std::is_polymorphic_v<GridDims>);
 static_assert(std::is_trivially_copyable_v<GridSpec>);
-static_assert(!std::is_polymorphic_v<GridSpec>);
 
 }  // namespace seppia::image
 
@@ -358,11 +356,7 @@ struct SpillStats {
     int direct_experts = 0;
 };
 
-static_assert(!std::is_polymorphic_v<LoraAdapterSpec>);
-static_assert(!std::is_polymorphic_v<LoraAdapterInfo>);
-static_assert(!std::is_polymorphic_v<PerfGates>);
 static_assert(std::is_trivially_copyable_v<SpillStats>);
-static_assert(!std::is_polymorphic_v<SpillStats>);
 
 enum class MemoryTier : uint8_t { vram = 0, pinned_ram = 1, system_ram = 2, disk = 3 };
 
@@ -409,10 +403,7 @@ struct MemoryMap {
     std::vector<LayerResidency> layers;
 };
 
-static_assert(!std::is_polymorphic_v<MemoryTierBudget>);
-static_assert(!std::is_polymorphic_v<MemorySegment>);
 static_assert(std::is_trivially_copyable_v<LayerResidency>);
-static_assert(!std::is_polymorphic_v<MemoryMap>);
 
 struct LiveStats {
     std::string model_id;
@@ -454,7 +445,7 @@ struct LiveStats {
     bool drafter_is_auto = true;
     float drafter_min_confidence = 0.0f;
     std::size_t drafter_workspace_bytes = 0;
-    edit::Kind edit_kind = edit::Kind::none;
+    weights::edit::Kind edit_kind = weights::edit::Kind::none;
     bool has_vision = false;
     bool pruned_unembed_active = false;
     int batch_size_current = 0;
@@ -504,7 +495,7 @@ struct Options {
     weights::LayerOverrides weight_overrides{};
     draft::Settings drafter{};
     tier::Settings tier{};
-    edit::Settings edit{};
+    weights::edit::Settings edit{};
     std::vector<std::filesystem::path> extra_weights;
     bool verify_pack = false;
     bool prefer_vision_resident = false;

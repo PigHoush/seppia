@@ -11,6 +11,7 @@
 #include <string>
 #include <string_view>
 #include <type_traits>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -19,20 +20,21 @@ namespace seppia::cuda {
 class Uploader;
 }
 
-namespace seppia::safetensors {
+namespace seppia::weights::safetensors {
 class File;
 }
 
-namespace seppia::lora {
+namespace seppia::weights::checkpoint {
+class Bundle;
+}
 
-enum class Apply : uint8_t { fold };
+namespace seppia::lora {
 
 enum class AdapterKind : uint8_t { lora, kron, loha, diff };
 
 struct File {
     std::filesystem::path path;
     float strength = 1.0f;
-    Apply apply = Apply::fold;
 };
 
 struct Linear {
@@ -50,12 +52,48 @@ struct Alias {
     bool swap_up_halves = false;
 };
 
-struct KeyOps {
-    const void* ctx = nullptr;
-    std::optional<Alias> (*alias)(const void* ctx, std::string_view raw_key) = nullptr;
-    bool (*is_overlay)(const void* ctx, std::string_view tensor_name) = nullptr;
-    bool (*is_external_adapter)(const void* ctx, std::string_view tensor_name) = nullptr;
+struct GlobalAliasRule {
+    std::string alias;
+    std::string canonical;
+    int row_offset = 0;
+    bool swap_up_halves = false;
+};
+
+struct LayerAliasRule {
+    std::string alias;
+    std::string gguf_name;
+    std::string hf_name;
+    std::string fused_name;
+    int fused_row_offset = 0;
+    bool fuse_on_gguf = true;
+    bool fuse_on_hf = false;
+    std::uint32_t layer_mask_bit = 0;
+    int row_offset = 0;
+    bool force_gguf_prefix = false;
+};
+
+struct AliasTable {
+    const weights::checkpoint::Bundle* bundle = nullptr;
+    bool is_gguf = false;
+    std::string hf_prefix;
+    int num_layers = 0;
+    std::vector<std::uint32_t> layer_kinds;
+    std::vector<GlobalAliasRule> globals;
+    std::vector<LayerAliasRule> layer_rules;
+    std::unordered_map<std::string, Alias> exact_aliases;
     std::string expected_arch;
+
+    std::optional<Alias> resolve(std::string_view raw_key) const;
+};
+
+struct FactorMeta {
+    int out_rows = 0;
+    int row_offset = 0;
+    float scale = 0.0f;
+    float alpha_scale = 1.0f;
+    float strength = 1.0f;
+    const float* dora_scale = nullptr;
+    bool dora_input_axis = false;
 };
 
 struct Factors {
@@ -102,78 +140,48 @@ struct Factors {
 
     constexpr Factors() noexcept : lora{} {}
 
-    static Factors make_lora(const uint16_t* a, const uint16_t* b, int rank, int out_rows,
-                             float scale, float alpha_scale, float strength, int row_offset = 0,
-                             const float* dora_scale = nullptr,
-                             bool dora_input_axis = false) noexcept {
-        Factors f{};
-        f.kind = AdapterKind::lora;
-        f.out_rows = out_rows;
-        f.row_offset = row_offset;
-        f.scale = scale;
-        f.alpha_scale = alpha_scale;
-        f.strength = strength;
-        f.dora_scale = dora_scale;
-        f.dora_input_axis = dora_input_axis;
-        f.lora = {a, b, rank};
+    static Factors make_lora(const Lora& payload, const FactorMeta& meta) noexcept {
+        Factors f = from_meta(AdapterKind::lora, meta);
+        f.lora = payload;
         return f;
     }
 
-    static Factors make_kron(const uint16_t* w1, const uint16_t* w2, int r1, int c1, int r2,
-                             int c2, bool swap_halves, float scale, float alpha_scale,
-                             float strength, int row_offset = 0,
-                             const float* dora_scale = nullptr,
-                             bool dora_input_axis = false) noexcept {
-        Factors f{};
-        f.kind = AdapterKind::kron;
-        f.out_rows = r1 * r2;
-        f.row_offset = row_offset;
-        f.scale = scale;
-        f.alpha_scale = alpha_scale;
-        f.strength = strength;
-        f.dora_scale = dora_scale;
-        f.dora_input_axis = dora_input_axis;
-        f.kron = {w1, w2, r1, c1, r2, c2, swap_halves};
+    static Factors make_kron(const Kron& payload, const FactorMeta& meta) noexcept {
+        Factors f = from_meta(AdapterKind::kron, meta);
+        f.out_rows = meta.out_rows > 0 ? meta.out_rows : (payload.r1 * payload.r2);
+        f.kron = payload;
         return f;
     }
 
-    static Factors make_loha(const uint16_t* w1_a, const uint16_t* w1_b, const uint16_t* w2_a,
-                             const uint16_t* w2_b, int r1, int r2, int out_rows, float scale,
-                             float alpha_scale, float strength, int row_offset = 0,
-                             const float* dora_scale = nullptr,
-                             bool dora_input_axis = false) noexcept {
-        Factors f{};
-        f.kind = AdapterKind::loha;
-        f.out_rows = out_rows;
-        f.row_offset = row_offset;
-        f.scale = scale;
-        f.alpha_scale = alpha_scale;
-        f.strength = strength;
-        f.dora_scale = dora_scale;
-        f.dora_input_axis = dora_input_axis;
-        f.loha = {w1_a, w1_b, w2_a, w2_b, r1, r2};
+    static Factors make_loha(const Loha& payload, const FactorMeta& meta) noexcept {
+        Factors f = from_meta(AdapterKind::loha, meta);
+        f.loha = payload;
         return f;
     }
 
-    static Factors make_diff(const uint16_t* delta, int out_rows, float scale, float strength,
-                             int row_offset = 0, const float* dora_scale = nullptr,
-                             bool dora_input_axis = false) noexcept {
-        Factors f{};
-        f.kind = AdapterKind::diff;
-        f.out_rows = out_rows;
-        f.row_offset = row_offset;
-        f.scale = scale;
+    static Factors make_diff(const Diff& payload, const FactorMeta& meta) noexcept {
+        Factors f = from_meta(AdapterKind::diff, meta);
         f.alpha_scale = 1.0f;
-        f.strength = strength;
-        f.dora_scale = dora_scale;
-        f.dora_input_axis = dora_input_axis;
-        f.diff = {delta};
+        f.diff = payload;
+        return f;
+    }
+
+  private:
+    static Factors from_meta(AdapterKind kind, const FactorMeta& meta) noexcept {
+        Factors f{};
+        f.kind = kind;
+        f.out_rows = meta.out_rows;
+        f.row_offset = meta.row_offset;
+        f.scale = meta.scale;
+        f.alpha_scale = meta.alpha_scale;
+        f.strength = meta.strength;
+        f.dora_scale = meta.dora_scale;
+        f.dora_input_axis = meta.dora_input_axis;
         return f;
     }
 };
 static_assert(std::is_default_constructible_v<Factors>);
 static_assert(std::is_trivially_copyable_v<Factors>);
-static_assert(!std::is_polymorphic_v<Factors>);
 
 struct MoeFactors {
     const uint16_t* a = nullptr;
@@ -187,7 +195,6 @@ struct MoeFactors {
 };
 static_assert(std::is_default_constructible_v<MoeFactors>);
 static_assert(std::is_trivially_copyable_v<MoeFactors>);
-static_assert(!std::is_polymorphic_v<MoeFactors>);
 
 struct HostFactors {
     std::vector<std::byte> storage;
@@ -261,7 +268,7 @@ inline std::string_view strip_weight_suffix(std::string_view sv) noexcept {
     }
     return sv;
 }
-float resolve_scale(const safetensors::File& map, const std::filesystem::path& path,
+float resolve_scale(const weights::safetensors::File& map, const std::filesystem::path& path,
                     std::string_view stem, std::string_view adapter_name, int rank,
                     float strength);
 
@@ -270,38 +277,30 @@ struct FactorLayout {
     std::size_t stage_bytes = 0;
 };
 
-using AdapterFiles = std::span<const std::pair<std::filesystem::path, float>>;
-
-Stack open_folded(AdapterFiles adapters, std::span<const Linear> linears, KeyOps policy = {});
-FactorLayout factor_layout(const Stack& stack, Apply apply = Apply::fold);
-Stack open(std::span<const File> files, std::span<const Linear> linears, KeyOps policy = {});
-const Linear* active_linear(const Stack& stack, Apply apply, std::string_view key) noexcept;
-inline bool has_entries(const Stack& stack, Apply apply, std::string_view key) noexcept {
-    return active_linear(stack, apply, key) != nullptr;
-}
-bool has_bias_entries(const Stack& stack, Apply apply, std::string_view key) noexcept;
-std::vector<std::string> matched_targets(const Stack& stack, Apply apply);
-void verify_all_applied(const Stack& stack, Apply apply,
-                        const std::unordered_set<std::string>& applied, std::string_view context);
-std::size_t factor_bytes(const Stack& stack, Apply apply, std::string_view key);
-std::vector<Factors> read_factors(const Stack& stack, Apply apply, std::string_view key,
-                                  void* memory, Stream stream,
-                                  cuda::Uploader* uploader = nullptr);
-std::vector<Factors> read_factors_host(const Stack& stack, Apply apply, std::string_view key,
+FactorLayout factor_layout(const Stack& stack);
+Stack open(std::span<const File> files, std::span<const Linear> linears,
+           const AliasTable* aliases = nullptr);
+const Linear* active_linear(const Stack& stack, std::string_view key) noexcept;
+bool has_bias_entries(const Stack& stack, std::string_view key) noexcept;
+std::vector<std::string> matched_targets(const Stack& stack);
+void verify_all_applied(const Stack& stack, const std::unordered_set<std::string>& applied,
+                        std::string_view context);
+std::size_t factor_bytes(const Stack& stack, std::string_view key);
+std::vector<Factors> read_factors(const Stack& stack, std::string_view key, void* memory,
+                                  Stream stream, cuda::Uploader* uploader = nullptr);
+std::vector<Factors> read_factors_host(const Stack& stack, std::string_view key,
                                        std::byte* host_dst, std::uintptr_t va_base);
-HostFactors read_host(const Stack& stack, Apply apply, std::string_view key);
-std::size_t moe_factor_bytes(const Stack& stack, Apply apply, std::string_view key);
-std::vector<MoeFactors> read_moe_factors_host(const Stack& stack, Apply apply, std::string_view key,
+HostFactors read_host(const Stack& stack, std::string_view key);
+std::size_t moe_factor_bytes(const Stack& stack, std::string_view key);
+std::vector<MoeFactors> read_moe_factors_host(const Stack& stack, std::string_view key,
                                               std::byte* host_dst, std::uintptr_t va_base);
-std::vector<MoeFactors> read_moe_factors(const Stack& stack, Apply apply, std::string_view key,
-                                         void* memory, Stream stream,
-                                         cuda::Uploader* uploader = nullptr);
-void fold_bias(const Stack& stack, Apply apply, std::string_view key, std::span<float> host_bias);
+std::vector<MoeFactors> read_moe_factors(const Stack& stack, std::string_view key, void* memory,
+                                         Stream stream, cuda::Uploader* uploader = nullptr);
+void fold_bias(const Stack& stack, std::string_view key, std::span<float> host_bias);
 
 Factors rebase(Factors f, std::uintptr_t old_base, std::uintptr_t new_base) noexcept;
 uint64_t hash(const Factors& f) noexcept;
-uint64_t hash_files(uint64_t seed,
-                    std::span<const std::pair<std::filesystem::path, float>> loras) noexcept;
+uint64_t hash_files(uint64_t seed, std::span<const File> loras) noexcept;
 bool try_slice_factors(std::span<const Factors> src, int row_begin, int count,
                        std::vector<Factors>& dst);
 uint32_t seed_of(std::string_view key) noexcept;

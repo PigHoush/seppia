@@ -1,8 +1,8 @@
 #pragma once
 
-#include "core/gguf.h"
-#include "core/safetensors.h"
 #include "lora/lora.h"
+#include "weights/io/gguf.h"
+#include "weights/io/safetensors.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -13,13 +13,27 @@
 #include <string_view>
 #include <unordered_map>
 #include <utility>
+#include <variant>
 #include <vector>
 
 namespace seppia::lora::detail {
 
+struct AdapterConfig {
+    std::optional<double> lora_alpha;
+    bool use_rslora = false;
+    std::unordered_map<std::string, double> alpha_pattern;
+};
+
+std::optional<double> metadata_alpha(const weights::safetensors::File& map,
+                                     const std::filesystem::path& path);
+double read_alpha_checked(const weights::safetensors::File& map, const std::filesystem::path& path,
+                          std::string_view name);
+AdapterConfig read_adapter_config(const std::filesystem::path& weights_path);
+std::optional<double> config_alpha_for(const AdapterConfig& cfg, std::string_view stem) noexcept;
+
 struct SourceFile {
-    std::unique_ptr<safetensors::File> st;
-    std::unique_ptr<gguf::File> gf;
+    std::unique_ptr<weights::safetensors::File> st;
+    std::unique_ptr<weights::gguf::File> gf;
 
     SourceFile() noexcept = default;
     SourceFile(const SourceFile&) = delete;
@@ -41,7 +55,38 @@ struct SourceFile {
                                        bool swap_halves) const;
 };
 
-struct Entry {
+struct LoraNames {
+    std::string down;
+    std::string up;
+    std::string mid;
+};
+
+struct KronNames {
+    std::string w1;
+    std::string w2;
+    std::string w1_a;
+    std::string w1_b;
+    std::string w2_a;
+    std::string w2_b;
+    std::string t2;
+};
+
+struct LohaNames {
+    std::string w1_a;
+    std::string w1_b;
+    std::string w2_a;
+    std::string w2_b;
+    std::string t1;
+    std::string t2;
+};
+
+struct DiffNames {
+    std::string delta;
+};
+
+using TensorNames = std::variant<LoraNames, KronNames, LohaNames, DiffNames>;
+
+struct DenseAdapter {
     std::size_t file_idx = 0;
     AdapterKind kind = AdapterKind::lora;
     int row_offset = 0;
@@ -56,22 +101,31 @@ struct Entry {
     int dora_elems = 0;
     int rank = 0;
     int rank_in = 0;
-    int a_experts = 0;
-    int b_experts = 0;
     int r1 = 0;
     int c1 = 0;
     int r2 = 0;
     int c2 = 0;
     int loha_r1 = 0;
     int loha_r2 = 0;
-    std::string t0;
-    std::string t1;
-    std::string t2;
-    std::string t3;
-    std::string t4;
-    std::string t5;
-    std::string t6;
+    TensorNames names;
 };
+
+struct MoeAdapter {
+    std::size_t file_idx = 0;
+    int row_offset = 0;
+    int out_rows = 0;
+    int in_cols = 0;
+    float alpha_scale = 1.0f;
+    float strength = 1.0f;
+    float scale = 0.0f;
+    int rank = 0;
+    int a_experts = 0;
+    int b_experts = 0;
+    std::string t_down;
+    std::string t_up;
+};
+
+using Entry = std::variant<DenseAdapter, MoeAdapter>;
 
 struct BiasEntry {
     std::size_t file_idx = 0;
@@ -96,10 +150,10 @@ struct ParsedAdapter {
     ParsedAdapter& operator=(ParsedAdapter&&) noexcept = default;
 };
 
-std::unordered_map<std::string, const Linear*> build_linear_index(std::span<const Linear> linears);
+std::unordered_map<std::string, const Linear*> index_linears(std::span<const Linear> linears);
 ParsedAdapter parse_adapter_file(std::size_t file_idx, const File& file,
                                  const std::unordered_map<std::string, const Linear*>& by_key,
-                                 const KeyOps& policy);
+                                 const AliasTable* aliases);
 std::string join_samples(const std::vector<std::string>& samples);
 
 }  // namespace seppia::lora::detail

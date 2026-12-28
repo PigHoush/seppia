@@ -28,9 +28,9 @@ using namespace seppia::models;
 using namespace seppia::test::l0;
 namespace kdense = seppia::kernels::dense;
 namespace kmoe = seppia::kernels::moe;
-using Fmt = weights::ExpertFormat;
+using Fmt = weights::QuantFormat;
 
-static_assert(weights::k_expert_names.size() == 29);
+static_assert(weights::k_expert_format_count == 29);
 
 constexpr std::array<Fmt, 29> k_all_formats = {
     Fmt::nvfp4, Fmt::mxfp8, Fmt::bf16, Fmt::fp8, Fmt::fp8_block, Fmt::int8,
@@ -91,6 +91,17 @@ bool is_q8_format(Fmt fmt) noexcept {
         case Fmt::mxfp4:
         case Fmt::exl3:
         case Fmt::mxfp8_block32:
+        case Fmt::f32:
+        case Fmt::f16:
+        case Fmt::fp8_e5m2:
+        case Fmt::mxfp6_e3m2:
+        case Fmt::mxfp6_e2m3:
+        case Fmt::int4:
+        case Fmt::aqlm:
+        case Fmt::tq1_0:
+        case Fmt::tq2_0:
+        case Fmt::q8_1:
+        case Fmt::q8_k:
             return false;
     }
     return false;
@@ -413,6 +424,18 @@ MatrixRaw build_matrix_raw(Fmt fmt, int rows, int cols, uint8_t exl3_bits, LockG
             for (uint16_t& s : m.svh) s = f32_to_f16(uniform_f32(gen, -0.12f, 0.12f));
             break;
         }
+        case Fmt::f32:
+        case Fmt::f16:
+        case Fmt::fp8_e5m2:
+        case Fmt::mxfp6_e3m2:
+        case Fmt::mxfp6_e2m3:
+        case Fmt::int4:
+        case Fmt::aqlm:
+        case Fmt::tq1_0:
+        case Fmt::tq2_0:
+        case Fmt::q8_1:
+        case Fmt::q8_k:
+            throw std::invalid_argument("unsupported expert spill parity format");
     }
     return m;
 }
@@ -431,9 +454,9 @@ struct DualExpertSet {
     std::array<std::vector<std::byte>, k_spill_planes> host_planes;
     std::array<cuda::DeviceBuffer, k_spill_planes> dev_planes;
     std::array<std::size_t, k_spill_planes> strides{};
-    kernels::Expert host_ex{};
-    kernels::Expert dev_ex{};
-    kernels::MoeShape shape{};
+    weights::Expert host_ex{};
+    weights::Expert dev_ex{};
+    weights::MoeShape shape{};
 
     void build(Fmt f13, Fmt f2, int h, int i, int e_cnt, int k_cnt, uint8_t b13, uint8_t b2,
                bool sc, LockGen& gen, Stream stream) {
@@ -452,7 +475,7 @@ struct DualExpertSet {
         shape.experts = experts;
         shape.top_k = top_k;
         shape.softcap_act = softcap;
-        shape.act = kernels::MoeAct::swiglu;
+        shape.act = Activation::swiglu;
 
         auto append_bytes = [](std::vector<std::byte>& dst, const void* src, std::size_t n) {
             const auto* b = static_cast<const std::byte*>(src);
@@ -554,7 +577,7 @@ std::vector<float> run_gpu_moe_ref(const GpuContext& ctx, const DualExpertSet& d
     DeviceArray<float> d_out(static_cast<std::size_t>(rows) * ds.hidden);
     d_out.zero(ctx.stream.get());
 
-    const kmoe::LaunchConfig pol = nn::moe_policy(ctx.facts, ctx.paths);
+    const kmoe::LaunchConfig pol = nn::moe_launch_config(ctx.facts, ctx.paths);
     if (ds.w13_fmt == Fmt::exl3 && ds.w2_fmt == Fmt::exl3) {
         const std::size_t ws_b = kmoe::exl3_v2_scratch_bytes(rows, ds.shape);
         DeviceArray<uint8_t> d_ws(ws_b);
@@ -688,7 +711,7 @@ void test_pinned_host_va_resolution_and_vram_rejection(const GpuContext& ctx) {
     nv.build(Fmt::nvfp4, Fmt::nvfp4, 256, 128, 4, 2, 0, 0, false, gen, ctx.stream.get());
 
     std::vector<cuda::PinnedHost> pinned;
-    kernels::Expert dev_ex = nv.host_ex;
+    weights::Expert dev_ex = nv.host_ex;
     for (std::size_t p = 0; p < k_spill_planes; ++p) {
         if (nv.host_planes[p].empty()) continue;
         cuda::PinnedHost buf(nv.host_planes[p].size());
@@ -697,7 +720,7 @@ void test_pinned_host_va_resolution_and_vram_rejection(const GpuContext& ctx) {
         pinned.push_back(std::move(buf));
     }
 
-    kernels::Expert resolved{};
+    weights::Expert resolved{};
     std::array<std::size_t, k_spill_planes> strides{};
     SEPPIA_TEST_CHECK(resolve_pinned_host_experts(pinned, dev_ex, nv.shape, resolved, strides));
     SEPPIA_TEST_EQ(strides[2], sizeof(float));
@@ -714,7 +737,7 @@ void test_pinned_host_va_resolution_and_vram_rejection(const GpuContext& ctx) {
 
     cuda::DeviceBuffer vram_sentinel(4096u);
     for (std::size_t p = 0; p < 6u; ++p) {
-        kernels::Expert bad_ex = dev_ex;
+        weights::Expert bad_ex = dev_ex;
         set_expert_plane_ptr(bad_ex, p, vram_sentinel.data());
         SEPPIA_TEST_CHECK(!resolve_pinned_host_experts(pinned, bad_ex, nv.shape, resolved, strides));
     }
@@ -722,7 +745,7 @@ void test_pinned_host_va_resolution_and_vram_rejection(const GpuContext& ctx) {
     DualExpertSet exl{};
     exl.build(Fmt::exl3, Fmt::exl3, 256, 128, 4, 2, 4, 3, false, gen, ctx.stream.get());
     std::vector<cuda::PinnedHost> exl_pin;
-    kernels::Expert exl_dev = exl.host_ex;
+    weights::Expert exl_dev = exl.host_ex;
     for (std::size_t p = 0; p < k_spill_planes; ++p) {
         if (exl.host_planes[p].empty()) continue;
         cuda::PinnedHost buf(exl.host_planes[p].size());
@@ -775,7 +798,7 @@ void test_multiplane_spill_moe_lifecycle(const GpuContext& ctx) {
 
         auto spill = SpillMoe::create(scfg, ctx.facts, ctx.stream.get());
         SEPPIA_TEST_CHECK(spill != nullptr);
-        const kernels::Expert gpu_view = spill->layer_gpu_view(0);
+        const weights::Expert gpu_view = spill->layer_gpu_view(0);
         SEPPIA_TEST_CHECK(gpu_view.w13 != nullptr && gpu_view.w2 != nullptr);
         if (tc.f13 == Fmt::nvfp4) {
             SEPPIA_TEST_CHECK(gpu_view.w13_scale != nullptr && gpu_view.w13_factor != nullptr &&
@@ -813,7 +836,7 @@ void test_multiplane_spill_moe_lifecycle(const GpuContext& ctx) {
                                  ctx.stream.get(), false);
 
         if (tc.f13 != Fmt::exl3) {
-            const kmoe::LaunchConfig pol = nn::moe_policy(ctx.facts, ctx.paths);
+            const kmoe::LaunchConfig pol = nn::moe_launch_config(ctx.facts, ctx.paths);
             const auto wb = kmoe::workspace_bytes(pol, rows, 0, ds.shape);
             DeviceArray<uint8_t> d_scratch(std::max<std::size_t>(wb.scratch_bytes, 256u));
             DeviceArray<uint32_t> d_counters(

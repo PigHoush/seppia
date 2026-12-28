@@ -1,6 +1,6 @@
 #pragma once
 
-#include "edit/edit.h"
+#include "weights/edit.h"
 #include "engine/sources.h"
 #include "models/common/dflash2_config.h"
 #include "models/common/registry.h"
@@ -56,17 +56,17 @@ void parse_vision_spec(std::string_view key, std::string_view spec,
                        std::optional<std::filesystem::path>& path_out);
 PleIoPreference parse_ple_io(std::string_view key, std::string_view spec);
 std::optional<std::size_t> parse_ple_cache(std::string_view key, std::string_view spec);
-edit::ControlVector parse_control_vector_item(std::string_view key, std::string_view raw,
+weights::edit::ControlVector parse_control_vector_item(std::string_view key, std::string_view raw,
                                               bool require_scale = false);
 void append_control_vectors(std::string_view key, std::string_view spec,
-                            std::vector<edit::ControlVector>& out, bool require_scale = false);
+                            std::vector<weights::edit::ControlVector>& out, bool require_scale = false);
 std::pair<int, int> parse_control_layer_range(std::string_view key, std::string_view spec);
 
 Options options_from_env(Options base = {});
 void validate_options(const Options& options);
 ResolvedOptions resolve_options(const Options& options, const gpu::Facts& facts,
                                 const ModelConfig& model = {});
-weights::Policy resolve_weight_policy(const Options& options, weights::DenseFormat base_dense,
+weights::Policy resolve_weight_policy(const Options& options, weights::QuantFormat base_dense,
                                       bool is_embed_host, const ModelConfig& model = {});
 std::optional<std::filesystem::path> discover_drafter_path(const ResolvedOptions& resolved,
                                                            const models::DetectedModel& detected,
@@ -108,7 +108,7 @@ struct MemoryPlanResult {
     Sources sources{};
     gpu::MemoryPlan plan{};
     gpu::ModelFootprint footprint{};
-    edit::ParsedPlan edit{};
+    weights::edit::ParsedPlan edit{};
     ResolvedOptions resolved{};
     models::DetectedModel detected{};
     gpu::Facts facts{};

@@ -177,18 +177,18 @@ models::RuntimeConfig make_runtime_cfg(const std::filesystem::path& gguf_path,
     cfg.model = m;
     cfg.facts = ctx.facts;
     gpu::Overrides ov{};
-    ov.dense = weights::DenseFormat::bf16;
+    ov.dense = weights::QuantFormat::bf16;
     ov.kv = kv::Format::bf16;
     ov.is_embed_host = embed_host;
     cfg.profile = gpu::pick(ctx.facts, gpu::Preset::auto_pick, ov, m);
-    cfg.policy.wproj.assign(static_cast<std::size_t>(m.num_layers), weights::DenseFormat::bf16);
-    cfg.policy.wo.assign(static_cast<std::size_t>(m.num_layers), weights::DenseFormat::bf16);
+    cfg.policy.wproj.assign(static_cast<std::size_t>(m.num_layers), weights::QuantFormat::bf16);
+    cfg.policy.wo.assign(static_cast<std::size_t>(m.num_layers), weights::QuantFormat::bf16);
     cfg.policy.w13_expert.assign(static_cast<std::size_t>(m.num_layers),
-                                 weights::ExpertFormat::bf16);
+                                 weights::QuantFormat::bf16);
     cfg.policy.w2_expert.assign(static_cast<std::size_t>(m.num_layers),
-                                weights::ExpertFormat::bf16);
-    cfg.policy.head = weights::DenseFormat::bf16;
-    cfg.policy.embed = weights::DenseFormat::bf16;
+                                weights::QuantFormat::bf16);
+    cfg.policy.head = weights::QuantFormat::bf16;
+    cfg.policy.embed = weights::QuantFormat::bf16;
     cfg.policy.is_embed_host = embed_host;
     cfg.max_ctx_tokens = 128;
     cfg.cap_ctx_tokens = 128;
@@ -211,7 +211,7 @@ void run_mtp_batch_tests(const GpuContext& ctx, const std::filesystem::path& ggu
     Rng rng(202612184ULL);
 
     models::RuntimeConfig cfg = make_runtime_cfg(gguf_path, ctx, m, false);
-    q4::Model rt(cfg, edit::Plan{});
+    q4::Model rt(cfg, weights::edit::Plan{});
     rt.init_batch_pool(models::PoolConfig{.max_slots = 8, .reserved_kv_pages = 8, .initial_kv_pages = 8});
     const Stream stream = rt.stream();
     SEPPIA_TEST_CHECK(rt.has_native_mtp());
@@ -563,7 +563,7 @@ void run_mtp_batch_tests(const GpuContext& ctx, const std::filesystem::path& ggu
         setenv("SEPPIA_HOST_PIN_LIMIT_MB", "0", 1);
 #endif
         models::RuntimeConfig host_cfg = make_runtime_cfg(gguf_path, ctx, m, true);
-        q4::Model rt_host(host_cfg, edit::Plan{});
+        q4::Model rt_host(host_cfg, weights::edit::Plan{});
 #ifdef _WIN32
         _putenv_s("SEPPIA_HOST_PIN_LIMIT_MB", "");
 #else
@@ -620,7 +620,7 @@ void run_observe_width_sweep(const GpuContext& ctx, const std::filesystem::path&
                              const ModelConfig& m) {
     constexpr int k_slots = 8;
     constexpr int k_max_rows = models::k_mtp_max_batch_observe_rows;
-    q4::Model rt(make_runtime_cfg(gguf_path, ctx, m, false), edit::Plan{});
+    q4::Model rt(make_runtime_cfg(gguf_path, ctx, m, false), weights::edit::Plan{});
     rt.init_batch_pool(
         models::PoolConfig{.max_slots = k_slots, .reserved_kv_pages = 8, .initial_kv_pages = 8});
     const Stream stream = rt.stream();
@@ -657,7 +657,7 @@ void run_vision_rope_delta_tests(const GpuContext& ctx, const std::filesystem::p
     models::RuntimeConfig cfg = make_runtime_cfg(gguf_path, ctx, m, false);
     cfg.max_ctx_tokens = 1024;
     cfg.cap_ctx_tokens = 1024;
-    q4::Model rt(cfg, edit::Plan{});
+    q4::Model rt(cfg, weights::edit::Plan{});
     rt.init_batch_pool(models::PoolConfig{
         .max_slots = 4,
         .reserved_kv_pages = 64,

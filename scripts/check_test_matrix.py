@@ -50,8 +50,8 @@ _PERF_NOTE_FORWARDERS: frozenset[tuple[str, str]] = frozenset(
         ("src/cuda/buffer.cpp", "perf_key"),
         ("src/models/common/graph_host.h", "fallback_note_tag"),
         ("src/models/common/step_graph.h", "cfg.fallback_note_tag"),
-        ("src/models/common/host_table.cpp", "clamp_note_key"),
-        ("src/models/common/host_table.cpp", "alloc_fail_note"),
+        ("src/weights/host_table.cpp", "clamp_note_key"),
+        ("src/weights/host_table.cpp", "alloc_fail_note"),
         ("src/models/inkling2/forward.cpp", "fallback_note"),
     }
 )
@@ -59,7 +59,7 @@ _PERF_NOTE_FORWARDERS: frozenset[tuple[str, str]] = frozenset(
 # Forwarding helper call patterns to also extract their callers' literal perf-note tags.
 _FORWARDER_CALL_PATTERNS: tuple[tuple[re.Pattern[str], int], ...] = (
     (re.compile(r"\breplay_or_emit\s*\("), 4),
-    (re.compile(r"\bselect_host_table_cache_bytes\s*\("), 3),
+    (re.compile(r"\bplan_host_table_cache_bytes\s*\("), 3),
     (re.compile(r"\benable_direct_io\s*\("), 1),
 )
 
@@ -229,7 +229,7 @@ def extract_perf_note_tags_from_text(raw_text: str, rel: str = "") -> tuple[set[
                 lit = _extract_string_literal(args[arg_idx])
                 if lit:
                     tags.add(lit)
-            elif pat.pattern.startswith(r"\bselect_host_table_cache_bytes") and len(args) == 4:
+            elif pat.pattern.startswith(r"\bplan_host_table_cache_bytes") and len(args) == 4:
                 lit = _extract_string_literal(args[2])
                 if lit:
                     tags.add(lit)
@@ -304,19 +304,28 @@ def check_m2_static(repo_root: Path) -> list[str]:
     errors: list[str] = []
     enum_header_checks: tuple[tuple[str, tuple[str, ...]], ...] = (
         (
+            "include/seppia/types.h",
+            (
+                "k_activation_count",
+            ),
+        ),
+        (
             "include/seppia/weights.h",
             (
                 "k_storage_count",
+                "k_quant_format_count",
                 "k_dense_format_count",
                 "k_expert_format_count",
+                "k_vision_format_count",
                 "k_dense_layout_count",
                 "k_expert_layout_count",
                 "k_gate_up_layout_count",
-                "k_moe_act_count",
                 "k_exl3_codebook_count",
+                "QuantCap",
+                "format_spec",
             ),
         ),
-        ("include/seppia/gpu.h", ("k_vision_format_count", "parse_vision")),
+        ("include/seppia/gpu.h", ("is_supported", "parse_vision")),
         ("include/seppia/kv.h", ("k_format_count",)),
         ("include/seppia/draft.h", ("k_kind_count",)),
     )
@@ -769,7 +778,10 @@ def check_m8_static(repo_root: Path) -> list[str]:
         if not info:
             errors.append(f"M8: test '{pure_host_test}' not registered via seppia_add_test")
         else:
-            has_core_host = any("seppia_core" in toks for toks in info["tokens"])
+            has_core_host = any(
+                ("seppia_core" in toks or "seppia_nn_dispatch" in toks)
+                for toks in info["tokens"]
+            )
             if not has_core_host or "cpu" not in info["labels"]:
                 errors.append(
                     f"M8: test '{pure_host_test}' must have pure-host seppia_core -L cpu registration"

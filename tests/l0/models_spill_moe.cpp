@@ -113,13 +113,13 @@ struct SyntheticTwoLayerMoe {
     int vram_slots = 8;
     std::size_t w13_stride = 0;
     std::size_t w2_stride = 0;
-    kernels::MoeShape shape{};
+    weights::MoeShape shape{};
     std::array<cuda::PinnedHost, 2> host_w13;
     std::array<cuda::PinnedHost, 2> host_w2;
     std::array<cuda::DeviceBuffer, 2> ref_w13;
     std::array<cuda::DeviceBuffer, 2> ref_w2;
-    std::array<kernels::Expert, 2> host_views{};
-    std::array<kernels::Expert, 2> ref_views{};
+    std::array<weights::Expert, 2> host_views{};
+    std::array<weights::Expert, 2> ref_views{};
 
     explicit SyntheticTwoLayerMoe(Stream stream, int h = 256, int i_sz = 128, int e = 16,
                                   int k = 4, int slots = 8)
@@ -129,7 +129,7 @@ struct SyntheticTwoLayerMoe {
         shape.experts = experts;
         shape.top_k = top_k;
         shape.softcap_act = false;
-        shape.act = kernels::MoeAct::swiglu;
+        shape.act = Activation::swiglu;
 
         w13_stride = static_cast<std::size_t>(2 * inter) * static_cast<std::size_t>(hidden / 32) * 17u;
         w2_stride = static_cast<std::size_t>(hidden) * static_cast<std::size_t>(inter / 32) * 17u;
@@ -156,17 +156,17 @@ struct SyntheticTwoLayerMoe {
             CUDA_CHECK(cudaMemcpyAsync(ref_w2[l].data(), host_w2[l].data(), w2_total,
                                        cudaMemcpyHostToDevice, stream));
 
-            kernels::Expert ex{};
+            weights::Expert ex{};
             ex.w13 = host_w13[l].data();
             ex.w2 = host_w2[l].data();
-            ex.w13_format = kernels::ExpertFormat::mxfp4;
-            ex.w2_format = kernels::ExpertFormat::mxfp4;
-            ex.gate_up = kernels::GateUpLayout::interleaved;
-            ex.w13_layout = kernels::ExpertLayout::row_major;
-            ex.w2_layout = kernels::ExpertLayout::row_major;
+            ex.w13_format = weights::QuantFormat::mxfp4;
+            ex.w2_format = weights::QuantFormat::mxfp4;
+            ex.gate_up = weights::GateUpLayout::interleaved;
+            ex.w13_layout = weights::ExpertLayout::row_major;
+            ex.w2_layout = weights::ExpertLayout::row_major;
             host_views[l] = ex;
 
-            kernels::Expert rex = ex;
+            weights::Expert rex = ex;
             rex.w13 = ref_w13[l].data();
             rex.w2 = ref_w2[l].data();
             ref_views[l] = rex;
@@ -195,12 +195,12 @@ struct SyntheticTwoLayerMoe {
     }
 };
 
-void run_gpu_resident_decode(const GpuCtx& ctx, const kernels::Expert& ex,
-                             const kernels::MoeShape& shape, int m, const uint16_t* d_x,
+void run_gpu_resident_decode(const GpuCtx& ctx, const weights::Expert& ex,
+                             const weights::MoeShape& shape, int m, const uint16_t* d_x,
                              const int32_t* d_ids, const float* d_wts, float* d_out,
                              cuda::DeviceBuffer& act_buf, cuda::DeviceBuffer& ws_buf,
                              cuda::DeviceBuffer& cnt_buf) {
-    const auto pol = nn::moe_policy(ctx.facts, ctx.paths);
+    const auto pol = nn::moe_launch_config(ctx.facts, ctx.paths);
     const kernels::moe::Workspace mws{ws_buf.data(), ws_buf.bytes(),
                                       static_cast<uint32_t*>(cnt_buf.data()), cnt_buf.bytes()};
     kernels::moe::up(d_x, m, d_ids, ex, static_cast<uint16_t*>(act_buf.data()), pol,
@@ -214,7 +214,7 @@ void test_hybrid_vs_resident_parity_and_graph_replay(GpuCtx& ctx, bool fast) {
     auto spill = SpillMoe::create(syn.make_config(), ctx.facts, ctx.stream.get());
     SEPPIA_TEST_CHECK(spill->crossover_tokens() >= 32);
 
-    const auto pol = nn::moe_policy(ctx.facts, ctx.paths);
+    const auto pol = nn::moe_launch_config(ctx.facts, ctx.paths);
     const auto wb = kernels::moe::workspace_bytes(pol, 16, 0, syn.shape);
     cuda::DeviceBuffer ws_buf(std::max<std::size_t>(wb.scratch_bytes, 4096));
     cuda::DeviceBuffer cnt_buf(std::max<std::size_t>(wb.counter_bytes, 256));
@@ -354,7 +354,7 @@ void test_pinned_ring_wraparound_and_2hit_promotion(GpuCtx& ctx) {
     cfg.policy.admit_margin = 0;
     auto spill = SpillMoe::create(cfg, ctx.facts, ctx.stream.get());
 
-    const auto pol = nn::moe_policy(ctx.facts, ctx.paths);
+    const auto pol = nn::moe_launch_config(ctx.facts, ctx.paths);
     const auto wb = kernels::moe::workspace_bytes(pol, 4, 0, syn.shape);
     cuda::DeviceBuffer ws_buf(std::max<std::size_t>(wb.scratch_bytes, 4096));
     cuda::DeviceBuffer cnt_buf(std::max<std::size_t>(wb.counter_bytes, 256));
@@ -463,7 +463,7 @@ void test_prefill_crossover_staged_parity_and_pe128(GpuCtx& ctx) {
     const nn::MoE moe_sp1{spill->layer_gpu_view(1), nullptr, nullptr, &ctx.facts, &ctx.paths,
                           syn.shape};
 
-    nn::PrefillMissStage dummy_stage{};
+    weights::PrefillMissStage dummy_stage{};
     nn::Ctx m_staged = nn::Ctx::measure();
     moe_sp0.prefill(m_staged, nn::Tensor<const __nv_bfloat16>{nullptr, tokens, syn.hidden},
                     static_cast<const float*>(d_logits.data()),
@@ -551,7 +551,7 @@ void test_prefill_crossover_staged_parity_and_pe128(GpuCtx& ctx) {
     SEPPIA_TEST_CHECK(rel_l2_err(stg_f, ref_f) < 1e-2);
 
     {
-        const auto pol = nn::moe_policy(ctx.facts, ctx.paths);
+        const auto pol = nn::moe_launch_config(ctx.facts, ctx.paths);
         const auto wb = kernels::moe::workspace_bytes(pol, 1, 0, syn.shape);
         cuda::DeviceBuffer ws_b(std::max<std::size_t>(wb.scratch_bytes, 4096));
         cuda::DeviceBuffer cnt_b(std::max<std::size_t>(wb.counter_bytes, 256));
@@ -589,7 +589,7 @@ void test_prefill_crossover_staged_parity_and_pe128(GpuCtx& ctx) {
         std::vector<cuda::PinnedHost> h4_w2(4);
         std::vector<cuda::DeviceBuffer> r4_w13(4);
         std::vector<cuda::DeviceBuffer> r4_w2(4);
-        std::vector<kernels::Expert> ref4(4);
+        std::vector<weights::Expert> ref4(4);
         SpillMoeConfig cfg4{};
         cfg4.device_id = 0;
         cfg4.max_decode_rows = 32;
@@ -613,14 +613,14 @@ void test_prefill_crossover_staged_parity_and_pe128(GpuCtx& ctx) {
                                        cudaMemcpyHostToDevice, ctx.stream.get()));
             CUDA_CHECK(cudaMemcpyAsync(r4_w2[l].data(), h4_w2[l].data(), w2_tot,
                                        cudaMemcpyHostToDevice, ctx.stream.get()));
-            kernels::Expert ex{};
+            weights::Expert ex{};
             ex.w13 = h4_w13[l].data();
             ex.w2 = h4_w2[l].data();
-            ex.w13_format = kernels::ExpertFormat::mxfp4;
-            ex.w2_format = kernels::ExpertFormat::mxfp4;
-            ex.gate_up = kernels::GateUpLayout::interleaved;
-            ex.w13_layout = kernels::ExpertLayout::row_major;
-            ex.w2_layout = kernels::ExpertLayout::row_major;
+            ex.w13_format = weights::QuantFormat::mxfp4;
+            ex.w2_format = weights::QuantFormat::mxfp4;
+            ex.gate_up = weights::GateUpLayout::interleaved;
+            ex.w13_layout = weights::ExpertLayout::row_major;
+            ex.w2_layout = weights::ExpertLayout::row_major;
             SpillLayerSpec ld{};
             ld.layer = l;
             ld.vram_slots = 4 + (l % 4);
@@ -836,7 +836,7 @@ void test_abort_recover_and_inflight_teardown(GpuCtx& ctx) {
     SyntheticTwoLayerMoe syn(ctx.stream.get());
     auto spill = SpillMoe::create(syn.make_config(), ctx.facts, ctx.stream.get());
 
-    const auto pol = nn::moe_policy(ctx.facts, ctx.paths);
+    const auto pol = nn::moe_launch_config(ctx.facts, ctx.paths);
     const auto wb = kernels::moe::workspace_bytes(pol, 4, 0, syn.shape);
     cuda::DeviceBuffer ws_buf(std::max<std::size_t>(wb.scratch_bytes, 4096));
     cuda::DeviceBuffer cnt_buf(std::max<std::size_t>(wb.counter_bytes, 256));
@@ -913,13 +913,13 @@ void test_multichunk_span_prefill_parity_and_coalescing(GpuCtx& ctx) {
     constexpr int k_top_k = 4;
     constexpr int k_vram_slots = 6;
 
-    kernels::MoeShape shape{};
+    weights::MoeShape shape{};
     shape.hidden = k_hidden;
     shape.inter = k_inter;
     shape.experts = k_experts;
     shape.top_k = k_top_k;
     shape.softcap_act = false;
-    shape.act = kernels::MoeAct::swiglu;
+    shape.act = Activation::swiglu;
 
     const std::size_t w13_stride =
         static_cast<std::size_t>(2 * k_inter) * static_cast<std::size_t>(k_hidden / 32) * 17u;
@@ -932,7 +932,7 @@ void test_multichunk_span_prefill_parity_and_coalescing(GpuCtx& ctx) {
     std::vector<cuda::PinnedHost> h_w2(k_layers);
     std::vector<cuda::DeviceBuffer> r_w13(k_layers);
     std::vector<cuda::DeviceBuffer> r_w2(k_layers);
-    std::vector<kernels::Expert> ref_views(k_layers);
+    std::vector<weights::Expert> ref_views(k_layers);
     SpillMoeConfig cfg{};
     cfg.device_id = 0;
     cfg.max_decode_rows = 32;
@@ -957,14 +957,14 @@ void test_multichunk_span_prefill_parity_and_coalescing(GpuCtx& ctx) {
         CUDA_CHECK(cudaMemcpyAsync(r_w2[l].data(), h_w2[l].data(), w2_tot,
                                    cudaMemcpyHostToDevice, ctx.stream.get()));
 
-        kernels::Expert ex{};
+        weights::Expert ex{};
         ex.w13 = h_w13[l].data();
         ex.w2 = h_w2[l].data();
-        ex.w13_format = kernels::ExpertFormat::mxfp4;
-        ex.w2_format = kernels::ExpertFormat::mxfp4;
-        ex.gate_up = kernels::GateUpLayout::interleaved;
-        ex.w13_layout = kernels::ExpertLayout::row_major;
-        ex.w2_layout = kernels::ExpertLayout::row_major;
+        ex.w13_format = weights::QuantFormat::mxfp4;
+        ex.w2_format = weights::QuantFormat::mxfp4;
+        ex.gate_up = weights::GateUpLayout::interleaved;
+        ex.w13_layout = weights::ExpertLayout::row_major;
+        ex.w2_layout = weights::ExpertLayout::row_major;
 
         SpillLayerSpec ld{};
         ld.layer = l;
@@ -991,7 +991,7 @@ void test_multichunk_span_prefill_parity_and_coalescing(GpuCtx& ctx) {
     }};
     const int max_tokens = 3 * k_chunk;
 
-    nn::PrefillMissStage dummy_stage{};
+    weights::PrefillMissStage dummy_stage{};
     const nn::MoE moe_probe{spill->layer_gpu_view(0), nullptr, nullptr, &ctx.facts, &ctx.paths,
                             shape};
     nn::Ctx m_ctx = nn::Ctx::measure();
@@ -1117,7 +1117,7 @@ void test_multichunk_span_prefill_parity_and_coalescing(GpuCtx& ctx) {
         }
     }
 
-    const auto pol = nn::moe_policy(ctx.facts, ctx.paths);
+    const auto pol = nn::moe_launch_config(ctx.facts, ctx.paths);
     const auto wb = kernels::moe::workspace_bytes(pol, 1, 0, shape);
     cuda::DeviceBuffer ws_b(std::max<std::size_t>(wb.scratch_bytes, 4096));
     cuda::DeviceBuffer cnt_b(std::max<std::size_t>(wb.counter_bytes, 256));
@@ -1235,7 +1235,7 @@ void test_multiwave_prefill_staged_parity(GpuCtx& ctx) {
     const nn::MoE moe_sp1{spill->layer_gpu_view(1), nullptr, nullptr, &ctx.facts, &ctx.paths,
                           syn.shape};
 
-    nn::PrefillMissStage dummy_stage{};
+    weights::PrefillMissStage dummy_stage{};
     nn::Ctx m_staged = nn::Ctx::measure();
     moe_sp0.prefill(m_staged, nn::Tensor<const __nv_bfloat16>{nullptr, tokens, syn.hidden},
                     static_cast<const float*>(d_logits.data()),
@@ -1351,7 +1351,7 @@ void test_active_prefill_guard_lend_and_restore_parity(GpuCtx& ctx) {
                           syn.shape};
     const nn::MoE moe_sp1{spill->layer_gpu_view(1), nullptr, nullptr, &ctx.facts, &ctx.paths,
                           syn.shape};
-    nn::PrefillMissStage dummy{};
+    weights::PrefillMissStage dummy{};
     nn::Ctx m = nn::Ctx::measure();
     moe_sp0.prefill(m, nn::Tensor<const __nv_bfloat16>{nullptr, tokens, syn.hidden},
                     static_cast<const float*>(d_logits.data()),

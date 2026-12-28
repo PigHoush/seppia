@@ -1444,24 +1444,24 @@ void test_qwen4_164k_int8_runtime_scratch_and_step(const GpuContext& gpu) {
     cfg.model = m;
     cfg.facts = gpu.facts;
     gpu::Overrides overrides{};
-    overrides.dense = weights::DenseFormat::q8_0;
+    overrides.dense = weights::QuantFormat::q8_0;
     overrides.kv = kv::Format::int8;
     cfg.profile = gpu::pick(cfg.facts, gpu::Preset::auto_pick, overrides, m);
     cfg.profile.prefill_chunk_tokens = 256;
     const auto n_layers = static_cast<std::size_t>(m.num_layers);
-    cfg.policy.wproj.assign(n_layers, weights::DenseFormat::q8_0);
-    cfg.policy.wo.assign(n_layers, weights::DenseFormat::q8_0);
-    cfg.policy.w13_expert.assign(n_layers, weights::ExpertFormat::q8_0);
-    cfg.policy.w2_expert.assign(n_layers, weights::ExpertFormat::q8_0);
-    cfg.policy.head = weights::DenseFormat::q8_0;
-    cfg.policy.embed = weights::DenseFormat::bf16;
+    cfg.policy.wproj.assign(n_layers, weights::QuantFormat::q8_0);
+    cfg.policy.wo.assign(n_layers, weights::QuantFormat::q8_0);
+    cfg.policy.w13_expert.assign(n_layers, weights::QuantFormat::q8_0);
+    cfg.policy.w2_expert.assign(n_layers, weights::QuantFormat::q8_0);
+    cfg.policy.head = weights::QuantFormat::q8_0;
+    cfg.policy.embed = weights::QuantFormat::bf16;
     cfg.max_ctx_tokens = k_ctx_164k;
     cfg.cap_ctx_tokens = k_ctx_164k;
     cfg.use_cuda_graphs = true;
     cfg.use_pruned_unembed = false;
     cfg.enable_spec = true;
 
-    q4::Model rt(cfg, edit::Plan{});
+    q4::Model rt(cfg, weights::edit::Plan{});
     rt.init_batch_pool(models::PoolConfig{
         .max_slots = 2,
         .reserved_kv_pages = k_pages_164k,

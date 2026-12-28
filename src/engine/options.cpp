@@ -30,14 +30,14 @@ namespace {
 constexpr int k_min_ctx_tokens = 16;
 constexpr int k_max_draft_tokens = 16;
 
-constexpr std::pair<std::string_view, gpu::L2HintMode> k_l2_hint_names[] = {
-    {"off", gpu::L2HintMode::off},
-    {"evict_first", gpu::L2HintMode::evict_first},
+constexpr std::pair<std::string_view, bool> k_l2_hint_names[] = {
+    {"off", false},
+    {"evict_first", true},
 };
 
-constexpr std::pair<std::string_view, gpu::PdlMode> k_pdl_names[] = {
-    {"off", gpu::PdlMode::off},
-    {"on", gpu::PdlMode::on},
+constexpr std::pair<std::string_view, bool> k_pdl_names[] = {
+    {"off", false},
+    {"on", true},
 };
 
 constexpr std::pair<std::string_view, gpu::MoeMmaPath> k_moe_mma_names[] = {
@@ -45,10 +45,10 @@ constexpr std::pair<std::string_view, gpu::MoeMmaPath> k_moe_mma_names[] = {
     {"block_scaled_120a", gpu::MoeMmaPath::block_scaled_120a},
 };
 
-constexpr std::array<std::pair<std::string_view, weights::DenseFormat>, 3> k_drafter_quant_names{{
-    {"int4", weights::DenseFormat::int4},
-    {"int8", weights::DenseFormat::int8},
-    {"bf16", weights::DenseFormat::bf16},
+constexpr std::array<std::pair<std::string_view, weights::QuantFormat>, 3> k_drafter_quant_names{{
+    {"int4", weights::QuantFormat::int4},
+    {"int8", weights::QuantFormat::int8},
+    {"bf16", weights::QuantFormat::bf16},
 }};
 
 std::size_t parse_unit_bytes(std::string_view key, std::string_view spec, bool allow_off,
@@ -100,10 +100,13 @@ void apply_quant_spec(std::string_view key, std::string_view raw, gpu::Overrides
                 overrides.dense.reset();
                 overrides.dense_repack = gpu::DenseRepackMode::auto_pick;
             } else {
-                const weights::DenseFormat df =
-                    parse::named(key, raw, weights::k_dense_names, fmt);
+                const auto parsed_dense = weights::parse_dense(fmt);
+                if (!parsed_dense.has_value()) {
+                    parse::fail(key, raw, "unknown dense format '" + fmt + "'");
+                }
+                const weights::QuantFormat df = *parsed_dense;
                 overrides.dense = df;
-                overrides.dense_repack = (df == weights::DenseFormat::fp8)
+                overrides.dense_repack = (df == weights::QuantFormat::fp8)
                                              ? gpu::DenseRepackMode::fp8
                                              : gpu::DenseRepackMode::native;
             }
@@ -118,9 +121,12 @@ void apply_quant_spec(std::string_view key, std::string_view raw, gpu::Overrides
                                : parse::named(key, raw, kv::k_format_names, fmt);
         } else if (comp == "vision") {
             const auto parsed_vision = gpu::parse_vision(fmt);
-            overrides.vision = parsed_vision.has_value()
-                                   ? *parsed_vision
-                                   : parse::named(key, raw, gpu::k_vision_format_names, fmt);
+            if (!parsed_vision.has_value()) {
+                parse::fail(key, raw,
+                            "unknown vision format '" + fmt +
+                                "' (expected auto, bf16, fp8, mxfp8, nvfp4, int8, int4)");
+            }
+            overrides.vision = *parsed_vision;
         } else {
             parse::fail(key, raw,
                         "unknown component '" + comp +
@@ -433,14 +439,14 @@ std::optional<std::size_t> parse_ple_cache(std::string_view key, std::string_vie
     return parse_auto_off_mib_bytes(key, spec, "empty PLE cache budget", k_max_ram_budget_bytes);
 }
 
-edit::ControlVector parse_control_vector_item(std::string_view key, std::string_view raw,
+weights::edit::ControlVector parse_control_vector_item(std::string_view key, std::string_view raw,
                                               bool require_scale) {
     const PathWithScale parsed = parse_scale_suffix(key, raw, require_scale);
-    return edit::ControlVector{parsed.path, parsed.scale};
+    return weights::edit::ControlVector{parsed.path, parsed.scale};
 }
 
 void append_control_vectors(std::string_view key, std::string_view spec,
-                            std::vector<edit::ControlVector>& out, bool require_scale) {
+                            std::vector<weights::edit::ControlVector>& out, bool require_scale) {
     for (const std::string_view item : parse::split(spec, ',')) {
         out.push_back(parse_control_vector_item(key, item, require_scale));
     }
@@ -502,7 +508,7 @@ Options options_from_env(Options base) {
             const auto parsed = weights::parse_dense(lo);
             if (!parsed.has_value()) parse::fail("SEPPIA_DENSE", v, "unknown dense weight format");
             base.overrides.dense = *parsed;
-            base.overrides.dense_repack = (*parsed == weights::DenseFormat::fp8)
+            base.overrides.dense_repack = (*parsed == weights::QuantFormat::fp8)
                                               ? gpu::DenseRepackMode::fp8
                                               : gpu::DenseRepackMode::native;
         }
@@ -511,8 +517,13 @@ Options options_from_env(Options base) {
     apply_env_named("SEPPIA_DRAFT_QUANT", base.overrides.draft, k_drafter_quant_names);
     apply_env_named("SEPPIA_DRAFTER_QUANT", base.overrides.draft, k_drafter_quant_names);
     apply_env_enum("SEPPIA_KV", base.overrides.kv, kv::parse, "unknown KV format");
-    apply_env_enum("SEPPIA_VISION_QUANT", base.overrides.vision, gpu::parse_vision,
-                   "unknown vision format");
+    if (const std::string v = env::str("SEPPIA_VISION_QUANT"); !v.empty()) {
+        const auto parsed = gpu::parse_vision(parse::ascii_lower(parse::trim_ascii(v)));
+        if (!parsed.has_value()) {
+            parse::fail("SEPPIA_VISION_QUANT", v, "unknown vision format");
+        }
+        base.overrides.vision = *parsed;
+    }
     if (const std::string v = env::str("SEPPIA_CTX"); !v.empty()) {
         base.overrides.ctx = parse_ctx_limit(v);
     }
@@ -721,7 +732,7 @@ Options options_from_env(Options base) {
     if (const std::string v = env::str("SEPPIA_KV_IDLE_RECLAIM_MS"); !v.empty()) {
         base.kv_idle_reclaim_ms = parse::number<int>("SEPPIA_KV_IDLE_RECLAIM_MS", v, v);
     }
-    apply_env_named("SEPPIA_L2_HINTS", base.overrides.paths.l2_hints, k_l2_hint_names);
+    apply_env_named("SEPPIA_L2_HINTS", base.overrides.paths.l2_evict_first, k_l2_hint_names);
     apply_env_named("SEPPIA_PDL", base.overrides.paths.pdl, k_pdl_names);
     apply_env_named("SEPPIA_MOE_MMA", base.overrides.paths.moe_mma, k_moe_mma_names);
     return base;
@@ -816,8 +827,8 @@ void validate_options(const Options& options) {
     }
     if (options.overrides.draft || options.drafter.weight_format_explicit) {
         const auto df = options.overrides.draft.value_or(options.drafter.weight_format);
-        if (df != weights::DenseFormat::int4 && df != weights::DenseFormat::int8 &&
-            df != weights::DenseFormat::bf16) {
+        if (df != weights::QuantFormat::int4 && df != weights::QuantFormat::int8 &&
+            df != weights::QuantFormat::bf16) {
             throw std::invalid_argument("--quant drafter=... must be int4, int8, or bf16");
         }
     }
@@ -936,7 +947,7 @@ void validate_options(const Options& options) {
     if (!std::isfinite(options.edit.steer_scale)) {
         throw std::invalid_argument("--steer-scale must be finite");
     }
-    for (const edit::ControlVector& cv : options.edit.control_vectors) {
+    for (const weights::edit::ControlVector& cv : options.edit.control_vectors) {
         if (cv.path.empty()) {
             throw std::invalid_argument("--control-vector: path must be non-empty");
         }
@@ -968,7 +979,7 @@ void validate_options(const Options& options) {
     }
 }
 
-weights::Policy resolve_weight_policy(const Options& options, weights::DenseFormat base_dense,
+weights::Policy resolve_weight_policy(const Options& options, weights::QuantFormat base_dense,
                                       bool is_embed_host, const ModelConfig& model) {
     const ModelConfig eff_model =
         model.num_layers > 0 ? model : ModelConfig::inkling2_mini();
@@ -981,7 +992,7 @@ weights::Policy resolve_weight_policy(const Options& options, weights::DenseForm
         }
     }
     if (options.lm_head_q6 && !eff_overrides.head.has_value()) {
-        eff_overrides.head = weights::DenseFormat::q6_k;
+        eff_overrides.head = weights::QuantFormat::q6_k;
     }
     return weights::resolve(base_dense, is_embed_host, eff_overrides, eff_model);
 }
@@ -1043,10 +1054,10 @@ models::FootprintProbeInput build_footprint_probe_input(const ResolvedOptions& r
         detected.config.has_mtp || detected.config.num_nextn_predict_layers > 0;
     std::optional<std::filesystem::path> drafter_path =
         discover_drafter_path(resolved, detected, has_drafter, has_embedded_mtp);
-    std::vector<std::pair<std::filesystem::path, float>> probe_loras;
+    std::vector<lora::File> probe_loras;
     probe_loras.reserve(options.loras.size());
     for (const LoraAdapterSpec& lora : options.loras) {
-        probe_loras.emplace_back(lora.path, lora.strength);
+        probe_loras.push_back({lora.path, lora.strength});
     }
     return models::FootprintProbeInput{
         .model_path = options.model_path,
@@ -1153,9 +1164,9 @@ gpu::PlanRequest build_plan_request(const ResolvedOptions& resolved, bool has_dr
     req.vram_reserve_bytes = resolved.options.vram_reserve_bytes;
     req.moe_host_bytes = resolved.options.moe_host_bytes;
     req.spill_mode = resolved.options.spill_mode;
-    req.lm_head_q6 = resolved.weight_policy.head == weights::DenseFormat::q6_k &&
+    req.lm_head_q6 = resolved.weight_policy.head == weights::QuantFormat::q6_k &&
                      (resolved.options.lm_head_q6 ||
-                      resolved.profile.precision.dense != weights::DenseFormat::q6_k);
+                      resolved.profile.precision.dense != weights::QuantFormat::q6_k);
     req.has_dynamic_moe_lora = std::any_of(
         resolved.options.loras.begin(), resolved.options.loras.end(),
         [](const LoraAdapterSpec& l) noexcept { return l.mode == LoraMode::dynamic; });
@@ -1201,7 +1212,7 @@ models::RuntimeConfig build_runtime_config(const MemoryPlanResult& selection,
     cfg.ple_cache_bytes = resolved.options.ple_cache_bytes;
     cfg.loras.reserve(resolved.options.loras.size());
     for (const LoraAdapterSpec& lora : resolved.options.loras) {
-        cfg.loras.emplace_back(lora.path, lora.strength);
+        cfg.loras.push_back({lora.path, lora.strength});
     }
     cfg.vision_mode = memory_plan.vision_mode;
     if (cfg.vision_mode != gpu::VisionMode::off && selection.footprint.vision_bytes) {
@@ -1283,7 +1294,7 @@ gpu::MemoryPlan place_dflash2(const PlanHardware& hw, gpu::ModelFootprint& fp,
     if (req.lm_head_q6 && fp.lm_head_q6_bytes > 0 && fp.lm_head_q6_bytes < fp.lm_head_bytes) {
         input.unembed = {.rows = fp.drafter.unembed.rows,
                          .cols = fp.drafter.unembed.cols,
-                         .format = weights::DenseFormat::q6_k};
+                         .format = weights::QuantFormat::q6_k};
     }
     fp.drafter.storage = {};
     const int cap = std::min(limit.tokens, input.full_ring_cap);
@@ -1421,7 +1432,7 @@ MemoryPlanResult plan_model_memory(const Options& options, models::DetectedModel
     if (!wants_drafter) probe.drafter_path.reset();
     settings.weights_path = probe.drafter_path;
     out.sources = Sources::capture(resolved, probe, vision);
-    out.edit = edit::parse(resolved.options.edit, model);
+    out.edit = weights::edit::parse(resolved.options.edit, model);
     out.has_dflash2_path = settings.weights_path &&
                            dflash2::is_dflash2_checkpoint(*settings.weights_path);
     std::optional<dflash2::Config> dflash2_cfg;
@@ -1459,7 +1470,7 @@ MemoryPlanResult plan_model_memory(const Options& options, models::DetectedModel
             native == draft::Kind::none &&
             parse::ascii_lower(os::path_utf8(settings.weights_path->extension())) ==
                 ".safetensors") {
-            const auto meta = checkpoint::try_read_meta(*settings.weights_path);
+            const auto meta = weights::checkpoint::try_read_meta(*settings.weights_path);
             safetensors_reason =
                 meta.has_value()
                     ? "directory config.json is not a DFlash2 config (place DFlash2 "
@@ -1498,14 +1509,14 @@ MemoryPlanResult plan_model_memory(const Options& options, models::DetectedModel
     if (out.has_dflash2_path && !dflash) {
         throw std::invalid_argument("DFlash2 checkpoint incompatible with requested drafter");
     }
-    using weights::DenseFormat;
+    using weights::QuantFormat;
     const auto* family = models::find_family(out.detected.family);
     const bool mtp = choice.kind == draft::Kind::mtp ||
                      (choice.kind == draft::Kind::hybrid && !dflash && family != nullptr &&
                       family->caps.supports_drafter(draft::Kind::mtp));
-    const auto preferred = mtp ? DenseFormat::int4
-                               : resolved.profile.precision.dense == DenseFormat::bf16
-                                     ? DenseFormat::bf16 : DenseFormat::int8;
+    const auto preferred = mtp ? QuantFormat::int4
+                               : resolved.profile.precision.dense == QuantFormat::bf16
+                                     ? QuantFormat::bf16 : QuantFormat::int8;
     if (options.overrides.draft) {
         settings.weight_format = *options.overrides.draft;
         settings.weight_format_explicit = true;

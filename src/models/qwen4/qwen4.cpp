@@ -15,7 +15,7 @@
 #include "models/common/footprint.h"
 #include "models/common/registry.h"
 #include "models/common/spec/policy.h"
-#include "models/common/weight_layout.h"
+#include "weights/layout.h"
 #include "models/qwen4/kernels.h"
 #include "nn/moe.h"
 #include "seppia/vram.h"
@@ -33,9 +33,9 @@
 namespace seppia::models::qwen4 {
 namespace {
 
-constexpr std::size_t k_align_bytes = model::k_align_bytes;
+constexpr std::size_t k_align_bytes = weights::k_align_bytes;
 
-std::unique_ptr<models::Model> make_runtime(const RuntimeConfig& cfg, edit::Plan edit_plan) {
+std::unique_ptr<models::Model> make_runtime(const RuntimeConfig& cfg, weights::edit::Plan edit_plan) {
     return std::make_unique<Model>(cfg, std::move(edit_plan));
 }
 
@@ -61,7 +61,7 @@ std::size_t measure_prefill_peak_for_cap(int cap_m, MeasureFn&& measure_fn) {
 
 void register_family() { register_factory(ArchFamily::qwen4, &make_runtime); }
 
-Model::Model(const RuntimeConfig& cfg, edit::Plan edit_plan)
+Model::Model(const RuntimeConfig& cfg, weights::edit::Plan edit_plan)
     : cfg_(cfg),
       model_(cfg.model.hidden > 0 ? cfg.model : ModelConfig::qwen4_35b_a3b()),
       edit_plan_(std::move(edit_plan)),
@@ -69,16 +69,16 @@ Model::Model(const RuntimeConfig& cfg, edit::Plan edit_plan)
       state_(std::make_unique<State>()),
       graphs_enabled_(cfg.use_cuda_graphs) {
     if (edit_plan_.is_active()) {
-        if (edit_plan_.kind != edit::Kind::steer) {
+        if (edit_plan_.kind != weights::edit::Kind::steer) {
             throw std::invalid_argument("qwen4: --ablate is not supported on Qwen4 models");
         }
-        for (const edit::Visit& v : edit_plan_.attn) {
+        for (const weights::edit::Visit& v : edit_plan_.attn) {
             if (v.is_active()) {
                 throw std::invalid_argument(
                     "qwen4: attention-branch steering is not supported on Qwen4 models");
             }
         }
-        for (const edit::Visit& v : edit_plan_.mlp) {
+        for (const weights::edit::Visit& v : edit_plan_.mlp) {
             if (v.has_ablation()) {
                 throw std::invalid_argument("qwen4: --ablate is not supported on Qwen4 models");
             }
@@ -170,7 +170,7 @@ Model::~Model() noexcept {
     if (weights_ != nullptr && weights_->spill_moe != nullptr) weights_->spill_moe->abort();
     if (state_) {
         drain_ple_staging();
-        state_->ple_prefetch.shutdown();
+        state_->ple_prefetch.close();
     }
     clear_all_graphs();
     if (state_) state_->kv.resident.release();
@@ -385,10 +385,10 @@ void Model::allocate_state(int ctx_tokens, int initial_ctx_tokens) {
         std::vector<std::size_t> kw_off(n_full_u);
         std::vector<std::size_t> vw_off(n_full_u);
         for (std::size_t fi = 0; fi < n_full_u; ++fi) {
-            ks_off[fi] = model::bump_offset(b, sink_layer_b, k_align_bytes);
-            vs_off[fi] = model::bump_offset(b, sink_layer_b, k_align_bytes);
-            kw_off[fi] = model::bump_offset(b, win_layer_b, k_align_bytes);
-            vw_off[fi] = model::bump_offset(b, win_layer_b, k_align_bytes);
+            ks_off[fi] = weights::bump_offset(b, sink_layer_b, k_align_bytes);
+            vs_off[fi] = weights::bump_offset(b, sink_layer_b, k_align_bytes);
+            kw_off[fi] = weights::bump_offset(b, win_layer_b, k_align_bytes);
+            vw_off[fi] = weights::bump_offset(b, win_layer_b, k_align_bytes);
         }
         state_->kv_fixed_arena.resize(b.used_bytes(k_align_bytes), stream_.get());
         for (std::size_t fi = 0; fi < n_full_u; ++fi) {
@@ -406,7 +406,7 @@ void Model::allocate_state(int ctx_tokens, int initial_ctx_tokens) {
         Bump b = Bump::measure();
         std::vector<std::size_t> t_off(n_full_u);
         for (std::size_t fi = 0; fi < n_full_u; ++fi) {
-            t_off[fi] = model::bump_offset(b, tail_layer_b, k_align_bytes);
+            t_off[fi] = weights::bump_offset(b, tail_layer_b, k_align_bytes);
         }
         state_->qsa_tail_arena.resize(b.used_bytes(k_align_bytes), stream_.get());
         for (std::size_t fi = 0; fi < n_full_u; ++fi) {
@@ -470,11 +470,11 @@ void Model::allocate_state(int ctx_tokens, int initial_ctx_tokens) {
             c_off[static_cast<std::size_t>(bank)].resize(static_cast<std::size_t>(state_->num_gdn));
             for (int g = 0; g < state_->num_gdn; ++g) {
                 c_off[static_cast<std::size_t>(bank)][static_cast<std::size_t>(g)] =
-                    model::bump_offset(b, conv_b, k_align_bytes);
+                    weights::bump_offset(b, conv_b, k_align_bytes);
             }
         }
         const std::size_t rec_base_off =
-            rec_total_b > 0 ? model::bump_offset(b, rec_total_b, k_align_bytes) : 0;
+            rec_total_b > 0 ? weights::bump_offset(b, rec_total_b, k_align_bytes) : 0;
         state_->gdn_arena.resize(b.used_bytes(k_align_bytes), stream_.get());
         for (int bank = 0; bank < 2; ++bank) {
             state_->gdn_conv[static_cast<std::size_t>(bank)].resize(
@@ -503,7 +503,7 @@ void Model::allocate_state(int ctx_tokens, int initial_ctx_tokens) {
         state_->l2_persist.configure(
             l2::PersistBudget{
                 .enabled =
-                    cfg_.profile.precision.paths.l2_persist == gpu::L2PersistMode::active_state,
+                    cfg_.profile.precision.paths.l2_persist_state,
                 .l2_bytes = cfg_.facts.l2_bytes,
                 .persisting_l2_max_bytes = cfg_.facts.persisting_l2_max_bytes,
                 .access_policy_max_window_bytes = cfg_.facts.access_policy_max_window_bytes,
@@ -531,7 +531,7 @@ void Model::allocate_state(int ctx_tokens, int initial_ctx_tokens) {
         const kernels::head::WorkspaceBytes hwb = kernels::head::workspace_bytes(k_max_step_rows);
         const kernels::moe::Shape mshape = nn::moe_shape(model_);
         kernels::moe::WorkspaceBytes mwb = kernels::moe::workspace_bytes(
-            nn::moe_policy(cfg_.facts, cfg_.profile.precision.paths), k_max_step_rows, 0, mshape);
+            nn::moe_launch_config(cfg_.facts, cfg_.profile.precision.paths), k_max_step_rows, 0, mshape);
         mwb.scratch_bytes =
             std::max(mwb.scratch_bytes,
                      kernels::moe::nvfp4_bf16tc_scratch_bytes(k_max_step_rows, mshape));
@@ -540,57 +540,57 @@ void Model::allocate_state(int ctx_tokens, int initial_ctx_tokens) {
             mshape.experts);
 
         Bump b = Bump::measure();
-        const std::size_t o_step_in = model::bump_offset(b, sizeof(StepInDev), k_align_bytes);
-        const std::size_t o_step_out = model::bump_offset(b, sizeof(StepOutDev), k_align_bytes);
+        const std::size_t o_step_in = weights::bump_offset(b, sizeof(StepInDev), k_align_bytes);
+        const std::size_t o_step_out = weights::bump_offset(b, sizeof(StepOutDev), k_align_bytes);
         const std::size_t o_tree_spec =
-            model::bump_offset(b, sizeof(kernels::TreeSpec), k_align_bytes);
-        const std::size_t o_emb = model::bump_offset(
+            weights::bump_offset(b, sizeof(kernels::TreeSpec), k_align_bytes);
+        const std::size_t o_emb = weights::bump_offset(
             b, static_cast<std::size_t>(k_max_step_rows) * model_.hidden * 2, k_align_bytes);
-        const std::size_t o_hc = model::bump_offset(
+        const std::size_t o_hc = weights::bump_offset(
             b, static_cast<std::size_t>(k_max_step_rows) * hc_dim * 2, k_align_bytes);
-        const std::size_t o_log = model::bump_offset(
+        const std::size_t o_log = weights::bump_offset(
             b, static_cast<std::size_t>(k_max_decode_m) * model_.vocab_size * 4, k_align_bytes);
         const std::size_t o_arg =
-            model::bump_offset(b, static_cast<std::size_t>(k_max_step_rows) * sizeof(int32_t),
+            weights::bump_offset(b, static_cast<std::size_t>(k_max_step_rows) * sizeof(int32_t),
                                k_align_bytes);
-        const std::size_t o_tk_ids = model::bump_offset(
+        const std::size_t o_tk_ids = weights::bump_offset(
             b, static_cast<std::size_t>(k_max_step_rows) * k_graph_top_k * sizeof(int32_t),
             k_align_bytes);
-        const std::size_t o_tk_vals = model::bump_offset(
+        const std::size_t o_tk_vals = weights::bump_offset(
             b, static_cast<std::size_t>(k_max_step_rows) * k_graph_top_k * sizeof(float),
             k_align_bytes);
         const std::size_t o_acc =
-            model::bump_offset(b, sizeof(kernels::head::AcceptResult), k_align_bytes);
-        const std::size_t o_hws = model::bump_offset(b, hwb.scratch_bytes, k_align_bytes);
-        const std::size_t o_hct = model::bump_offset(b, hwb.counter_bytes, k_align_bytes);
+            weights::bump_offset(b, sizeof(kernels::head::AcceptResult), k_align_bytes);
+        const std::size_t o_hws = weights::bump_offset(b, hwb.scratch_bytes, k_align_bytes);
+        const std::size_t o_hct = weights::bump_offset(b, hwb.counter_bytes, k_align_bytes);
         const std::size_t o_ptok =
-            model::bump_offset(b, k_max_step_rows * sizeof(int32_t), k_align_bytes);
+            weights::bump_offset(b, k_max_step_rows * sizeof(int32_t), k_align_bytes);
         const int bm_words = kernels::head::bitmask_words(model_.vocab_size);
         const int bm_stride = kernels::head::bitmask_stride_words(model_.vocab_size);
         const std::size_t bm_bytes = static_cast<std::size_t>(k_max_decode_m) *
                                      static_cast<std::size_t>(bm_stride) * sizeof(uint32_t);
-        const std::size_t o_bm = model::bump_offset(b, bm_bytes, k_align_bytes);
+        const std::size_t o_bm = weights::bump_offset(b, bm_bytes, k_align_bytes);
         const std::size_t taps_b =
             num_taps_ > 0 ? static_cast<std::size_t>(k_max_step_rows) *
                                 static_cast<std::size_t>(num_taps_) *
                                 static_cast<std::size_t>(model_.hidden) * sizeof(uint16_t)
                           : 0;
-        const std::size_t o_taps = taps_b > 0 ? model::bump_offset(b, taps_b, k_align_bytes) : 0;
+        const std::size_t o_taps = taps_b > 0 ? weights::bump_offset(b, taps_b, k_align_bytes) : 0;
         const std::size_t o_mws =
-            mwb.scratch_bytes > 0 ? model::bump_offset(b, mwb.scratch_bytes, k_align_bytes) : 0;
+            mwb.scratch_bytes > 0 ? weights::bump_offset(b, mwb.scratch_bytes, k_align_bytes) : 0;
         const std::size_t o_mct =
-            mwb.counter_bytes > 0 ? model::bump_offset(b, mwb.counter_bytes, k_align_bytes) : 0;
+            mwb.counter_bytes > 0 ? weights::bump_offset(b, mwb.counter_bytes, k_align_bytes) : 0;
         const std::size_t o_rws =
-            rwb.scratch_bytes > 0 ? model::bump_offset(b, rwb.scratch_bytes, k_align_bytes) : 0;
+            rwb.scratch_bytes > 0 ? weights::bump_offset(b, rwb.scratch_bytes, k_align_bytes) : 0;
         const std::size_t o_rct =
-            rwb.counter_bytes > 0 ? model::bump_offset(b, rwb.counter_bytes, k_align_bytes) : 0;
+            rwb.counter_bytes > 0 ? weights::bump_offset(b, rwb.counter_bytes, k_align_bytes) : 0;
         const int gdn_vh = model_.gdn_v_heads > 0 ? model_.gdn_v_heads : k_gdn_v_heads;
         const std::size_t gdn_ct_bytes =
             state_->num_gdn > 0 ? static_cast<std::size_t>(total_slots) *
                                       static_cast<std::size_t>(gdn_vh) * sizeof(int32_t)
                                 : 0;
         const std::size_t o_gct =
-            gdn_ct_bytes > 0 ? model::bump_offset(b, gdn_ct_bytes, k_align_bytes) : 0;
+            gdn_ct_bytes > 0 ? weights::bump_offset(b, gdn_ct_bytes, k_align_bytes) : 0;
 
         state_->fixed_io_arena.resize(b.used_bytes(k_align_bytes), stream_.get());
         state_->step_in_dev = reinterpret_cast<StepInDev*>(state_->fixed_io_arena.at(o_step_in));

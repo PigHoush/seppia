@@ -551,32 +551,32 @@ void test_mxfp4_quant_and_isa_parity() {
         SEPPIA_TEST_CHECK(std::isnan(y_nan));
     }
 
-    SEPPIA_TEST_EQ(eval_up_act_host(kernels::UpActMode::nongated_sqrelu_tanh, -3.5f, 0.0f, 0.0f,
+    SEPPIA_TEST_EQ(eval_up_act_host(models::UpActMode::nongated_sqrelu_tanh, -3.5f, 0.0f, 0.0f,
                                     10.0f),
                    0.0f);
     SEPPIA_TEST_EQ(
-        eval_up_act_host(kernels::UpActMode::nongated_sqrelu_tanh, 0.0f, 0.0f, 0.0f, 10.0f), 0.0f);
+        eval_up_act_host(models::UpActMode::nongated_sqrelu_tanh, 0.0f, 0.0f, 0.0f, 10.0f), 0.0f);
     SEPPIA_TEST_CHECK(std::isnan(eval_up_act_host(
-        kernels::UpActMode::nongated_sqrelu_tanh, std::numeric_limits<float>::quiet_NaN(), 0.0f,
+        models::UpActMode::nongated_sqrelu_tanh, std::numeric_limits<float>::quiet_NaN(), 0.0f,
         0.0f, 10.0f)));
     const float pos_sq =
-        eval_up_act_host(kernels::UpActMode::nongated_sqrelu_tanh, 2.0f, 0.0f, 0.0f, 10.0f);
+        eval_up_act_host(models::UpActMode::nongated_sqrelu_tanh, 2.0f, 0.0f, 0.0f, 10.0f);
     const float ref_sq = (10.0f * std::tanh(2.0f / 10.0f)) * (10.0f * std::tanh(2.0f / 10.0f));
     SEPPIA_TEST_CHECK(std::fabs(pos_sq - ref_sq) < 1e-6f);
 
     if (feats.has_avx2 && feats.has_fma) {
         struct ActParityCase {
-            kernels::UpActMode mode;
+            models::UpActMode mode;
             float swiglu_limit;
             float act_clamp;
         };
         const std::array<ActParityCase, 6> act_cases{{
-            {kernels::UpActMode::nongated_sqrelu_tanh, 0.0f, 16.0f},
-            {kernels::UpActMode::nongated_sqrelu_tanh, 0.0f, 0.0f},
-            {kernels::UpActMode::gated_interleaved, 0.0f, 0.0f},
-            {kernels::UpActMode::gated_interleaved_softcap, 0.0f, 0.0f},
-            {kernels::UpActMode::gated_split, 7.0f, 0.0f},
-            {kernels::UpActMode::gated_split_softcap, 0.0f, 0.0f},
+            {models::UpActMode::nongated_sqrelu_tanh, 0.0f, 16.0f},
+            {models::UpActMode::nongated_sqrelu_tanh, 0.0f, 0.0f},
+            {models::UpActMode::gated_interleaved, 0.0f, 0.0f},
+            {models::UpActMode::gated_interleaved_softcap, 0.0f, 0.0f},
+            {models::UpActMode::gated_split, 7.0f, 0.0f},
+            {models::UpActMode::gated_split_softcap, 0.0f, 0.0f},
         }};
         for (int count : {1, 7, 8, 13, 67}) {
             std::vector<float> gate(static_cast<std::size_t>(2 * count));
@@ -597,11 +597,11 @@ void test_mxfp4_quant_and_isa_parity() {
             std::vector<float> got(static_cast<std::size_t>(count), 0.0f);
             for (const ActParityCase& ac : act_cases) {
                 const bool is_interleaved =
-                    (ac.mode == kernels::UpActMode::gated_interleaved ||
-                     ac.mode == kernels::UpActMode::gated_interleaved_softcap);
+                    (ac.mode == models::UpActMode::gated_interleaved ||
+                     ac.mode == models::UpActMode::gated_interleaved_softcap);
                 const float* up_ptr =
-                    (ac.mode == kernels::UpActMode::gated_split ||
-                     ac.mode == kernels::UpActMode::gated_split_softcap)
+                    (ac.mode == models::UpActMode::gated_split ||
+                     ac.mode == models::UpActMode::gated_split_softcap)
                         ? up.data()
                         : nullptr;
                 detail::eval_up_act_row_avx2(ac.mode, gate.data(), up_ptr, count, ac.swiglu_limit,
@@ -622,7 +622,7 @@ void test_mxfp4_quant_and_isa_parity() {
         std::array<float, 8> nan_in{-1.0f, -2.0f, std::numeric_limits<float>::quiet_NaN(), 0.0f,
                                     -3.0f, -4.0f, -5.0f, -6.0f};
         std::array<float, 8> nan_out{};
-        detail::eval_up_act_row_avx2(kernels::UpActMode::nongated_sqrelu_tanh, nan_in.data(),
+        detail::eval_up_act_row_avx2(models::UpActMode::nongated_sqrelu_tanh, nan_in.data(),
                                      nullptr, 8, 0.0f, 16.0f, nan_out.data());
         SEPPIA_TEST_CHECK(std::isnan(nan_out[2]));
         SEPPIA_TEST_EQ(nan_out[0], 0.0f);
@@ -633,7 +633,7 @@ void test_mxfp4_quant_and_isa_parity() {
         std::array<float, 8> ext_g{-1e30f, -inf, inf, qnan, -200.0f, 200.0f, -10.0f, 10.0f};
         std::array<float, 8> ext_u{1e20f, 1.0f, 2.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f};
         std::array<float, 8> ext_out{};
-        detail::eval_up_act_row_avx2(kernels::UpActMode::gated_split, ext_g.data(), ext_u.data(), 8,
+        detail::eval_up_act_row_avx2(models::UpActMode::gated_split, ext_g.data(), ext_u.data(), 8,
                                      0.0f, 0.0f, ext_out.data());
         SEPPIA_TEST_EQ(ext_out[0], 0.0f);
         SEPPIA_TEST_CHECK(std::isnan(ext_out[1]));
@@ -668,18 +668,18 @@ void test_expert_pool_end_to_end_and_quarter_tail() {
     const int top_k = 3;
 
     struct ModeCase {
-        kernels::GateUpLayout layout;
-        kernels::MoeAct act;
+        weights::GateUpLayout layout;
+        Activation act;
         bool softcap;
         float swiglu_limit;
         float act_clamp;
     };
     const std::array<ModeCase, 5> cases{{
-        {kernels::GateUpLayout::nongated, kernels::MoeAct::squared_relu_tanh, false, 0.0f, 10.0f},
-        {kernels::GateUpLayout::interleaved, kernels::MoeAct::swiglu, false, 0.0f, 0.0f},
-        {kernels::GateUpLayout::interleaved, kernels::MoeAct::swiglu, true, 0.0f, 0.0f},
-        {kernels::GateUpLayout::split, kernels::MoeAct::swiglu, false, 7.0f, 0.0f},
-        {kernels::GateUpLayout::split, kernels::MoeAct::swiglu, true, 0.0f, 0.0f},
+        {weights::GateUpLayout::nongated, Activation::squared_relu_tanh, false, 0.0f, 10.0f},
+        {weights::GateUpLayout::interleaved, Activation::swiglu, false, 0.0f, 0.0f},
+        {weights::GateUpLayout::interleaved, Activation::swiglu, true, 0.0f, 0.0f},
+        {weights::GateUpLayout::split, Activation::swiglu, false, 7.0f, 0.0f},
+        {weights::GateUpLayout::split, Activation::swiglu, true, 0.0f, 0.0f},
     }};
 
     ExpertPoolPlan plan{};
@@ -687,22 +687,22 @@ void test_expert_pool_end_to_end_and_quarter_tail() {
     ExpertPool pool(plan, hidden, inter, 16, top_k);
 
     for (const ModeCase& mc : cases) {
-        const int w13_r = kernels::w13_rows(mc.layout, inter);
+        const int w13_r = weights::w13_rows(mc.layout, inter);
         const auto w13_raw = make_mxfp4_matrix(rng, experts * w13_r, hidden, false);
         const auto w2_raw = make_mxfp4_matrix(rng, experts * hidden, inter, false);
         const auto w13_f64 = dequant_mxfp4_f64(w13_raw, experts * w13_r, hidden);
         const auto w2_f64 = dequant_mxfp4_f64(w2_raw, experts * hidden, inter);
 
-        kernels::Expert ex{};
+        weights::Expert ex{};
         ex.w13 = w13_raw.data();
         ex.w2 = w2_raw.data();
-        ex.w13_format = kernels::ExpertFormat::mxfp4;
-        ex.w2_format = kernels::ExpertFormat::mxfp4;
+        ex.w13_format = weights::QuantFormat::mxfp4;
+        ex.w2_format = weights::QuantFormat::mxfp4;
         ex.gate_up = mc.layout;
-        ex.w13_layout = kernels::ExpertLayout::row_major;
-        ex.w2_layout = kernels::ExpertLayout::row_major;
+        ex.w13_layout = weights::ExpertLayout::row_major;
+        ex.w2_layout = weights::ExpertLayout::row_major;
 
-        kernels::MoeShape shape{};
+        weights::MoeShape shape{};
         shape.hidden = hidden;
         shape.inter = inter;
         shape.experts = experts;
@@ -732,7 +732,7 @@ void test_expert_pool_end_to_end_and_quarter_tail() {
             const CpuMoeIsa used_isa = pool.active_isa(rows);
             (void)used_isa;
             constexpr double max_err = 3e-3;
-            const kernels::UpActMode act_mode = kernels::resolve_up_act_mode(mc.layout, shape);
+            const models::UpActMode act_mode = models::resolve_up_act_mode(mc.layout, shape);
             for (int r = 0; r < rows; ++r) {
                 for (int k = 0; k < top_k; ++k) {
                     const int pid = r * top_k + k;
@@ -745,15 +745,15 @@ void test_expert_pool_end_to_end_and_quarter_tail() {
                     std::vector<double> act_ref(static_cast<std::size_t>(inter), 0.0);
                     for (int c = 0; c < inter; ++c) {
                         const int rg =
-                            (mc.layout == kernels::GateUpLayout::interleaved) ? (2 * c) : c;
+                            (mc.layout == weights::GateUpLayout::interleaved) ? (2 * c) : c;
                         double g = 0.0;
                         for (int h = 0; h < hidden; ++h) {
                             g += w13_f64[(static_cast<std::size_t>(e) * w13_r + rg) * hidden + h] *
                                  static_cast<double>(x_host[static_cast<std::size_t>(r) * hidden + h]);
                         }
                         double u = 0.0;
-                        if (mc.layout != kernels::GateUpLayout::nongated) {
-                            const int ru = (mc.layout == kernels::GateUpLayout::interleaved)
+                        if (mc.layout != weights::GateUpLayout::nongated) {
+                            const int ru = (mc.layout == weights::GateUpLayout::interleaved)
                                                ? (2 * c + 1)
                                                : (inter + c);
                             for (int h = 0; h < hidden; ++h) {
@@ -793,16 +793,16 @@ void test_expert_pool_worker_exception_and_tsan_stress() {
     const auto w13_raw = make_mxfp4_matrix(rng, experts * 2 * inter, hidden, false);
     const auto w2_raw = make_mxfp4_matrix(rng, experts * hidden, inter, false);
 
-    kernels::Expert ex{};
+    weights::Expert ex{};
     ex.w13 = w13_raw.data();
     ex.w2 = w2_raw.data();
-    ex.w13_format = kernels::ExpertFormat::mxfp4;
-    ex.w2_format = kernels::ExpertFormat::mxfp4;
-    ex.gate_up = kernels::GateUpLayout::interleaved;
-    ex.w13_layout = kernels::ExpertLayout::row_major;
-    ex.w2_layout = kernels::ExpertLayout::row_major;
+    ex.w13_format = weights::QuantFormat::mxfp4;
+    ex.w2_format = weights::QuantFormat::mxfp4;
+    ex.gate_up = weights::GateUpLayout::interleaved;
+    ex.w13_layout = weights::ExpertLayout::row_major;
+    ex.w2_layout = weights::ExpertLayout::row_major;
 
-    kernels::MoeShape shape{};
+    weights::MoeShape shape{};
     shape.hidden = hidden;
     shape.inter = inter;
     shape.experts = experts;

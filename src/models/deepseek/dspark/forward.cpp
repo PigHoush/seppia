@@ -196,9 +196,8 @@ void DeepSeekDSpark::note_prompt(std::span<const int32_t> tokens, const uint16_t
 
 void DeepSeekDSpark::run_block_body(int pos_base, int n_out, const __nv_bfloat16* anchor_tap_bf16,
                                     Stream stream) {
-    kernels::dense::Q8WorkspaceScope q8_scope(shared_.q8_workspace_dev,
-                                              shared_.q8_workspace_bytes);
-    nn::Ctx c = nn::Ctx::over(scratch_.data(), scratch_.capacity_bytes(), stream);
+    nn::Ctx c = nn::Ctx::over(scratch_.data(), scratch_.capacity_bytes(), stream, {},
+                              {shared_.q8_workspace_dev, shared_.q8_workspace_bytes});
     auto frame = c.scope();
 
     const int blk = std::min(k_dspark_block_size, n_out + 1);
@@ -299,8 +298,8 @@ void DeepSeekDSpark::run_block_body(int pos_base, int n_out, const __nv_bfloat16
         cache_view.ring_slots = ring_slots_;
         cache_view.kv_format = kernels::attn::mla::LatentKvFormat::fp8_fp4;
 
-        attn.forward(c, norm_in, pos_base, nullptr, cache_view, sub_out, nullptr,
-                     nullptr, true);
+        attn.forward(c, norm_in, cache_view, sub_out,
+                     nn::MlaForwardArgs{.pos_base = pos_base, .update_cache = true});
 
         kernels::norm::mhc::post_expand(sub_out.data, x_a.data, post_mix.data, comb_mix.data, blk,
                                         hidden, hc_count, x_b.data, stream);
@@ -323,7 +322,7 @@ void DeepSeekDSpark::run_block_body(int pos_base, int n_out, const __nv_bfloat16
             auto moe_scope = c.scope();
             nn::MoE moe{};
             moe.experts = lw.experts;
-            moe.router_w = static_cast<const __nv_bfloat16*>(lw.router_w);
+            moe.router_w = static_cast<const Bf16*>(lw.router_w);
             moe.router_bias = lw.router_bias;
             moe.facts = &facts_;
             moe.paths = &paths_;
@@ -385,9 +384,8 @@ void DeepSeekDSpark::run_block_body(int pos_base, int n_out, const __nv_bfloat16
 
 void DeepSeekDSpark::run_block_head(int pos_base, int n_out, float temperature, uint64_t seed,
                                     Stream stream) {
-    kernels::dense::Q8WorkspaceScope q8_scope(shared_.q8_workspace_dev,
-                                              shared_.q8_workspace_bytes);
-    nn::Ctx c = nn::Ctx::over(scratch_.data(), scratch_.capacity_bytes(), stream);
+    nn::Ctx c = nn::Ctx::over(scratch_.data(), scratch_.capacity_bytes(), stream, {},
+                              {shared_.q8_workspace_dev, shared_.q8_workspace_bytes});
     auto frame = c.scope();
 
     const int vocab = weights_->vocab;

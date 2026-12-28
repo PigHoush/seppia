@@ -18,7 +18,7 @@
 #include <type_traits>
 #include <vector>
 
-namespace seppia::gguf {
+namespace seppia::weights::gguf {
 class File;
 }
 
@@ -69,7 +69,6 @@ struct TagToolSpec {
 };
 
 static_assert(std::is_trivially_copyable_v<TagToolSpec>);
-static_assert(!std::is_polymorphic_v<TagToolSpec>);
 
 struct ChatDialect {
     std::string_view name;
@@ -124,7 +123,6 @@ struct ChatDialect {
 };
 
 static_assert(std::is_trivially_copyable_v<ChatDialect>);
-static_assert(!std::is_polymorphic_v<ChatDialect>);
 static_assert(std::is_aggregate_v<ChatDialect>);
 
 struct ChatError : std::runtime_error {
@@ -241,8 +239,8 @@ class ChatFormat {
     static ChatFormat load(const std::filesystem::path& model_path, const ChatDialect& dialect);
     static ChatFormat load(const std::filesystem::path& model_path,
                            std::span<const ChatDialect> dialects);
-    static ChatFormat from_gguf(const gguf::File& file, const ChatDialect& dialect);
-    static ChatFormat from_gguf(const gguf::File& file, std::span<const ChatDialect> dialects);
+    static ChatFormat from_gguf(const weights::gguf::File& file, const ChatDialect& dialect);
+    static ChatFormat from_gguf(const weights::gguf::File& file, std::span<const ChatDialect> dialects);
     static ChatFormat from_parts(Tokenizer tokenizer, const std::string& chat_template,
                                  const ChatDialect& dialect);
     static ChatFormat from_parts(Tokenizer tokenizer, const std::string& chat_template,

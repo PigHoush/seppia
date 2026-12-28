@@ -14,7 +14,7 @@
 #include "core/parse.h"
 #include "core/perf.h"
 #include "cuda/stream.h"
-#include "edit/edit.h"
+#include "weights/edit.h"
 #include "engine/kv_state.h"
 #include "engine/loop.h"
 #include "engine/memory_map.h"
@@ -131,9 +131,9 @@ double seconds_since(std::chrono::steady_clock::time_point t0) noexcept {
     return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
 }
 
-std::string derive_model_id(std::string_view base_id, edit::Kind edit_kind) {
+std::string derive_model_id(std::string_view base_id, weights::edit::Kind edit_kind) {
     std::string base(base_id);
-    if (edit_kind == edit::Kind::ablation || edit_kind == edit::Kind::combined) {
+    if (edit_kind == weights::edit::Kind::ablation || edit_kind == weights::edit::Kind::combined) {
         return base + "-abliterated";
     }
     return base;
@@ -232,7 +232,7 @@ class LiveEngine final : public Engine {
 
         models::RuntimeConfig cfg =
             make_runtime_config(selection, resolved.options.use_pruned_unembed);
-        edit::Plan edit_plan = edit::upload(selection.edit, nullptr, cfg.model);
+        weights::edit::Plan edit_plan = weights::edit::upload(selection.edit, nullptr, cfg.model);
         runtime_ = models::open_model(cfg, std::move(edit_plan));
 
         const draft::SharedWeights shared_weights = runtime_->shared_drafter_weights();
@@ -970,7 +970,7 @@ class LiveEngine final : public Engine {
         st.vram_total_bytes = vram_info.total_bytes;
         st.ready_s = seconds_since(t_start);
         st.precision_name = gpu::describe(precision);
-        if (resolved_policy.head == weights::DenseFormat::exl3) {
+        if (resolved_policy.head == weights::QuantFormat::exl3) {
             st.precision_name.append(" head=exl3");
         }
         st.dense_summary = weights::summarize(resolved_policy);
