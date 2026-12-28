@@ -254,7 +254,7 @@ class MtpDrafter final : public draft::Drafter {
     spec::MtpHost& host() noexcept { return host_; }
 
   private:
-    MtpDrafter(spec::MtpOps ops, int max_ctx_tokens, Stream stream);
+    MtpDrafter(std::unique_ptr<MtpState> state, int max_ctx_tokens, Stream stream);
 
     spec::MtpHost host_;
 };

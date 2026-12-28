@@ -396,6 +396,7 @@ class Model final : public models::Model {
     void arm_batch_gdn_commits(const spec::BatchStepPlan& plan, const BatchResult& result,
                                int next_gdn_bank, Stream stream);
     spec::VerifyCaps spec_verify_caps(const Sampling& s, bool has_modifiers) const noexcept;
+    void reset_spec_session_state(draft::Drafter* d) noexcept;
     PrefillResult spec_prefill_forced(std::span<const int32_t> feed_tokens, int pos0,
                                       bool record_taps, bool wants_logits, CancelToken c,
                                       draft::Drafter* d);
@@ -530,6 +531,7 @@ class Model final : public models::Model {
     const uint16_t* spec_last_taps_dev_ = nullptr;
     int spec_last_ctx_preproj_rows_ = 0;
     int spec_last_next_gdn_bank_ = 0;
+    int spec_last_batch_armed_rows_ = 0;
     bool spec_last_used_deferred_ = false;
     bool spec_last_step_committed_modifiers_ = false;
     bool spec_tree_meta_queued_ = false;

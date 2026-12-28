@@ -25,10 +25,33 @@ namespace {
 
 constexpr std::size_t k_solo_align_bytes = 256;
 
+struct SpillSettleScope {
+    models::SpillMoe* spill = nullptr;
+
+    ~SpillSettleScope() noexcept {
+        if (spill != nullptr) {
+            try {
+                spill->settle_accepted(0);
+            } catch (...) {
+            }
+        }
+    }
+};
+
 }  // namespace
 
 MtpHost::MtpHost(MtpOps ops, int max_ctx_tokens, Stream stream)
     : ops_(ops), max_ctx_tokens_(std::max(16, max_ctx_tokens)), init_stream_(stream) {
+    struct SelfGuard {
+        MtpOps* ops = nullptr;
+        ~SelfGuard() noexcept {
+            if (ops != nullptr && ops->destroy_self != nullptr && ops->self != nullptr) {
+                ops->destroy_self(ops->self);
+                ops->self = nullptr;
+            }
+        }
+    } self_guard{&ops_};
+
     SEPPIA_CHECK(ops_.config != nullptr && ops_.make_pool_spec != nullptr &&
                      ops_.emit_kv_only_slot != nullptr && ops_.emit_step != nullptr &&
                      ops_.scratch_ctx != nullptr,
@@ -75,6 +98,7 @@ MtpHost::MtpHost(MtpOps ops, int max_ctx_tokens, Stream stream)
 
     batch_staging_.init(stream);
     init_pool(max_ctx_tokens_, 1, stream);
+    self_guard.ops = nullptr;
 }
 
 MtpHost::~MtpHost() noexcept {
@@ -201,17 +225,7 @@ void MtpHost::warm_slots(std::span<const int> slot_counts, int verify_row_cap, S
             ? ops_.graph_flags_for(ops_.self, steps, false, steps, draft_vocab, extra_bucket)
             : uint64_t{0};
     models::SpillMoe* const spill = ops_.spill_moe != nullptr ? ops_.spill_moe(ops_.self) : nullptr;
-    struct SpillWarmSettle {
-        models::SpillMoe* spill = nullptr;
-        ~SpillWarmSettle() noexcept {
-            if (spill != nullptr) {
-                try {
-                    spill->settle_accepted(0);
-                } catch (...) {
-                }
-            }
-        }
-    } spill_settle{spill};
+    SpillSettleScope spill_settle{spill};
     spill::Window spill_win(spill, stream);
     batch_staging_.warm_batch_graphs(
         draft_graphs_, slot_counts, k_base_buckets, slot_pool_, steps, vram_floor_bytes, stream,
@@ -557,6 +571,7 @@ draft::BatchProposeHandle MtpHost::propose_slots_begin(draft::Source source,
             : uint64_t{0};
 
     models::SpillMoe* const spill = ops_.spill_moe != nullptr ? ops_.spill_moe(ops_.self) : nullptr;
+    SpillSettleScope spill_settle{spill};
     spill::Window spill_win(spill, stream);
     if (c.embed_on_host) {
         SEPPIA_CHECK(ops_.stage_host_embed != nullptr && ops_.dev_embed_stage != nullptr,
@@ -738,6 +753,7 @@ draft::Proposal MtpHost::run_chain(int32_t anchor_token, int abs_pos0,
         ops_.dev_draft_tokens != nullptr ? ops_.dev_draft_tokens(ops_.self) : nullptr;
 
     models::SpillMoe* const spill = ops_.spill_moe != nullptr ? ops_.spill_moe(ops_.self) : nullptr;
+    SpillSettleScope spill_settle{spill};
     spill::Window spill_win(spill, stream);
     if (!c.embed_on_host) {
         nn::Ctx ctx = ops_.scratch_ctx(ops_.self, stream);
@@ -810,6 +826,7 @@ draft::Proposal MtpHost::propose(int32_t anchor_token, int token_pos, float temp
                               extra_bucket};
         models::SpillMoe* const spill =
             ops_.spill_moe != nullptr ? ops_.spill_moe(ops_.self) : nullptr;
+        SpillSettleScope spill_settle{spill};
         spill::Window spill_win(spill, stream);
         model::replay_or_emit(draft_graphs_, key, stream, perf::state().spec_graph,
                               "mtp_graph_fallback", "spec::MtpHost: solo propose graph failed",
@@ -888,6 +905,7 @@ draft::Proposal MtpHost::advance(std::span<const int32_t> verified_tokens, const
                               anchor_h.data};
         models::SpillMoe* const spill =
             ops_.spill_moe != nullptr ? ops_.spill_moe(ops_.self) : nullptr;
+        SpillSettleScope spill_settle{spill};
         spill::Window spill_win(spill, stream);
         model::replay_or_emit(
             draft_graphs_, key, stream, perf::state().spec_graph, "mtp_graph_fallback",

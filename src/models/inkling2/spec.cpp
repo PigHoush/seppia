@@ -1019,8 +1019,15 @@ struct Model::SpecHooks {
                            (m->tree_spec_.bound_prop == drafter.native_tree_proposal_dev()) &&
                            (m->tree_spec_.record_host.data() != nullptr);
 
-        m->prepare_spec_graphs(s->use_greedy_switch, s->use_tree_spec, s->use_device_overlap,
-                               forced, s->widths, fixed_prop, *s->drafter, s->dev_blk, s->stream);
+        try {
+            m->prepare_spec_graphs(s->use_greedy_switch, s->use_tree_spec, s->use_device_overlap,
+                                   forced, s->widths, fixed_prop, *s->drafter, s->dev_blk,
+                                   s->stream);
+        } catch (...) {
+            s->use_greedy_switch = false;
+            s->use_tree_spec = false;
+            s->use_device_overlap = false;
+        }
 
         spec::VerifyCaps caps = spec::VerifyCaps::none;
         if (drafter.supports_tree_mode() && m->has_width(k_inkling2_max_tree_nodes) &&
@@ -1047,7 +1054,12 @@ struct Model::SpecHooks {
     }
 
     static void on_spec_exit(void* p) noexcept {
-        static_cast<SpecSession*>(p)->wait_pending_tree_commit();
+        auto* s = static_cast<SpecSession*>(p);
+        try {
+            s->wait_pending_tree_commit();
+        } catch (...) {
+            s->tree_commit_pending = false;
+        }
     }
 
     static bool allow_branching_tree(void* p, int pos) noexcept {

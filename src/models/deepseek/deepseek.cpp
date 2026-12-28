@@ -1684,14 +1684,23 @@ spec::VerifyStepOutcome Model::spec_verify_step(const spec::VerifyStepRequest& r
 
     const int emitted_cnt = std::clamp(*spec_out_accepted_host_, 1, m);
     spec::VerifyStepOutcome out{};
-    out.accepted = emitted_cnt - 1;
     out.verified_rows = m;
+    out.taps_dev = reinterpret_cast<const uint16_t*>(state_->taps_dev.data());
+    if (req.is_forced) {
+        if (!spec::match_forced_draft(req.tokens, n_draft, req.forced_tokens, req.generated_tokens,
+                                      out)) {
+            out.next_token = spec_out_tokens_host_[out.accepted];
+            out.emitted[static_cast<std::size_t>(out.accepted)] = out.next_token;
+            out.emitted_filled = true;
+        }
+        return out;
+    }
+    out.accepted = emitted_cnt - 1;
     out.emitted_filled = true;
     for (int i = 0; i < emitted_cnt; ++i) {
         out.emitted[static_cast<std::size_t>(i)] = spec_out_tokens_host_[i];
     }
     out.next_token = spec_out_tokens_host_[out.accepted];
-    out.taps_dev = reinterpret_cast<const uint16_t*>(state_->taps_dev.data());
     if (req.sampling.temperature > 0.0f) {
         out.rng_counter_after = req.rng.counter + static_cast<uint64_t>(emitted_cnt);
     }

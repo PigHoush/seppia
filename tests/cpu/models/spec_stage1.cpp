@@ -649,6 +649,30 @@ void test_suffix_hybrid_drafter_unified() {
     SEPPIA_TEST_EQ(hybrid.inner().override_calls, 1);
 }
 
+void test_forced_mode_with_draft_tokens() {
+    {
+        const std::array<int32_t, 4> req_toks{10, 20, 30, 99};
+        const std::array<int32_t, 5> forced{10, 20, 30, 40, 50};
+        VerifyStepOutcome out{};
+        SEPPIA_TEST_CHECK(match_forced_draft(req_toks, 3, forced, 1, out));
+        SEPPIA_TEST_EQ(out.accepted, 2);
+        SEPPIA_TEST_EQ(out.next_token, 40);
+        SEPPIA_TEST_CHECK(out.emitted_filled);
+        SEPPIA_TEST_EQ(out.emitted[0], 20);
+        SEPPIA_TEST_EQ(out.emitted[1], 30);
+        SEPPIA_TEST_EQ(out.emitted[2], 40);
+    }
+    {
+        const std::array<int32_t, 4> req_toks{10, 20, 30, 40};
+        const std::array<int32_t, 3> forced{10, 20, 30};
+        VerifyStepOutcome out{};
+        SEPPIA_TEST_CHECK(!match_forced_draft(req_toks, 3, forced, 1, out));
+        SEPPIA_TEST_EQ(out.accepted, 2);
+        SEPPIA_TEST_EQ(out.emitted[0], 20);
+        SEPPIA_TEST_EQ(out.emitted[1], 30);
+    }
+}
+
 }  // namespace
 }  // namespace seppia
 
@@ -662,5 +686,6 @@ int main() {
     seppia::test_batch_step_plan_and_packed_draft_inputs();
     seppia::test_mtp_kv_scratch_probe_tokens_complete();
     seppia::test_suffix_hybrid_drafter_unified();
+    seppia::test_forced_mode_with_draft_tokens();
     return 0;
 }

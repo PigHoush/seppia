@@ -293,9 +293,13 @@ struct SpecSession {
 
     static void on_spec_exit(void* self) noexcept {
         auto& s = *static_cast<SpecSession*>(self);
-        s.rt.sync_pending_draft_prompt();
-        s.rt.flush_pending_gdn_if_needed(s.rt.stream_.get());
-        s.rt.drain_ple_staging();
+        try {
+            s.rt.sync_pending_draft_prompt();
+            s.rt.flush_pending_gdn_if_needed(s.rt.stream_.get());
+            s.rt.drain_ple_staging();
+        } catch (...) {
+            if (s.rt.state_) s.rt.state_->pending_gdn.reset();
+        }
     }
 
     static PrefillResult prefill_forced(void* self, std::span<const int32_t> feed_tokens,

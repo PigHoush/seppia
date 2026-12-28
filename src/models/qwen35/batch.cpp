@@ -813,34 +813,25 @@ spec::VerifyStepOutcome Model::spec_verify_step(const spec::VerifyStepRequest& r
     };
     const BatchResult br = step_batch(breq);
     spec_last_step_committed_modifiers_ = true;
+    spec_last_batch_armed_rows_ =
+        !br.slot_accepted_tokens.empty() ? std::clamp(br.slot_accepted_tokens[0], 1, req.m) : 1;
     harvest_meta(outcome);
 
     if (req.is_forced && k_draft > 0) {
-        int acc = 0;
-        const int base = req.generated_tokens;
-        while (acc < k_draft &&
-               static_cast<std::size_t>(base + acc) < req.forced_tokens.size() &&
-               req.tokens[static_cast<std::size_t>(acc + 1)] ==
-                   req.forced_tokens[static_cast<std::size_t>(base + acc)]) {
-            outcome.emitted[static_cast<std::size_t>(acc)] =
-                req.tokens[static_cast<std::size_t>(acc + 1)];
-            ++acc;
+        if (!spec::match_forced_draft(req.tokens, k_draft, req.forced_tokens, req.generated_tokens,
+                                      outcome)) {
+            const int idx = std::min(outcome.accepted,
+                                     std::max(0, static_cast<int>(br.sampled_tokens.size()) - 1));
+            outcome.next_token = br.sampled_tokens[static_cast<std::size_t>(idx)];
+            outcome.emitted[static_cast<std::size_t>(outcome.accepted)] = outcome.next_token;
+            outcome.emitted_filled = true;
         }
-        const int32_t next_tok =
-            static_cast<std::size_t>(base + acc) < req.forced_tokens.size()
-                ? req.forced_tokens[static_cast<std::size_t>(base + acc)]
-                : br.sampled_tokens[0];
-        outcome.accepted = acc;
-        outcome.next_token = next_tok;
-        outcome.emitted[static_cast<std::size_t>(acc)] = next_tok;
-        outcome.emitted_filled = true;
         outcome.was_graph_capture = br.was_graph_capture;
         outcome.taps_dev = br.verified_taps_bf16_dev;
         return outcome;
     }
 
-    const int raw_acc =
-        !br.slot_accepted_tokens.empty() ? std::clamp(br.slot_accepted_tokens[0], 1, req.m) : 1;
+    const int raw_acc = spec_last_batch_armed_rows_;
     outcome.accepted = raw_acc - 1;
     outcome.emitted_filled = true;
     for (int i = 0; i < raw_acc; ++i) {
@@ -864,7 +855,7 @@ void Model::spec_commit_or_rollback(const spec::StateCommit& sc) {
         }
         if (sc.is_terminal) flush_pending_gdn_if_needed(stream);
     } else if (pending_gdn_.batch_active()) {
-        if (sc.truncated) {
+        if (sc.truncated || sc.keep_rows != spec_last_batch_armed_rows_) {
             std::array<kernels::SlotInput, 1> s0{pending_gdn_.batch_slots()[0]};
             std::array<int32_t, 1> a0{sc.keep_rows};
             kernels::SlotTreeCommit c0{};
@@ -938,6 +929,18 @@ PrefillResult Model::spec_prefill_forced(std::span<const int32_t> feed_tokens, i
                    d);
 }
 
+void Model::reset_spec_session_state(draft::Drafter* d) noexcept {
+    active_spec_drafter_ = d;
+    spec_tree_meta_queued_ = false;
+    spec_last_step_committed_modifiers_ = false;
+    spec_last_used_deferred_ = false;
+    spec_last_next_gdn_bank_ = 0;
+    spec_last_batch_armed_rows_ = 0;
+    spec_last_ctx_preproj_rows_ = 0;
+    spec_last_taps_dev_ = nullptr;
+    if (d == nullptr) spec_has_before_round_hook_ = false;
+}
+
 SpecStats Model::run_spec_decode(const float* first_logits_dev, int start_pos, int max_new_tokens,
                                  const Sampling& sampling, std::span<const int32_t> stop_ids,
                                  draft::Drafter& drafter,
@@ -1009,23 +1012,16 @@ SpecStats Model::run_spec_decode(const float* first_logits_dev, int start_pos, i
     target.on_spec_enter = [](void* p, int, draft::Drafter& d) {
         auto* self = static_cast<Model*>(p);
         self->flush_pending_gdn_if_needed(self->stream_.get());
-        self->active_spec_drafter_ = &d;
-        self->spec_tree_meta_queued_ = false;
-        self->spec_last_step_committed_modifiers_ = false;
-        self->spec_last_used_deferred_ = false;
-        self->spec_last_next_gdn_bank_ = 0;
-        self->spec_last_ctx_preproj_rows_ = 0;
-        self->spec_last_taps_dev_ = nullptr;
+        self->reset_spec_session_state(&d);
     };
     target.on_spec_exit = [](void* p) noexcept {
         auto* self = static_cast<Model*>(p);
-        self->flush_pending_gdn_if_needed(self->stream_.get());
-        self->active_spec_drafter_ = nullptr;
-        self->spec_tree_meta_queued_ = false;
-        self->spec_last_step_committed_modifiers_ = false;
-        self->spec_last_ctx_preproj_rows_ = 0;
-        self->spec_last_taps_dev_ = nullptr;
-        self->spec_has_before_round_hook_ = false;
+        try {
+            self->flush_pending_gdn_if_needed(self->stream_.get());
+        } catch (...) {
+            self->pending_gdn_.reset();
+        }
+        self->reset_spec_session_state(nullptr);
     };
     target.queue_tree_meta = [](void* p, const draft::Proposal& prop) {
         auto* self = static_cast<Model*>(p);

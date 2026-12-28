@@ -1567,8 +1567,14 @@ void SpillMoe::begin_window(Stream compute_stream) {
     cuda::DeviceGuard dev_guard(impl.cfg.device_id);
 
     if (impl.log_in_flight) {
-        cuda::sync_download(impl.log_done_ev);
         impl.log_in_flight = false;
+        if (impl.active_window) {
+            impl.active_window.commit(impl.log_done_ev);
+        } else {
+            cuda::sync_download(impl.log_done_ev);
+        }
+    } else if (impl.active_window) {
+        impl.active_window.commit_stream(compute_stream);
     }
 
     bool any_dirty = false;

@@ -392,6 +392,11 @@ class SuffixHybridDrafter final : public SuffixHybridMixin<Inner> {
             const int neural_kd = active_neural_steps();
             if (this->should_bypass_with_suffix(m, 0.55, neural_kd, cfg_.default_suf_ms,
                                                 cfg_.default_neural_ms)) {
+                if constexpr (requires(Inner& in) {
+                                  in.commit_pending_kv(anchor_token, token_pos - 1, stream);
+                              }) {
+                    this->inner_.commit_pending_kv(anchor_token, token_pos - 1, stream);
+                }
                 if constexpr (requires(Inner& in, std::span<const int32_t> toks) {
                                   in.override_proposal(toks, stream);
                               }) {

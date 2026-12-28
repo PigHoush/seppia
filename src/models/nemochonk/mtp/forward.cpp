@@ -1074,8 +1074,11 @@ std::unique_ptr<draft::Drafter> make_mtp_drafter(Model& rt, const draft::Setting
                                                  int max_ctx_tokens) {
     auto backend = std::make_unique<MtpBackend>(rt, settings, max_ctx_tokens);
     MtpBackend* raw = backend.get();
-    auto host =
-        std::make_unique<spec::MtpHost>(raw->make_ops(), std::max(max_ctx_tokens, 64), rt.stream());
+    spec::MtpOps ops = raw->make_ops();
+    const auto destroy_fn = ops.destroy_self;
+    ops.destroy_self = nullptr;
+    auto host = std::make_unique<spec::MtpHost>(ops, std::max(max_ctx_tokens, 64), rt.stream());
+    host->ops().destroy_self = destroy_fn;
     backend.release();
     raw->bind_host(host.get());
     return host;
@@ -1089,10 +1092,13 @@ std::unique_ptr<draft::Drafter> make_mtp_hybrid_drafter(Model& rt, const draft::
     };
     auto backend = std::make_unique<MtpBackend>(rt, settings, max_ctx_tokens);
     MtpBackend* raw = backend.get();
+    spec::MtpOps ops = raw->make_ops();
+    const auto destroy_fn = ops.destroy_self;
+    ops.destroy_self = nullptr;
     auto drafter = std::make_unique<spec::SuffixHybridDrafter<spec::MtpHost>>(
         "NemoChonk MTP+Suffix hybrid drafter", "nemochonk_mtp_hybrid", k_hybrid_cfg, settings,
-        std::max(max_ctx_tokens, 64), 0, raw->make_ops(), std::max(max_ctx_tokens, 64),
-        rt.stream());
+        std::max(max_ctx_tokens, 64), 0, ops, std::max(max_ctx_tokens, 64), rt.stream());
+    drafter->inner().ops().destroy_self = destroy_fn;
     backend.release();
     raw->bind_host(&drafter->inner());
     return drafter;

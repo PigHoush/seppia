@@ -391,13 +391,21 @@ void MtpState::wait_sample_stage() {
     }
 }
 
-MtpDrafter::MtpDrafter(spec::MtpOps ops, int max_ctx_tokens, Stream stream)
-    : host_(ops, max_ctx_tokens, stream) {
-    static_cast<MtpState*>(host_.ops().self)->bind_host(&host_);
+MtpDrafter::MtpDrafter(std::unique_ptr<MtpState> state, int max_ctx_tokens, Stream stream)
+    : host_(
+          [&] {
+              spec::MtpOps ops = make_mtp_ops(state.get());
+              ops.destroy_self = nullptr;
+              return ops;
+          }(),
+          max_ctx_tokens, stream) {
+    host_.ops().destroy_self = [](void* p) noexcept { delete static_cast<MtpState*>(p); };
+    MtpState* const raw = state.release();
+    raw->bind_host(&host_);
 }
 
 MtpDrafter::MtpDrafter(Model& rt, const draft::Settings& settings, int max_ctx_tokens)
-    : MtpDrafter(make_mtp_ops(new MtpState(rt, settings, max_ctx_tokens)), max_ctx_tokens,
+    : MtpDrafter(std::make_unique<MtpState>(rt, settings, max_ctx_tokens), max_ctx_tokens,
                  rt.stream()) {}
 
 int MtpDrafter::max_ctx() const noexcept {
@@ -421,7 +429,9 @@ std::unique_ptr<draft::Drafter> make_mtp_drafter(Model& rt, draft::Kind kind,
         MtpState* const state_ptr = state.get();
         const int max_steps = state_ptr->max_steps_;
         const int32_t placeholder_id = state_ptr->image_token_id();
-        const spec::MtpOps ops = make_mtp_ops(state.release());
+        spec::MtpOps ops = make_mtp_ops(state_ptr);
+        const auto destroy_fn = ops.destroy_self;
+        ops.destroy_self = nullptr;
         spec::HybridConfig hcfg{};
         hcfg.allow_stochastic_suffix = true;
         hcfg.min_t1_suffix_len = k_mtp_suffix_t1_min_len;
@@ -435,6 +445,8 @@ std::unique_ptr<draft::Drafter> make_mtp_drafter(Model& rt, draft::Kind kind,
         auto drafter = std::make_unique<spec::SuffixHybridDrafter<spec::MtpHost>>(
             name, "seppia.qwen4.hybrid_mtp.v1", hcfg, settings, max_ctx_tokens, placeholder_id, ops,
             max_ctx_tokens, rt.stream());
+        drafter->inner().ops().destroy_self = destroy_fn;
+        state.release();
         state_ptr->bind_host(&drafter->inner());
         return drafter;
     }

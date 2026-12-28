@@ -296,8 +296,8 @@ struct NemochonkSpecOps {
             return out;
         }
 
-        if (req.is_forced && k_draft == 0) {
-            out.next_token = req.forced_tokens[static_cast<std::size_t>(req.generated_tokens)];
+        if (req.is_forced && spec::match_forced_draft(req.tokens, k_draft, req.forced_tokens,
+                                                      req.generated_tokens, out)) {
             return out;
         }
 
@@ -343,6 +343,12 @@ struct NemochonkSpecOps {
                                    m.sampler_.slot_accepted_tokens_dev(), sizeof(int32_t),
                                    cudaMemcpyDeviceToHost, s));
         cuda::sync_download(s);
+        if (req.is_forced) {
+            out.next_token = st.host_out_token_pinned[out.accepted];
+            out.emitted[static_cast<std::size_t>(out.accepted)] = out.next_token;
+            out.emitted_filled = true;
+            return out;
+        }
         acc_count = std::clamp(st.host_batch_tokens_pinned[0], 1, rows);
         out.accepted = acc_count - 1;
         out.next_token = st.host_out_token_pinned[acc_count - 1];

@@ -2031,7 +2031,7 @@ weights::Expert Loader::load_moe_experts(const MoeLoadSpec& spec) {
             ex.w2_factor = upload_expert_factors(down_s2, pfx + "w2_factor");
             ex.w13_format = weights::ExpertFormat::nvfp4;
             ex.w2_format = weights::ExpertFormat::nvfp4;
-            ex.gate_up = weights::GateUpLayout::split;
+            ex.gate_up = weights::GateUpLayout::interleaved;
             return ex;
         }
         if (bundle_.contains(pfx + "0.gate_proj.weight")) {

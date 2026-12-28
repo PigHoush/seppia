@@ -241,6 +241,28 @@ static_assert(!std::is_polymorphic_v<Verify>);
 
 void bind_sampler_slot0(Target& target, models::Sampler& sampler, int64_t logits_stride_elems = 0);
 
+inline bool match_forced_draft(std::span<const int32_t> tokens, int k_draft,
+                               std::span<const int32_t> forced_tokens, int generated_tokens,
+                               VerifyStepOutcome& out) noexcept {
+    int acc = 0;
+    const int base = std::max(0, generated_tokens);
+    const int lim = std::min(std::max(0, k_draft), std::max(0, static_cast<int>(tokens.size()) - 1));
+    while (acc < lim && static_cast<std::size_t>(base + acc) < forced_tokens.size() &&
+           tokens[static_cast<std::size_t>(acc + 1)] ==
+               forced_tokens[static_cast<std::size_t>(base + acc)]) {
+        out.emitted[static_cast<std::size_t>(acc)] = tokens[static_cast<std::size_t>(acc + 1)];
+        ++acc;
+    }
+    out.accepted = acc;
+    if (static_cast<std::size_t>(base + acc) < forced_tokens.size()) {
+        out.next_token = forced_tokens[static_cast<std::size_t>(base + acc)];
+        out.emitted[static_cast<std::size_t>(acc)] = out.next_token;
+        out.emitted_filled = true;
+        return true;
+    }
+    return false;
+}
+
 struct GqaCommitTarget {
     kv::Format format = kv::Format::int8;
     int num_full_layers = 0;

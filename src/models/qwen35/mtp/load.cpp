@@ -314,7 +314,9 @@ std::unique_ptr<draft::Drafter> make_mtp_drafter(Model& rt, draft::Kind kind,
     const int eff_ctx = std::max({16, max_ctx_tokens, rt.max_ctx_tokens()});
     auto backend = std::make_unique<MtpBackend>(rt, settings);
     MtpBackend* raw = backend.get();
-    spec::MtpOps ops = backend.release()->make_ops();
+    spec::MtpOps ops = raw->make_ops();
+    const auto destroy_fn = ops.destroy_self;
+    ops.destroy_self = nullptr;
 
     if (kind == draft::Kind::hybrid) {
         const int steps = resolve_mtp_steps(settings);
@@ -332,11 +334,15 @@ std::unique_ptr<draft::Drafter> make_mtp_drafter(Model& rt, draft::Kind kind,
         auto hybrid = std::make_unique<spec::SuffixHybridDrafter<spec::MtpHost>>(
             "Qwen3.5 MTP + Suffix drafter", "seppia.qwen35.hybrid_mtp.v1", hcfg, settings, eff_ctx,
             placeholder_id, ops, eff_ctx, rt.stream());
+        hybrid->inner().ops().destroy_self = destroy_fn;
+        backend.release();
         raw->bind_host(&hybrid->inner());
         return hybrid;
     }
 
     auto host = std::make_unique<spec::MtpHost>(ops, eff_ctx, rt.stream());
+    host->ops().destroy_self = destroy_fn;
+    backend.release();
     raw->bind_host(host.get());
     return host;
 }
