@@ -89,12 +89,6 @@ std::size_t Model::measure_prefill_scratch_bytes(int target) const {
                 0, state_->dev_logits, nullptr, 0);
             need = std::max(need, m.total_bytes());
         }
-        if (mtp_drafter_ != nullptr) {
-            nn::Ctx mm = nn::Ctx::measure();
-            mtp_drafter_->emit_single_step(mm, nullptr, nullptr, p, 0, nullptr, true, true, nullptr,
-                                           nullptr, nullptr, false);
-            need = std::max(need, mm.total_bytes());
-        }
     }
     return need;
 }

@@ -145,10 +145,6 @@ Model::~Model() noexcept {
         if (state_->shared_stream_.get() != nullptr) {
             cuda::drain_teardown(state_->shared_stream_.get());
         }
-        if (state_->flush_h2d_in_flight && state_->ev_flush_h2d_done) {
-            cuda::drain_teardown(state_->ev_flush_h2d_done);
-            state_->flush_h2d_in_flight = false;
-        }
         if (stream_.get() != nullptr) {
             cuda::clear_l2_access_window(stream_.get());
         }
@@ -156,7 +152,6 @@ Model::~Model() noexcept {
     }
     if (stream_.get() != nullptr) {
         step_graphs_.clear(stream_.get());
-        mtp_graphs_.clear(stream_.get());
         if (weights_ != nullptr) {
             report_moe_cache_stats(*weights_, stream_.get());
         }

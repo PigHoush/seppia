@@ -1511,24 +1511,9 @@ void Model::emit_step_body(nn::Ctx& c, const model::StepKey& key, int rows, int 
     }
 
     if (!c.is_measuring() && kv::is_sealed(kv_.format) && !is_prefill && state_->num_dsa > 0 &&
-        (key.flags & (k_step_tree_verify | k_step_defer_gdp)) == 0) {
-        if (slots_dev == nullptr) {
-            kernels::attn::GqaSealStep st_seal{
-                .format = kv_.format,
-                .pos = pos_dev,
-                .m = rows,
-                .layers = state_->num_dsa,
-                .block_table = block_table,
-                .max_pages = max_pages,
-                .shape = make_gqa_shape(model_),
-            };
-            std::copy_n(kv_.k_ptrs.data(), state_->num_dsa, st_seal.k_cache);
-            std::copy_n(kv_.v_ptrs.data(), state_->num_dsa, st_seal.v_cache);
-            std::copy_n(kv_.aux_ptrs.data(), state_->num_dsa, st_seal.aux_cache);
-            std::copy_n(kv_.k_win_ptrs.data(), state_->num_dsa, st_seal.k_win);
-            std::copy_n(kv_.v_win_ptrs.data(), state_->num_dsa, st_seal.v_win);
-            kernels::attn::gqa_seal_step(st_seal, c.stream);
-        }
+        slots_dev == nullptr && (key.flags & (k_step_tree_verify | k_step_defer_gdp)) == 0) {
+        spec::commit_gqa_solo(make_gqa_commit_target(), pos0, pos_dev, rows, false, true, nullptr,
+                              block_table, max_pages, c.stream);
     }
 
     if (!c.is_measuring()) {
@@ -1601,17 +1586,6 @@ void Model::measure_and_alloc_decode_scratch() {
             }
         }
     }
-    if (mtp_drafter_ != nullptr) {
-        for (int r : {1, k_max_decode_m}) {
-            for (bool sp : {false, true}) {
-                nn::Ctx m = nn::Ctx::measure();
-                mtp_drafter_->emit_single_step(m, nullptr, nullptr, r, 0, nullptr, false, sp,
-                                               nullptr, state_->dev_logits, state_->dev_argmax,
-                                               false);
-                peak = std::max(peak, m.total_bytes());
-            }
-        }
-    }
     const std::size_t alloc_bytes = std::max<std::size_t>(peak, 4096);
     if (state_->decode_scratch.capacity_bytes() < alloc_bytes) {
         state_->decode_scratch.resize(alloc_bytes, stream_.get());
@@ -1621,11 +1595,9 @@ void Model::measure_and_alloc_decode_scratch() {
 void Model::run_or_replay_step(const model::StepKey& key,
                                const std::function<void(nn::Ctx&)>& emit) {
     Stream s = stream_.get();
-    const bool is_mtp = (key.step_kind == k_step_kind_mtp_propose);
     const bool is_spec_metric =
-        (key.step_kind == static_cast<uint8_t>(model::StepKind::wide_verify) || is_mtp);
-    const bool use_spill =
-        weights_->spill_moe != nullptr && (!is_mtp || weights_->mtp_spill_index >= 0);
+        (key.step_kind == static_cast<uint8_t>(model::StepKind::wide_verify));
+    const bool use_spill = (weights_->spill_moe != nullptr);
     const model::StepRunConfig run_cfg{
         .stream = s,
         .allow_graph = !layer_dump_cb_,
@@ -1635,21 +1607,16 @@ void Model::run_or_replay_step(const model::StepKey& key,
         .q8_workspace_bytes = state_->q8_workspace.bytes(),
         .kv_resident = &kv_.resident,
         .spill_moe = use_spill ? weights_->spill_moe.get() : nullptr,
-        .pending_spill_settle_rows =
-            (!is_mtp && use_spill) ? &state_->pending_spill_settle_rows : nullptr,
-        .next_spill_settle_rows =
-            (!is_mtp && use_spill) ? std::max(1, static_cast<int>(key.bucket_rows)) : 0,
+        .pending_spill_settle_rows = use_spill ? &state_->pending_spill_settle_rows : nullptr,
+        .next_spill_settle_rows = use_spill ? std::max(1, static_cast<int>(key.bucket_rows)) : 0,
         .fallback_note_tag = "decode_graph_fallback",
         .fallback_reason = "nemochonk: step graph capture failed",
     };
-    auto emit_body = [&] {
+    const model::GraphCaptureResult res = model::run_step_graph(step_graphs_, key, run_cfg, [&] {
         nn::Ctx c = nn::Ctx::over(state_->decode_scratch.data(),
                                   state_->decode_scratch.capacity_bytes(), s);
         emit(c);
-    };
-    const model::GraphCaptureResult res =
-        is_mtp ? model::run_step_graph(mtp_graphs_, key, run_cfg, emit_body)
-               : model::run_step_graph(step_graphs_, key, run_cfg, emit_body);
+    });
     if (res.status == model::GraphReplay::captured) ++step_graph_captures_;
 }
 
