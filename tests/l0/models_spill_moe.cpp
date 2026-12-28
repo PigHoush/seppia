@@ -257,7 +257,7 @@ void test_hybrid_vs_resident_parity_and_graph_replay(GpuCtx& ctx, bool fast) {
                                 static_cast<const float*>(d_wts.data()),
                                 static_cast<float*>(d_out_ref.data()), act_buf, ws_buf, cnt_buf);
 
-        spill->begin_window(ctx.stream.get());
+        spill->start_window(ctx.stream.get());
         spill->record_layer_ring(0, m, static_cast<const int32_t*>(d_ids.data()),
                                  static_cast<int32_t*>(d_slot_ids.data()),
                                  static_cast<const uint16_t*>(d_x.data()), ctx.stream.get(), false);
@@ -331,7 +331,7 @@ void test_hybrid_vs_resident_parity_and_graph_replay(GpuCtx& ctx, bool fast) {
 
     const int reps = fast ? 4 : 16;
     for (int r = 0; r < reps; ++r) {
-        spill->begin_window(ctx.stream.get());
+        spill->start_window(ctx.stream.get());
         CUDA_CHECK(cudaGraphLaunch(exec, ctx.stream.get()));
         spill->after_graph_launch(ctx.stream.get());
         spill->settle_accepted(gm);
@@ -376,7 +376,7 @@ void test_pinned_ring_wraparound_and_2hit_promotion(GpuCtx& ctx) {
         std::vector<int32_t> one_miss = {0, 1, 2, 11, 0, 1, 2, 15, 0, 1, 2, 15, 0, 1, 2, 15};
         CUDA_CHECK(cudaMemcpyAsync(d_ids.data(), one_miss.data(), one_miss.size() * sizeof(int32_t),
                                    cudaMemcpyHostToDevice, ctx.stream.get()));
-        spill->begin_window(ctx.stream.get());
+        spill->start_window(ctx.stream.get());
         spill->record_layer_ring(0, 4, static_cast<const int32_t*>(d_ids.data()),
                                  static_cast<int32_t*>(d_slot_ids.data()),
                                  static_cast<const uint16_t*>(d_x.data()), ctx.stream.get(), false);
@@ -392,7 +392,7 @@ void test_pinned_ring_wraparound_and_2hit_promotion(GpuCtx& ctx) {
         spill->after_graph_launch(ctx.stream.get());
         spill->settle_accepted(1);
         cuda::sync_setup(ctx.stream.get());
-        spill->begin_window(ctx.stream.get());
+        spill->start_window(ctx.stream.get());
         spill->settle_accepted(0);
         SEPPIA_TEST_EQ(spill->stats().promotions, uint64_t{0});
     }
@@ -402,7 +402,7 @@ void test_pinned_ring_wraparound_and_2hit_promotion(GpuCtx& ctx) {
         std::vector<int32_t> h_ids = {0, 1, 2, cold, 0, 1, 2, 15, 0, 1, 2, 15, 0, 1, 2, 15};
         CUDA_CHECK(cudaMemcpyAsync(d_ids.data(), h_ids.data(), h_ids.size() * sizeof(int32_t),
                                    cudaMemcpyHostToDevice, ctx.stream.get()));
-        spill->begin_window(ctx.stream.get());
+        spill->start_window(ctx.stream.get());
         spill->record_layer_ring(0, 4, static_cast<const int32_t*>(d_ids.data()),
                                  static_cast<int32_t*>(d_slot_ids.data()),
                                  static_cast<const uint16_t*>(d_x.data()), ctx.stream.get(), false);
@@ -419,7 +419,7 @@ void test_pinned_ring_wraparound_and_2hit_promotion(GpuCtx& ctx) {
         spill->settle_accepted(1);
     }
     cuda::sync_setup(ctx.stream.get());
-    spill->begin_window(ctx.stream.get());
+    spill->start_window(ctx.stream.get());
     spill->settle_accepted(0);
 
     const SpillStats st = spill->stats();
@@ -431,7 +431,7 @@ void test_prefill_crossover_staged_parity_and_pe128(GpuCtx& ctx) {
     auto spill = SpillMoe::create(syn.make_config(), ctx.facts, ctx.stream.get());
 
     {
-        auto inert = spill->begin_prefill(16, 0, ctx.stream.get());
+        auto inert = spill->start_prefill(16, 0, ctx.stream.get());
         SEPPIA_TEST_CHECK(!inert.is_staged());
     }
 
@@ -465,11 +465,14 @@ void test_prefill_crossover_staged_parity_and_pe128(GpuCtx& ctx) {
 
     weights::PrefillMissStage dummy_stage{};
     nn::Ctx m_staged = nn::Ctx::measure();
-    moe_sp0.prefill(m_staged, nn::Tensor<const __nv_bfloat16>{nullptr, tokens, syn.hidden},
-                    static_cast<const float*>(d_logits.data()),
-                    nn::Tensor<__nv_bfloat16>{nullptr, tokens, syn.hidden}, {}, nullptr,
-                    RouterScore::softmax, nullptr, &dummy_stage,
-                    static_cast<int32_t*>(d_top_idx.data()));
+    moe_sp0.prefill(m_staged, nn::MoePrefillArgs{
+                                  .x = {nullptr, tokens, syn.hidden},
+                                  .router_logits = static_cast<const float*>(d_logits.data()),
+                                  .out = {nullptr, tokens, syn.hidden},
+                                  .score = RouterScore::softmax,
+                                  .prefill_miss_stage = &dummy_stage,
+                                  .top_idx_out = static_cast<int32_t*>(d_top_idx.data()),
+                              });
 
     const std::size_t scratch_bytes =
         math::align_up(m_staged.peak_bytes + (std::size_t{2} << 20), std::size_t{4096});
@@ -477,60 +480,64 @@ void test_prefill_crossover_staged_parity_and_pe128(GpuCtx& ctx) {
 
     {
         nn::Ctx c = nn::Ctx::over(scratch.data(), scratch.capacity_bytes(), ctx.stream.get());
-        moe_ref.prefill(c,
-                        nn::Tensor<const __nv_bfloat16>{
-                            reinterpret_cast<const __nv_bfloat16*>(d_x.data()), tokens, syn.hidden},
-                        static_cast<const float*>(d_logits.data()),
-                        nn::Tensor<__nv_bfloat16>{reinterpret_cast<__nv_bfloat16*>(d_out_ref.data()),
-                                                  tokens, syn.hidden},
-                        {}, nullptr, RouterScore::softmax);
+        moe_ref.prefill(c, nn::MoePrefillArgs{
+                               .x = {reinterpret_cast<const __nv_bfloat16*>(d_x.data()), tokens,
+                                     syn.hidden},
+                               .router_logits = static_cast<const float*>(d_logits.data()),
+                               .out = {reinterpret_cast<__nv_bfloat16*>(d_out_ref.data()), tokens,
+                                       syn.hidden},
+                               .score = RouterScore::softmax,
+                           });
     }
 
     {
-        auto guard = spill->begin_prefill(spill->crossover_tokens() + 64, 0, ctx.stream.get());
+        auto guard = spill->start_prefill(spill->crossover_tokens() + 64, 0, ctx.stream.get());
         SEPPIA_TEST_CHECK(guard.is_staged());
 
         const auto st0 = guard.stage_layer(0, ctx.stream.get());
         {
             nn::Ctx c = nn::Ctx::over(scratch.data(), scratch.capacity_bytes(), ctx.stream.get());
-            moe_sp0.prefill(
-                c,
-                nn::Tensor<const __nv_bfloat16>{reinterpret_cast<const __nv_bfloat16*>(d_x.data()),
-                                                tokens, syn.hidden},
-                static_cast<const float*>(d_logits.data()),
-                nn::Tensor<__nv_bfloat16>{reinterpret_cast<__nv_bfloat16*>(d_out_staged.data()),
-                                          tokens, syn.hidden},
-                {}, nullptr, RouterScore::softmax, nullptr, &st0,
-                static_cast<int32_t*>(d_top_idx.data()));
+            moe_sp0.prefill(c, nn::MoePrefillArgs{
+                                   .x = {reinterpret_cast<const __nv_bfloat16*>(d_x.data()), tokens,
+                                         syn.hidden},
+                                   .router_logits = static_cast<const float*>(d_logits.data()),
+                                   .out = {reinterpret_cast<__nv_bfloat16*>(d_out_staged.data()),
+                                           tokens, syn.hidden},
+                                   .score = RouterScore::softmax,
+                                   .prefill_miss_stage = &st0,
+                                   .top_idx_out = static_cast<int32_t*>(d_top_idx.data()),
+                               });
         }
         guard.record_pe128(0, tokens, static_cast<const int32_t*>(d_top_idx.data()),
                            ctx.stream.get());
 
         const auto st1 = guard.stage_layer(1, ctx.stream.get());
         nn::Ctx c1 = nn::Ctx::over(scratch.data(), scratch.capacity_bytes(), ctx.stream.get());
-        moe_sp1.prefill(
-            c1,
-            nn::Tensor<const __nv_bfloat16>{reinterpret_cast<const __nv_bfloat16*>(d_x.data()),
-                                            tokens, syn.hidden},
-            static_cast<const float*>(d_logits.data()),
-            nn::Tensor<__nv_bfloat16>{reinterpret_cast<__nv_bfloat16*>(d_out_staged.data()),
-                                      tokens, syn.hidden},
-            {}, nullptr, RouterScore::softmax, nullptr, &st1,
-            static_cast<int32_t*>(d_top_idx.data()));
+        moe_sp1.prefill(c1, nn::MoePrefillArgs{
+                                .x = {reinterpret_cast<const __nv_bfloat16*>(d_x.data()), tokens,
+                                      syn.hidden},
+                                .router_logits = static_cast<const float*>(d_logits.data()),
+                                .out = {reinterpret_cast<__nv_bfloat16*>(d_out_staged.data()),
+                                        tokens, syn.hidden},
+                                .score = RouterScore::softmax,
+                                .prefill_miss_stage = &st1,
+                                .top_idx_out = static_cast<int32_t*>(d_top_idx.data()),
+                            });
         guard.record_pe128(1, tokens, static_cast<const int32_t*>(d_top_idx.data()),
                            ctx.stream.get());
 
         const auto st0_chk = guard.stage_layer(0, ctx.stream.get());
         nn::Ctx c0 = nn::Ctx::over(scratch.data(), scratch.capacity_bytes(), ctx.stream.get());
-        moe_sp0.prefill(
-            c0,
-            nn::Tensor<const __nv_bfloat16>{reinterpret_cast<const __nv_bfloat16*>(d_x.data()),
-                                            tokens, syn.hidden},
-            static_cast<const float*>(d_logits.data()),
-            nn::Tensor<__nv_bfloat16>{reinterpret_cast<__nv_bfloat16*>(d_out_staged.data()),
-                                      tokens, syn.hidden},
-            {}, nullptr, RouterScore::softmax, nullptr, &st0_chk,
-            static_cast<int32_t*>(d_top_idx.data()));
+        moe_sp0.prefill(c0, nn::MoePrefillArgs{
+                                .x = {reinterpret_cast<const __nv_bfloat16*>(d_x.data()), tokens,
+                                      syn.hidden},
+                                .router_logits = static_cast<const float*>(d_logits.data()),
+                                .out = {reinterpret_cast<__nv_bfloat16*>(d_out_staged.data()),
+                                        tokens, syn.hidden},
+                                .score = RouterScore::softmax,
+                                .prefill_miss_stage = &st0_chk,
+                                .top_idx_out = static_cast<int32_t*>(d_top_idx.data()),
+                            });
     }
 
     std::vector<uint16_t> h_ref_u16(static_cast<std::size_t>(tokens * syn.hidden));
@@ -567,7 +574,7 @@ void test_prefill_crossover_staged_parity_and_pe128(GpuCtx& ctx) {
         CUDA_CHECK(cudaMemcpyAsync(d_wts_warm.data(), warm_wts.data(), sizeof(warm_wts),
                                    cudaMemcpyHostToDevice, ctx.stream.get()));
         const uint64_t misses_before = spill->stats().cpu_misses;
-        spill->begin_window(ctx.stream.get());
+        spill->start_window(ctx.stream.get());
         spill->record_layer_ring(0, 1, static_cast<const int32_t*>(d_ids_warm.data()),
                                  static_cast<int32_t*>(d_slot_warm.data()),
                                  static_cast<const uint16_t*>(d_x.data()), ctx.stream.get(), false);
@@ -641,7 +648,7 @@ void test_prefill_crossover_staged_parity_and_pe128(GpuCtx& ctx) {
                                            sizeof(uint16_t));
         }
         {
-            auto g4 = spill4->begin_prefill(spill4->crossover_tokens() + 64, 0, ctx.stream.get());
+            auto g4 = spill4->start_prefill(spill4->crossover_tokens() + 64, 0, ctx.stream.get());
             SEPPIA_TEST_CHECK(g4.is_staged());
             for (int l = 0; l < 4; ++l) {
                 const auto st = g4.stage_layer(l, ctx.stream.get());
@@ -649,28 +656,29 @@ void test_prefill_crossover_staged_parity_and_pe128(GpuCtx& ctx) {
                                     &ctx.paths, syn.shape};
                 nn::Ctx cl =
                     nn::Ctx::over(scratch.data(), scratch.capacity_bytes(), ctx.stream.get());
-                moe_l.prefill(
-                    cl,
-                    nn::Tensor<const __nv_bfloat16>{
-                        reinterpret_cast<const __nv_bfloat16*>(d_x.data()), tokens, syn.hidden},
-                    static_cast<const float*>(d_logits.data()),
-                    nn::Tensor<__nv_bfloat16>{reinterpret_cast<__nv_bfloat16*>(d_out4[l].data()),
+                moe_l.prefill(cl, nn::MoePrefillArgs{
+                                      .x = {reinterpret_cast<const __nv_bfloat16*>(d_x.data()),
+                                            tokens, syn.hidden},
+                                      .router_logits = static_cast<const float*>(d_logits.data()),
+                                      .out = {reinterpret_cast<__nv_bfloat16*>(d_out4[l].data()),
                                               tokens, syn.hidden},
-                    {}, nullptr, RouterScore::softmax, nullptr, &st,
-                    static_cast<int32_t*>(d_top_idx.data()));
+                                      .score = RouterScore::softmax,
+                                      .prefill_miss_stage = &st,
+                                      .top_idx_out = static_cast<int32_t*>(d_top_idx.data()),
+                                  });
             }
         }
         for (int l = 0; l < 4; ++l) {
             const nn::MoE moe_r{ref4[l], nullptr, nullptr, &ctx.facts, &ctx.paths, syn.shape};
             nn::Ctx cr = nn::Ctx::over(scratch.data(), scratch.capacity_bytes(), ctx.stream.get());
-            moe_r.prefill(
-                cr,
-                nn::Tensor<const __nv_bfloat16>{reinterpret_cast<const __nv_bfloat16*>(d_x.data()),
-                                                tokens, syn.hidden},
-                static_cast<const float*>(d_logits.data()),
-                nn::Tensor<__nv_bfloat16>{reinterpret_cast<__nv_bfloat16*>(d_out_ref.data()),
+            moe_r.prefill(cr, nn::MoePrefillArgs{
+                                  .x = {reinterpret_cast<const __nv_bfloat16*>(d_x.data()), tokens,
+                                        syn.hidden},
+                                  .router_logits = static_cast<const float*>(d_logits.data()),
+                                  .out = {reinterpret_cast<__nv_bfloat16*>(d_out_ref.data()),
                                           tokens, syn.hidden},
-                {}, nullptr, RouterScore::softmax);
+                                  .score = RouterScore::softmax,
+                              });
             CUDA_CHECK(cudaMemcpyAsync(h_ref_u16.data(), d_out_ref.data(),
                                        h_ref_u16.size() * sizeof(uint16_t),
                                        cudaMemcpyDeviceToHost, ctx.stream.get()));
@@ -696,7 +704,7 @@ void test_protected_spill_fill(GpuCtx& ctx) {
     cfg.layers[1].vram_slots = syn.vram_slots - 1;
     cfg.layers[1].is_host_unpinned = true;
     auto spill = SpillMoe::create(cfg, ctx.facts, ctx.stream.get());
-    model::MoeCache bank;
+    models::MoeCache bank;
     bank.bind_spill(*spill);
     std::array<gpu::LayerExpertPlan, 2> placement{{{.layer = 1}, {.layer = 7}}};
     bank.report(placement);
@@ -735,7 +743,7 @@ void test_protected_spill_fill(GpuCtx& ctx) {
     std::array<const void*, 2> banks{};
     for (auto need : {std::size_t{0}, gran, std::size_t{0}}) {
         {
-            auto guard = spill->begin_prefill(tokens, need, ctx.stream.get());
+            auto guard = spill->start_prefill(tokens, need, ctx.stream.get());
             SEPPIA_TEST_CHECK(guard.is_staged());
             SEPPIA_TEST_CHECK(spill->lent_bytes() >= need);
             cuda::DeviceBuffer scratch(need);
@@ -752,7 +760,7 @@ void test_protected_spill_fill(GpuCtx& ctx) {
         SEPPIA_TEST_EQ(spill->lent_bytes(), std::size_t{0});
         for (int i = 0; i < 2; ++i) SEPPIA_TEST_EQ(spill->live_slots(i), cfg.layers[i].vram_slots);
     }
-    SEPPIA_TEST_THROWS(spill->begin_prefill(tokens, 0, ctx.stream.get(), 1,
+    SEPPIA_TEST_THROWS(spill->start_prefill(tokens, 0, ctx.stream.get(), 1,
                                            std::numeric_limits<std::size_t>::max()),
                        std::overflow_error);
     SEPPIA_TEST_EQ(ledger.inspect(device).value().account.owned_bytes, owned);
@@ -778,7 +786,7 @@ void test_vmm_lend_reclaim_zero_leak_and_two_plane_oom(GpuCtx& ctx) {
 
             {
                 auto guard =
-                    spill->begin_prefill(spill->crossover_tokens() + 32, 0, ctx.stream.get());
+                    spill->start_prefill(spill->crossover_tokens() + 32, 0, ctx.stream.get());
                 SEPPIA_TEST_CHECK(guard.is_staged());
             }
 
@@ -858,7 +866,7 @@ void test_abort_recover_and_inflight_teardown(GpuCtx& ctx) {
     CUDA_CHECK(cudaMemcpyAsync(d_wts.data(), h_wts.data(), h_wts.size() * sizeof(float),
                                cudaMemcpyHostToDevice, ctx.stream.get()));
 
-    spill->begin_window(ctx.stream.get());
+    spill->start_window(ctx.stream.get());
     spill->abort();
     spill->record_layer_ring(0, 2, static_cast<const int32_t*>(d_ids.data()),
                              static_cast<int32_t*>(d_slot_ids.data()),
@@ -874,7 +882,7 @@ void test_abort_recover_and_inflight_teardown(GpuCtx& ctx) {
                             static_cast<const int32_t*>(d_ids.data()),
                             static_cast<const float*>(d_wts.data()),
                             static_cast<float*>(d_out_ref.data()), act_buf, ws_buf, cnt_buf);
-    spill->begin_window(ctx.stream.get());
+    spill->start_window(ctx.stream.get());
     spill->record_layer_ring(0, 2, static_cast<const int32_t*>(d_ids.data()),
                              static_cast<int32_t*>(d_slot_ids.data()),
                              static_cast<const uint16_t*>(d_x.data()), ctx.stream.get(), false);
@@ -901,7 +909,7 @@ void test_abort_recover_and_inflight_teardown(GpuCtx& ctx) {
 
     {
         auto doomed = SpillMoe::create(syn.make_config(), ctx.facts, ctx.stream.get());
-        doomed->begin_window(ctx.stream.get());
+        doomed->start_window(ctx.stream.get());
     }
 }
 
@@ -995,9 +1003,12 @@ void test_multichunk_span_prefill_parity_and_coalescing(GpuCtx& ctx) {
     const nn::MoE moe_probe{spill->layer_gpu_view(0), nullptr, nullptr, &ctx.facts, &ctx.paths,
                             shape};
     nn::Ctx m_ctx = nn::Ctx::measure();
-    moe_probe.prefill(m_ctx, nn::Tensor<const __nv_bfloat16>{nullptr, k_chunk, k_hidden}, nullptr,
-                      nn::Tensor<__nv_bfloat16>{nullptr, k_chunk, k_hidden}, {}, nullptr,
-                      RouterScore::softmax, nullptr, &dummy_stage, nullptr);
+    moe_probe.prefill(m_ctx, nn::MoePrefillArgs{
+                                 .x = {nullptr, k_chunk, k_hidden},
+                                 .out = {nullptr, k_chunk, k_hidden},
+                                 .score = RouterScore::softmax,
+                                 .prefill_miss_stage = &dummy_stage,
+                             });
     cuda::Arena scratch(math::align_up(m_ctx.peak_bytes + (std::size_t{2} << 20), 4096u));
 
     cuda::DeviceBuffer d_x(static_cast<std::size_t>(max_tokens * k_hidden) * sizeof(uint16_t));
@@ -1029,7 +1040,7 @@ void test_multichunk_span_prefill_parity_and_coalescing(GpuCtx& ctx) {
         const int guard_tokens = std::max(total_tokens, spill->crossover_tokens() + 64);
         const std::size_t per_tok_bytes = static_cast<std::size_t>(3 * k_hidden) * sizeof(float);
         auto guard =
-            spill->begin_prefill(guard_tokens, 0, ctx.stream.get(), k_chunk, per_tok_bytes);
+            spill->start_prefill(guard_tokens, 0, ctx.stream.get(), k_chunk, per_tok_bytes);
         SEPPIA_TEST_CHECK(guard.is_staged());
         SEPPIA_TEST_CHECK(guard.span_plan().chunks_per_span >= 2);
         SEPPIA_TEST_EQ(guard.span_plan().state_bytes,
@@ -1057,26 +1068,26 @@ void test_multichunk_span_prefill_parity_and_coalescing(GpuCtx& ctx) {
                     nn::Ctx c =
                         nn::Ctx::over(scratch.data(), scratch.capacity_bytes(), ctx.stream.get());
                     moe_sp.prefill(
-                        c,
-                        nn::Tensor<const __nv_bfloat16>{
-                            reinterpret_cast<const __nv_bfloat16*>(d_x.data()) +
-                                static_cast<std::size_t>(off) * k_hidden,
-                            cur, k_hidden},
-                        static_cast<const float*>(d_logits.data()) +
-                            static_cast<std::size_t>(off) * k_experts,
-                        nn::Tensor<__nv_bfloat16>{
-                            reinterpret_cast<__nv_bfloat16*>(d_layer_out[l].data()) +
-                                static_cast<std::size_t>(off) * k_hidden,
-                            cur, k_hidden},
-                        {}, nullptr, RouterScore::softmax, nullptr, &st,
-                        static_cast<int32_t*>(d_top_idx.data()));
+                        c, nn::MoePrefillArgs{
+                               .x = {reinterpret_cast<const __nv_bfloat16*>(d_x.data()) +
+                                         static_cast<std::size_t>(off) * k_hidden,
+                                     cur, k_hidden},
+                               .router_logits = static_cast<const float*>(d_logits.data()) +
+                                                static_cast<std::size_t>(off) * k_experts,
+                               .out = {reinterpret_cast<__nv_bfloat16*>(d_layer_out[l].data()) +
+                                           static_cast<std::size_t>(off) * k_hidden,
+                                       cur, k_hidden},
+                               .score = RouterScore::softmax,
+                               .prefill_miss_stage = &st,
+                               .top_idx_out = static_cast<int32_t*>(d_top_idx.data()),
+                           });
                     guard.record_pe128(l, cur, static_cast<const int32_t*>(d_top_idx.data()),
                                        ctx.stream.get());
                 }
             }
             done += pass_toks;
         }
-        guard = SpillMoe::PrefillGuard{};
+        guard = SpillMoe::PrefillScope{};
 
         std::vector<uint16_t> h_ref_u16(static_cast<std::size_t>(total_tokens * k_hidden));
         std::vector<uint16_t> h_got_u16(static_cast<std::size_t>(total_tokens * k_hidden));
@@ -1089,18 +1100,17 @@ void test_multichunk_span_prefill_parity_and_coalescing(GpuCtx& ctx) {
                 nn::Ctx cr =
                     nn::Ctx::over(scratch.data(), scratch.capacity_bytes(), ctx.stream.get());
                 moe_r.prefill(
-                    cr,
-                    nn::Tensor<const __nv_bfloat16>{
-                        reinterpret_cast<const __nv_bfloat16*>(d_x.data()) +
-                            static_cast<std::size_t>(off) * k_hidden,
-                        cur, k_hidden},
-                    static_cast<const float*>(d_logits.data()) +
-                        static_cast<std::size_t>(off) * k_experts,
-                    nn::Tensor<__nv_bfloat16>{
-                        reinterpret_cast<__nv_bfloat16*>(d_out_ref.data()) +
-                            static_cast<std::size_t>(off) * k_hidden,
-                        cur, k_hidden},
-                    {}, nullptr, RouterScore::softmax);
+                    cr, nn::MoePrefillArgs{
+                            .x = {reinterpret_cast<const __nv_bfloat16*>(d_x.data()) +
+                                      static_cast<std::size_t>(off) * k_hidden,
+                                  cur, k_hidden},
+                            .router_logits = static_cast<const float*>(d_logits.data()) +
+                                             static_cast<std::size_t>(off) * k_experts,
+                            .out = {reinterpret_cast<__nv_bfloat16*>(d_out_ref.data()) +
+                                        static_cast<std::size_t>(off) * k_hidden,
+                                    cur, k_hidden},
+                            .score = RouterScore::softmax,
+                        });
             }
             CUDA_CHECK(cudaMemcpyAsync(h_ref_u16.data(), d_out_ref.data(),
                                        h_ref_u16.size() * sizeof(uint16_t),
@@ -1133,7 +1143,7 @@ void test_multichunk_span_prefill_parity_and_coalescing(GpuCtx& ctx) {
     CUDA_CHECK(cudaMemcpyAsync(d_wts_w.data(), hot_wts.data(), sizeof(hot_wts),
                                cudaMemcpyHostToDevice, ctx.stream.get()));
     const uint64_t misses_before = spill->stats().cpu_misses;
-    spill->begin_window(ctx.stream.get());
+    spill->start_window(ctx.stream.get());
     spill->record_layer_ring(0, 1, static_cast<const int32_t*>(d_ids_w.data()),
                              static_cast<int32_t*>(d_slot_w.data()),
                              static_cast<const uint16_t*>(d_x.data()), ctx.stream.get(), false);
@@ -1237,25 +1247,29 @@ void test_multiwave_prefill_staged_parity(GpuCtx& ctx) {
 
     weights::PrefillMissStage dummy_stage{};
     nn::Ctx m_staged = nn::Ctx::measure();
-    moe_sp0.prefill(m_staged, nn::Tensor<const __nv_bfloat16>{nullptr, tokens, syn.hidden},
-                    static_cast<const float*>(d_logits.data()),
-                    nn::Tensor<__nv_bfloat16>{nullptr, tokens, syn.hidden}, {}, nullptr,
-                    RouterScore::softmax, nullptr, &dummy_stage);
+    moe_sp0.prefill(m_staged, nn::MoePrefillArgs{
+                                  .x = {nullptr, tokens, syn.hidden},
+                                  .router_logits = static_cast<const float*>(d_logits.data()),
+                                  .out = {nullptr, tokens, syn.hidden},
+                                  .score = RouterScore::softmax,
+                                  .prefill_miss_stage = &dummy_stage,
+                              });
     cuda::Arena scratch(math::align_up(m_staged.peak_bytes + (std::size_t{2} << 20), 4096u));
 
     {
         nn::Ctx c = nn::Ctx::over(scratch.data(), scratch.capacity_bytes(), ctx.stream.get());
-        moe_ref.prefill(c,
-                        nn::Tensor<const __nv_bfloat16>{
-                            reinterpret_cast<const __nv_bfloat16*>(d_x.data()), tokens, syn.hidden},
-                        static_cast<const float*>(d_logits.data()),
-                        nn::Tensor<__nv_bfloat16>{reinterpret_cast<__nv_bfloat16*>(d_out_ref.data()),
-                                                  tokens, syn.hidden},
-                        {}, nullptr, RouterScore::softmax);
+        moe_ref.prefill(c, nn::MoePrefillArgs{
+                               .x = {reinterpret_cast<const __nv_bfloat16*>(d_x.data()), tokens,
+                                     syn.hidden},
+                               .router_logits = static_cast<const float*>(d_logits.data()),
+                               .out = {reinterpret_cast<__nv_bfloat16*>(d_out_ref.data()), tokens,
+                                       syn.hidden},
+                               .score = RouterScore::softmax,
+                           });
     }
 
     {
-        auto guard = spill->begin_prefill(spill->crossover_tokens() + 64, 0, ctx.stream.get());
+        auto guard = spill->start_prefill(spill->crossover_tokens() + 64, 0, ctx.stream.get());
         SEPPIA_TEST_CHECK(guard.is_staged());
         const auto st0 = guard.stage_layer(0, ctx.stream.get());
         const int expected_waves =
@@ -1263,40 +1277,43 @@ void test_multiwave_prefill_staged_parity(GpuCtx& ctx) {
         SEPPIA_TEST_EQ(st0.wave_count, expected_waves);
         {
             nn::Ctx c = nn::Ctx::over(scratch.data(), scratch.capacity_bytes(), ctx.stream.get());
-            moe_sp0.prefill(
-                c,
-                nn::Tensor<const __nv_bfloat16>{reinterpret_cast<const __nv_bfloat16*>(d_x.data()),
-                                                tokens, syn.hidden},
-                static_cast<const float*>(d_logits.data()),
-                nn::Tensor<__nv_bfloat16>{reinterpret_cast<__nv_bfloat16*>(d_out_staged.data()),
-                                          tokens, syn.hidden},
-                {}, nullptr, RouterScore::softmax, nullptr, &st0);
+            moe_sp0.prefill(c, nn::MoePrefillArgs{
+                                   .x = {reinterpret_cast<const __nv_bfloat16*>(d_x.data()), tokens,
+                                         syn.hidden},
+                                   .router_logits = static_cast<const float*>(d_logits.data()),
+                                   .out = {reinterpret_cast<__nv_bfloat16*>(d_out_staged.data()),
+                                           tokens, syn.hidden},
+                                   .score = RouterScore::softmax,
+                                   .prefill_miss_stage = &st0,
+                               });
         }
         const auto st1 = guard.stage_layer(1, ctx.stream.get());
         SEPPIA_TEST_EQ(st1.wave_count, expected_waves);
         {
             nn::Ctx c = nn::Ctx::over(scratch.data(), scratch.capacity_bytes(), ctx.stream.get());
-            moe_sp1.prefill(
-                c,
-                nn::Tensor<const __nv_bfloat16>{reinterpret_cast<const __nv_bfloat16*>(d_x.data()),
-                                                tokens, syn.hidden},
-                static_cast<const float*>(d_logits.data()),
-                nn::Tensor<__nv_bfloat16>{reinterpret_cast<__nv_bfloat16*>(d_out_staged.data()),
-                                          tokens, syn.hidden},
-                {}, nullptr, RouterScore::softmax, nullptr, &st1);
+            moe_sp1.prefill(c, nn::MoePrefillArgs{
+                                   .x = {reinterpret_cast<const __nv_bfloat16*>(d_x.data()), tokens,
+                                         syn.hidden},
+                                   .router_logits = static_cast<const float*>(d_logits.data()),
+                                   .out = {reinterpret_cast<__nv_bfloat16*>(d_out_staged.data()),
+                                           tokens, syn.hidden},
+                                   .score = RouterScore::softmax,
+                                   .prefill_miss_stage = &st1,
+                               });
         }
         const auto st0_again = guard.stage_layer(0, ctx.stream.get());
         SEPPIA_TEST_EQ(st0_again.wave_count, expected_waves);
         {
             nn::Ctx c = nn::Ctx::over(scratch.data(), scratch.capacity_bytes(), ctx.stream.get());
-            moe_sp0.prefill(
-                c,
-                nn::Tensor<const __nv_bfloat16>{reinterpret_cast<const __nv_bfloat16*>(d_x.data()),
-                                                tokens, syn.hidden},
-                static_cast<const float*>(d_logits.data()),
-                nn::Tensor<__nv_bfloat16>{reinterpret_cast<__nv_bfloat16*>(d_out_staged.data()),
-                                          tokens, syn.hidden},
-                {}, nullptr, RouterScore::softmax, nullptr, &st0_again);
+            moe_sp0.prefill(c, nn::MoePrefillArgs{
+                                   .x = {reinterpret_cast<const __nv_bfloat16*>(d_x.data()), tokens,
+                                         syn.hidden},
+                                   .router_logits = static_cast<const float*>(d_logits.data()),
+                                   .out = {reinterpret_cast<__nv_bfloat16*>(d_out_staged.data()),
+                                           tokens, syn.hidden},
+                                   .score = RouterScore::softmax,
+                                   .prefill_miss_stage = &st0_again,
+                               });
         }
     }
 
@@ -1353,22 +1370,25 @@ void test_active_prefill_guard_lend_and_restore_parity(GpuCtx& ctx) {
                           syn.shape};
     weights::PrefillMissStage dummy{};
     nn::Ctx m = nn::Ctx::measure();
-    moe_sp0.prefill(m, nn::Tensor<const __nv_bfloat16>{nullptr, tokens, syn.hidden},
-                    static_cast<const float*>(d_logits.data()),
-                    nn::Tensor<__nv_bfloat16>{nullptr, tokens, syn.hidden}, {}, nullptr,
-                    RouterScore::softmax, nullptr, &dummy);
+    moe_sp0.prefill(m, nn::MoePrefillArgs{
+                           .x = {nullptr, tokens, syn.hidden},
+                           .router_logits = static_cast<const float*>(d_logits.data()),
+                           .out = {nullptr, tokens, syn.hidden},
+                           .score = RouterScore::softmax,
+                           .prefill_miss_stage = &dummy,
+                       });
     cuda::Arena scratch(math::align_up(m.peak_bytes + (std::size_t{2} << 20), 4096u));
 
     const auto run_ref = [&](const nn::MoE& moe_ref, cuda::DeviceBuffer& out_buf) {
         nn::Ctx c = nn::Ctx::over(scratch.data(), scratch.capacity_bytes(), ctx.stream.get());
-        moe_ref.prefill(
-            c,
-            nn::Tensor<const __nv_bfloat16>{reinterpret_cast<const __nv_bfloat16*>(d_x.data()),
-                                            tokens, syn.hidden},
-            static_cast<const float*>(d_logits.data()),
-            nn::Tensor<__nv_bfloat16>{reinterpret_cast<__nv_bfloat16*>(out_buf.data()), tokens,
-                                      syn.hidden},
-            {}, nullptr, RouterScore::softmax);
+        moe_ref.prefill(c, nn::MoePrefillArgs{
+                               .x = {reinterpret_cast<const __nv_bfloat16*>(d_x.data()), tokens,
+                                     syn.hidden},
+                               .router_logits = static_cast<const float*>(d_logits.data()),
+                               .out = {reinterpret_cast<__nv_bfloat16*>(out_buf.data()), tokens,
+                                       syn.hidden},
+                               .score = RouterScore::softmax,
+                           });
     };
     run_ref(moe_ref0, d_out_ref0);
     run_ref(moe_ref1, d_out_ref1);
@@ -1392,7 +1412,7 @@ void test_active_prefill_guard_lend_and_restore_parity(GpuCtx& ctx) {
     ledger.refresh(cuda::observe_memory, false, {&dev_res, 1});
     const std::size_t owned_before = ledger.inspect(dev_res).value().account.owned_bytes;
 
-    const auto verify_partition_and_parity = [&](SpillMoe::PrefillGuard& guard, int layer_idx,
+    const auto verify_partition_and_parity = [&](SpillMoe::PrefillScope& guard, int layer_idx,
                                                  const nn::MoE& moe_sp,
                                                  const std::vector<float>& f_ref) {
         CUDA_CHECK(cudaMemsetAsync(d_out_stg.data(), 0, d_out_stg.bytes(), ctx.stream.get()));
@@ -1414,14 +1434,15 @@ void test_active_prefill_guard_lend_and_restore_parity(GpuCtx& ctx) {
         }
         {
             nn::Ctx c = nn::Ctx::over(scratch.data(), scratch.capacity_bytes(), ctx.stream.get());
-            moe_sp.prefill(
-                c,
-                nn::Tensor<const __nv_bfloat16>{reinterpret_cast<const __nv_bfloat16*>(d_x.data()),
-                                                tokens, syn.hidden},
-                static_cast<const float*>(d_logits.data()),
-                nn::Tensor<__nv_bfloat16>{reinterpret_cast<__nv_bfloat16*>(d_out_stg.data()),
+            moe_sp.prefill(c, nn::MoePrefillArgs{
+                                  .x = {reinterpret_cast<const __nv_bfloat16*>(d_x.data()), tokens,
+                                        syn.hidden},
+                                  .router_logits = static_cast<const float*>(d_logits.data()),
+                                  .out = {reinterpret_cast<__nv_bfloat16*>(d_out_stg.data()),
                                           tokens, syn.hidden},
-                {}, nullptr, RouterScore::softmax, nullptr, &st);
+                                  .score = RouterScore::softmax,
+                                  .prefill_miss_stage = &st,
+                              });
         }
         std::vector<uint16_t> h_stg(f_ref.size());
         CUDA_CHECK(cudaMemcpyAsync(h_stg.data(), d_out_stg.data(), h_stg.size() * sizeof(uint16_t),
@@ -1435,7 +1456,7 @@ void test_active_prefill_guard_lend_and_restore_parity(GpuCtx& ctx) {
     {
         VramLoan scratch_loan;
         auto spill_guard =
-            spill->begin_prefill(spill->crossover_tokens() + 64, 0, ctx.stream.get());
+            spill->start_prefill(spill->crossover_tokens() + 64, 0, ctx.stream.get());
         SEPPIA_TEST_CHECK(spill_guard.is_staged());
 
         const std::size_t cur_free = cuda::available_vram_above_floor(-1, 0);

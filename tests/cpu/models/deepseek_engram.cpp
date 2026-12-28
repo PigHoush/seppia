@@ -2,7 +2,7 @@
 #include "weights/io/safetensors.h"
 #include "gguf_writer.h"
 #include "weights/host_table.h"
-#include "models/deepseek/engram_host.h"
+#include "models/deepseek/engram_table.h"
 #include "test_support.h"
 #include "text/unicode.h"
 
@@ -76,7 +76,7 @@ void test_dead_image_isolation_and_incremental_parity() {
     cfg.layer_id = 1;
     cfg.vocab_size = 129280;
     cfg.vocab_base = 1000;
-    const EngramParams params = EngramParams::build(cfg);
+    const EngramParams params = EngramParams::make(cfg);
 
     const std::vector<int32_t> seq_img = {10, 20, k_image_token_id, 30, 40, -1, 50, -42, 60};
     const std::vector<int32_t> seq_neg = {10, 20, -7, 30, 40, k_image_token_id, 50, k_image_token_id, 60};
@@ -237,7 +237,7 @@ void test_engram_corrupt_bundle_and_noexcept_guards() {
     cfg.vocab_base = 64;
     cfg.max_ngram_size = 3;
     cfg.heads_per_ngram = 2;
-    const EngramParams base = EngramParams::build(cfg);
+    const EngramParams base = EngramParams::make(cfg);
     const std::array<int32_t, 2> toks = {10, 20};
     const auto h_sz = static_cast<std::size_t>(base.total_heads);
 
@@ -323,8 +323,8 @@ void test_engram_corrupt_bundle_and_noexcept_guards() {
         ep.cfg.head_dim = 256;
         ep.total_rows = 16;
         const std::vector<std::string> shards = {"engram.shard_0.weight", "engram.shard_1.weight"};
-        EngramHostTable tbl;
-        SEPPIA_TEST_THROWS((void)tbl.load_from_shards(ep, bundle, shards, false),
+        EngramTable tbl;
+        SEPPIA_TEST_THROWS((void)load_engram_shards(tbl, ep, bundle, shards, false),
                            std::runtime_error);
     }
 

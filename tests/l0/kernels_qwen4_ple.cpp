@@ -33,7 +33,7 @@ namespace {
 using namespace seppia;
 using namespace seppia::test::l0;
 namespace q4 = seppia::models::qwen4;
-namespace q4k = seppia::models::qwen4::kernels_q4;
+namespace q4k = seppia::models::qwen4::kernels;
 
 constexpr int8_t k_iq4nl_vals[16] = {
     -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113,
@@ -458,17 +458,17 @@ void test_host_table_uva_slices_and_direct_parity(Stream stream) {
     weights::safetensors::write_file(st_path, st);
 
     const weights::checkpoint::Bundle bundle(st_path);
-    q4::PleHostTable uva_tbl;
-    q4::PleHostTable mmap_tbl;
-    q4::PleHostTable dir_tbl;
-    SEPPIA_TEST_CHECK(uva_tbl.load_from_bundle(pp, bundle, false));
-    SEPPIA_TEST_CHECK(mmap_tbl.load_from_bundle(pp, bundle, false));
-    SEPPIA_TEST_CHECK(dir_tbl.load_from_bundle(pp, bundle, false));
-    (void)dir_tbl.enable_direct_io(std::size_t{32} << 10);
+    q4::PleTable uva_tbl;
+    q4::PleTable mmap_tbl;
+    q4::PleTable dir_tbl;
+    SEPPIA_TEST_CHECK(q4::load_ple_table(uva_tbl, pp, bundle, false));
+    SEPPIA_TEST_CHECK(q4::load_ple_table(mmap_tbl, pp, bundle, false));
+    SEPPIA_TEST_CHECK(q4::load_ple_table(dir_tbl, pp, bundle, false));
+    (void)dir_tbl.host.enable_direct_io(std::size_t{32} << 10);
 
     std::string uva_err;
     auto uva_slices = weights::HostTableUvaSlices::try_create(
-        uva_tbl.host_table(), uva_tbl.row_bytes() * 64u, 0, &uva_err);
+        uva_tbl.host, uva_tbl.host.row_bytes() * 64u, 0, &uva_err);
     SEPPIA_TEST_CHECK(uva_slices.has_value() && uva_slices->active());
     SEPPIA_TEST_CHECK(uva_slices->slice_count() >= 4u);
 
@@ -486,12 +486,12 @@ void test_host_table_uva_slices_and_direct_parity(Stream stream) {
     const std::size_t unique_count = weights::dedup_row_ids_u64(in_u64, uniq_u64, inv_u16);
     SEPPIA_TEST_CHECK(unique_count < n_rows);
 
-    std::vector<std::byte> mmap_raw(unique_count * uva_tbl.row_bytes());
-    std::vector<std::byte> dir_raw(unique_count * uva_tbl.row_bytes());
-    mmap_tbl.gather_rows_u64(std::span<const uint64_t>(uniq_u64.data(), unique_count),
-                             mmap_raw.data());
-    dir_tbl.gather_rows_u64(std::span<const uint64_t>(uniq_u64.data(), unique_count),
-                            dir_raw.data());
+    std::vector<std::byte> mmap_raw(unique_count * uva_tbl.host.row_bytes());
+    std::vector<std::byte> dir_raw(unique_count * uva_tbl.host.row_bytes());
+    mmap_tbl.host.gather_rows_u64(std::span<const uint64_t>(uniq_u64.data(), unique_count),
+                                  mmap_raw.data());
+    dir_tbl.host.gather_rows_u64(std::span<const uint64_t>(uniq_u64.data(), unique_count),
+                                 dir_raw.data());
     SEPPIA_TEST_EQ(std::memcmp(mmap_raw.data(), dir_raw.data(), mmap_raw.size()), 0);
 
     DeviceArray<int32_t> d_tok(std::vector<int32_t>(tree_tokens.begin(), tree_tokens.end()));
@@ -644,14 +644,14 @@ void test_ple_ping_pong_events_and_cancel_drain(Stream compute_stream) {
                                    sizeof(kernels::TreeSpec), cudaMemcpyDeviceToHost,
                                    copy_stream.get()));
         spec_d2h_ev[idx].record(copy_stream.get());
-        ring.mark_tree_spec_d2h_queued(slot);
+        ring.set_tree_spec_d2h_pending(slot, true);
 
         if (!spec_d2h_ev[idx].is_ready()) cuda::sync_stage(spec_d2h_ev[idx]);
-        ring.mark_tree_spec_d2h_ready(slot);
+        ring.set_tree_spec_d2h_pending(slot, false);
 
         if (ring.is_host_in_flight(slot)) {
             if (!host_done_ev[idx].is_ready()) cuda::sync_stage(host_done_ev[idx]);
-            ring.mark_host_done(slot);
+            ring.set_host_in_flight(slot, false);
         }
 
         const auto* h_ts = reinterpret_cast<const kernels::TreeSpec*>(spec_host[idx].data());
@@ -670,14 +670,14 @@ void test_ple_ping_pong_events_and_cancel_drain(Stream compute_stream) {
         }
         if (ring.is_dev_in_use(slot)) {
             consumed_ev[idx].wait(copy_stream.get());
-            ring.mark_dev_consumed(slot);
+            ring.set_dev_in_use(slot, false);
         }
         dev_raw[idx].copy_from_host_async(host_ring[idx].data(), unique_count * row_bytes,
                                           copy_stream.get());
         inv_dev[idx].copy_from_host_async(inv_ptr, n_rows * sizeof(uint16_t), copy_stream.get());
         ready_ev[idx].record(copy_stream.get());
         host_done_ev[idx].record(copy_stream.get());
-        ring.mark_host_in_flight(slot);
+        ring.set_host_in_flight(slot, true);
         ring.activate_slot(slot, k_tree_m, static_cast<int>(unique_count), true);
 
         ready_ev[idx].wait(compute_stream);
@@ -687,7 +687,7 @@ void test_ple_ping_pong_events_and_cancel_drain(Stream compute_stream) {
                                         reinterpret_cast<__nv_bfloat16*>(d_out.get()),
                                         static_cast<cudaStream_t>(compute_stream));
         consumed_ev[idx].record(compute_stream);
-        ring.mark_dev_in_use(slot);
+        ring.set_dev_in_use(slot, true);
     }
 
     ring.drain_all([&](int s, const q4::PleStagingSlotState& st) {

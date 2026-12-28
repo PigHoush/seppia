@@ -50,10 +50,10 @@ constexpr std::size_t k_probe_h2d_bytes = std::size_t{16} << 20;
 constexpr double k_default_pcie_gbps = 12.0;
 constexpr float k_miss_ema_alpha = 0.2f;
 
-std::size_t cache_bytes(const model::MoeCacheView& view, std::span<const int> counts) {
+std::size_t cache_bytes(const MoeCacheView& view, std::span<const int> counts) {
     std::size_t bytes = 0;
     for (const auto& plane : view.planes) {
-        bytes = checked::add(bytes, model::moe_plane_target_bytes(plane, counts[plane.layer_index]));
+        bytes = checked::add(bytes, moe_plane_target_bytes(plane, counts[plane.layer_index]));
     }
     return bytes;
 }
@@ -150,32 +150,20 @@ double probe_host_buffer_dram_gbps(const void* ptr, std::size_t bytes, int worke
         std::atomic<int> ready{0};
         std::atomic<int> done{0};
         std::atomic<bool> go{false};
-        std::atomic<bool> abort_probe{false};
         std::atomic<uint64_t> sink{0};
-        std::vector<std::thread> threads;
+        std::vector<std::jthread> threads;
         threads.reserve(static_cast<std::size_t>(n_workers));
-        struct JoinGuard {
-            std::atomic<bool>& abort;
-            std::vector<std::thread>& ts;
-            ~JoinGuard() noexcept {
-                abort.store(true, std::memory_order_release);
-                for (std::thread& th : ts) {
-                    if (th.joinable()) th.join();
-                }
-            }
-        } join_guard{abort_probe, threads};
         for (int w = 0; w < n_workers; ++w) {
-            threads.emplace_back([&, w]() noexcept {
+            threads.emplace_back([&, w](std::stop_token st) noexcept {
                 const std::size_t beg =
                     (n_u64 * static_cast<std::size_t>(w)) / static_cast<std::size_t>(n_workers);
                 const std::size_t end =
                     (n_u64 * static_cast<std::size_t>(w + 1)) / static_cast<std::size_t>(n_workers);
                 ready.fetch_add(1, std::memory_order_release);
-                while (!go.load(std::memory_order_acquire) &&
-                       !abort_probe.load(std::memory_order_acquire)) {
+                while (!go.load(std::memory_order_acquire) && !st.stop_requested()) {
                     os::cpu_relax();
                 }
-                if (abort_probe.load(std::memory_order_acquire)) return;
+                if (st.stop_requested()) return;
                 uint64_t acc = 0;
                 for (std::size_t i = beg; i < end; i += 8) acc += u64[i];
                 sink.fetch_add(acc, std::memory_order_relaxed);
@@ -528,30 +516,23 @@ struct SpillMoe::Impl final : weights::PrefillWaveSource {
             } else {
                 std::mutex err_m;
                 std::exception_ptr read_err = nullptr;
-                std::vector<std::thread> workers;
-                workers.reserve(static_cast<std::size_t>(n_threads));
-                struct JoinGuard {
-                    std::vector<std::thread>& threads;
-                    ~JoinGuard() noexcept {
-                        for (std::thread& th : threads) {
-                            if (th.joinable()) th.join();
-                        }
-                    }
-                } join_guard{workers};
-                for (int t = 0; t < n_threads; ++t) {
-                    workers.emplace_back([&, t]() {
-                        try {
-                            for (std::size_t i = static_cast<std::size_t>(t); i < batch.size();
-                                 i += static_cast<std::size_t>(n_threads)) {
-                                stage_item(batch[i]);
+                {
+                    std::vector<std::jthread> workers;
+                    workers.reserve(static_cast<std::size_t>(n_threads));
+                    for (int t = 0; t < n_threads; ++t) {
+                        workers.emplace_back([&, t]() {
+                            try {
+                                for (std::size_t i = static_cast<std::size_t>(t); i < batch.size();
+                                     i += static_cast<std::size_t>(n_threads)) {
+                                    stage_item(batch[i]);
+                                }
+                            } catch (...) {
+                                std::lock_guard<std::mutex> lk(err_m);
+                                if (!read_err) read_err = std::current_exception();
                             }
-                        } catch (...) {
-                            std::lock_guard<std::mutex> lk(err_m);
-                            if (!read_err) read_err = std::current_exception();
-                        }
-                    });
+                        });
+                    }
                 }
-                for (auto& w : workers) w.join();
                 if (read_err) std::rethrow_exception(read_err);
             }
 
@@ -642,32 +623,23 @@ struct SpillMoe::Impl final : weights::PrefillWaveSource {
             } else {
                 std::mutex err_m;
                 std::exception_ptr read_err = nullptr;
-                std::vector<std::thread> workers;
-                workers.reserve(static_cast<std::size_t>(n_threads));
-                struct JoinGuard {
-                    std::vector<std::thread>& ts;
-                    ~JoinGuard() noexcept {
-                        for (std::thread& th : ts) {
-                            if (th.joinable()) th.join();
-                        }
+                {
+                    std::vector<std::jthread> workers;
+                    workers.reserve(static_cast<std::size_t>(n_threads));
+                    for (int t = 0; t < n_threads; ++t) {
+                        const std::size_t beg = (chunk * static_cast<std::size_t>(t)) /
+                                                static_cast<std::size_t>(n_threads);
+                        const std::size_t end = (chunk * static_cast<std::size_t>(t + 1)) /
+                                                static_cast<std::size_t>(n_threads);
+                        workers.emplace_back([&, beg, end]() noexcept {
+                            try {
+                                file.read_cached(file_off + beg, host_dst + beg, end - beg);
+                            } catch (...) {
+                                std::lock_guard lk(err_m);
+                                if (!read_err) read_err = std::current_exception();
+                            }
+                        });
                     }
-                } join_guard{workers};
-                for (int t = 0; t < n_threads; ++t) {
-                    const std::size_t beg =
-                        (chunk * static_cast<std::size_t>(t)) / static_cast<std::size_t>(n_threads);
-                    const std::size_t end = (chunk * static_cast<std::size_t>(t + 1)) /
-                                            static_cast<std::size_t>(n_threads);
-                    workers.emplace_back([&, beg, end]() noexcept {
-                        try {
-                            file.read_cached(file_off + beg, host_dst + beg, end - beg);
-                        } catch (...) {
-                            std::lock_guard lk(err_m);
-                            if (!read_err) read_err = std::current_exception();
-                        }
-                    });
-                }
-                for (std::thread& th : workers) {
-                    if (th.joinable()) th.join();
                 }
                 if (read_err) std::rethrow_exception(read_err);
             }
@@ -1129,19 +1101,19 @@ struct SpillMoe::Impl final : weights::PrefillWaveSource {
     }
 };
 
-SpillMoe::PrefillGuard::~PrefillGuard() noexcept {
+SpillMoe::PrefillScope::~PrefillScope() noexcept {
     if (owner_ != nullptr && owner_->impl_ != nullptr && is_staged_) {
         owner_->impl_->end_prefill(owner_);
     }
 }
 
-SpillMoe::PrefillGuard::PrefillGuard(PrefillGuard&& other) noexcept
+SpillMoe::PrefillScope::PrefillScope(PrefillScope&& other) noexcept
     : owner_(std::exchange(other.owner_, nullptr)),
       stream_(std::exchange(other.stream_, nullptr)),
       is_staged_(std::exchange(other.is_staged_, false)),
       span_plan_(std::exchange(other.span_plan_, PrefillSpanPlan{})) {}
 
-SpillMoe::PrefillGuard& SpillMoe::PrefillGuard::operator=(PrefillGuard&& other) noexcept {
+SpillMoe::PrefillScope& SpillMoe::PrefillScope::operator=(PrefillScope&& other) noexcept {
     if (this != &other) {
         if (owner_ != nullptr && owner_->impl_ != nullptr && is_staged_) {
             owner_->impl_->end_prefill(owner_);
@@ -1154,13 +1126,13 @@ SpillMoe::PrefillGuard& SpillMoe::PrefillGuard::operator=(PrefillGuard&& other) 
     return *this;
 }
 
-weights::PrefillMissStage SpillMoe::PrefillGuard::stage_layer(int layer_index,
+weights::PrefillMissStage SpillMoe::PrefillScope::stage_layer(int layer_index,
                                                               Stream compute_stream) {
     SEPPIA_CHECK(is_staged_ && owner_ != nullptr && owner_->impl_ != nullptr,
-                 "SpillMoe::PrefillGuard::stage_layer: guard is not staged");
+                 "SpillMoe::PrefillScope::stage_layer: guard is not staged");
     auto& impl = *owner_->impl_;
     SEPPIA_CHECK(layer_index >= 0 && static_cast<std::size_t>(layer_index) < impl.layers.size(),
-                 "SpillMoe::PrefillGuard::stage_layer: layer_index out of range");
+                 "SpillMoe::PrefillScope::stage_layer: layer_index out of range");
     impl.prefill.active_layer = layer_index;
 
     const auto& lr = impl.layers[static_cast<std::size_t>(layer_index)];
@@ -1183,7 +1155,7 @@ weights::PrefillMissStage SpillMoe::PrefillGuard::stage_layer(int layer_index,
     return st;
 }
 
-void SpillMoe::PrefillGuard::prefetch_pass_start(Stream compute_stream) {
+void SpillMoe::PrefillScope::prefetch_pass_start(Stream compute_stream) {
     if (!is_staged_ || owner_ == nullptr || owner_->impl_ == nullptr) return;
     auto& impl = *owner_->impl_;
     if (impl.layers.empty()) return;
@@ -1199,7 +1171,7 @@ void SpillMoe::PrefillGuard::prefetch_pass_start(Stream compute_stream) {
     }
 }
 
-void SpillMoe::PrefillGuard::record_pe128(int layer_index, int tokens, const int32_t* ids_dev,
+void SpillMoe::PrefillScope::record_pe128(int layer_index, int tokens, const int32_t* ids_dev,
                                           Stream compute_stream) {
     if (!is_staged_ || owner_ == nullptr || owner_->impl_ == nullptr || ids_dev == nullptr ||
         tokens <= 0) {
@@ -1550,8 +1522,8 @@ weights::Expert SpillMoe::layer_gpu_view(int layer_index) const noexcept {
     return view;
 }
 
-void SpillMoe::begin_window(Stream compute_stream) {
-    SEPPIA_CHECK(impl_ != nullptr, "SpillMoe::begin_window: null instance");
+void SpillMoe::start_window(Stream compute_stream) {
+    SEPPIA_CHECK(impl_ != nullptr, "SpillMoe::start_window: null instance");
     Impl& impl = *impl_;
     impl.check_server_error();
     cuda::DeviceGuard dev_guard(impl.cfg.device_id);
@@ -1585,7 +1557,7 @@ void SpillMoe::begin_window(Stream compute_stream) {
     }
 
     for (Impl::LayerRuntime& lr : impl.layers) {
-        lr.lru.begin_spec_window();
+        lr.lru.start_spec_window();
     }
 
     impl.active_window = impl.doorbell->open_window();
@@ -1767,14 +1739,14 @@ void SpillMoe::settle_accepted(int accepted_rows) {
     }
 }
 
-SpillMoe::PrefillGuard SpillMoe::begin_prefill(int prompt_tokens, std::size_t need_scratch_bytes,
+SpillMoe::PrefillScope SpillMoe::start_prefill(int prompt_tokens, std::size_t need_scratch_bytes,
                                                Stream compute_stream, int chunk_tokens,
                                                std::size_t per_token_state_bytes) {
-    SEPPIA_CHECK(impl_ != nullptr, "SpillMoe::begin_prefill: null instance");
+    SEPPIA_CHECK(impl_ != nullptr, "SpillMoe::start_prefill: null instance");
     Impl& impl = *impl_;
     impl.check_server_error();
     if (!should_stage_spill_prefill(prompt_tokens, impl.crossover_tokens) || impl.prefill.active) {
-        return PrefillGuard(this, compute_stream, false);
+        return PrefillScope(this, compute_stream, false);
     }
 
     cuda::DeviceGuard dev_guard(impl.cfg.device_id);
@@ -1842,7 +1814,7 @@ SpillMoe::PrefillGuard SpillMoe::begin_prefill(int prompt_tokens, std::size_t ne
     const auto maximum = lendable ? span_budget(lendable) : available;
     if (!maximum) {
         perf::state().note("spill_prefill_decode_fallback", "prefill scratch exceeds the budget");
-        return PrefillGuard(this, compute_stream, false);
+        return PrefillScope(this, compute_stream, false);
     }
     const auto extra = checked::mul(*maximum - available.value_or(0), per_token_state_bytes);
     const auto final_span = plan_prefill_span_with_vmm_borrow({
@@ -1885,7 +1857,7 @@ SpillMoe::PrefillGuard SpillMoe::begin_prefill(int prompt_tokens, std::size_t ne
             restore_slots(impl.prefill.restore_slots, compute_stream, nullptr);
             impl.prefill.restore_slots.clear();
             perf::state().note("spill_prefill_decode_fallback", "prefill budget changed");
-            return PrefillGuard(this, compute_stream, false);
+            return PrefillScope(this, compute_stream, false);
         }
     }
 
@@ -1914,7 +1886,7 @@ SpillMoe::PrefillGuard SpillMoe::begin_prefill(int prompt_tokens, std::size_t ne
     impl.prefill.pe128_cursor.assign(impl.layers.size(), 0);
     impl.prefill.active = true;
     impl.prefill.stream = compute_stream;
-    PrefillGuard guard(this, compute_stream, true, final_span);
+    PrefillScope guard(this, compute_stream, true, final_span);
     loan_rollback.self = nullptr;
 
     for (auto& lr : impl.layers) {
@@ -1987,8 +1959,8 @@ void SpillMoe::recover(Stream compute_stream) {
     }
 }
 
-model::MoeCacheView SpillMoe::cache_view(bool startup) {
-    model::MoeCacheView view;
+MoeCacheView SpillMoe::cache_view(bool startup) {
+    MoeCacheView view;
     const auto& layers = impl_->layers;
     float largest = 0;
     for (const auto& lr : layers) largest = std::max(largest, lr.desc.slot_weight);
@@ -2101,7 +2073,7 @@ void SpillMoe::fill(Stream stream) {
         for (std::size_t i = 0; i < view.planes.size(); ++i) {
             const auto& plane = view.planes[i];
             const auto target =
-                model::moe_plane_target_bytes(plane, target_counts[plane.layer_index]);
+                moe_plane_target_bytes(plane, target_counts[plane.layer_index]);
             if (target > view.heaps[i]->mapped_bytes()) {
                 view.heaps[i]->grow(target, plane.granularity_bytes);
             }
@@ -2113,7 +2085,7 @@ void SpillMoe::fill(Stream stream) {
             auto& heap = *view.heaps[i];
             const auto target = std::max(
                 view.planes[i].mapped_bytes,
-                model::moe_plane_target_bytes(view.planes[i],
+                moe_plane_target_bytes(view.planes[i],
                                               target_counts[view.planes[i].layer_index]));
             if (heap.mapped_bytes() > target) heap.shrink(target);
             if (heap.mapped_bytes() != target) {
@@ -2122,7 +2094,7 @@ void SpillMoe::fill(Stream stream) {
         }
         verify();
     };
-    const model::CacheFillResult fill_res = model::fill_cache(
+    const CacheFill fill_res = fill_cache(
         impl.cfg.device_id, view.layers, view.planes, observe, grow_to, shrink_to);
     const auto& counts = fill_res.committed_counts;
     if (fill_res.partial) {
@@ -2189,7 +2161,7 @@ void SpillMoe::fill(Stream stream) {
     }
     if (counts.size() == impl.layers.size()) {
         std::vector<gpu::CacheLayer> finalized = view.layers;
-        model::finalize_startup_fill_max_slots(finalized, counts);
+        finalize_startup_fill_max_slots(finalized, counts);
         for (std::size_t i = 0; i < finalized.size(); ++i) {
             impl.layers[i].max_slots = finalized[i].max_slots;
         }
@@ -2213,7 +2185,7 @@ void SpillMoe::finalize_floor_slots() {
         committed[i] = impl.layers[i].live_slots;
     }
     std::vector<gpu::CacheLayer> finalized = view.layers;
-    model::finalize_startup_fill_max_slots(finalized, committed);
+    finalize_startup_fill_max_slots(finalized, committed);
     for (std::size_t i = 0; i < finalized.size(); ++i) {
         impl.layers[i].max_slots = finalized[i].max_slots;
     }
@@ -2221,11 +2193,11 @@ void SpillMoe::finalize_floor_slots() {
     impl.lent_bytes = 0;
 }
 
-void SpillMoe::lend_slots(const model::MoeCacheView& view, std::span<const int> counts,
+void SpillMoe::lend_slots(const MoeCacheView& view, std::span<const int> counts,
                           Stream stream, cuda::VmmReservoir* reservoir) {
     std::vector<cuda::VmmTarget> targets;
     for (const auto& plane : view.planes) {
-        const auto bytes = model::moe_plane_target_bytes(plane, counts[plane.layer_index]);
+        const auto bytes = moe_plane_target_bytes(plane, counts[plane.layer_index]);
         if (bytes > plane.mapped_bytes) throw std::logic_error("invalid spill loan");
         targets.push_back(cuda::VmmTarget::for_plane(plane, bytes));
     }
@@ -2248,7 +2220,7 @@ void SpillMoe::restore_slots(std::span<const int> counts, Stream stream,
         mp.max_slots = view.layers[mp.layer_index].max_slots;
     }
     const auto applied =
-        model::elastic_restore_moe_view(view, impl_->cfg.device_id, reservoir, stream, this);
+        elastic_restore_moe_view(view, impl_->cfg.device_id, reservoir, stream, this);
     if (applied.applied && !applied.plan.counts.empty()) commit_slots(applied.plan.counts, stream);
     if (!std::ranges::equal(applied.applied ? applied.plan.counts : view.live, counts)) {
         perf::state().note("expert_restore_pressure", "retained a partial spill cache");

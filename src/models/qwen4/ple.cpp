@@ -341,12 +341,12 @@ std::size_t storage_row_bytes(weights::Storage storage, int cols) {
     return *rb;
 }
 
-PleIoMode select_ple_host_io_mode(std::size_t table_bytes,
+PleIoMode pick_ple_host_io_mode(std::size_t table_bytes,
                                   std::optional<std::size_t> avail_ram_bytes) noexcept {
     return weights::pick_host_table_io_mode(table_bytes, avail_ram_bytes);
 }
 
-std::size_t select_ple_cache_bytes(std::size_t table_bytes, std::optional<std::size_t> requested,
+std::size_t pick_ple_cache_bytes(std::size_t table_bytes, std::optional<std::size_t> requested,
                                    std::optional<std::size_t> avail_ram_bytes) {
     return weights::plan_host_table_cache_bytes(table_bytes, requested, "ple_cache_clamped",
                                                   "qwen4", avail_ram_bytes);
@@ -358,40 +358,28 @@ void PleStagingRing::reset() noexcept {
     prefetch_slot_ = 0;
 }
 
-void PleStagingRing::mark_tree_spec_d2h_queued(int slot_idx) noexcept {
-    slots_[static_cast<std::size_t>(slot_idx & 1)].tree_spec_d2h_pending = true;
+void PleStagingRing::set_tree_spec_d2h_pending(int slot_idx, bool pending) noexcept {
+    slots_[static_cast<std::size_t>(slot_idx & 1)].tree_spec_d2h_pending = pending;
 }
 
 bool PleStagingRing::has_tree_spec_d2h_pending(int slot_idx) const noexcept {
     return slots_[static_cast<std::size_t>(slot_idx & 1)].tree_spec_d2h_pending;
 }
 
-void PleStagingRing::mark_tree_spec_d2h_ready(int slot_idx) noexcept {
-    slots_[static_cast<std::size_t>(slot_idx & 1)].tree_spec_d2h_pending = false;
-}
-
-void PleStagingRing::mark_host_in_flight(int slot_idx) noexcept {
-    slots_[static_cast<std::size_t>(slot_idx & 1)].host_in_flight = true;
+void PleStagingRing::set_host_in_flight(int slot_idx, bool in_flight) noexcept {
+    slots_[static_cast<std::size_t>(slot_idx & 1)].host_in_flight = in_flight;
 }
 
 bool PleStagingRing::is_host_in_flight(int slot_idx) const noexcept {
     return slots_[static_cast<std::size_t>(slot_idx & 1)].host_in_flight;
 }
 
-void PleStagingRing::mark_host_done(int slot_idx) noexcept {
-    slots_[static_cast<std::size_t>(slot_idx & 1)].host_in_flight = false;
-}
-
-void PleStagingRing::mark_dev_in_use(int slot_idx) noexcept {
-    slots_[static_cast<std::size_t>(slot_idx & 1)].dev_in_use = true;
+void PleStagingRing::set_dev_in_use(int slot_idx, bool in_use) noexcept {
+    slots_[static_cast<std::size_t>(slot_idx & 1)].dev_in_use = in_use;
 }
 
 bool PleStagingRing::is_dev_in_use(int slot_idx) const noexcept {
     return slots_[static_cast<std::size_t>(slot_idx & 1)].dev_in_use;
-}
-
-void PleStagingRing::mark_dev_consumed(int slot_idx) noexcept {
-    slots_[static_cast<std::size_t>(slot_idx & 1)].dev_in_use = false;
 }
 
 void PleStagingRing::activate_slot(int slot_idx, int tree_rows, int unique_rows,
@@ -404,38 +392,38 @@ void PleStagingRing::activate_slot(int slot_idx, int tree_rows, int unique_rows,
     st.staged_deduped = deduped;
 }
 
-void PleHostTable::start_prefault(std::optional<std::size_t> avail_ram_bytes) {
-    table_.start_prefault(env::flag("SEPPIA_PLE_PREFAULT"), avail_ram_bytes);
+void start_ple_prefault(weights::HostTable& table, std::optional<std::size_t> avail_ram_bytes) {
+    table.start_prefault(env::flag("SEPPIA_PLE_PREFAULT"), avail_ram_bytes);
 }
 
-bool PleHostTable::load_from_bundle(const PleParams& params, const weights::checkpoint::Bundle& bundle,
-                                    bool auto_prefault) {
-    table_.reset();
-    params_ = params;
-    fp8_scale_ = 1.0f;
+bool load_ple_table(PleTable& out, const PleParams& params, const weights::checkpoint::Bundle& bundle,
+                    bool auto_prefault) {
+    out.host.reset();
+    out.params = params;
+    out.fp8_scale = 1.0f;
 
     const auto source = PleTableSource::find(bundle, params.layer_idx);
     if (source.shards.empty()) return false;
     SEPPIA_CHECK(source.rows(params.head_dim), "ple: table byte size mismatch");
-    storage_ = source.shards.front()->storage;
-    const auto stride = storage_row_bytes(storage_, params.head_dim);
-    table_.set_row_bytes(stride);
+    out.storage = source.shards.front()->storage;
+    const auto stride = storage_row_bytes(out.storage, params.head_dim);
+    out.host.set_row_bytes(stride);
     for (const auto* shard : source.shards) {
-        table_.append_mapped_shard(shard->file_path, shard->file_offset, shard->bytes / stride);
+        out.host.append_mapped_shard(shard->file_path, shard->file_offset, shard->bytes / stride);
     }
-    validate_ple_params_against_rows(params_, table_.total_rows());
+    validate_ple_params_against_rows(out.params, out.host.total_rows());
     if (source.scale) {
         const auto scale = bundle.read_f32(source.scale->name);
         SEPPIA_CHECK(!scale.empty() && std::isfinite(scale[0]) && scale[0] > 0.0f,
                      "ple: invalid table scale");
-        fp8_scale_ = scale[0];
+        out.fp8_scale = scale[0];
     } else {
-        SEPPIA_CHECK(storage_ != weights::Storage::fp8_e4m3 ||
+        SEPPIA_CHECK(out.storage != weights::Storage::fp8_e4m3 ||
                          source.shards.front()->source_container != weights::Container::safetensors,
                      "ple: FP8 safetensors PLE table missing weight_scale");
     }
-    if (table_.loaded() && auto_prefault) start_prefault();
-    return table_.loaded();
+    if (out.host.loaded() && auto_prefault) start_ple_prefault(out.host);
+    return out.host.loaded();
 }
 
 }  // namespace seppia::models::qwen4

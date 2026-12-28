@@ -1,8 +1,9 @@
 #include "models/qwen4/internal.h"
 
 #include "core/check.h"
-#include "cuda/check.h"
 #include "core/perf.h"
+#include "core/scope.h"
+#include "cuda/check.h"
 
 #include <cuda_runtime.h>
 
@@ -15,30 +16,6 @@
 
 namespace seppia::models::qwen4 {
 namespace {
-
-uint8_t head_kind_from_sampler(const SamplerGraphKey& sk) noexcept {
-    if (sk.head_path == models::HeadPath::pruned_argmax) {
-        return static_cast<uint8_t>(model::StepHeadKind::pruned_argmax);
-    }
-    if (sk.head_path == models::HeadPath::pruned_topk) {
-        return static_cast<uint8_t>(model::StepHeadKind::pruned_topk);
-    }
-    if (sk.head_path == models::HeadPath::s8tc_q6k_topk ||
-        sk.head_path == models::HeadPath::exl3_gemv_topk ||
-        sk.head_path == models::HeadPath::gemv_topk) {
-        return static_cast<uint8_t>(sk.pruned_top_k == 1 ? model::StepHeadKind::pruned_argmax
-                                                         : model::StepHeadKind::pruned_topk);
-    }
-    return static_cast<uint8_t>(model::StepHeadKind::dense_logits);
-}
-
-struct SparseQsaWarmupScope {
-    bool& flag;
-    explicit SparseQsaWarmupScope(bool& target) noexcept : flag(target) { flag = true; }
-    ~SparseQsaWarmupScope() noexcept { flag = false; }
-    SparseQsaWarmupScope(const SparseQsaWarmupScope&) = delete;
-    SparseQsaWarmupScope& operator=(const SparseQsaWarmupScope&) = delete;
-};
 
 void stage_batch_host_embed(const Weights& w, const ModelConfig& model, State& st, int exec_rows,
                             Stream stream) {
@@ -67,8 +44,9 @@ void stage_batch_host_embed(const Weights& w, const ModelConfig& model, State& s
     }
 }
 
-void stage_batch_tokens_and_trees(const spec::BatchStepPlan& plan, State& st, StepInDev& in,
-                                  int next_gdn_bank, Stream stream) {
+void stage_batch_tokens_and_trees(const spec::BatchStepPlan& plan, State& st,
+                                  models::Sampler& sampler, StepInDev& in, int next_gdn_bank,
+                                  Stream stream) {
     const BatchRequest& req = plan.effective_req;
     in = {};
     in.cur_gdn_bank = next_gdn_bank;
@@ -95,7 +73,7 @@ void stage_batch_tokens_and_trees(const spec::BatchStepPlan& plan, State& st, St
     }
     spec::stage_batch_step_inputs(
         plan, spec::BatchStepStage{
-                  .sampler = &st.batch_sampler,
+                  .sampler = &sampler,
                   .stream = stream,
                   .host_tokens_pinned = st.host_batch_tokens_pinned,
                   .dev_tokens = st.dev_batch_tokens,
@@ -105,76 +83,20 @@ void stage_batch_tokens_and_trees(const spec::BatchStepPlan& plan, State& st, St
               });
 }
 
-void arm_or_reset_batch_gdn(State& st, const BatchRequest& req, const BatchResult& result,
-                            int capture_slots, int next_gdn_bank, bool use_batch_tree,
-                            Stream stream) {
-    if (st.num_gdn <= 0) return;
-    std::array<kernels::SlotInput, k_max_active_slots> slots{};
-    std::array<int32_t, k_max_active_slots> accepted{};
-    std::array<kernels::SlotTreeCommit, k_max_active_slots> commits{};
-    bool any_accepted = false;
-    for (int b = 0; b < capture_slots; ++b) {
-        const auto bu = static_cast<std::size_t>(b);
-        if (b < req.active_slots) {
-            slots[bu] = req.slots[bu];
-            const int32_t acc = b < static_cast<int>(result.slot_accepted_tokens.size())
-                                    ? result.slot_accepted_tokens[bu]
-                                    : 0;
-            accepted[bu] = acc;
-            if (use_batch_tree && b < static_cast<int>(result.slot_tree_commits.size())) {
-                commits[bu] = result.slot_tree_commits[bu];
-            } else {
-                kernels::SlotTreeCommit lin{};
-                lin.count = static_cast<int8_t>(std::min(acc, k_qwen4_max_tree_nodes));
-                for (int j = 0; j < static_cast<int>(lin.count); ++j) {
-                    lin.path[j] = static_cast<int8_t>(j);
-                }
-                commits[bu] = lin;
-            }
-            if (slots[bu].slot_id >= 0 && acc > 0) any_accepted = true;
-        } else {
-            slots[bu].slot_id = -1;
-        }
-    }
-    if (any_accepted) {
-        const auto n = static_cast<std::size_t>(capture_slots);
-        st.pending_gdn.arm_batch(next_gdn_bank, capture_slots, req.active_slots, use_batch_tree,
-                                 req.total_rows, std::span<const kernels::SlotInput>(slots.data(), n),
-                                 std::span<const int32_t>(accepted.data(), n),
-                                 std::span<const kernels::SlotTreeCommit>(commits.data(), n));
-        return;
-    }
-    if (next_gdn_bank == 1) {
-        const std::size_t conv_b = static_cast<std::size_t>(st.gdn_conv_slot_stride) * sizeof(float);
-        for (int b = 0; b < req.active_slots; ++b) {
-            const int32_t sid = req.slots[static_cast<std::size_t>(b)].slot_id;
-            if (sid < 0) continue;
-            const std::size_t off =
-                static_cast<std::size_t>(sid) * static_cast<std::size_t>(st.gdn_conv_slot_stride);
-            for (int g = 0; g < st.num_gdn; ++g) {
-                const auto gi = static_cast<std::size_t>(g);
-                CUDA_CHECK(cudaMemcpyAsync(st.gdn_conv[0][gi] + off, st.gdn_conv[1][gi] + off,
-                                           conv_b, cudaMemcpyDeviceToDevice, stream));
-            }
-        }
-    }
-    st.pending_gdn.reset();
-}
-
 }  // namespace
 
 void Model::warm_batch_graphs(std::span<const int> slot_buckets,
                               std::span<const int> verify_row_buckets,
                               std::size_t vram_floor_bytes) {
     if (!graphs_enabled_ || !state_->batch_pool_initialized) return;
-    const bool fast = state_->pruned_unembed.ready ||
-                      kernels::dense::supports_s8tc_q6k_topk(weights_->lm_head, 1, 1);
+    const bool fast = state_->pruned_head.ready ||
+                      seppia::kernels::dense::supports_s8tc_q6k_topk(weights_->lm_head, 1, 1);
     const bool taps = drafter_ && drafter_->has_taps();
     const auto spec = batch_spec();
     const bool trees =
         fast && spec.supports_batch_trees && drafter_ && drafter_->supports_tree_mode();
     const Stream stream = stream_.get();
-    const model::WarmGraphPlan plan{
+    const models::WarmGraphPlan plan{
         .graphs_enabled = graphs_enabled_,
         .pool_initialized = state_->batch_pool_initialized,
         .fast_head = fast,
@@ -190,12 +112,12 @@ void Model::warm_batch_graphs(std::span<const int> slot_buckets,
         .seal_after_warm = true,
     };
 
-    model::warm_runtime_graphs(
+    models::warm_runtime_graphs(
         *this, step_graphs_, plan, slot_buckets, verify_row_buckets, [&] {
             const bool warm_sparse_qsa = wants_sparse_qsa(state_->kv.max_ctx);
             const bool has_slot1 = std::ranges::find(slot_buckets, 1) != slot_buckets.end();
             if (has_slot1 && warm_sparse_qsa && !state_->kv.resident.is_active()) {
-                SparseQsaWarmupScope sparse_scope(force_sparse_qsa_warmup_);
+                core::ScopedRestore<bool> sparse_scope(force_sparse_qsa_warmup_, true);
                 if (state_->slots.max_slots > 1) prepare_decode(*this, 1, fast, taps, 1, true);
                 for (int rows : verify_row_buckets) {
                     if (rows <= 1 || rows > k_max_decode_m ||
@@ -236,7 +158,7 @@ void Model::warm_batch_graphs(std::span<const int> slot_buckets,
                 }
                 if (warm_sparse_qsa && !state_->kv.resident.is_active() &&
                     state_->batch_logits_rows >= 1 && state_->kv.max_ctx > 1) {
-                    SparseQsaWarmupScope sparse_scope(force_sparse_qsa_warmup_);
+                    core::ScopedRestore<bool> sparse_scope(force_sparse_qsa_warmup_, true);
                     warm_short_prefill(1);
                 }
             }
@@ -250,12 +172,12 @@ void Model::warm_batch_graphs(std::span<const int> slot_buckets,
                     ? std::min({state_->batch_logits_rows, state_->kv.max_ctx, ple_stage_cap, 1})
                     : std::min({state_->gdn_stash_max_rows, state_->kv.max_ctx, ple_stage_cap,
                                 k_max_step_rows});
-            const auto solo = [&](int rows, model::StepKind mode, model::StepHeadKind head,
+            const auto solo = [&](int rows, models::StepKind mode, models::StepHeadKind head,
                                   bool sparse_qsa, int ple_slot = 0) {
                 if (rows > solo_cap) return;
                 const bool overlap_ctx =
-                    mode != model::StepKind::linear_decode && can_overlap_draft_ctx_proj(rows);
-                const model::StepKey key =
+                    mode != models::StepKind::linear_decode && can_overlap_draft_ctx_proj(rows);
+                const models::StepKey key =
                     make_step_key(rows, static_cast<uint8_t>(head), mode,
                                   current_step_flags(true, sparse_qsa, overlap_ctx), 1,
                                   static_cast<uint8_t>(ple_slot));
@@ -270,12 +192,12 @@ void Model::warm_batch_graphs(std::span<const int> slot_buckets,
                     in.active_slots = 1;
                     in.cur_gdn_bank = state_->pending_gdn.next_bank();
                     in.solo_args.top_k =
-                        head == model::StepHeadKind::pruned_argmax ? 1 : k_graph_top_k;
+                        head == models::StepHeadKind::pruned_argmax ? 1 : k_graph_top_k;
                     in.solo_args.top_p = 1.0f;
                     std::ranges::fill(in.draft_src_idx, -1);
                     fill_ple_prev_slot0(*state_, *weights_, in.ple_prev);
-                    if (mode != model::StepKind::linear_decode && rows <= k_qwen4_max_tree_nodes) {
-                        in.tree_spec = kernels::make_linear_tree_spec(rows);
+                    if (mode != models::StepKind::linear_decode && rows <= k_qwen4_max_tree_nodes) {
+                        in.tree_spec = seppia::kernels::make_linear_tree_spec(rows);
                         CUDA_CHECK(cudaMemcpyAsync(state_->dev_tree_spec, &in.tree_spec,
                                                    sizeof(in.tree_spec), cudaMemcpyHostToDevice,
                                                    stream));
@@ -285,7 +207,7 @@ void Model::warm_batch_graphs(std::span<const int> slot_buckets,
                             .slot_id = 0, .draft_tokens = rows - 1};
                         CUDA_CHECK(cudaMemcpyAsync(state_->dev_flush_gdn_slots,
                                                    state_->host_flush_gdn_slots_pinned,
-                                                   sizeof(kernels::SlotInput),
+                                                   sizeof(seppia::kernels::SlotInput),
                                                    cudaMemcpyHostToDevice, stream));
                     }
                     stage_embed_if_host(tokens);
@@ -299,17 +221,17 @@ void Model::warm_batch_graphs(std::span<const int> slot_buckets,
             };
             if (warm_sparse_qsa) {
                 if (fast) {
-                    for (model::StepHeadKind head :
-                         {model::StepHeadKind::pruned_argmax, model::StepHeadKind::pruned_topk}) {
-                        solo(1, model::StepKind::linear_decode, head, true);
+                    for (models::StepHeadKind head :
+                         {models::StepHeadKind::pruned_argmax, models::StepHeadKind::pruned_topk}) {
+                        solo(1, models::StepKind::linear_decode, head, true);
                     }
                 }
-                solo(1, model::StepKind::linear_decode, model::StepHeadKind::dense_logits, true);
+                solo(1, models::StepKind::linear_decode, models::StepHeadKind::dense_logits, true);
             }
             if (!drafter_) return;
             const bool warm_ple_slot1 =
                 state_->has_ple && !weights_->ple_uva.active() && allow_staged_ple_graph();
-            const auto warm_solo = [&](int rows, model::StepKind mode, model::StepHeadKind head,
+            const auto warm_solo = [&](int rows, models::StepKind mode, models::StepHeadKind head,
                                        bool with_ple_slot1 = false) {
                 solo(rows, mode, head, wants_sparse_qsa(rows), 0);
                 if (with_ple_slot1) solo(rows, mode, head, wants_sparse_qsa(rows), 1);
@@ -320,35 +242,35 @@ void Model::warm_batch_graphs(std::span<const int> slot_buckets,
             };
             const int linear_limit = std::min(drafter_->max_tokens() + 1, k_max_decode_m);
             if (fast) {
-                for (model::StepHeadKind head :
-                     {model::StepHeadKind::pruned_argmax, model::StepHeadKind::pruned_topk}) {
+                for (models::StepHeadKind head :
+                     {models::StepHeadKind::pruned_argmax, models::StepHeadKind::pruned_topk}) {
                     if (drafter_->supports_tree_mode()) {
                         for (int rows : {k_evict_tree_m, k_max_decode_m}) {
-                            warm_solo(rows, model::StepKind::solo_drafter_mega, head,
+                            warm_solo(rows, models::StepKind::solo_drafter_mega, head,
                                       warm_ple_slot1);
-                            warm_solo(rows, model::StepKind::solo_verify_only, head,
+                            warm_solo(rows, models::StepKind::solo_verify_only, head,
                                       warm_ple_slot1);
                         }
                     }
                     for (int rows = 2; rows <= linear_limit; ++rows) {
-                        warm_solo(rows, model::StepKind::solo_verify_only, head);
+                        warm_solo(rows, models::StepKind::solo_verify_only, head);
                     }
                     for (int rows : k_step_row_buckets) {
                         if (rows > k_max_decode_m) {
-                            warm_solo(rows, model::StepKind::solo_verify_only, head);
+                            warm_solo(rows, models::StepKind::solo_verify_only, head);
                         }
                     }
                 }
             }
             if (drafter_->supports_tree_mode()) {
                 for (int rows : {k_evict_tree_m, k_max_decode_m}) {
-                    warm_solo(rows, model::StepKind::solo_verify_only,
-                              model::StepHeadKind::dense_logits, warm_ple_slot1);
+                    warm_solo(rows, models::StepKind::solo_verify_only,
+                              models::StepHeadKind::dense_logits, warm_ple_slot1);
                 }
             }
             for (int rows = 2; rows <= linear_limit; ++rows) {
-                warm_solo(rows, model::StepKind::solo_verify_only,
-                          model::StepHeadKind::dense_logits);
+                warm_solo(rows, models::StepKind::solo_verify_only,
+                          models::StepHeadKind::dense_logits);
             }
         });
 }
@@ -397,13 +319,13 @@ BatchResult Model::step_solo_linear_t1(const BatchRequest& req, bool use_uva_ple
     solo_plan.effective_req.total_rows = 1;
 
     const bool supports_s8tc_q6k =
-        kernels::dense::supports_s8tc_q6k_topk(weights_->lm_head, 1, 1);
-    const SamplerGraphKey sk = state_->batch_sampler.select_graph_key(
-        solo_plan.effective_req, state_->pruned_unembed.ready, supports_s8tc_q6k);
-    const uint8_t head_kind = head_kind_from_sampler(sk);
+        seppia::kernels::dense::supports_s8tc_q6k_topk(weights_->lm_head, 1, 1);
+    const SamplerGraphKey sk = sampler_.pick_graph_key(
+        solo_plan.effective_req, state_->pruned_head.ready, supports_s8tc_q6k);
+    const uint8_t head_kind = static_cast<uint8_t>(models::head_kind_from_sampler(sk));
     set_l2_window_suspended(false);
-    const model::StepKey key =
-        make_step_key(1, head_kind, model::StepKind::linear_decode,
+    const models::StepKey key =
+        make_step_key(1, head_kind, models::StepKind::linear_decode,
                       current_step_flags(slot0_block_table() != nullptr,
                                          wants_sparse_qsa(slot0.seq_tokens + 1), false),
                       1);
@@ -419,14 +341,14 @@ BatchResult Model::step_solo_linear_t1(const BatchRequest& req, bool use_uva_ple
                      "qwen4::step_batch: graphed staged PLE requires ple_active_slot == 0");
     }
     const bool is_argmax =
-        head_kind == static_cast<uint8_t>(model::StepHeadKind::pruned_argmax);
-    if (!is_argmax) state_->batch_sampler.stage_request(solo_plan.effective_req, stream);
+        head_kind == static_cast<uint8_t>(models::StepHeadKind::pruned_argmax);
+    if (!is_argmax) sampler_.stage_request(solo_plan.effective_req, stream);
 
-    const model::GraphCaptureResult replay =
+    const models::GraphCaptureResult replay =
         run_step_graph(key, allow_graph, &solo_plan.effective_req);
     if (state_->has_ple && !use_uva_ple) {
         state_->ple_consumed_event[0].record(stream);
-        state_->ple_ring.mark_dev_in_use(0);
+        state_->ple_ring.set_dev_in_use(0, true);
     }
 
     BatchResult result{};
@@ -445,11 +367,11 @@ BatchResult Model::step_solo_linear_t1(const BatchRequest& req, bool use_uva_ple
             std::span<const int32_t>(&state_->solo_linear_accepted, 1);
         result.slot_errors = std::span<const SlotError>(&state_->solo_linear_error, 1);
     } else {
-        const HeadPath fin_path =
-            (head_kind == static_cast<uint8_t>(model::StepHeadKind::pruned_topk))
-                ? HeadPath::pruned_topk
-                : HeadPath::dense_logits;
-        result = spec::finalize_batch_step(solo_plan, state_->batch_sampler, fin_path, nullptr,
+        const nn::HeadSamplePath fin_path =
+            (head_kind == static_cast<uint8_t>(models::StepHeadKind::pruned_topk))
+                ? nn::HeadSamplePath::pruned_topk
+                : nn::HeadSamplePath::dense_logits;
+        result = spec::finalize_batch_step(solo_plan, sampler_, fin_path, nullptr,
                                            state_->dev_topk_ids, state_->dev_topk_vals,
                                            k_graph_top_k, state_->dev_logits, model_.vocab_size,
                                            sk.has_modifiers, nullptr, stream);
@@ -459,7 +381,7 @@ BatchResult Model::step_solo_linear_t1(const BatchRequest& req, bool use_uva_ple
         weights_->spill_moe->settle_accepted(1);
         state_->pending_spill_settle_rows = 0;
     }
-    result.was_graph_capture = (replay.status == model::GraphReplay::captured);
+    result.was_graph_capture = (replay.status == models::GraphReplay::captured);
     if (req.record_taps) {
         if (wants_raw_hc_ && state_->dev_hc_mid != nullptr) {
             result.verified_taps_bf16_dev = reinterpret_cast<const uint16_t*>(state_->dev_hc_mid);
@@ -499,7 +421,7 @@ void Model::stage_batch_ple(const spec::BatchStepPlan& plan,
     SEPPIA_CHECK(plan.exec_rows <= state_->ple_max_stage_tokens,
                  "qwen4::step_batch: batch exec_rows exceeds PLE staging capacity");
     state_->ple_prefetch.drain();
-    const PleParams& pp = weights_->ple_table.params();
+    const PleParams& pp = weights_->ple_table.params;
     const int prev_cnt = ple_prev_count(*weights_);
     const std::size_t row_id_count =
         static_cast<std::size_t>(plan.exec_rows) * static_cast<std::size_t>(pp.n_heads);
@@ -584,36 +506,31 @@ BatchResult Model::step_batch(const BatchRequest& req) {
 
     const std::size_t per_slot_gdn_bytes =
         (static_cast<std::size_t>(state_->gdn_rec_slot_stride) +
-         static_cast<std::size_t>(state_->num_gdn) *
-             static_cast<std::size_t>(state_->gdn_conv_slot_stride)) *
+         static_cast<std::size_t>(state_->num_gdn) * state_->gdn_conv_slot_stride) *
         sizeof(float);
     set_l2_window_suspended(state_->l2_persist.window_bytes() > 0 && plan.capture_slots > 1 &&
-                            static_cast<std::size_t>(plan.capture_slots) * per_slot_gdn_bytes *
-                                    10u >
+                            static_cast<std::size_t>(plan.capture_slots) * per_slot_gdn_bytes * 10u >
                                 cfg_.facts.l2_bytes * 9u);
 
-    state_->batch_sampler.stage_request(plan.effective_req, stream);
-    stage_batch_tokens_and_trees(plan, *state_, in, next_gdn_bank, stream);
+    sampler_.stage_request(plan.effective_req, stream);
+    stage_batch_tokens_and_trees(plan, *state_, sampler_, in, next_gdn_bank, stream);
     stage_batch_host_embed(*weights_, model_, *state_, plan.exec_rows, stream);
     stage_batch_ple(plan, active_slot_span, use_uva_ple, stream);
 
-    const SamplerGraphKey sk = state_->batch_sampler.select_graph_key(
-        plan.effective_req, state_->pruned_unembed.ready,
-        kernels::dense::supports_s8tc_q6k_topk(weights_->lm_head, plan.exec_rows, 1));
-    const uint8_t head_kind = head_kind_from_sampler(sk);
+    const SamplerGraphKey sk = sampler_.pick_graph_key(
+        plan.effective_req, state_->pruned_head.ready,
+        seppia::kernels::dense::supports_s8tc_q6k_topk(weights_->lm_head, plan.exec_rows, 1));
+    const uint8_t head_kind = static_cast<uint8_t>(models::head_kind_from_sampler(sk));
     int max_kv_tokens = 0;
     for (const SlotInput& sl : active_slot_span) {
-        if (sl.slot_id >= 0) {
-            max_kv_tokens = std::max(max_kv_tokens, sl.seq_tokens + 1 + sl.draft_tokens);
-        }
+        if (sl.slot_id >= 0) max_kv_tokens = std::max(max_kv_tokens, sl.seq_tokens + 1 + sl.draft_tokens);
     }
     const bool overlap_ctx_proj = req.record_taps && can_overlap_draft_ctx_proj(plan.exec_rows);
-    uint8_t step_flags =
-        current_step_flags(true, wants_sparse_qsa(max_kv_tokens), overlap_ctx_proj);
-    if (plan.use_batch_tree) step_flags |= k_step_flag_batch_tree;
-    const model::StepKey key =
-        make_step_key(static_cast<uint8_t>(plan.exec_rows), head_kind,
-                      model::StepKind::batch_verify, step_flags, plan.capture_slots);
+    const uint8_t step_flags =
+        static_cast<uint8_t>(current_step_flags(true, wants_sparse_qsa(max_kv_tokens), overlap_ctx_proj) |
+                             (plan.use_batch_tree ? k_step_flag_batch_tree : 0));
+    const models::StepKey key = make_step_key(static_cast<uint8_t>(plan.exec_rows), head_kind,
+                                              models::StepKind::batch_verify, step_flags, plan.capture_slots);
     const bool allow_graph = plan.effective_req.allow_graph && allow_staged_ple_graph();
     if (graphs_enabled_ && !allow_graph) {
         perf::state().note("batch_graph_bypass",
@@ -625,27 +542,27 @@ BatchResult Model::step_batch(const BatchRequest& req) {
                      "qwen4::step_batch: graphed staged PLE requires ple_active_slot == 0");
     }
 
-    const model::GraphCaptureResult replay = run_step_graph(key, allow_graph, &plan.effective_req);
+    const models::GraphCaptureResult replay = run_step_graph(key, allow_graph, &plan.effective_req);
     if (state_->has_ple && !use_uva_ple) {
         state_->ple_consumed_event[0].record(stream);
-        state_->ple_ring.mark_dev_in_use(0);
+        state_->ple_ring.set_dev_in_use(0, true);
     }
     if (overlap_ctx_proj && drafter_ != nullptr && state_->dev_batch_taps != nullptr) {
         drafter_->note_context_preprojected(state_->dev_batch_taps, plan.exec_rows);
     }
 
     const float* const logits_for_logprobs =
-        (head_kind == static_cast<uint8_t>(model::StepHeadKind::dense_logits))
+        (head_kind == static_cast<uint8_t>(models::StepHeadKind::dense_logits))
             ? state_->dev_batch_logits
             : nullptr;
-    BatchResult result = state_->batch_sampler.download_and_commit(
-        plan.effective_req, stream, logits_for_logprobs, model_.vocab_size);
+    BatchResult result = sampler_.download_and_commit(plan.effective_req, stream,
+                                                      logits_for_logprobs, model_.vocab_size);
     state_->step_io.in_flight = false;
     if (weights_->spill_moe != nullptr && state_->pending_spill_settle_rows > 0) {
         weights_->spill_moe->settle_accepted(state_->pending_spill_settle_rows);
         state_->pending_spill_settle_rows = 0;
     }
-    result.was_graph_capture = (replay.status == model::GraphReplay::captured);
+    result.was_graph_capture = (replay.status == models::GraphReplay::captured);
     if (req.record_taps) {
         if (wants_raw_hc_ && plan.exec_rows <= k_max_step_rows && state_->dev_hc_mid != nullptr) {
             result.verified_taps_bf16_dev = reinterpret_cast<const uint16_t*>(state_->dev_hc_mid);
@@ -659,8 +576,13 @@ BatchResult Model::step_batch(const BatchRequest& req) {
     for (const SlotInput& sl : active_slot_span) {
         record_host_slot_page(*state_, sl.slot_id, sl.new_logical_page, sl.new_page_id);
     }
-    arm_or_reset_batch_gdn(*state_, req, result, plan.capture_slots, next_gdn_bank,
-                           plan.use_batch_tree, stream);
+    if (state_->num_gdn > 0) {
+        const std::size_t conv_stride = static_cast<std::size_t>(state_->gdn_conv_slot_stride);
+        state_->pending_gdn.arm_or_copy_batch_gdn(
+            req, result, plan.capture_slots, req.total_rows, next_gdn_bank, plan.use_batch_tree,
+            k_qwen4_max_tree_nodes, state_->gdn_conv[0], state_->gdn_conv[1], conv_stride,
+            conv_stride * sizeof(float), stream);
+    }
     advance_batch_slots(req, result);
     if (state_->kv.resident.is_active()) state_->kv.resident.poll_stats(stream_.get());
     return result;
