@@ -1,6 +1,6 @@
 # Seppia C++20 / CUDA Coding Style
 
-**Single source of truth** for all code, architecture, and review standards across `seppia` (`core/`, `weights/`, `gpu/`, `kernels/`, `lora/`, `nn/`, `edit/`, `models/`, `tier/`, `text/`, `image/`, `engine/`, `serve/`, `cli/`). Every human contributor and House agent audits against this document first.
+**Single source of truth** for all code, architecture, and review standards across `seppia` (`core/`, `cuda/`, `mem/`, `weights/`, `kernels/`, `lora/`, `nn/`, `edit/`, `models/`, `tier/`, `text/`, `image/`, `engine/`, `serve/`, `cli/`). Every human contributor and House agent audits against this document first.
 
 Distilled from **TigerBeetle `TIGER_STYLE`** (explicit bounds, assertions, units), **Go / Rust / Abseil** (zero-stutter naming), and **FlashInfer / llama.cpp / vLLM** (RAII GPU resources, zero hot-loop stalls).
 
@@ -217,14 +217,14 @@ switch (pick_linear_path(lin.w, phase, rows, facts)) {
 ```text
 core/ -> cuda/ -> kernels/ -> lora/ -> nn/ -> models/{common,<family>}/ -> engine/ -> serve/ -> cli/
   |        ^                                              ^                    ^          ^
-  +-> mem/, weights/, gpu/, edit/ ------------------------+--------------------+          |
+  +-> mem/, weights/, edit/ ------------------------------+--------------------+          |
   +-> tier/ -------------------------------------------------------------------+          |
   +-> text/, image/ ----------------------------------------------------------------------+
 ```
 
 - **Strict layer boundaries:**
-  1. `core/` — 100% pure-CPU foundation: OS abstraction (`os.h` + `os/{fs,mem,proc,term,nvml}.cpp`), `Bump`, `layout`, `math`, `parse`, `gguf`, `safetensors`, `checkpoint`, `log`, `perf`, `dma_wave`. Zero CUDA, zero ML or model concepts.
-  2. `cuda/` — **ONE Layer-1 hardware runtime** (`seppia_cuda`): `check.h`, `stream.h`, `doorbell.h`, `l2_window.h`, `pinned_ring.h`, `arena.h`, `buffer.{h,cpp}`, `probe.{h,cpp}`, `heap.{h,cpp}`, `vmm.{h,cpp}`, `graph.{h,cpp}`, `dma.{h,cpp}`, `uploader.{h,cpp}`. Zero ML concepts. Future GPU backends (`rocm/`, `metal/`) live as ONE sibling directory at this exact layer — NEVER per-module `cuda/` subfolders or `*_host`/`*_cuda` twin files.
+  1. `core/` — 100% pure-CPU foundation: OS abstraction (`os.h` + `os/{cpu,direct_io,fs,iommu,mapped,mem,net,proc,term,tls}.cpp`), `Bump`, `layout`, `math`, `parse`, `gguf`, `safetensors`, `checkpoint`, `log`, `perf`, `dma_wave`. Zero CUDA, zero ML or model concepts.
+  2. `cuda/` — **ONE Layer-1 hardware runtime** (`seppia_cuda` + `seppia_nvml`): `check.h`, `error.h`, `stream.h`, `doorbell.h`, `l2_window.h`, `pinned_ring.h`, `arena.h`, `buffer.{h,cpp}`, `device.{h,cpp}`, `device_probe.cu`, `nvml.{h,cpp}`, `probe.{h,cpp}`, `heap.{h,cpp}`, `vmm.{h,cpp}`, `graph.{h,cpp}`, `dma.{h,cpp}`, `uploader.{h,cpp}`. Zero ML concepts. Future GPU backends (`rocm/`, `metal/`) live as ONE sibling directory at this exact layer — NEVER per-module `cuda/` subfolders or `*_host`/`*_cuda` twin files.
   3. `mem/` — **ONE 100% pure-CPU memory owner** (`seppia_mem_core` + `seppia_mem_plan`): `admission.{h,cpp}` (`VramHeadroom`, `HostPinBudget`, `KvExtent`, `Account::headroom_bytes()`), `solver.{h,cpp}` (`fit`, `placement`), and `plan.{h,cpp}` (`plan()`, `reconcile_pages()`, `format_layout()`). Zero CUDA includes, zero private byte margins outside `src/mem/`.
   4. `kernels/` — Hand-tuned CUDA/PTX primitives under `common/`, `attn/`, `blas/`, `control/`, `dense/`, `gdn/`, `head/`, `moe/`, `norm/`, and `rope/`. Never includes `lora/`, `nn/`, `models/`, `text/`, `engine/`, `serve/`, or `cli/`. All `.h` headers stay NVCC-free (`Stream`, zero `<cuda_runtime.h>`).
   5. `lora/` — Model-agnostic LoRA/DoRA/Kronecker/LoHa key parsing, stacking, and GPU weight folding (`keys.cpp`, `stack.cpp`, `fold.cu`). Never includes `nn/` or `models/`.
@@ -379,12 +379,12 @@ struct l2::Persist;
 - **Zero mutable static `__device__` mailboxes.** Pass caller-owned `cuda::Arena` workspace pointers into kernels instead of global `__device__` scratch arrays.
 - **Cache cuBLASLt plans in `kernels::blas`.** Route GEMMs through `kernels::blas::gemm` rather than re-running heuristics per call.
 - **Check every CUDA call and kernel launch.** Wrap CUDA runtime APIs in `CUDA_CHECK(...)` and cuBLASLt calls in `kernels::blas::check(...)`. After `<<<...>>>` launches, call `CUDA_CHECK(cudaGetLastError())` — async, zero sync, immediate launch validation.
-- **Cold-Path Primitives Over Inline Linter Pragmas.** `scripts/perf_lint.py --strict` enforces every rule strictly across `src/` and `include/` with zero baseline file and zero file-level exemptions. Never sprinkle `// perf-lint-ok:` or `// NOLINT` tags for routine cold-path operations. Route them through explicit semantic helpers in `src/core/`:
+- **Cold-Path Primitives Over Inline Linter Pragmas.** `scripts/perf_lint.py --strict` enforces every rule strictly across `src/` and `include/` with zero baseline file and zero file-level exemptions. Never sprinkle `// perf-lint-ok:` or `// NOLINT` tags for routine cold-path operations. Route them through explicit semantic helpers in `src/core/` and `src/cuda/`:
   - **One-time env reads:** `seppia::env::{str, integer, integer_or, floating, floating_or, flag}` in `src/core/os.h`.
-  - **Cold-path `Stream` drains:** `cuda::sync_download(Stream)`, `cuda::sync_setup(Stream)`, and `noexcept` `cuda::drain_teardown(Stream)` in `src/core/cuda_check.h`.
-  - **Cold-path `Event` drains:** `cuda::sync_download(const Event&)`, `cuda::sync_stage(const Event&)`, `cuda::sync_setup(const Event&)`, `cuda::sync_diagnostic(const Event&)`, and `noexcept` `cuda::drain_teardown(const Event&)` in `src/core/stream.h`.
-  - **Bounded host and device allocations:** `cuda::Arena` + `Bump` or `nn::Ctx` for device scratch, and `cuda::try_pin()` / `cuda::try_map()` after explicit `os::ram_available_bytes()` / `os::has_ram_headroom()` checks in `src/core/memory.h`.
-  - **Irreducible raw barriers only:** Reserve inline `// perf-lint-ok: <reason>` strictly for genuinely irreducible `cudaDeviceSynchronize()` barriers — currently only cold VMM teardown before `cuMemUnmap` in `src/core/heap.cpp:373`.
+  - **Cold-path `Stream` drains:** `cuda::sync_download(Stream)`, `cuda::sync_setup(Stream)`, and `noexcept` `cuda::drain_teardown(Stream)` in `src/cuda/check.h`.
+  - **Cold-path `Event` drains:** `cuda::sync_download(const Event&)`, `cuda::sync_stage(const Event&)`, `cuda::sync_setup(const Event&)`, `cuda::sync_diagnostic(const Event&)`, and `noexcept` `cuda::drain_teardown(const Event&)` in `src/cuda/stream.h`.
+  - **Bounded host and device allocations:** `cuda::Arena` + `Bump` or `nn::Ctx` for device scratch, and `cuda::try_pin()` / `cuda::try_map()` after explicit `os::ram_available_bytes()` / `os::has_ram_headroom()` checks in `src/cuda/buffer.h`.
+  - **Irreducible raw barriers only:** Reserve inline `// perf-lint-ok: <reason>` strictly for genuinely irreducible `cudaDeviceSynchronize()` barriers — currently only cold VMM teardown before `cuMemUnmap` in `src/cuda/heap.cpp`.
 - **Zero silent fallbacks.** Every degraded path must emit one structured `[seppia:perf]` or `perf::state().note(...)` entry stating reason and impact, latched per request or via `std::call_once`.
 - **Device kernel hygiene & zero hot spills:** Mark non-aliasing pointers `__restrict__`, pass tile/head dims as `template <int ...>` constants, vectorize loads (`float4`, `uint4`), never use STL containers on device, and verify `python3 scripts/check_spills.py <build_dir> --strict-hot` reports `0` hot spills across `sm_86`/`sm_89`/`sm_120`/`sm_120a` on both CUDA `12.8` and `13.4`. Do not merge distinct hot `__global__` kernels with different tile shapes or MMA atoms into unreadable `if constexpr` mega-templates.
 
@@ -414,7 +414,7 @@ struct l2::Persist;
 - **Zero explanatory prose comments.** Code must be self-documenting via crisp names and types. Delete every comment that narrates C++, explains obvious behavior, draws section banners, or drifts from code.
 - **Keep ONLY rare, verified non-obvious invariants (1–2 lines, verified against the code below):**
   1. **Hardware, PTX, MMA, SMEM-swizzle, compiler-spill, or concurrency invariants** stating what breaks if removed.
-  2. **Irreducible raw barrier guards:** `// perf-lint-ok: <reason>` strictly for genuinely irreducible `cudaDeviceSynchronize()` barriers (currently only cold VMM teardown in `src/core/heap.cpp:373`).
+  2. **Irreducible raw barrier guards:** `// perf-lint-ok: <reason>` strictly for genuinely irreducible `cudaDeviceSynchronize()` barriers (currently only cold VMM teardown in `src/cuda/heap.cpp`).
 - **Pre-merge unslop & mechanical CI gates:** Run `python3 scripts/premerge_gate.py --mode lint` (`style_scan.py . --include-tests --strict` enforcing `slop_filename`, `shared_family_filename`, `canonical_filename`, `model_family_allowlist`, `stale_allowlist`, `java_slop_name`, plus advisory `large_files` reporting, and `perf_lint.py --strict` enforcing `model-leak-identifier` across `kernels/`, `nn/`, `text/`, `lora/`, `edit/`, and `models/common/` + hot-path checks across `{mtp,dspark}/{forward,slots}.cpp`) and `python3 scripts/check_spills.py <build_dir> --strict-hot`. For multi-file moves/splits, also run `python3 scripts/check_refactor_parity.py snapshot` before and `compare [--rename-map old=new]` after to guarantee zero dropped SIMD/compile flags, CUDA kernels/spills, CTest targets, or `perf::state().note`/NVTX/registration markers. Verify zero dead/zero-caller files (`git grep`), clean git tree, and net `-LOC` where possible.
 
 ---

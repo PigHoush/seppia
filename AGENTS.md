@@ -32,7 +32,7 @@ Define each persona via `define_subagent` with its exact `docs/HOUSE/<NAME>.md` 
 
 Keep the layer dependency DAG strictly acyclic (full architecture & anti-slop rules live in [docs/CODING_STYLE.md](docs/CODING_STYLE.md) §1–2):
 `core/ -> cuda/ -> kernels/ -> lora/ -> nn/ -> models/{common,<family>}/ -> engine/ -> serve/ -> cli/`
-(with pure-CPU side-branches `mem/`, `weights/`, `gpu/`, `tier/`, `edit/`, `text/`, `image/` feeding upward without cycles).
+(with pure-CPU side-branches `mem/`, `weights/`, `tier/`, `edit/`, `text/`, `image/` feeding upward without cycles).
 
 - **ONE `src/cuda/` hardware layer & ONE pure-CPU `src/mem/` owner:** All ML-free CUDA primitives live in `src/cuda/`; all memory headroom, pin-budget, and planning math live in `src/mem/`.
 - **Zero hard LOC caps:** Never cap file or function line counts (`<= 120 LOC`, forced `< 1000`-LOC splits). Keep cohesive logic together; split only on independent domains or uniform model phases.
@@ -67,7 +67,7 @@ Enforced automatically by `python3 scripts/premerge_gate.py --mode lint` (`scrip
 Red flags blocked by `scripts/perf_lint.py` unless routed through `core/` semantic helpers (reserving `// perf-lint-ok:` strictly for irreducible raw `cudaDeviceSynchronize` barriers):
 - `cudaDeviceSynchronize()` anywhere in `src/` or `include/` (`device-sync`).
 - Hot-loop `cudaStreamSynchronize()`, `cudaMalloc()`, `cudaFree()`, `cudaMallocAsync()`, `cudaFreeAsync()`, or `cudaMallocManaged()` in `src/nn/`, `src/lora/`, `src/models/`, `src/kernels/`, `src/tier/`, `src/edit/`, or `src/engine/{live,session,validate}.*` (`hot-path-sync-alloc`).
-- Hot-path `cudaEventSynchronize()` or raw host-side `.sync()`/`.sync_noexcept()` (`hot-event-sync`): route `Stream` drains through `src/core/cuda_check.h` (`cuda::sync_download`, `cuda::sync_setup`, `cuda::drain_teardown`) and `Event` drains through `src/core/stream.h` (`cuda::sync_download`, `cuda::sync_stage`, `cuda::sync_setup`, `cuda::sync_diagnostic`, `cuda::drain_teardown`).
+- Hot-path `cudaEventSynchronize()` or raw host-side `.sync()`/`.sync_noexcept()` (`hot-event-sync`): route `Stream` drains through `src/cuda/check.h` (`cuda::sync_download`, `cuda::sync_setup`, `cuda::drain_teardown`) and `Event` drains through `src/cuda/stream.h` (`cuda::sync_download`, `cuda::sync_stage`, `cuda::sync_setup`, `cuda::sync_diagnostic`, `cuda::drain_teardown`).
 - `pdl_launch(..., enable_pdl)` / `launch_pdl(..., enable_pdl)` where the target `__global__` kernel (including transitive `__device__` helpers) lacks `pdl_wait()` / `pdl_wait_fenced()` (`pdl-missing-wait`).
 - Plain stores to mapped-host / doorbell payloads before `__threadfence_system()` / `st.release.sys` (`sys-release-plain-store`) or `__ldcv`/`__ldcg`/`__ldg` reads inside `.sys`-synchronized kernels (`sys-acquire-weak-load`): use explicit `st.relaxed.sys.global.*` / `ld.relaxed.sys.global.*`.
 - Uncached `cublasLtMatmulAlgoGetHeuristic()` outside `src/kernels/blas/blas.cpp` (`uncached-lt-heuristic`).

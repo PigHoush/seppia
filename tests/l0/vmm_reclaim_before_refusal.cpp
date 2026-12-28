@@ -1,12 +1,12 @@
-#include "core/admission.h"
-#include "core/arena.h"
-#include "core/capacity.h"
-#include "core/heap.h"
-#include "core/memory.h"
-#include "core/vmm.h"
+#include "mem/admission.h"
+#include "cuda/arena.h"
+#include "cuda/probe.h"
+#include "cuda/heap.h"
+#include "cuda/buffer.h"
+#include "cuda/vmm.h"
 #include "l0_harness.h"
-#include "models/common/elastic_vmm.h"
-#include "models/common/vram_reclaim.h"
+#include "models/common/elastic.h"
+#include "models/common/reclaim.h"
 #include "test_support.h"
 
 #include <cuda_runtime.h>
@@ -62,10 +62,11 @@ void test_elastic_partial_grow_and_reclaim_under_ledger_budget(const GpuContext&
             admission::Ledger::Budget cap_budget(
                 ledger, std::vector<admission::Ledger::Ceiling>{
                             {{admission::ResourceKind::device, 0}, std::size_t{0}, tight_cap}});
-            int remap_calls = 0;
+            std::uint32_t remap_calls = 0;
             const model::ElasticVmmContext grow_ctx{
                 .kv_planes = planes,
                 .reservoir = &reservoir,
+                .kv_generation = &remap_calls,
                 .stream = ctx.stream.get(),
                 .vram_floor_bytes = 0,
                 .init_mapped_pages = 8,
@@ -74,15 +75,15 @@ void test_elastic_partial_grow_and_reclaim_under_ledger_budget(const GpuContext&
                 .min_target_pages = 16,
                 .is_initial_map = false,
                 .is_wddm = ctx.facts.is_wddm,
+                .invalidate_before_remap = true,
                 .log_prefix = "reclaim_test",
-                .before_remap = [&] { ++remap_calls; },
             };
             const model::ElasticVmmResult partial =
                 model::elastic_vmm_grow(grow_ctx, k_max_pages);
             SEPPIA_TEST_CHECK(partial.mapped_pages >= 16);
             SEPPIA_TEST_CHECK(partial.mapped_pages < k_max_pages);
             SEPPIA_TEST_CHECK(partial.oom_clamped);
-            SEPPIA_TEST_EQ(remap_calls, 1);
+            SEPPIA_TEST_EQ(remap_calls, 1u);
 
             const model::ElasticVmmContext shrink_ctx{
                 .kv_planes = planes,
@@ -158,6 +159,22 @@ void test_vision_scratch_guard_and_arena_resize_oom_unwind(const GpuContext& ctx
             SEPPIA_TEST_THROWS(arena.resize(std::size_t{32} << 20, ctx.stream.get()),
                                admission::Exhausted);
             SEPPIA_TEST_EQ(arena.capacity_bytes(), std::size_t{0});
+        }
+        {
+            constexpr std::size_t k_mib = std::size_t{1} << 20;
+            cuda::Arena target_arena(4u * k_mib);
+            cuda::Arena sibling_scratch(8u * k_mib);
+            const std::size_t free_now = cuda::available_vram_above_floor(-1, 0);
+            models::ReclaimTargets targets{};
+            targets.stream = ctx.stream.get();
+            targets.vram_floor_bytes =
+                free_now > 2u * k_mib ? (free_now - 2u * k_mib) : std::size_t{0};
+            targets.scratch_arenas = {&target_arena, &sibling_scratch, nullptr, nullptr};
+
+            const models::VramLoan loan = models::grow_arena(target_arena, 8u * k_mib, targets);
+            SEPPIA_TEST_CHECK(loan.did_reclaim());
+            SEPPIA_TEST_EQ(sibling_scratch.capacity_bytes(), std::size_t{0});
+            SEPPIA_TEST_CHECK(target_arena.capacity_bytes() >= 8u * k_mib);
         }
         ctx.sync();
     }
