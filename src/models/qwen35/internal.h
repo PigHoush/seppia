@@ -21,7 +21,9 @@
 #include "models/common/model.h"
 #include "models/common/pruned_head.h"
 #include "models/common/sampler.h"
+#include "models/common/spec/pending_commits.h"
 #include "models/common/spec/policy.h"
+#include "models/common/spec/verify.h"
 #include "models/common/spill_moe.h"
 #include "models/common/step_graph.h"
 #include "models/common/vision/vit_merger.h"
@@ -57,13 +59,14 @@ inline constexpr int k_qwen35_max_tree_nodes = 8;
 inline constexpr int k_max_total_slots = k_max_active_slots + k_max_checkpoint_slots;
 inline constexpr int k_evict_tree_m = draft::DraftCostModel::k_evict_tree_rows;
 inline constexpr int k_step_graph_cache_cap = 256;
-inline constexpr std::array<uint8_t, 13> k_step_row_buckets = {
-    1, 4, 8, 16, 20, 24, 32, 48, 64, 80, 96, 112, 128};
+inline constexpr std::array<uint8_t, 19> k_step_row_buckets = {
+    1, 2, 3, 4, 5, 6, 7, 8, 12, 16, 20, 24, 32, 48, 64, 80, 96, 112, 128};
 static_assert(k_step_row_buckets.back() == k_max_step_rows);
 
 constexpr uint8_t step_row_bucket_for(int rows) noexcept {
     if (rows <= 1) return 1;
     if (rows <= k_max_decode_m) return static_cast<uint8_t>(rows);
+    if (rows <= 12) return 12;
     if (rows <= 16) return 16;
     if (rows <= 20) return 20;
     if (rows <= 24) return 24;
@@ -130,20 +133,6 @@ struct BatchStepSlots {
     int bucket_slots = 0;
     const kernels::TreeSpec* slot_trees_dev = nullptr;
     const int64_t* slot_rope_deltas_dev = nullptr;
-};
-
-struct PendingGdnState {
-    bool solo_active = false;
-    bool batch_active = false;
-    bool batch_has_trees = false;
-    int32_t cur_bank = 0;
-    kernels::TreeCommit solo_commit{};
-    int batch_bucket_slots = 0;
-    int batch_active_count = 0;
-    std::array<kernels::SlotInput, k_max_active_slots> batch_slots{};
-    std::array<int32_t, k_max_active_slots> batch_accepted{};
-    std::array<kernels::SlotTreeCommit, k_max_active_slots> batch_commits{};
-    kernels::gdn::HeadMap head_map = kernels::gdn::HeadMap::grouped;
 };
 
 struct GdnWeights {
@@ -402,7 +391,17 @@ class Model final : public models::Model {
     void ensure_unpaged_kv_pages(int needed_tokens);
     void stage_embed_if_host(std::span<const int32_t> tokens, Stream stream);
     void flush_pending_gdn_if_needed(Stream stream);
-    void seal_step_all_layers(int m, const int32_t* block_table, Stream stream) const;
+    spec::GqaCommitTarget gqa_commit_target() const noexcept;
+    BatchResult step_solo_linear_t1(const BatchRequest& req);
+    void arm_batch_gdn_commits(const spec::BatchStepPlan& plan, const BatchResult& result,
+                               int next_gdn_bank, Stream stream);
+    spec::VerifyCaps spec_verify_caps(const Sampling& s, bool has_modifiers) const noexcept;
+    PrefillResult spec_prefill_forced(std::span<const int32_t> feed_tokens, int pos0,
+                                      bool record_taps, bool wants_logits, CancelToken c,
+                                      draft::Drafter* d);
+    spec::VerifyStepOutcome spec_verify_step(const spec::VerifyStepRequest& req,
+                                             draft::Drafter& drafter);
+    void spec_commit_or_rollback(const spec::StateCommit& sc);
     model::GraphCaptureResult run_step_graph(const model::StepKey& key, bool allow_graph,
                                              const BatchStepSlots* bs,
                                              const BatchRequest* sample_req);
@@ -475,7 +474,8 @@ class Model final : public models::Model {
     std::array<std::vector<__nv_bfloat16*>, 2> gdn_a_stash_;
     std::array<std::vector<__nv_bfloat16*>, 2> gdn_b_stash_;
     std::array<kernels::gdn::CommitLayerArgs*, 2> dev_gdn_commit_descs_{nullptr, nullptr};
-    PendingGdnState pending_gdn_{};
+    spec::PendingCommits pending_gdn_{};
+    kernels::gdn::HeadMap gdn_head_map_ = kernels::gdn::HeadMap::grouped;
 
     cuda::Arena fixed_arena_;
     cuda::DeviceBuffer q8_workspace_;
@@ -488,10 +488,6 @@ class Model final : public models::Model {
     kernels::SlotInput* dev_batch_slots_ = nullptr;
     kernels::TreeSpec* dev_batch_trees_ = nullptr;
     kernels::TreeSpec* dev_tree_spec_ = nullptr;
-    kernels::TreeCommit* dev_flush_tree_commit_ = nullptr;
-    kernels::SlotInput* dev_flush_gdn_slots_ = nullptr;
-    int32_t* dev_flush_gdn_accepted_ = nullptr;
-    kernels::SlotTreeCommit* dev_flush_gdn_commits_ = nullptr;
     int32_t* dev_gdn_head_counters_ = nullptr;
     void* router_scratch_ = nullptr;
     std::size_t router_scratch_bytes_ = 0;
@@ -523,10 +519,6 @@ class Model final : public models::Model {
     int32_t* host_draft_count_ = nullptr;
     int32_t* host_draft_tokens_ = nullptr;
     kernels::TreeSpec* host_batch_trees_ = nullptr;
-    kernels::SlotInput* host_flush_gdn_slots_ = nullptr;
-    int32_t* host_flush_gdn_accepted_ = nullptr;
-    kernels::SlotTreeCommit* host_flush_gdn_commits_ = nullptr;
-    kernels::TreeCommit* host_flush_tree_commit_ = nullptr;
     draft::TreeDraftMeta* host_tree_meta_ = nullptr;
     int32_t* host_page_updates_ = nullptr;
     std::vector<uint32_t> host_spec_bitmask_;
@@ -534,6 +526,14 @@ class Model final : public models::Model {
     int32_t solo_linear_token_ = 0;
     int32_t solo_linear_accepted_ = 0;
     SlotError solo_linear_error_ = SlotError::none;
+    draft::Drafter* active_spec_drafter_ = nullptr;
+    const uint16_t* spec_last_taps_dev_ = nullptr;
+    int spec_last_ctx_preproj_rows_ = 0;
+    int spec_last_next_gdn_bank_ = 0;
+    bool spec_last_used_deferred_ = false;
+    bool spec_last_step_committed_modifiers_ = false;
+    bool spec_tree_meta_queued_ = false;
+    bool spec_has_before_round_hook_ = false;
 
     cuda::Arena decode_scratch_;
     cuda::Arena prefill_scratch_;
@@ -548,8 +548,6 @@ class Model final : public models::Model {
     cuda::OwnedStream draft_bg_stream_;
     cuda::Event draft_fork_event_;
     cuda::Event draft_join_event_;
-    cuda::Event ev_flush_gdn_h2d_done_;
-    bool flush_gdn_h2d_in_flight_ = false;
     std::array<Stream, 1> aux_sync_streams_{nullptr};
 
     cuda::DmaBatch dma_batch_;

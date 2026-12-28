@@ -235,7 +235,7 @@ void Model::run_linear_layer(nn::Ctx& c, const LayerWeights& lw, int gdn_idx,
         auto gdn_ws = c.alloc_ws(
             kernels::gdn::prefill_conv_workspace_bytes(shape, std::max(1, max_slice_toks)));
         if (!c.is_measuring()) {
-            const int bank = pending_gdn_.cur_bank & 1;
+            const int bank = pending_gdn_.cur_bank() & 1;
             const auto bu = static_cast<std::size_t>(bank);
             const auto run_slice = [&](int slot_id, int tok_off, int tok_cnt) {
                 float* conv_st =
@@ -332,7 +332,7 @@ void Model::run_linear_layer(nn::Ctx& c, const LayerWeights& lw, int gdn_idx,
     } else {
         auto qkv_conv = c.alloc<__nv_bfloat16>(tokens, qkv_dim);
         if (!c.is_measuring()) {
-            const int bank = pending_gdn_.cur_bank & 1;
+            const int bank = pending_gdn_.cur_bank() & 1;
             const auto bu = static_cast<std::size_t>(bank);
             float* conv_st = gdn_conv_[bu][gi];
             float* rec_st = gdn_rec_[gi];
@@ -1117,25 +1117,6 @@ void Model::run_moe_block(nn::Ctx& c, const MoeWeights& mw, nn::Tensor<const __n
     }
 }
 
-void Model::seal_step_all_layers(int m, const int32_t* block_table, Stream stream) const {
-    if (!kv::is_sealed(kv_.format) || num_full_ <= 0) return;
-    const int n_full = num_full_;
-    kernels::attn::GqaSealStep st{};
-    st.format = kv_.format;
-    st.pos = dev_step_in_ ? dev_step_in_->pos : nullptr;
-    st.m = m;
-    st.layers = n_full;
-    st.block_table = block_table;
-    st.max_pages = slots_.max_pages_per_slot;
-    st.shape = kernels::attn::GqaShape{model_.q_heads, model_.kv_heads, model_.head_dim};
-    std::copy_n(kv_.k_ptrs.data(), n_full, st.k_cache);
-    std::copy_n(kv_.v_ptrs.data(), n_full, st.v_cache);
-    std::copy_n(kv_.aux_ptrs.data(), n_full, st.aux_cache);
-    std::copy_n(kv_.k_win_ptrs.data(), n_full, st.k_win);
-    std::copy_n(kv_.v_win_ptrs.data(), n_full, st.v_win);
-    kernels::attn::gqa_seal_step(st, stream);
-}
-
 void Model::forward_step(nn::Ctx& c, const model::StepKey& key, const BatchStepSlots* bs) {
     auto sc = c.scope();
     const int tokens = static_cast<int>(key.bucket_rows);
@@ -1162,17 +1143,25 @@ void Model::forward_step(nn::Ctx& c, const model::StepKey& key, const BatchStepS
 
     if (!c.is_measuring()) {
         if (bs != nullptr && !weights_->embed_on_host) {
-            if (has_step_flag(key, k_step_flag_batch_tree) && bs->slot_trees_dev != nullptr) {
-                hybrid_ops::patch_batch_tree_specs(
-                    dev_step_in_->tokens, dev_batch_trees_, bs->slots_dev, bs->bucket_slots,
-                    &dev_step_in_->dev_draft_slot_trees, dev_step_in_->draft_src_idx, tokens,
-                    c.stream);
-            } else {
-                hybrid_ops::patch_batch_draft_tokens(
-                    dev_step_in_->tokens, sampler_.draft_token_ids_dev_mut(), bs->slots_dev,
-                    bs->bucket_slots, &dev_step_in_->dev_draft_tokens,
-                    &dev_step_in_->dev_draft_stride, dev_step_in_->draft_src_idx, tokens, c.stream);
-            }
+            const bool tree_mode =
+                has_step_flag(key, k_step_flag_batch_tree) && bs->slot_trees_dev != nullptr;
+            spec::BatchStepPlan patch_plan{};
+            patch_plan.exec_rows = tokens;
+            patch_plan.capture_slots = bs->bucket_slots;
+            patch_plan.use_batch_tree = tree_mode;
+            patch_plan.use_device_trees = tree_mode;
+            patch_plan.use_device_drafts = !tree_mode;
+            const spec::BatchStepStage patch_stage{
+                .sampler = &sampler_,
+                .stream = c.stream,
+                .dev_tokens = dev_step_in_->tokens,
+                .dev_trees = dev_batch_trees_,
+                .dev_src_tokens_ptr = &dev_step_in_->dev_draft_tokens,
+                .dev_src_stride = &dev_step_in_->dev_draft_stride,
+                .dev_src_trees_ptr = &dev_step_in_->dev_draft_slot_trees,
+                .dev_src_slot_idx = dev_step_in_->draft_src_idx,
+            };
+            spec::emit_batch_step_patch(patch_plan, patch_stage);
         }
         if (weights_->embed_on_host) {
             CUDA_CHECK(cudaMemcpyAsync(
@@ -1258,7 +1247,9 @@ void Model::forward_step(nn::Ctx& c, const model::StepKey& key, const BatchStepS
     }
 
     if (!c.is_measuring() && bs == nullptr) {
-        seal_step_all_layers(tokens, dev_block_tables_, c.stream);
+        spec::commit_gqa_solo(gqa_commit_target(), 0, dev_step_in_ ? dev_step_in_->pos : nullptr,
+                              tokens, false, true, nullptr, dev_block_tables_,
+                              slots_.max_pages_per_slot, c.stream);
     }
 
     if (!c.is_measuring() && dev_final_h_ != nullptr) {
@@ -1317,75 +1308,30 @@ void Model::forward_step(nn::Ctx& c, const model::StepKey& key, const BatchStepS
     models::emit_lm_head(c, lm_head_, x_norm, head_args);
 
     if (!c.is_measuring() && is_batch_verify && bs != nullptr && num_full_ > 0) {
-        const int n_full = num_full_;
-        const kernels::attn::GqaShape gshape{model_.q_heads, model_.kv_heads, model_.head_dim};
-        const kernels::TreeSpec* trees_dev = bs->slot_trees_dev;
         const kernels::SlotTreeCommit* const commits_dev =
-            (trees_dev != nullptr) ? sampler_.slot_tree_commits_dev() : nullptr;
-        const auto k_stride_b = static_cast<int64_t>(kv_.k_page_bytes);
-        const auto v_stride_b = static_cast<int64_t>(kv_.v_page_bytes);
-        const auto aux_stride_b = static_cast<int64_t>(kv_.aux_page_bytes);
-        const auto sink_stride_b = static_cast<int64_t>(kv_.sink_slot_stride_bytes);
-        const auto win_stride_b = static_cast<int64_t>(kv_.win_slot_stride_bytes);
-        if (!kv::is_sealed(kv_.format)) {
-            if (commits_dev != nullptr) {
-                kernels::attn::GqaCompactKvSlots cargs{
-                    .format = kv_.format,
-                    .layers = n_full,
-                    .slots_dev = bs->slots_dev,
-                    .slot_commits_dev = commits_dev,
-                    .bucket_slots = bs->bucket_slots,
-                    .block_tables = dev_block_tables_,
-                    .max_pages_per_slot = slots_.max_pages_per_slot,
-                    .k_page_stride_bytes = k_stride_b,
-                    .v_page_stride_bytes = v_stride_b,
-                    .aux_page_stride_bytes = aux_stride_b,
-                    .shape = gshape,
-                };
-                std::copy_n(kv_.k_ptrs.data(), n_full, cargs.k_cache);
-                std::copy_n(kv_.v_ptrs.data(), n_full, cargs.v_cache);
-                std::copy_n(kv_.aux_ptrs.data(), n_full, cargs.aux_cache);
-                kernels::attn::gqa_compact_kv_slots(cargs, c.stream);
-            }
-        } else {
+            (bs->slot_trees_dev != nullptr) ? sampler_.slot_tree_commits_dev() : nullptr;
+        spec::commit_gqa_batch(gqa_commit_target(), bs->slots_dev,
+                               sampler_.slot_accepted_tokens_dev(), commits_dev, bs->bucket_slots,
+                               !kv::is_sealed(kv_.format) && commits_dev != nullptr,
+                               dev_block_tables_, slots_.max_pages_per_slot, c.stream);
+        if (kv::is_sealed(kv_.format)) {
             static_assert(k_max_spec_verify_rows <=
                           kv::k_seal_eff_tail_tokens - kv::k_seal_block_tokens + 1);
-            kernels::attn::GqaSealStepSlots ssargs{
-                .format = kv_.format,
-                .layers = n_full,
-                .slots_dev = bs->slots_dev,
-                .slot_accepted_dev = sampler_.slot_accepted_tokens_dev(),
-                .bucket_slots = bs->bucket_slots,
-                .block_tables = dev_block_tables_,
-                .max_pages_per_slot = slots_.max_pages_per_slot,
-                .k_page_stride_bytes = k_stride_b,
-                .v_page_stride_bytes = v_stride_b,
-                .aux_page_stride_bytes = aux_stride_b,
-                .win_slot_stride_bytes = win_stride_b,
-                .shape = gshape,
-            };
-            std::copy_n(kv_.k_ptrs.data(), n_full, ssargs.k_cache);
-            std::copy_n(kv_.v_ptrs.data(), n_full, ssargs.v_cache);
-            std::copy_n(kv_.aux_ptrs.data(), n_full, ssargs.aux_cache);
-            std::copy_n(kv_.k_win_ptrs.data(), n_full, ssargs.k_win_base);
-            std::copy_n(kv_.v_win_ptrs.data(), n_full, ssargs.v_win_base);
-            kernels::attn::gqa_seal_step_slots(ssargs, c.stream);
-
             kernels::attn::GqaSealCommitSlots scargs{
-                .layers = n_full,
+                .layers = num_full_,
                 .slots_dev = bs->slots_dev,
                 .slot_accepted_dev = sampler_.slot_accepted_tokens_dev(),
                 .slot_commits_dev = commits_dev,
                 .bucket_slots = bs->bucket_slots,
-                .sink_slot_stride_bytes = sink_stride_b,
-                .win_slot_stride_bytes = win_stride_b,
-                .shape = gshape,
+                .sink_slot_stride_bytes = static_cast<int64_t>(kv_.sink_slot_stride_bytes),
+                .win_slot_stride_bytes = static_cast<int64_t>(kv_.win_slot_stride_bytes),
+                .shape = kernels::attn::GqaShape{model_.q_heads, model_.kv_heads, model_.head_dim},
             };
-            std::copy_n(seal_kv_stash_.data(), n_full, scargs.seal_kv_stash);
-            std::copy_n(kv_.k_sink_ptrs.data(), n_full, scargs.k_sink_base);
-            std::copy_n(kv_.v_sink_ptrs.data(), n_full, scargs.v_sink_base);
-            std::copy_n(kv_.k_win_ptrs.data(), n_full, scargs.k_win_base);
-            std::copy_n(kv_.v_win_ptrs.data(), n_full, scargs.v_win_base);
+            std::copy_n(seal_kv_stash_.data(), num_full_, scargs.seal_kv_stash);
+            std::copy_n(kv_.k_sink_ptrs.data(), num_full_, scargs.k_sink_base);
+            std::copy_n(kv_.v_sink_ptrs.data(), num_full_, scargs.v_sink_base);
+            std::copy_n(kv_.k_win_ptrs.data(), num_full_, scargs.k_win_base);
+            std::copy_n(kv_.v_win_ptrs.data(), num_full_, scargs.v_win_base);
             kernels::attn::gqa_seal_commit_slots(scargs, c.stream);
         }
     }
@@ -1411,20 +1357,9 @@ void Model::forward_step(nn::Ctx& c, const model::StepKey& key, const BatchStepS
                                          c.stream);
         }
         if (num_full_ > 0 && !kv::is_sealed(kv_.format)) {
-            const int n_full = num_full_;
-            kernels::attn::GqaCompactKv ckv{
-                .format = kv_.format,
-                .pos0 = 0,
-                .pos_dev = &dev_step_in_->solo_args.commit_pos0,
-                .layers = n_full,
-                .block_table = dev_block_tables_,
-                .max_pages = slots_.max_pages_per_slot,
-                .shape = kernels::attn::GqaShape{model_.q_heads, model_.kv_heads, model_.head_dim},
-            };
-            std::copy_n(kv_.k_ptrs.data(), n_full, ckv.k_cache);
-            std::copy_n(kv_.v_ptrs.data(), n_full, ckv.v_cache);
-            std::copy_n(kv_.aux_ptrs.data(), n_full, ckv.aux_cache);
-            kernels::attn::gqa_compact_kv(ckv, &out_dev->tree_commit, c.stream);
+            spec::commit_gqa_solo(gqa_commit_target(), 0, &dev_step_in_->solo_args.commit_pos0, 0,
+                                  true, false, &out_dev->tree_commit, dev_block_tables_,
+                                  slots_.max_pages_per_slot, c.stream);
         }
     }
 

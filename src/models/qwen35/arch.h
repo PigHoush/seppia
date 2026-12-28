@@ -152,10 +152,6 @@ struct FixedArenaLayout {
     std::size_t off_slots = 0;
     std::size_t off_trees = 0;
     std::size_t off_tree_spec = 0;
-    std::size_t off_flush_tree_commit = 0;
-    std::size_t off_flush_slots = 0;
-    std::size_t off_flush_acc = 0;
-    std::size_t off_flush_commits = 0;
     std::size_t off_gdn_cnt = 0;
     std::size_t off_r_ws = 0;
     std::size_t off_r_cnt = 0;
@@ -237,16 +233,6 @@ inline FixedArenaLayout plan_fixed_arena(const ModelConfig& model, const gpu::Fa
         fb, static_cast<std::size_t>(kernels::k_max_active_slots) * sizeof(kernels::TreeSpec),
         k_align);
     out.off_tree_spec = model::bump_offset(fb, sizeof(kernels::TreeSpec), k_align);
-    out.off_flush_tree_commit = model::bump_offset(fb, sizeof(kernels::TreeCommit), k_align);
-    out.off_flush_slots = model::bump_offset(
-        fb, static_cast<std::size_t>(kernels::k_max_active_slots) * sizeof(kernels::SlotInput),
-        k_align);
-    out.off_flush_acc = model::bump_offset(
-        fb, static_cast<std::size_t>(kernels::k_max_active_slots) * sizeof(int32_t), k_align);
-    out.off_flush_commits = model::bump_offset(
-        fb,
-        static_cast<std::size_t>(kernels::k_max_active_slots) * sizeof(kernels::SlotTreeCommit),
-        k_align);
     out.off_gdn_cnt = model::bump_offset(
         fb, static_cast<std::size_t>(rows) * static_cast<std::size_t>(v_heads) * sizeof(int32_t),
         k_align);
