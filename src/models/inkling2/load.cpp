@@ -1137,10 +1137,13 @@ std::unique_ptr<Weights> load_weights(
         if (!mapped) throw std::runtime_error("weights: insufficient host RAM for --embed-host");
         w->embed_host = std::move(*mapped);
         if (emb_lora) {
-            const std::optional<weights::DenseFormat> src_qfmt =
-                is_float_storage(emb.storage) ? std::nullopt : model::storage_to_dense(emb.storage);
-            SEPPIA_CHECK(is_float_storage(emb.storage) || src_qfmt.has_value(),
+            const bool is_float_emb = is_float_storage(emb.storage);
+            const std::optional<weights::DenseFormat> src_qfmt_opt =
+                is_float_emb ? std::nullopt : model::storage_to_dense(emb.storage);
+            SEPPIA_CHECK(is_float_emb || src_qfmt_opt.has_value(),
                          "weights: unsupported host embed format for LoRA");
+            const weights::DenseFormat src_qfmt =
+                is_float_emb ? weights::DenseFormat::bf16 : *src_qfmt_opt;
             const int chunk_rows = std::min(k_unembed_slice_rows, emb_rows);
             const lora::FoldLayout fl{
                 .factor_bytes = std::max<std::size_t>(
@@ -1148,9 +1151,9 @@ std::unique_ptr<Weights> load_weights(
                 .scratch_bytes = k_lora_fold_scratch_bytes,
                 .bf16_bytes = static_cast<std::size_t>(chunk_rows) * static_cast<std::size_t>(h) *
                               sizeof(uint16_t),
-                .raw_bytes = is_float_storage(emb.storage)
+                .raw_bytes = is_float_emb
                                  ? 0u
-                                 : quant_raw_stage_bytes(emb, *src_qfmt, emb_row_bytes, chunk_rows,
+                                 : quant_raw_stage_bytes(emb, src_qfmt, emb_row_bytes, chunk_rows,
                                                          h),
             };
             const auto bufs = ctx.fold_arena.bind(fl, stream);
@@ -1159,10 +1162,10 @@ std::unique_ptr<Weights> load_weights(
             auto* host_dst = static_cast<std::byte*>(w->embed_host.data());
             for (int r = 0; r < emb_rows; r += chunk_rows) {
                 const int n = std::min(chunk_rows, emb_rows - r);
-                if (is_float_storage(emb.storage)) {
+                if (is_float_emb) {
                     upload_bf16_slice(base_ld, emb, bufs.bf16, n, h, r);
                 } else {
-                    dequant_quant_rows_to_bf16(ctx, emb, *src_qfmt, emb_row_bytes, bufs.bf16, r, n,
+                    dequant_quant_rows_to_bf16(ctx, emb, src_qfmt, emb_row_bytes, bufs.bf16, r, n,
                                                h, bufs);
                 }
                 fold_bf16_slice(bufs.bf16, n, h, factors, r, bufs.scratch, fl.scratch_bytes,
