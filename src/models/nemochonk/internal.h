@@ -24,7 +24,9 @@
 #include "models/common/pruned_head.h"
 #include "models/common/registry.h"
 #include "models/common/sampler.h"
+#include "models/common/spec/pending_commits.h"
 #include "models/common/spec/policy.h"
+#include "models/common/spec/verify.h"
 #include "models/common/spill_moe.h"
 #include "models/common/step_graph.h"
 #include "models/nemochonk/arch.h"
@@ -62,7 +64,7 @@
 
 namespace seppia::models::nemochonk {
 
-class MtpDrafter;
+struct NemochonkSpecOps;
 
 inline constexpr int k_kv_grow_init_tokens = 16384;
 inline constexpr int k_kv_grow_step_tokens = 8192;
@@ -72,25 +74,18 @@ static_assert(k_max_step_rows == models::k_max_spec_verify_rows);
 inline constexpr int k_step_graph_cache_cap = 256;
 inline constexpr int k_dsa_select_subchunk = 64;
 
+inline constexpr std::array<uint8_t, 13> k_step_row_buckets{
+    1, 4, 8, 16, 20, 24, 32, 48, 64, 80, 96, 112, 128};
+
 constexpr uint8_t pick_step_row_bucket(int rows) noexcept {
-    if (rows <= 1) return 1;
-    if (rows <= 4) return 4;
-    if (rows <= 8) return 8;
-    if (rows <= 16) return 16;
-    if (rows <= 20) return 20;
-    if (rows <= 24) return 24;
-    if (rows <= 32) return 32;
-    if (rows <= 48) return 48;
-    if (rows <= 64) return 64;
-    if (rows <= 80) return 80;
-    if (rows <= 96) return 96;
-    if (rows <= 112) return 112;
-    return 128;
+    for (uint8_t b : k_step_row_buckets) {
+        if (rows <= static_cast<int>(b)) return b;
+    }
+    return k_step_row_buckets.back();
 }
 
 inline constexpr uint8_t k_head_none = 0xFEu;
 inline constexpr uint8_t k_head_prefill_last = 0xFFu;
-inline constexpr uint8_t k_step_kind_mtp_propose = 5u;
 
 enum StepFlags : uint8_t {
     k_step_paged_kv = 1u << 0,
@@ -101,21 +96,6 @@ enum StepFlags : uint8_t {
     k_step_record_taps = 1u << 5,
     k_step_kv_resident = 1u << 6,
 };
-
-enum MtpStepFlags : uint16_t {
-    k_step_mtp_sparse = 1u << 0,
-    k_step_mtp_q4_head = 1u << 1,
-    k_step_mtp_early_stop = 1u << 2,
-    k_step_mtp_shortlist_narrow = 1u << 3,
-    k_step_mtp_shortlist_128k = 1u << 4,
-};
-
-constexpr uint64_t pack_mtp_family_bits(uint16_t mtp_flags, uint8_t mtp_steps = 0,
-                                        uint8_t dsa_horizon_bucket = 0) noexcept {
-    return static_cast<uint64_t>(mtp_flags) |
-           (static_cast<uint64_t>(mtp_steps) << 16u) |
-           (static_cast<uint64_t>(dsa_horizon_bucket) << 24u);
-}
 
 constexpr uint8_t pick_dsa_horizon_bucket(int needed_tokens, int max_ctx) noexcept {
     const int capped = needed_tokens < max_ctx ? needed_tokens : max_ctx;
@@ -269,16 +249,6 @@ struct Weights {
     uint64_t hash = 0;
 };
 
-struct PendingGdpState {
-    bool solo_active = false;
-    bool batch_active = false;
-    kernels::TreeCommit solo_commit{};
-    int batch_bucket_slots = 0;
-    std::array<kernels::SlotInput, k_max_active_slots> batch_slots{};
-    std::array<int32_t, k_max_active_slots> batch_accepted{};
-    std::array<kernels::SlotTreeCommit, k_max_active_slots> batch_commits{};
-};
-
 struct PrefetchJoinGuard {
     Stream main_stream = nullptr;
     cudaEvent_t done_event = nullptr;
@@ -336,13 +306,7 @@ struct State {
     std::vector<__nv_bfloat16*> gdp_a_stash;
     std::vector<__nv_bfloat16*> gdp_b_stash;
     kernels_nc::GdpCommitLayerArgs* dev_gdp_commit_descs = nullptr;
-    kernels::TreeCommit* dev_flush_tree_commit = nullptr;
-    kernels::SlotInput* dev_flush_slots = nullptr;
-    int32_t* dev_flush_accepted = nullptr;
-    kernels::SlotTreeCommit* dev_flush_commits = nullptr;
-    cuda::Event ev_flush_h2d_done;
-    bool flush_h2d_in_flight = false;
-    PendingGdpState pending_gdp{};
+    spec::PendingCommits pending_gdp;
 
     cuda::OwnedStream prefetch_stream_;
     cuda::Event ev_pre_moe_ready_;
@@ -376,13 +340,10 @@ struct State {
     std::size_t head_scratch_bytes = 0;
     uint32_t* head_counters = nullptr;
     std::size_t head_counter_bytes = 0;
-    float* verify_probs = nullptr;
-    float* verify_resid = nullptr;
     int32_t* dev_prop_tokens = nullptr;
     uint32_t* dev_bitmask = nullptr;
     int bitmask_words = 0;
     int bitmask_stride_words = 0;
-    PenaltyBuf penalty_buf{};
     void* moe_scratch = nullptr;
     std::size_t moe_scratch_bytes = 0;
     uint32_t* moe_counters = nullptr;
@@ -411,11 +372,11 @@ struct State {
     kernels::head::AcceptResult* host_accept_pinned = nullptr;
     kernels::TreeCommit* host_tree_commit_pinned = nullptr;
     int32_t* host_tree_emitted_pinned = nullptr;
-    kernels::TreeCommit* host_flush_tree_commit_pinned = nullptr;
-    kernels::SlotInput* host_flush_slots_pinned = nullptr;
-    int32_t* host_flush_accepted_pinned = nullptr;
-    kernels::SlotTreeCommit* host_flush_commits_pinned = nullptr;
     uint32_t* host_bitmask_pinned = nullptr;
+
+    cuda::DeviceBuffer wide_verify_buf;
+    float* dev_wide_logits = nullptr;
+    int wide_verify_rows = 0;
 
     cuda::Arena taps_arena;
     __nv_bfloat16* dev_taps = nullptr;
@@ -555,7 +516,6 @@ class Model final : public models::Model {
     SpillStats spill_stats() const noexcept override;
     void bind_expert_dispatch(bool direct, bool trim_inactive = false) override {
         step_graphs_.bind_experts(direct, stream_.get(), trim_inactive);
-        mtp_graphs_.bind_experts(direct, stream_.get(), trim_inactive);
     }
     model::MoeCache* expert_cache() noexcept override {
         return weights_ ? &weights_->moe_cache : nullptr;
@@ -617,10 +577,29 @@ class Model final : public models::Model {
         };
     }
 
+    spec::GqaCommitTarget make_gqa_commit_target() const noexcept {
+        return spec::GqaCommitTarget{
+            .format = kv_.format,
+            .num_full_layers = state_ != nullptr ? state_->num_dsa : 0,
+            .shape = kernels::attn::GqaShape{model_.q_heads, model_.kv_heads, model_.head_dim},
+            .kv_k = kv_.k_ptrs.data(),
+            .kv_v = kv_.v_ptrs.data(),
+            .kv_aux = kv_.aux_ptrs.data(),
+            .kv_k_sink = kv_.k_sink_ptrs.data(),
+            .kv_v_sink = kv_.v_sink_ptrs.data(),
+            .kv_k_win = kv_.k_win_ptrs.data(),
+            .kv_v_win = kv_.v_win_ptrs.data(),
+            .k_page_stride_bytes = static_cast<int64_t>(kv_.k_page_bytes),
+            .v_page_stride_bytes = static_cast<int64_t>(kv_.v_page_bytes),
+            .aux_page_stride_bytes = static_cast<int64_t>(kv_.aux_page_bytes),
+            .win_slot_stride_bytes = static_cast<int64_t>(kv_.win_slot_stride_bytes),
+        };
+    }
+
+    int ensure_wide_verify_ready(int want_tokens);
     void flush_pending_gdp_if_needed(Stream s);
     void invalidate_step_graphs() noexcept {
         step_graphs_.clear(stream_.get());
-        mtp_graphs_.clear(stream_.get());
     }
 
     void emit_step_body(nn::Ctx& c, const model::StepKey& key, int rows, int pos0,
@@ -694,6 +673,8 @@ class Model final : public models::Model {
     void maybe_dump(int block_idx, std::string_view tag, const void* dev_ptr, std::size_t bytes,
                     bool is_f32, Stream s) const;
 
+    friend struct NemochonkSpecOps;
+
     RuntimeConfig cfg_{};
     ModelConfig model_{};
     edit::Plan edit_plan_{};
@@ -707,14 +688,12 @@ class Model final : public models::Model {
     model::StepIo<StepInDev, StepOutDev> step_io_;
     std::unique_ptr<State> state_;
     draft::Drafter* drafter_ = nullptr;
-    MtpDrafter* mtp_drafter_ = nullptr;
     draft::DraftCostModel solo_draft_policy_{};
     std::vector<int> tap_slot_;
     int num_taps_ = 0;
     bool graphs_enabled_ = true;
     std::array<int, 8> verify_widths_{1, 2, 3, 4, 5, 6, 7, 8};
     model::StepGraphCache<std::monostate, 2 * k_step_graph_cache_cap> step_graphs_;
-    model::StepGraphCache<std::monostate, k_step_graph_cache_cap> mtp_graphs_;
     uint64_t step_graph_captures_ = 0;
     LayerDumpCallback layer_dump_cb_;
 };

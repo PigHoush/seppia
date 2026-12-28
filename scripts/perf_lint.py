@@ -3227,6 +3227,7 @@ def scan_file(
     out.extend(find_memory_contract_hazards(rel, comment_free, masked, lines))
     out.extend(find_c3_kv_tier_hazards(rel, comment_free, masked, lines))
     out.extend(find_c1a_family_collapse_hazards(rel, comment_free, masked, lines))
+    out.extend(find_c1b_spec_drafter_hazards(rel, comment_free, masked, lines))
     return out
 
 
@@ -3376,6 +3377,92 @@ def find_c1a_family_collapse_hazards(
                         "direct GraphCache::prepare() outside model::warm_runtime_graphs() / step_graph helpers",
                     )
                 )
+
+    return findings
+
+
+C1B_DEFERRED_UNPINNED_H2D_RE = re.compile(
+    r"\bcudaMemcpyAsync\s*\([^;]*?"
+    r"(?:&\s*[A-Za-z0-9_.*>\-\[\]]*pending_[A-Za-z0-9_]*|\bpending_[A-Za-z0-9_]*\s*\.\s*data\s*\()"
+    r"[^;]*?cudaMemcpyHostToDevice"
+)
+C1B_STALE_SLOT_CAP_STR_RE = re.compile(
+    r'"[^"\n]*(?:exceeded\s+16|>\s*16\s+slots?|max\s+16\s+slots?)[^"\n]*"',
+    re.IGNORECASE,
+)
+C1B_STALE_SLOT_CAP_CMP_RE = re.compile(
+    r"\b(?:active_slots|n_slots|slot_count|batch_slots)\s*>\s*16\b"
+)
+C1B_SLOT_CAP_SYM_RE = re.compile(r"\b(?:k_mtp_max_batch_slots|k_max_active_slots)\b")
+C1B_SPARSE_SCRATCH_PROBE_RE = re.compile(
+    r"\bfor\s*\(\s*(?:const\s+)?(?:int|int32_t|std::size_t|size_t)\s+[A-Za-z_]\w*\s*:\s*\{\s*"
+    r"(?:1\s*,\s*2\s*,\s*4\s*,\s*8|8\s*,\s*16\s*,\s*32|1\s*,\s*4\s*,\s*8|2\s*,\s*4\s*,\s*8)\b"
+    r"|(?:probe|scratch)[A-Za-z0-9_]*\s*(?:\[[^\]]*\])?\s*=\s*\{\s*"
+    r"(?:1\s*,\s*2\s*,\s*4\s*,\s*8|8\s*,\s*16\s*,\s*32)\b"
+)
+
+
+def find_c1b_spec_drafter_hazards(
+    rel: str,
+    comment_free: str,
+    masked: str,
+    raw_lines: list[str],
+) -> list[Finding]:
+    """Enforce Wave C1-B speculative verify / MTP drafter invariants."""
+    if not rel.startswith("src/models/"):
+        return []
+    findings: list[Finding] = []
+
+    if rel != "src/models/common/spec/pending_commits.cpp":
+        for m in C1B_DEFERRED_UNPINNED_H2D_RE.finditer(masked):
+            ln = masked.count("\n", 0, m.start()) + 1
+            if not is_allowed(raw_lines, ln - 1):
+                findings.append(
+                    Finding(
+                        rel,
+                        ln,
+                        "deferred-flush-unpinned-h2d",
+                        "async H2D from pageable pending_* storage; route through spec::PendingCommits pinned staging",
+                    )
+                )
+
+    is_mtp_or_spec = ("/mtp/" in rel or "/spec/" in rel or rel.endswith("mtp.h"))
+    has_slot_cap_sym = bool(C1B_SLOT_CAP_SYM_RE.search(masked))
+    if is_mtp_or_spec or has_slot_cap_sym:
+        for m in C1B_STALE_SLOT_CAP_STR_RE.finditer(comment_free):
+            ln = comment_free.count("\n", 0, m.start()) + 1
+            if not is_allowed(raw_lines, ln - 1):
+                findings.append(
+                    Finding(
+                        rel,
+                        ln,
+                        "stale-slot-cap-literal",
+                        "hardcoded 16-slot cap literal in diagnostic/note; format k_mtp_max_batch_slots / k_max_active_slots dynamically",
+                    )
+                )
+        for m in C1B_STALE_SLOT_CAP_CMP_RE.finditer(masked):
+            ln = masked.count("\n", 0, m.start()) + 1
+            if not is_allowed(raw_lines, ln - 1):
+                findings.append(
+                    Finding(
+                        rel,
+                        ln,
+                        "stale-slot-cap-literal",
+                        f"hardcoded '{m.group(0)}' slot cap; compare against k_mtp_max_batch_slots / k_max_active_slots",
+                    )
+                )
+
+    for m in C1B_SPARSE_SCRATCH_PROBE_RE.finditer(masked):
+        ln = masked.count("\n", 0, m.start()) + 1
+        if not is_allowed(raw_lines, ln - 1):
+            findings.append(
+                Finding(
+                    rel,
+                    ln,
+                    "sparse-scratch-probe-list",
+                    "hardcoded sparse scratch probe list (#631); use spec::mtp_kv_scratch_probe_tokens() or k_mtp_batch_slot_buckets",
+                )
+            )
 
     return findings
 

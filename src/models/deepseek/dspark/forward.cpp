@@ -468,6 +468,19 @@ draft::Proposal DeepSeekDSpark::propose(int32_t anchor_token, int token_pos, flo
     return proposal_buffers();
 }
 
+void DeepSeekDSpark::commit_verified_kv(std::span<const int32_t> verified_tokens,
+                                        const uint16_t* verified_taps_bf16_dev, int commit_start,
+                                        Stream stream) {
+    if (verified_tokens.empty()) return;
+    const int commit_rows = static_cast<int>(verified_tokens.size());
+    if (verified_taps_bf16_dev != nullptr) {
+        stage_taps(reinterpret_cast<const __nv_bfloat16*>(verified_taps_bf16_dev), commit_rows,
+                   commit_start, stream);
+        commit_taps(commit_start, commit_rows, stream);
+    }
+    ctx_tokens_.insert(ctx_tokens_.end(), verified_tokens.begin(), verified_tokens.end());
+}
+
 draft::Proposal DeepSeekDSpark::advance(std::span<const int32_t> verified_tokens,
                                         const int32_t* /*verified_tokens_dev*/,
                                         const uint16_t* verified_taps_bf16_dev,
@@ -476,15 +489,9 @@ draft::Proposal DeepSeekDSpark::advance(std::span<const int32_t> verified_tokens
     SEPPIA_CHECK(!verified_tokens.empty(), "deepseek::DeepSeekDSpark::advance: empty verified");
     SEPPIA_CHECK(first_verified_pos >= 1,
                  "deepseek::DeepSeekDSpark::advance: first_verified_pos must be >= 1");
-    const int commit_rows = static_cast<int>(verified_tokens.size());
     const int commit_start = first_verified_pos - 1;
-    const int next_pos = commit_start + commit_rows;
-    if (verified_taps_bf16_dev != nullptr) {
-        stage_taps(reinterpret_cast<const __nv_bfloat16*>(verified_taps_bf16_dev), commit_rows,
-                   commit_start, stream);
-        commit_taps(commit_start, commit_rows, stream);
-    }
-    ctx_tokens_.insert(ctx_tokens_.end(), verified_tokens.begin(), verified_tokens.end());
+    const int next_pos = commit_start + static_cast<int>(verified_tokens.size());
+    commit_verified_kv(verified_tokens, verified_taps_bf16_dev, commit_start, stream);
     return propose(verified_tokens.back(), next_pos, temperature, seed, stream);
 }
 
@@ -588,53 +595,17 @@ draft::Proposal DeepSeekDSpark::override_proposal(std::span<const int32_t> token
     };
 }
 
-namespace {
-
-class HybridDSpark final : public models::SuffixHybridMixin<DeepSeekDSpark> {
-  public:
-    HybridDSpark(std::unique_ptr<DSparkWeights> weights, const draft::SharedWeights& shared,
-                 const draft::Settings& settings, const gpu::Facts& facts,
-                 const gpu::Paths& paths, int max_ctx_tokens, Stream stream)
-        : SuffixHybridMixin("seppia.deepseek.hybrid_dspark.v1", settings, max_ctx_tokens,
-                            k_image_token_id, std::move(weights), shared, settings, facts, paths,
-                            stream) {}
-
-    std::string_view display_name() const noexcept override { return "deepseek-dspark-hybrid"; }
-
-    draft::Proposal propose(int32_t anchor_token, int token_pos, float temperature, uint64_t seed,
-                            Stream stream) override {
-        if (token_pos > 0) {
-            solo_suffix().append(token_pos - 1, std::span<const int32_t>(&anchor_token, 1));
-        }
-        if (const auto sm = strong_suffix_match(temperature); sm.has_value() && sm->count > 0) {
-            return inner_.override_proposal(
-                std::span<const int32_t>(sm->tokens, static_cast<std::size_t>(sm->count)), stream);
-        }
-        return inner_.propose(anchor_token, token_pos, temperature, seed, stream);
-    }
-
-    draft::Proposal advance(std::span<const int32_t> verified_tokens,
-                            const int32_t* verified_tokens_dev,
-                            const uint16_t* verified_taps_bf16_dev, int first_verified_pos,
-                            float temperature, uint64_t seed, Stream stream) override {
-        if (!verified_tokens.empty()) {
-            solo_suffix().append(first_verified_pos, verified_tokens);
-        }
-        return inner_.advance(verified_tokens, verified_tokens_dev, verified_taps_bf16_dev,
-                              first_verified_pos, temperature, seed, stream);
-    }
-};
-
-}  // namespace
-
 std::unique_ptr<draft::Drafter> make_hybrid_dspark(std::unique_ptr<DSparkWeights> weights,
                                                    const draft::SharedWeights& shared,
                                                    const draft::Settings& settings,
                                                    const gpu::Facts& facts,
                                                    const gpu::Paths& paths, int max_ctx_tokens,
                                                    Stream stream) {
-    return std::make_unique<HybridDSpark>(std::move(weights), shared, settings, facts, paths,
-                                          max_ctx_tokens, stream);
+    constexpr spec::HybridConfig k_cfg{};
+    return std::make_unique<spec::SuffixHybridDrafter<DeepSeekDSpark>>(
+        "deepseek-dspark-hybrid", "seppia.deepseek.hybrid_dspark.v1", k_cfg, settings,
+        max_ctx_tokens, k_image_token_id, std::move(weights), shared, settings, facts, paths,
+        stream);
 }
 
 }  // namespace seppia::models::deepseek

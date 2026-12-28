@@ -23,7 +23,9 @@
 #include "models/common/model.h"
 #include "models/common/pruned_head.h"
 #include "models/common/sampler.h"
+#include "models/common/spec/pending_commits.h"
 #include "models/common/spec/policy.h"
+#include "models/common/spec/verify.h"
 #include "models/common/spill_moe.h"
 #include "models/common/step_graph.h"
 #include "models/qwen4/arch.h"
@@ -151,20 +153,6 @@ inline int eff_hc_lowrank(const ModelConfig& m) noexcept {
 inline int eff_full_interval(const ModelConfig& m) noexcept {
     return m.full_attn_interval > 0 ? m.full_attn_interval : k_full_interval;
 }
-
-struct PendingGdnState {
-    bool solo_active = false;
-    bool batch_active = false;
-    bool batch_has_trees = false;
-    int32_t cur_bank = 0;
-    kernels::TreeCommit solo_commit{};
-    int batch_bucket_slots = 0;
-    int batch_active_count = 0;
-    std::array<kernels::SlotInput, k_max_active_slots> batch_slots{};
-    std::array<int32_t, k_max_active_slots> batch_accepted{};
-    std::array<kernels::SlotTreeCommit, k_max_active_slots> batch_commits{};
-    kernels::gdn::HeadMap head_map = kernels::gdn::HeadMap::grouped;
-};
 
 struct HcWeights {
     const float* norm = nullptr;
@@ -371,8 +359,7 @@ struct State {
     kernels::TreeCommit* dev_flush_tree_commit = nullptr;
     kernels::SlotInput* dev_flush_gdn_slots = nullptr;
     int32_t* dev_flush_gdn_accepted = nullptr;
-    kernels::SlotTreeCommit* dev_flush_gdn_commits = nullptr;
-    PendingGdnState pending_gdn{};
+    spec::PendingCommits pending_gdn{};
 
     bool has_solo_stash(int rows) const noexcept {
         if (rows < 1 || rows > gdn_stash_max_rows || kv.num_layers < 1 ||
@@ -402,7 +389,6 @@ struct State {
     __nv_bfloat16* host_batch_embed_stage_pinned = nullptr;
     kernels::SlotInput* host_flush_gdn_slots_pinned = nullptr;
     int32_t* host_flush_gdn_accepted_pinned = nullptr;
-    kernels::SlotTreeCommit* host_flush_gdn_commits_pinned = nullptr;
     kernels::TreeSpec* host_batch_slot_trees_pinned = nullptr;
     kernels::TreeCommit* host_flush_tree_commit_pinned = nullptr;
     int prefill_tok_ring_cap = 0;
@@ -445,13 +431,10 @@ struct State {
     std::size_t head_scratch_bytes = 0;
     uint32_t* head_counters = nullptr;
     std::size_t head_counter_bytes = 0;
-    float* verify_probs = nullptr;
-    float* verify_resid = nullptr;
     int32_t* dev_prop_tokens = nullptr;
     uint32_t* dev_bitmask = nullptr;
     int bitmask_words = 0;
     int bitmask_stride_words = 0;
-    PenaltyBuf penalty_buf{};
     uint16_t* dev_taps = nullptr;
     void* moe_scratch = nullptr;
     std::size_t moe_scratch_bytes = 0;
@@ -547,6 +530,28 @@ inline void record_host_slot_page(State& st, int slot_id, int logical_page, int 
     pages[static_cast<std::size_t>(logical_page)] = page_id;
 }
 
+inline spec::GqaCommitTarget make_gqa_commit_target(const State& st,
+                                                    const ModelConfig& model) noexcept {
+    return spec::GqaCommitTarget{
+        .format = st.kv.format,
+        .num_full_layers = st.kv.num_layers,
+        .shape = {model.q_heads, model.kv_heads, model.head_dim},
+        .kv_k = st.kv.k_ptrs.data(),
+        .kv_v = st.kv.v_ptrs.data(),
+        .kv_aux = st.kv.aux_ptrs.data(),
+        .kv_k_sink = st.kv.k_sink_ptrs.data(),
+        .kv_v_sink = st.kv.v_sink_ptrs.data(),
+        .kv_k_win = st.kv.k_win_ptrs.data(),
+        .kv_v_win = st.kv.v_win_ptrs.data(),
+        .seal_kv_stash = kv::is_sealed(st.kv.format) ? st.seal_kv_stash.data() : nullptr,
+        .k_page_stride_bytes = static_cast<int64_t>(st.kv.k_page_bytes),
+        .v_page_stride_bytes = static_cast<int64_t>(st.kv.v_page_bytes),
+        .aux_page_stride_bytes = static_cast<int64_t>(st.kv.aux_page_bytes),
+        .sink_slot_stride_bytes = static_cast<int64_t>(st.kv.sink_slot_stride_bytes),
+        .win_slot_stride_bytes = static_cast<int64_t>(st.kv.win_slot_stride_bytes),
+    };
+}
+
 std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfig& model,
                                       Stream stream);
 
@@ -634,6 +639,10 @@ class Model final : public models::Model {
                                        const uint32_t* bitmask_host = nullptr,
                                        int bitmask_stride_words = 0) override;
     BatchResult step_batch(const BatchRequest& req) override;
+    BatchResult step_solo_linear_t1(const BatchRequest& req, bool use_uva_ple);
+    void stage_batch_ple(const spec::BatchStepPlan& plan, std::span<const SlotInput> active_slots,
+                         bool use_uva_ple, Stream stream);
+    void advance_batch_slots(const BatchRequest& req, const BatchResult& result);
     void prepare_transfer(Stream stream, std::optional<SlotRef> state_slot) override;
     bool describe_state_bundle(std::span<const int32_t> page_ids,
                                std::optional<SlotRef> state_slot,
@@ -686,7 +695,8 @@ class Model final : public models::Model {
     }
 
   private:
-    friend class MtpDrafter;
+    friend struct MtpState;
+    friend struct SpecSession;
 
     model::StepKey make_step_key(int bucket_rows, uint8_t head_kind, model::StepKind mode,
                                  uint8_t flags, int bucket_slots = 1,

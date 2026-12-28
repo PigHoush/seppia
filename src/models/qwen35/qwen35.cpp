@@ -104,7 +104,6 @@ Model::Model(const RuntimeConfig& cfg, edit::Plan edit_plan)
     draft_bg_stream_ = cuda::OwnedStream::create(false);
     draft_fork_event_ = cuda::Event::create();
     draft_join_event_ = cuda::Event::create();
-    ev_flush_gdn_h2d_done_ = cuda::Event::create();
     ev_prefill_tok_done_[0] = cuda::Event::create();
     ev_prefill_tok_done_[1] = cuda::Event::create();
     q8_workspace_ = cuda::DeviceBuffer(kernels::dense::q8_workspace_bytes());
@@ -155,10 +154,6 @@ Model::~Model() noexcept {
     cuda::clear_l2_access_window(stream_.get());
     if (aux_stream_) cuda::clear_l2_access_window(aux_stream_.get());
     l2_persist_.reset();
-    if (flush_gdn_h2d_in_flight_ && ev_flush_gdn_h2d_done_) {
-        cuda::drain_teardown(ev_flush_gdn_h2d_done_);
-        flush_gdn_h2d_in_flight_ = false;
-    }
     for (std::size_t i = 0; i < ev_prefill_tok_done_.size(); ++i) {
         if (prefill_tok_in_flight_[i] && ev_prefill_tok_done_[i]) {
             cuda::drain_teardown(ev_prefill_tok_done_[i]);
@@ -393,7 +388,7 @@ const float* Model::run_step(int m) {
     for (int i = 0; i < m; ++i) in.tokens[i] = last_input_tokens_[static_cast<std::size_t>(i)];
     in.pos[0] = static_cast<int64_t>(last_input_pos_);
     in.pos[1] = static_cast<int64_t>(last_input_pos_) + rope_pos_delta_[0];
-    in.cur_gdn_bank = pending_gdn_.cur_bank & 1;
+    in.cur_gdn_bank = pending_gdn_.cur_bank() & 1;
     in.active_rows = m;
     in.active_slots = 1;
     for (int i = 0; i < k_max_active_slots; ++i) in.draft_src_idx[i] = -1;
@@ -431,7 +426,7 @@ void Model::run_greedy_step1() {
     in.tokens[0] = last_input_tokens_[0];
     in.pos[0] = static_cast<int64_t>(last_input_pos_);
     in.pos[1] = static_cast<int64_t>(last_input_pos_) + rope_pos_delta_[0];
-    in.cur_gdn_bank = pending_gdn_.cur_bank & 1;
+    in.cur_gdn_bank = pending_gdn_.cur_bank() & 1;
     in.active_rows = 1;
     in.active_slots = 1;
     for (int i = 0; i < k_max_active_slots; ++i) in.draft_src_idx[i] = -1;

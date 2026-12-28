@@ -18,7 +18,6 @@
 #include "models/common/qcache.h"
 #include "models/common/registry.h"
 #include "models/common/spec/draft_io.h"
-#include "models/common/spec/round.h"
 #include "models/deepseek/engram.h"
 #include "models/deepseek/forward.h"
 #include "nn/ctx.h"
@@ -74,11 +73,6 @@ Model::Model(const RuntimeConfig& cfg, edit::Plan edit_plan)
             cfg_.vision_mode == gpu::VisionMode::resident, cfg_.vision_layout);
     }
 
-    sample_out_dev_ = cuda::DeviceBuffer(sizeof(int32_t) * 8u);
-    const auto swb = kernels::head::workspace_bytes(8);
-    sampler_ws_dev_ = cuda::DeviceBuffer(std::max<std::size_t>(swb.scratch_bytes, 4096u));
-    sampler_cnt_dev_ = cuda::DeviceBuffer(std::max<std::size_t>(swb.counter_bytes, 256u));
-    CUDA_CHECK(cudaMemsetAsync(sampler_cnt_dev_.data(), 0, sampler_cnt_dev_.bytes(), stream_.get()));
     q8_workspace_ = cuda::DeviceBuffer(kernels::dense::q8_workspace_bytes());
     kernels::dense::init_q8_workspace(q8_workspace_.data(), q8_workspace_.bytes(), stream_.get());
     mapped_kv_pages_ = 0;
@@ -503,49 +497,13 @@ SlotSampleResult Model::sample_logits_row(int32_t slot_id, const float* logits_d
                                     sampling, bitmask_host, bitmask_stride_words, stream_.get());
 }
 
-BatchResult Model::step_batch(const BatchRequest& req) {
-    ensure_state();
-    if (req.active_slots <= 0) return BatchResult{};
-    SEPPIA_CHECK(batch_sampler_.is_initialized() && !req.slots.empty(),
-                 "deepseek::step_batch: invalid request");
-    SEPPIA_CHECK(!req.is_spec_verify(),
-                 "deepseek::step_batch: multi-slot spec verify is not supported");
-    const int bucket = std::max(1, req.bucket_slots);
-    SEPPIA_CHECK(bucket <= state_->max_slots && bucket <= state_->max_batch &&
-                     bucket <= k_max_step_rows,
-                 "deepseek::step_batch: bucket_slots exceeds pool capacity");
-    SEPPIA_CHECK(req.active_slots <= bucket && static_cast<int>(req.slots.size()) <= bucket,
-                 "deepseek::step_batch: active slots exceed bucket_slots");
-
-    for (const SlotInput& si : req.slots) {
-        if (si.slot_id >= 0 && si.new_page_id >= 0 && si.new_logical_page >= 0) {
-            if (si.new_page_id + 1 > state_->mapped_kv_pages) {
-                (void)grow_kv_pages(si.new_page_id + 1, si.new_page_id + 1);
-            }
-            state_->set_slot_page(si.slot_id, si.new_logical_page, si.new_page_id, stream_.get());
-        }
-    }
-
-    if (bucket == 1 && req.active_slots == 1 && !req.slots.empty() && req.slots[0].slot_id == 0 &&
-        req.slots[0].draft_tokens == 0) {
-        batch_sampler_.stage_request(req, stream_.get());
-        const SlotInput& s0 = req.slots[0];
-        const int32_t tok = s0.token_id;
-        set_inputs(std::span<const int32_t>(&tok, 1), s0.seq_tokens);
-        const float* logits = req.allow_graph ? run_step(1) : run_step_eager(1);
-        auto* mut_logits = const_cast<float*>(logits);
-        const SamplerGraphKey sk = batch_sampler_.select_graph_key(req, false, false);
-        batch_sampler_.emit_apply_and_sample(mut_logits, weights_->cfg.vocab_size, req,
-                                             stream_.get(), sk.has_modifiers);
-        return batch_sampler_.download_and_commit(req, stream_.get(), logits,
-                                                  weights_->cfg.vocab_size);
-    }
-
-    batch_sampler_.stage_request(req, stream_.get());
-    state_->step_io.wait_in_consumed();
-    StepIn& h_in = *state_->step_io.in_host();
+bool Model::prepare_batch_step_state(const spec::BatchStepPlan& plan, Stream s) {
+    const BatchRequest& req = plan.effective_req;
+    const int bucket = plan.capture_slots;
     const auto bu = static_cast<std::size_t>(bucket);
 
+    state_->step_io.wait_in_consumed();
+    StepIn& h_in = *state_->step_io.in_host();
     for (int i = 0; i < bucket; ++i) {
         const auto iu = static_cast<std::size_t>(i);
         h_in.tokens[iu] = k_pad_token_id;
@@ -567,7 +525,7 @@ BatchResult Model::step_batch(const BatchRequest& req) {
                 if (needed_pages > state_->mapped_kv_pages) {
                     (void)grow_kv_pages(needed_pages, needed_pages);
                 }
-                state_->ensure_default_pages(si.slot_id, needed, stream_.get());
+                state_->ensure_default_pages(si.slot_id, needed, s);
             }
             const int32_t tok = si.token_id;
             if (tok < 0 || tok == k_image_token_id) {
@@ -591,7 +549,6 @@ BatchResult Model::step_batch(const BatchRequest& req) {
         }
     }
 
-    Stream s = stream_.get();
     const auto slot_count = static_cast<std::size_t>(state_->max_slots);
     h_comp_len_stage_.resize(state_->kv_sources.size() * slot_count);
     for (std::size_t k = 0; k < state_->kv_sources.size(); ++k) {
@@ -604,52 +561,81 @@ BatchResult Model::step_batch(const BatchRequest& req) {
                                    slot_count * sizeof(int32_t), cudaMemcpyHostToDevice, s));
     }
 
-    struct LoadedEngram {
-        int stage_idx = 0;
-        int layer_id = 0;
-    };
-    std::vector<LoadedEngram> active_engrams;
+    bool use_preuploaded_engram = false;
+    std::vector<uint64_t> row_ids(static_cast<std::size_t>(k_engram_total_heads), 0u);
     for (std::size_t i = 0; i < schedule_.engram_layer_ids.size(); ++i) {
         const int lid = schedule_.engram_layer_ids[i];
-        if (lid >= 0 && static_cast<std::size_t>(lid) < weights_->layers.size()) {
-            const auto& lw = weights_->layers[static_cast<std::size_t>(lid)];
-            if (lw.has_engram && lw.engram_host.loaded()) {
-                active_engrams.push_back(LoadedEngram{static_cast<int>(i), lid});
+        if (lid < 0 || static_cast<std::size_t>(lid) >= weights_->layers.size()) continue;
+        const auto& lw = weights_->layers[static_cast<std::size_t>(lid)];
+        if (!lw.has_engram || !lw.engram_host.loaded()) continue;
+        use_preuploaded_engram = true;
+        const std::size_t rb = lw.engram_host.row_bytes();
+        const std::size_t stage_bytes = bu * static_cast<std::size_t>(k_engram_total_heads) * rb;
+        auto& stage = state_->engram_stages[i];
+        SEPPIA_CHECK(stage.capacity_bytes() >= stage_bytes,
+                     "deepseek::step_batch: unbound Engram staging");
+        stage.wait_host_ready();
+        auto* hdst = static_cast<std::byte*>(stage.host_data());
+        std::memset(hdst, 0, stage_bytes);
+        for (std::size_t iu = 0; iu < req.slots.size() && iu < bu; ++iu) {
+            const SlotInput& si = req.slots[iu];
+            if (si.slot_id < 0) continue;
+            const std::array<int32_t, 1> tok_one{si.token_id};
+            hash_engram_tokens(lw.engram_host.params(), tok_one,
+                               state_->slot_recent_tokens[static_cast<std::size_t>(si.slot_id)],
+                               row_ids);
+            lw.engram_host.host_table().gather_rows_u64(
+                row_ids, hdst + iu * static_cast<std::size_t>(k_engram_total_heads) * rb);
+        }
+        stage.upload_async(stage_bytes, s);
+    }
+    return use_preuploaded_engram;
+}
+
+BatchResult Model::step_batch(const BatchRequest& req) {
+    ensure_state();
+    if (req.active_slots <= 0) return BatchResult{};
+    SEPPIA_CHECK(batch_sampler_.is_initialized() && !req.slots.empty(),
+                 "deepseek::step_batch: invalid request");
+    SEPPIA_CHECK(!req.is_spec_verify(),
+                 "deepseek::step_batch: multi-slot spec verify is not supported");
+
+    const spec::BatchStepPlan plan =
+        spec::plan_batch_step(req, state_->max_slots, state_->max_batch, false, false);
+    const int bucket = plan.capture_slots;
+    SEPPIA_CHECK(bucket <= state_->max_slots && bucket <= state_->max_batch &&
+                     bucket <= k_max_step_rows,
+                 "deepseek::step_batch: bucket_slots exceeds pool capacity");
+
+    Stream s = stream_.get();
+    for (const SlotInput& si : plan.effective_req.slots) {
+        if (si.slot_id >= 0 && si.new_page_id >= 0 && si.new_logical_page >= 0) {
+            if (si.new_page_id + 1 > state_->mapped_kv_pages) {
+                (void)grow_kv_pages(si.new_page_id + 1, si.new_page_id + 1);
             }
+            state_->set_slot_page(si.slot_id, si.new_logical_page, si.new_page_id, s);
         }
     }
 
-    const bool use_preuploaded_engram = !active_engrams.empty();
-    if (use_preuploaded_engram) {
-        std::vector<uint64_t> row_ids(static_cast<std::size_t>(k_engram_total_heads), 0u);
-        for (const auto& eng : active_engrams) {
-            const auto& lw = weights_->layers[static_cast<std::size_t>(eng.layer_id)];
-            const std::size_t rb = lw.engram_host.row_bytes();
-            const std::size_t total_rows = bu * static_cast<std::size_t>(k_engram_total_heads);
-            const std::size_t stage_bytes = total_rows * rb;
-            auto& stage = state_->engram_stages[static_cast<std::size_t>(eng.stage_idx)];
-            SEPPIA_CHECK(stage.capacity_bytes() >= stage_bytes,
-                         "deepseek::step_batch: unbound Engram staging");
-            stage.wait_host_ready();
-            auto* hdst = static_cast<std::byte*>(stage.host_data());
-            std::memset(hdst, 0, stage_bytes);
-            for (std::size_t iu = 0; iu < req.slots.size() && iu < bu; ++iu) {
-                const SlotInput& si = req.slots[iu];
-                if (si.slot_id < 0) continue;
-                const std::array<int32_t, 1> tok_one{si.token_id};
-                hash_engram_tokens(lw.engram_host.params(), tok_one,
-                                   state_->slot_recent_tokens[static_cast<std::size_t>(si.slot_id)],
-                                   row_ids);
-                lw.engram_host.host_table().gather_rows_u64(
-                    row_ids,
-                    hdst + iu * static_cast<std::size_t>(k_engram_total_heads) * rb);
-            }
-            stage.upload_async(stage_bytes, s);
-        }
+    batch_sampler_.stage_request(plan.effective_req, s);
+    const SamplerGraphKey sk = batch_sampler_.select_graph_key(plan.effective_req, false, false);
+    if (bucket == 1 && plan.effective_req.active_slots == 1 &&
+        plan.effective_req.slots[0].slot_id == 0 && plan.effective_req.slots[0].draft_tokens == 0) {
+        const SlotInput& s0 = plan.effective_req.slots[0];
+        const int32_t tok = s0.token_id;
+        set_inputs(std::span<const int32_t>(&tok, 1), s0.seq_tokens);
+        const float* logits = plan.effective_req.allow_graph ? run_step(1) : run_step_eager(1);
+        return spec::finalize_batch_step(plan, batch_sampler_, HeadPath::dense_logits, nullptr,
+                                         nullptr, nullptr, 0, const_cast<float*>(logits),
+                                         weights_->cfg.vocab_size, sk.has_modifiers, nullptr, s);
     }
+
+    const bool use_preuploaded_engram = prepare_batch_step_state(plan, s);
+    const spec::BatchStepStage batch_stage{.sampler = &batch_sampler_, .stream = s};
+    spec::stage_batch_step_inputs(plan, batch_stage);
 
     StepIn* const step_in_dev = state_->step_in_ptr();
-    const bool can_graph = req.allow_graph && cfg_.use_cuda_graphs &&
+    const bool can_graph = plan.effective_req.allow_graph && cfg_.use_cuda_graphs &&
                            weights_->supports_in_graph_experts && !use_preuploaded_engram;
     const model::StepKey key = make_step_key(bucket, false, false, -1, bucket, true, true);
     const model::StepRunConfig run_cfg{
@@ -664,11 +650,10 @@ BatchResult Model::step_batch(const BatchRequest& req) {
     };
     auto launch = [&]() {
         state_->step_io.emit_mapped_in(step_in_dev, s);
+        spec::emit_batch_step_patch(plan, batch_stage);
         nn::Ctx c = nn::Ctx::over(state_->scratch.data(), state_->scratch.capacity_bytes(), s);
         ForwardArgs fargs{};
         fargs.tokens = bucket;
-        fargs.pos_base = 0;
-        fargs.slot_id = 0;
         fargs.batch_bucket_slots = bucket;
         fargs.use_preuploaded_engram = use_preuploaded_engram;
         fargs.use_paged_block_table = true;
@@ -678,9 +663,7 @@ BatchResult Model::step_batch(const BatchRequest& req) {
         fargs.batch_slot_ids_dev = step_in_dev->batch_slot_ids.data();
         fargs.step_slots_dev = step_in_dev->slots.data();
         fargs.image_mask_dev = step_in_dev->image_mask.data();
-        fargs.record_taps = false;
         fargs.compute_logits = true;
-        fargs.allow_prompt_skip = false;
         fargs.update_cache = true;
         fargs.logits_out_dev = static_cast<float*>(state_->logits_dev.data());
         run_forward(c, *weights_, *state_, edit_plan_, cfg_.facts, cfg_.profile.precision.paths,
@@ -689,13 +672,12 @@ BatchResult Model::step_batch(const BatchRequest& req) {
     (void)model::run_step_graph(state_->graphs, key, run_cfg, state_->step_io, step_in_dev,
                                 state_->step_out_ptr(), launch);
 
-    for (const SlotInput& si : req.slots) {
+    for (const SlotInput& si : plan.effective_req.slots) {
         if (si.slot_id < 0) continue;
         const auto su = static_cast<std::size_t>(si.slot_id);
         for (auto& src : state_->kv_sources) {
             const int r = std::max(1, src.ratio);
-            const int delta = (si.seq_tokens + 1) / r - si.seq_tokens / r;
-            src.compress_lens[su] += delta;
+            src.compress_lens[su] += (si.seq_tokens + 1) / r - si.seq_tokens / r;
         }
         state_->slots.host_slot_pos[su] = si.seq_tokens + 1;
         auto& recent = state_->slot_recent_tokens[su];
@@ -703,11 +685,9 @@ BatchResult Model::step_batch(const BatchRequest& req) {
         if (recent.size() > 8u) recent.erase(recent.begin());
     }
 
-    auto* logits = static_cast<float*>(state_->logits_dev.data());
-    const SamplerGraphKey sk = batch_sampler_.select_graph_key(req, false, false);
-    batch_sampler_.emit_apply_and_sample(logits, weights_->cfg.vocab_size, req, s,
-                                         sk.has_modifiers);
-    return batch_sampler_.download_and_commit(req, s, logits, weights_->cfg.vocab_size);
+    return spec::finalize_batch_step(plan, batch_sampler_, HeadPath::dense_logits, nullptr, nullptr,
+                                     nullptr, 0, static_cast<float*>(state_->logits_dev.data()),
+                                     weights_->cfg.vocab_size, sk.has_modifiers, nullptr, s);
 }
 
 void Model::set_inputs(std::span<const int32_t> tokens, int position) {
@@ -1086,11 +1066,9 @@ void Model::run_greedy_step1() {
     nn::Sampler sampler{};
     nn::Ctx c =
         nn::Ctx::over(state_->scratch.data(), state_->scratch.capacity_bytes(), stream_.get());
-    kernels::head::Workspace hws{sampler_ws_dev_.data(), sampler_ws_dev_.bytes(),
-                                 static_cast<uint32_t*>(sampler_cnt_dev_.data()),
-                                 sampler_cnt_dev_.bytes()};
     sampler.argmax(c, nn::Tensor<const float>{logits, 1, weights_->cfg.vocab_size},
-                   &state_->step_out_ptr()->argmax_token, weights_->cfg.vocab_size, hws);
+                   &state_->step_out_ptr()->argmax_token, weights_->cfg.vocab_size,
+                   batch_sampler_.head_workspace());
 }
 
 const float* Model::decode_logits(int32_t token, int position) {
@@ -1606,42 +1584,19 @@ PrefillResult Model::prefill(const PrefillRequest& req, draft::Drafter* drafter)
 }
 
 void Model::ensure_spec_buffers() {
-    if (spec_logits_scratch_dev_ != nullptr) return;
+    if (spec_draft_tokens_host_ != nullptr) return;
     const int vocab = weights_->cfg.vocab_size;
     constexpr int k_max_rows = 8;
     constexpr std::size_t k_align = 256;
     const int bm_words = kernels::head::bitmask_words(vocab);
     const int bm_stride = kernels::head::bitmask_stride_words(vocab);
+    const std::size_t bm_bytes = static_cast<std::size_t>(k_max_rows) *
+                                 static_cast<std::size_t>(bm_stride) * sizeof(uint32_t);
 
-    std::size_t db = 0;
-    auto add_d = [&](std::size_t n) {
-        db = math::align_up(db, k_align);
-        const std::size_t off = db;
-        db += n;
-        return off;
-    };
-    const std::size_t d_pen = add_d(penalty_dev_bytes(vocab));
-    const std::size_t d_bm = add_d(static_cast<std::size_t>(k_max_rows) *
-                                   static_cast<std::size_t>(bm_stride) * sizeof(uint32_t));
-    const std::size_t d_log = add_d(static_cast<std::size_t>(k_max_rows) *
-                                    static_cast<std::size_t>(vocab) * sizeof(float));
-    const std::size_t d_probs = add_d(static_cast<std::size_t>(k_max_rows) *
-                                      static_cast<std::size_t>(vocab) * sizeof(float));
-    const std::size_t d_resid = add_d(static_cast<std::size_t>(vocab) * sizeof(float));
-    const std::size_t d_draft = add_d(static_cast<std::size_t>(k_max_rows) * sizeof(int32_t));
-    const std::size_t d_acc = add_d(sizeof(kernels::head::AcceptResult));
-
-    spec_buf_dev_.resize(db, stream_.get());
-    auto* dbase = static_cast<std::byte*>(spec_buf_dev_.data());
-    bind_penalty_dev(dbase + d_pen, vocab, penalty_buf_);
-    bitmask_buf_.dev_words = reinterpret_cast<uint32_t*>(dbase + d_bm);
+    spec_buf_dev_.resize(math::align_up(bm_bytes, k_align), stream_.get());
+    bitmask_buf_.dev_words = static_cast<uint32_t*>(spec_buf_dev_.data());
     bitmask_buf_.words = bm_words;
     bitmask_buf_.stride_words = bm_stride;
-    spec_logits_scratch_dev_ = reinterpret_cast<float*>(dbase + d_log);
-    spec_verify_probs_dev_ = reinterpret_cast<float*>(dbase + d_probs);
-    spec_verify_resid_dev_ = reinterpret_cast<float*>(dbase + d_resid);
-    spec_draft_tokens_dev_ = reinterpret_cast<int32_t*>(dbase + d_draft);
-    spec_accept_dev_ = reinterpret_cast<kernels::head::AcceptResult*>(dbase + d_acc);
 
     std::size_t hb = 0;
     auto add_h = [&](std::size_t n) {
@@ -1650,13 +1605,12 @@ void Model::ensure_spec_buffers() {
         hb += n;
         return off;
     };
-    const std::size_t h_pen = add_h(penalty_host_bytes());
-    const std::size_t h_bm = add_h(static_cast<std::size_t>(k_max_rows) *
-                                   static_cast<std::size_t>(bm_stride) * sizeof(uint32_t));
-    const std::size_t h_acc = add_h(sizeof(kernels::head::AcceptResult));
+    const std::size_t h_bm = add_h(bm_bytes);
     const std::size_t h_draft = add_h(static_cast<std::size_t>(k_max_rows) * sizeof(int32_t));
     const std::size_t h_cnt = add_h(sizeof(int32_t));
-    const std::size_t h_tok = add_h(sizeof(int32_t));
+    const std::size_t h_out_toks = add_h(static_cast<std::size_t>(k_max_rows) * sizeof(int32_t));
+    const std::size_t h_out_acc = add_h(sizeof(int32_t));
+    const std::size_t h_out_err = add_h(sizeof(SlotError));
 
     std::byte* hbase = nullptr;
     if (auto pinned = cuda::try_pin(hb, os::host_pin_headroom_bytes(), nullptr,
@@ -1669,12 +1623,88 @@ void Model::ensure_spec_buffers() {
         spec_buf_pageable_.resize(hb);
         hbase = spec_buf_pageable_.data();
     }
-    bind_penalty_host(hbase + h_pen, penalty_buf_);
     bitmask_buf_.host_words = reinterpret_cast<uint32_t*>(hbase + h_bm);
-    spec_accept_host_ = reinterpret_cast<kernels::head::AcceptResult*>(hbase + h_acc);
     spec_draft_tokens_host_ = reinterpret_cast<int32_t*>(hbase + h_draft);
     spec_draft_count_host_ = reinterpret_cast<int32_t*>(hbase + h_cnt);
-    spec_out_token_host_ = reinterpret_cast<int32_t*>(hbase + h_tok);
+    spec_out_tokens_host_ = reinterpret_cast<int32_t*>(hbase + h_out_toks);
+    spec_out_accepted_host_ = reinterpret_cast<int32_t*>(hbase + h_out_acc);
+    spec_out_error_host_ = reinterpret_cast<SlotError*>(hbase + h_out_err);
+}
+
+spec::VerifyStepOutcome Model::spec_verify_step(const spec::VerifyStepRequest& req) {
+    const int m = req.m;
+    const int n_draft = std::max(0, m - 1);
+    const int vocab = weights_->cfg.vocab_size;
+    Stream s = stream_.get();
+
+    state_->save_draft_checkpoint(0, req.pos, m, s);
+    set_inputs(req.tokens, req.pos);
+    auto* ver_logits = const_cast<float*>(run_step_impl(m, true, true));
+
+    if (req.constrain_round && req.constraint != nullptr) {
+        apply_batch_bitmask(bitmask_buf_, ver_logits, vocab, vocab, req.tokens.subspan(1),
+                            req.constraint, s);
+    }
+
+    const SlotInput si{
+        .slot_id = 0,
+        .token_id = req.tokens[0],
+        .seq_tokens = req.pos,
+        .draft_tokens = n_draft,
+        .offset_rows = 0,
+    };
+    const SlotSampling ss{
+        .params = req.sampling,
+        .rng_seed = req.rng.seed,
+        .rng_counter = req.rng.counter,
+        .has_bitmask = false,
+        .has_modifiers = req.has_modifiers,
+    };
+    BatchRequest breq{};
+    breq.bucket_slots = 1;
+    breq.active_slots = 1;
+    breq.total_rows = m;
+    breq.verify_bucket_rows = m;
+    breq.slots = std::span<const SlotInput>(&si, 1);
+    breq.sampling = std::span<const SlotSampling>(&ss, 1);
+    if (n_draft > 0) breq.draft_token_ids = req.tokens.subspan(1);
+
+    batch_sampler_.stage_request(breq, s);
+    batch_sampler_.emit_apply_and_sample(ver_logits, vocab, breq, s, req.has_modifiers);
+
+    CUDA_CHECK(cudaMemcpyAsync(spec_out_tokens_host_, batch_sampler_.sampled_tokens_dev(),
+                               static_cast<std::size_t>(m) * sizeof(int32_t),
+                               cudaMemcpyDeviceToHost, s));
+    CUDA_CHECK(cudaMemcpyAsync(spec_out_accepted_host_, batch_sampler_.slot_accepted_tokens_dev(),
+                               sizeof(int32_t), cudaMemcpyDeviceToHost, s));
+    CUDA_CHECK(cudaMemcpyAsync(spec_out_error_host_, batch_sampler_.slot_errors_dev(),
+                               sizeof(SlotError), cudaMemcpyDeviceToHost, s));
+    cuda::sync_download(s);
+    if (*spec_out_error_host_ != SlotError::none) throw std::runtime_error("invalid_logits");
+
+    const int emitted_cnt = std::clamp(*spec_out_accepted_host_, 1, m);
+    spec::VerifyStepOutcome out{};
+    out.verified_rows = m;
+    out.taps_dev = reinterpret_cast<const uint16_t*>(state_->taps_dev.data());
+    if (req.is_forced) {
+        if (!spec::match_forced_draft(req.tokens, n_draft, req.forced_tokens, req.generated_tokens,
+                                      out)) {
+            out.next_token = spec_out_tokens_host_[out.accepted];
+            out.emitted[static_cast<std::size_t>(out.accepted)] = out.next_token;
+            out.emitted_filled = true;
+        }
+        return out;
+    }
+    out.accepted = emitted_cnt - 1;
+    out.emitted_filled = true;
+    for (int i = 0; i < emitted_cnt; ++i) {
+        out.emitted[static_cast<std::size_t>(i)] = spec_out_tokens_host_[i];
+    }
+    out.next_token = spec_out_tokens_host_[out.accepted];
+    if (req.sampling.temperature > 0.0f) {
+        out.rng_counter_after = req.rng.counter + static_cast<uint64_t>(emitted_cnt);
+    }
+    return out;
 }
 
 SpecStats Model::run_spec_decode(
@@ -1682,313 +1712,74 @@ SpecStats Model::run_spec_decode(
     std::span<const int32_t> stop_ids, draft::Drafter& drafter,
     const std::function<bool(std::span<const int32_t>)>& on_tokens, CancelToken cancel,
     std::span<const int32_t> prompt_ids, const SpecRoundHook* hook) {
-    SpecStats stats{};
-    stats.finish = FinishReason::length;
-    if (max_new_tokens <= 0 || first_logits_dev == nullptr) return stats;
+    if (max_new_tokens <= 0 || first_logits_dev == nullptr) {
+        return SpecStats{.finish = FinishReason::length};
+    }
     ensure_state();
-
     ensure_spec_buffers();
-    Stream s = stream_.get();
-    const int vocab = weights_->cfg.vocab_size;
-    nn::Sampler sampler{to_sampling_params(sampling)};
-    kernels::head::SamplerRng rng{resolve_seed(sampling.seed), 0};
-    kernels::head::Workspace hws{sampler_ws_dev_.data(), sampler_ws_dev_.bytes(),
-                                 static_cast<uint32_t*>(sampler_cnt_dev_.data()),
-                                 sampler_cnt_dev_.bytes()};
-    const kernels::head::VerifyScratch vsc{spec_verify_probs_dev_, spec_verify_resid_dev_, nullptr,
-                                           nullptr};
-    LogitModifier modifier;
-    modifier.begin(penalty_buf_, sampling, prompt_ids, s);
-    TokenConstraint* const constraint = sampling.constraint.get();
-    const bool forced_mode = !sampling.forced.empty();
 
-    auto sample_one = [&](const float* logits_row) -> int32_t {
-        const float* modified =
-            modifier.apply(logits_row, spec_logits_scratch_dev_, nullptr, 1, vocab, s);
-        const float* masked = apply_single_bitmask(bitmask_buf_, modified, spec_logits_scratch_dev_,
-                                                   vocab, vocab, constraint, s);
-        nn::Ctx c = nn::Ctx::over(state_->scratch.data(), state_->scratch.capacity_bytes(), s);
-        nn::Tensor<const float> lt{masked, 1, vocab};
-        if (sampler.params.temperature <= 0.0f) {
-            sampler.argmax(c, lt, static_cast<int32_t*>(sample_out_dev_.data()), vocab, hws);
+    spec::Target tgt{};
+    tgt.self = this;
+    tgt.stream = stream_.get();
+    tgt.vocab_size = weights_->cfg.vocab_size;
+    tgt.max_ctx_tokens = max_ctx_;
+    tgt.max_decode_m = 5;
+    tgt.has_taps = drafter.has_taps();
+    tgt.has_offloaded_experts = weights_->has_offloaded_experts;
+    spec::bind_sampler_slot0(tgt, batch_sampler_, weights_->cfg.vocab_size);
+
+    tgt.live_max_ctx_tokens = [](void* self) noexcept {
+        return static_cast<Model*>(self)->max_ctx_;
+    };
+    tgt.verify_caps = [](void*, const Sampling&, bool, const draft::Drafter&) noexcept {
+        return spec::VerifyCaps::none;
+    };
+    tgt.decode_single_logits = [](void* self, int32_t anchor, int pos) {
+        return static_cast<Model*>(self)->decode_logits(anchor, pos);
+    };
+    tgt.prefill_forced = [](void* self, std::span<const int32_t> feed, int pos, bool taps,
+                            bool wants_logits, CancelToken ct, draft::Drafter* d) {
+        return static_cast<Model*>(self)->prefill(
+            PrefillRequest{.tokens = feed,
+                           .start_pos = pos,
+                           .record_taps = taps,
+                           .cancel = ct,
+                           .wants_logits = wants_logits},
+            d);
+    };
+    tgt.verify_step = [](void* self, const spec::VerifyStepRequest& req, draft::Drafter&) {
+        return static_cast<Model*>(self)->spec_verify_step(req);
+    };
+    tgt.commit_or_rollback = [](void* self, const spec::StateCommit& sc) {
+        auto* m = static_cast<Model*>(self);
+        if (sc.keep_rows < sc.verified_rows) {
+            m->state_->rollback_draft_checkpoint(0, sc.round_pos, sc.verified_rows, sc.keep_rows,
+                                                 m->stream_.get());
+            auto& recent = m->state_->slot_recent_tokens[0];
+            for (int32_t tok : sc.batch_tokens) {
+                recent.push_back(tok);
+                if (recent.size() > 8u) recent.erase(recent.begin());
+            }
         } else {
-            sampler.sample(c, lt, rng, static_cast<int32_t*>(sample_out_dev_.data()), vocab, hws);
+            m->state_->draft_ckpts[0].active = false;
         }
-        CUDA_CHECK(cudaMemcpyAsync(spec_out_token_host_, sample_out_dev_.data(), sizeof(int32_t),
-                                   cudaMemcpyDeviceToHost, s));
-        cuda::sync_download(s);
-        return *spec_out_token_host_;
+    };
+    tgt.download_draft = [](void* self, const draft::Proposal& prop, int max_tokens,
+                            std::span<int32_t> out) {
+        auto* m = static_cast<Model*>(self);
+        const int n = download_draft_tokens(prop, std::min(max_tokens, 4),
+                                            m->spec_draft_count_host_, m->spec_draft_tokens_host_,
+                                            m->stream_.get());
+        if (n > 0) std::copy_n(m->spec_draft_tokens_host_, n, out.data());
+        return n;
+    };
+    tgt.taps_dev = [](void* self) noexcept {
+        auto* m = static_cast<Model*>(self);
+        return m->state_ ? reinterpret_cast<const uint16_t*>(m->state_->taps_dev.data()) : nullptr;
     };
 
-    int32_t anchor = forced_mode ? sampling.forced[0] : sample_one(first_logits_dev);
-    validate_sampled_token(anchor, vocab);
-    if (constraint != nullptr) {
-        constraint->accept(anchor);
-        constraint->commit();
-    }
-    modifier.commit(std::span<const int32_t>(&anchor, 1), s);
-    ++stats.generated_tokens;
-
-    const bool go_initial = !on_tokens || on_tokens(std::span<const int32_t>(&anchor, 1));
-    const bool hit_stop0 = is_stop_token(anchor, stop_ids);
-    const bool hit_len0 =
-        stats.generated_tokens >= max_new_tokens ||
-        (forced_mode && static_cast<std::size_t>(stats.generated_tokens) >= sampling.forced.size());
-    const bool hit_ctx0 = start_pos >= max_ctx_;
-    const bool hit_cancel0 = !go_initial || cancel.is_requested();
-    if (hit_stop0 || hit_len0 || hit_ctx0 || hit_cancel0) {
-        stats.finish = finish_reason_of(hit_cancel0, hit_stop0, hit_len0, hit_ctx0);
-        return stats;
-    }
-
-    int pos = start_pos;
-    std::array<int32_t, 8> verify_toks{};
-    std::array<int32_t, 8> committed{};
-    while (stats.generated_tokens < max_new_tokens) {
-        if (cancel.is_requested()) {
-            stats.drafter_synced = false;
-            stats.finish = FinishReason::cancelled;
-            return stats;
-        }
-        const int rem_ctx = max_ctx_ - pos;
-        if (rem_ctx <= 0) {
-            stats.finish = FinishReason::ctx_limit;
-            return stats;
-        }
-        int rem_gen = max_new_tokens - stats.generated_tokens;
-        if (forced_mode) {
-            rem_gen = std::min(rem_gen,
-                               static_cast<int>(sampling.forced.size()) - stats.generated_tokens);
-        }
-        if (rem_gen <= 0) {
-            stats.finish = FinishReason::length;
-            return stats;
-        }
-
-        const SoloConstraintGate gate = eval_solo_constraint_gate(constraint, rem_gen, 5, 15, 5);
-
-        if (!forced_mode && gate.has_pending_forced) {
-            const int take = std::min(
-                {static_cast<int>(constraint->pending_forced_tokens().size()), rem_gen, rem_ctx});
-            if (take > 0) {
-                if (hook != nullptr && hook->before_round && !hook->before_round(pos, take)) {
-                    stats.drafter_synced = false;
-                    stats.finish = FinishReason::cancelled;
-                    return stats;
-                }
-                const PendingForcedStep pf =
-                    take_pending_forced_tokens(constraint, anchor, rem_gen, rem_ctx, stop_ids);
-                const int n_f = static_cast<int>(pf.emitted.size());
-                (void)prefill(PrefillRequest{.tokens = pf.feed,
-                                             .start_pos = pos,
-                                             .record_taps = drafter.has_taps(),
-                                             .cancel = cancel,
-                                             .wants_logits = false},
-                              &drafter);
-                modifier.commit(pf.emitted, s);
-                pos += n_f;
-                anchor = pf.emitted.back();
-                stats.generated_tokens += n_f;
-                ++stats.rounds;
-                const bool hit_len_f = stats.generated_tokens >= max_new_tokens;
-                const bool hit_ctx_f = pos >= max_ctx_;
-                const bool hit_cancel_f =
-                    cancel.is_requested() || (on_tokens && !on_tokens(pf.emitted));
-                if (pf.hit_stop || hit_len_f || hit_ctx_f || hit_cancel_f) {
-                    stats.drafter_synced = !hit_cancel_f;
-                    stats.finish =
-                        finish_reason_of(hit_cancel_f, pf.hit_stop, hit_len_f, hit_ctx_f);
-                    return stats;
-                }
-                if (hook != nullptr && hook->after_round && !hook->after_round(pos, pf.emitted)) {
-                    stats.drafter_synced = false;
-                    stats.finish = FinishReason::cancelled;
-                    return stats;
-                }
-                continue;
-            }
-        }
-
-        const int req_rows = forced_mode ? 1 : std::min({5, rem_ctx, std::max(1, gate.rem_spec)});
-        if (hook != nullptr && hook->before_round && !hook->before_round(pos, req_rows)) {
-            stats.drafter_synced = false;
-            stats.finish = FinishReason::cancelled;
-            return stats;
-        }
-
-        if (forced_mode) {
-            const float* nxt = decode_logits(anchor, pos);
-            (void)nxt;
-            const int32_t tok = sampling.forced[static_cast<std::size_t>(stats.generated_tokens)];
-            validate_sampled_token(tok, vocab);
-            const std::array<int32_t, 1> tok_arr{tok};
-            const SpecRoundCommit rc =
-                commit_spec_round_tokens(tok_arr, rem_gen, stop_ids, constraint, true);
-            modifier.commit(tok_arr, s);
-            ++pos;
-            anchor = tok;
-            ++stats.rounds;
-            stats.generated_tokens += rc.emit_tokens;
-            const bool hit_len =
-                stats.generated_tokens >= max_new_tokens ||
-                static_cast<std::size_t>(stats.generated_tokens) >= sampling.forced.size();
-            const bool hit_ctx = pos >= max_ctx_;
-            const bool hit_cancel = cancel.is_requested() || (on_tokens && !on_tokens(tok_arr));
-            if (rc.hit_stop || hit_len || hit_ctx || hit_cancel) {
-                stats.drafter_synced = false;
-                stats.finish = finish_reason_of(hit_cancel, rc.hit_stop, hit_len, hit_ctx);
-                return stats;
-            }
-            if (hook != nullptr && hook->after_round && !hook->after_round(pos, tok_arr)) {
-                stats.drafter_synced = false;
-                stats.finish = FinishReason::cancelled;
-                return stats;
-            }
-            continue;
-        }
-
-        const int max_k = std::min({4, drafter.max_tokens(), gate.rem_spec - 1, rem_ctx - 1});
-        int n_draft = 0;
-        draft::Proposal prop{};
-        if (max_k > 0) {
-            prop = drafter.propose(anchor, pos, sampler.params.temperature,
-                                   rng.seed + static_cast<uint64_t>(stats.rounds), s);
-            n_draft = download_draft_tokens(prop, max_k, spec_draft_count_host_,
-                                            spec_draft_tokens_host_, s);
-            const bool may_act = constraint != nullptr && constraint->may_activate_within(n_draft);
-            if (constraint != nullptr && (gate.constrain_round || may_act) && n_draft > 0) {
-                n_draft = clip_constrained_draft(
-                    constraint, std::span<const int32_t>(spec_draft_tokens_host_,
-                                                         static_cast<std::size_t>(n_draft)));
-            }
-        }
-
-        if (n_draft <= 0) {
-            const float* nxt = decode_logits(anchor, pos);
-            const int32_t tok = sample_one(nxt);
-            validate_sampled_token(tok, vocab);
-            const std::array<int32_t, 1> tok_arr{tok};
-            const SpecRoundCommit rc =
-                commit_spec_round_tokens(tok_arr, rem_gen, stop_ids, constraint, true);
-            modifier.commit(tok_arr, s);
-            drafter.finish_round({}, nullptr,
-                                 reinterpret_cast<const uint16_t*>(state_->taps_dev.data()),
-                                 pos + 1, s);
-            ++pos;
-            anchor = tok;
-            ++stats.rounds;
-            stats.generated_tokens += rc.emit_tokens;
-            const bool hit_len = stats.generated_tokens >= max_new_tokens;
-            const bool hit_ctx = pos >= max_ctx_;
-            const bool hit_cancel = cancel.is_requested() || (on_tokens && !on_tokens(tok_arr));
-            if (rc.hit_stop || hit_len || hit_ctx || hit_cancel) {
-                stats.drafter_synced = !hit_cancel;
-                stats.finish = finish_reason_of(hit_cancel, rc.hit_stop, hit_len, hit_ctx);
-                return stats;
-            }
-            if (hook != nullptr && hook->after_round && !hook->after_round(pos, tok_arr)) {
-                stats.drafter_synced = false;
-                stats.finish = FinishReason::cancelled;
-                return stats;
-            }
-            continue;
-        }
-
-        const int m = n_draft + 1;
-        verify_toks[0] = anchor;
-        for (int i = 0; i < n_draft; ++i) {
-            verify_toks[static_cast<std::size_t>(i + 1)] = spec_draft_tokens_host_[i];
-        }
-
-        state_->save_draft_checkpoint(0, pos, m, s);
-        set_inputs(std::span<const int32_t>(verify_toks.data(), static_cast<std::size_t>(m)), pos);
-        const float* ver_logits = run_step_impl(m, true, true);
-
-        CUDA_CHECK(cudaMemcpyAsync(spec_draft_tokens_dev_, spec_draft_tokens_host_,
-                                   static_cast<std::size_t>(n_draft) * sizeof(int32_t),
-                                   cudaMemcpyHostToDevice, s));
-        const float* mod_logits = modifier.apply(ver_logits, spec_logits_scratch_dev_,
-                                                 spec_draft_tokens_dev_, m, vocab, s);
-        if (gate.constrain_round) {
-            if (mod_logits != spec_logits_scratch_dev_) {
-                CUDA_CHECK(cudaMemcpyAsync(spec_logits_scratch_dev_, mod_logits,
-                                           static_cast<std::size_t>(m) * vocab * sizeof(float),
-                                           cudaMemcpyDeviceToDevice, s));
-                mod_logits = spec_logits_scratch_dev_;
-            }
-            apply_batch_bitmask(bitmask_buf_, spec_logits_scratch_dev_, vocab, vocab,
-                                std::span<const int32_t>(spec_draft_tokens_host_,
-                                                         static_cast<std::size_t>(n_draft)),
-                                constraint, s);
-        }
-        const draft::Proposal clipped =
-            draft::bind_verify_proposal(prop, spec_draft_tokens_dev_, n_draft, false);
-        nn::Ctx vc = nn::Ctx::over(state_->scratch.data(), state_->scratch.capacity_bytes(), s);
-        sampler.verify(vc, {mod_logits, m, vocab}, clipped, rng, spec_accept_dev_, vocab, vsc, hws);
-        CUDA_CHECK(cudaMemcpyAsync(spec_accept_host_, spec_accept_dev_,
-                                   sizeof(kernels::head::AcceptResult), cudaMemcpyDeviceToHost, s));
-        cuda::sync_download(s);
-
-        const int raw_accepted = std::clamp(spec_accept_host_->accepted, 0, n_draft);
-        const int32_t next_tok = spec_accept_host_->next;
-        for (int i = 0; i < raw_accepted; ++i) {
-            committed[static_cast<std::size_t>(i)] = spec_draft_tokens_host_[i];
-        }
-        committed[static_cast<std::size_t>(raw_accepted)] = next_tok;
-        const int raw_round_len = raw_accepted + 1;
-        validate_sampled_tokens(
-            std::span<const int32_t>(committed.data(), static_cast<std::size_t>(raw_round_len)),
-            vocab);
-
-        const SpecRoundCommit rc = commit_spec_round_tokens(
-            std::span<const int32_t>(committed.data(), static_cast<std::size_t>(raw_round_len)),
-            rem_gen, stop_ids, constraint, gate.constrain_round);
-        const int emit_n = rc.emit_tokens;
-        const int round_len = std::min(rc.round_tokens, emit_n);
-        const int keep_acc = std::max(0, round_len - 1);
-
-        if (round_len < m) {
-            state_->rollback_draft_checkpoint(0, pos, m, round_len, s);
-            auto& recent = state_->slot_recent_tokens[0];
-            for (int i = 0; i < round_len; ++i) {
-                recent.push_back(verify_toks[static_cast<std::size_t>(i)]);
-                if (recent.size() > 8u) {
-                    recent.erase(recent.begin());
-                }
-            }
-        } else {
-            state_->draft_ckpts[0].active = false;
-        }
-
-        const std::span<const int32_t> emit_span(committed.data(),
-                                                 static_cast<std::size_t>(round_len));
-        modifier.commit(emit_span, s);
-        ++stats.rounds;
-        stats.draft_tokens += n_draft;
-        stats.accepted_tokens += keep_acc;
-        stats.generated_tokens += round_len;
-        drafter.finish_round(
-            std::span<const int32_t>(committed.data(), static_cast<std::size_t>(keep_acc)), nullptr,
-            reinterpret_cast<const uint16_t*>(state_->taps_dev.data()), pos + 1, s);
-        pos += round_len;
-        anchor = committed[static_cast<std::size_t>(round_len - 1)];
-
-        const bool hit_len = stats.generated_tokens >= max_new_tokens;
-        const bool hit_ctx = pos >= max_ctx_;
-        const bool hit_cancel =
-            cancel.is_requested() || (on_tokens && !emit_span.empty() && !on_tokens(emit_span));
-        if (rc.hit_stop || hit_len || hit_ctx || hit_cancel) {
-            stats.drafter_synced = !hit_cancel;
-            stats.finish = finish_reason_of(hit_cancel, rc.hit_stop, hit_len, hit_ctx);
-            return stats;
-        }
-        if (hook != nullptr && hook->after_round && !hook->after_round(pos, emit_span)) {
-            stats.drafter_synced = false;
-            stats.finish = FinishReason::cancelled;
-            return stats;
-        }
-    }
-    return stats;
+    return spec::Verify::run(tgt, first_logits_dev, start_pos, max_new_tokens, sampling, stop_ids,
+                             drafter, on_tokens, cancel, prompt_ids, hook);
 }
 
 void Model::copy_logits_to_host(const float* logits_dev, std::span<float> out_host) const {

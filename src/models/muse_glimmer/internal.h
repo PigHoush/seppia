@@ -15,6 +15,9 @@
 #include "models/common/model.h"
 #include "models/common/pruned_head.h"
 #include "models/common/sampler.h"
+#include "models/common/spec/pending_commits.h"
+#include "models/common/spec/policy.h"
+#include "models/common/spec/verify.h"
 #include "models/common/step_graph.h"
 #include "models/muse_glimmer/arch.h"
 #include "models/muse_glimmer/kernels.h"
@@ -88,19 +91,6 @@ struct BlockWeights {
     float rope_theta = 0.0f;
     int swa_idx = -1;
     int full_idx = -1;
-};
-
-struct PendingSwaState {
-    bool solo_active = false;
-    bool batch_active = false;
-    int64_t solo_pos0 = 0;
-    int solo_count = 0;
-    kernels::TreeCommit solo_commit{};
-    int batch_bucket_slots = 0;
-    int batch_max_rows = 0;
-    std::array<kernels::SlotInput, k_max_active_slots> batch_slots{};
-    std::array<int32_t, k_max_active_slots> batch_accepted{};
-    std::array<kernels::SlotTreeCommit, k_max_active_slots> batch_commits{};
 };
 
 struct KvLayerBytes {
@@ -212,6 +202,7 @@ class Model final : public models::Model {
     KvMemoryStats kv_memory_stats() const noexcept override;
 
     void flush_pending_swa_if_needed(Stream s);
+    spec::GqaCommitTarget make_gqa_commit_target() const noexcept;
     void invalidate_step_graphs() noexcept { step_graphs_.clear(stream_.get()); }
     uint64_t step_graph_captures() const noexcept { return step_graph_captures_; }
     std::size_t step_graph_cache_size() const noexcept { return step_graphs_.entries.size(); }
@@ -276,6 +267,8 @@ class Model final : public models::Model {
     void ensure_prefill_taps_cap(int rows);
     const int32_t* slot0_block_table() const noexcept;
     model::ElasticKvArgs make_elastic_kv_args(std::span<const Stream> aux_streams);
+    spec::VerifyStepOutcome run_solo_verify_step(const spec::VerifyStepRequest& req);
+    void commit_solo_spec_state(const spec::StateCommit& sc);
 
     RuntimeConfig cfg_{};
     ArchParams arch_{};
@@ -313,12 +306,8 @@ class Model final : public models::Model {
     std::vector<void*> swa_k_stash_{};
     std::vector<void*> swa_v_stash_{};
     kernels_mg::SwaLayerRingArgs* dev_swa_descs_ = nullptr;
-    kernels::TreeCommit* dev_swa_flush_commit_ = nullptr;
-    kernels::SlotInput* dev_swa_flush_slots_ = nullptr;
-    int32_t* dev_swa_flush_accepted_ = nullptr;
-    kernels::SlotTreeCommit* dev_swa_flush_commits_ = nullptr;
     int swa_stash_max_rows_ = 0;
-    PendingSwaState pending_swa_{};
+    spec::PendingCommits pending_swa_{};
 
     cuda::Arena kv_fixed_arena_{};
     cuda::Arena seal_stash_arena_{};
@@ -348,13 +337,9 @@ class Model final : public models::Model {
     std::size_t head_scratch_bytes_ = 0;
     uint32_t* head_counters_ = nullptr;
     std::size_t head_counter_bytes_ = 0;
-    float* verify_probs_ = nullptr;
-    float* verify_resid_ = nullptr;
-    int32_t* dev_prop_tokens_ = nullptr;
     uint32_t* dev_bitmask_ = nullptr;
     int bitmask_words_ = 0;
     int bitmask_stride_words_ = 0;
-    models::PenaltyBuf penalty_buf_{};
     kernels::TreeSpec* dev_tree_spec_ = nullptr;
     kernels::TreeCommit* dev_tree_commit_ = nullptr;
     int32_t* dev_tree_emitted_ = nullptr;
@@ -372,15 +357,12 @@ class Model final : public models::Model {
     kernels::TreeCommit* host_tree_commit_pinned_ = nullptr;
     int32_t* host_tree_emitted_pinned_ = nullptr;
     kernels::TreeSpec* host_batch_slot_trees_pinned_ = nullptr;
-    kernels::TreeCommit* host_swa_flush_commit_pinned_ = nullptr;
-    kernels::SlotInput* host_swa_flush_slots_pinned_ = nullptr;
-    int32_t* host_swa_flush_accepted_pinned_ = nullptr;
-    kernels::SlotTreeCommit* host_swa_flush_commits_pinned_ = nullptr;
-    cuda::Event ev_flush_h2d_done_{};
-    bool flush_h2d_in_flight_ = false;
+    int32_t* host_solo_accepted_pinned_ = nullptr;
+    SlotError* host_solo_error_pinned_ = nullptr;
     int32_t* host_h2d_i32_ring_pinned_ = nullptr;
     int host_h2d_i32_ring_pos_ = 0;
     uint32_t* host_bitmask_pinned_ = nullptr;
+    draft::DraftCostModel solo_draft_cost_{};
 
     cuda::Arena taps_arena_{};
     __nv_bfloat16* dev_taps_ = nullptr;

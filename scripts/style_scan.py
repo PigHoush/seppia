@@ -108,8 +108,8 @@ CANONICAL_MODEL_FILENAME_DENYLIST: dict[str, str] = {
     "dspark_slots.cpp": "dspark/slots.cpp",
     "mtp_load.h": "mtp/load.h",
     "mtp_load.cpp": "mtp/load.cpp",
-    "mtp_slots.h": "mtp/slots.h",
-    "mtp_slots.cpp": "mtp/slots.cpp",
+    "mtp_slots.h": "models/common/spec/mtp.h",
+    "mtp_slots.cpp": "models/common/spec/mtp.cpp",
 }
 CANONICAL_SERVE_FILENAME_DENYLIST: dict[str, str] = {
     "async_server.h": "reactor.h",
@@ -165,6 +165,13 @@ C1A_PROBE_HARDCODED_GRAPH_RE = re.compile(
     r"\bk_slot_graph_bytes\b|\bkv::k_format_count\b|\b\w*graph\w*[^;\n]*<<\s*20\b",
     re.IGNORECASE,
 )
+C1B_SOLO_SAMPLER_FORK_RE = re.compile(
+    r"\b(?:LogitModifier|sample_token_host|sample_one_from_logits)\b"
+    r"|\bstruct\s+(?:TreeModeResetGuard|PendingGdnState|PendingGdpState|PendingSwaState)\b"
+    r"|\bclass\s+(?:[A-Za-z0-9_]*HybridMtpDrafter|MtpHybridDrafter)\b"
+)
+C1B_SPEC_BATCH_FN_RE = re.compile(r"\bModel::(run_spec_decode|step_batch)\s*\(")
+C1B_SPEC_BATCH_MAX_LOC = 120
 
 
 def parse_runtime_families_set(root: Path | None) -> frozenset[str]:
@@ -215,6 +222,63 @@ def check_c1a_family_ratchets(
                 "rule": "probe_hardcoded_graph_bytes",
                 "detail": f"hardcoded probe graph/kv sizing '{m.group(0).strip()}' (use finalize_family_footprint + prepare_graph_bytes)",
             })
+    return hits
+
+
+def check_c1b_family_ratchets(
+    rel: str,
+    text: str,
+    lines: list[str],
+    pfx: str = "",
+    runtime_families: frozenset[str] = frozenset(),
+) -> list[dict]:
+    trimmed = _norm_rel(rel, pfx)
+    parts = PurePosixPath(trimmed).parts
+    if len(parts) < 4 or parts[0:2] != ("src", "models") or parts[2] == "common":
+        return []
+    family = parts[2]
+    if runtime_families and family not in runtime_families:
+        return []
+    hits: list[dict] = []
+    for idx, line in enumerate(lines, 1):
+        code_part = strip_strings(line).partition("//")[0]
+        if not code_part.strip():
+            continue
+        if m := C1B_SOLO_SAMPLER_FORK_RE.search(code_part):
+            hits.append({
+                "line": idx,
+                "rule": "family_solo_sampler_fork",
+                "detail": (
+                    f"forbidden family solo-sampler/spec fork '{m.group(0).strip()}' "
+                    f"(route through models::Sampler + src/models/common/spec/)"
+                ),
+            })
+
+    if "Model::run_spec_decode" in text or "Model::step_batch" in text:
+        stripped = _strip_comments_and_strings(text)
+        starts = _line_starts(stripped)
+        n = len(stripped)
+        for m in C1B_SPEC_BATCH_FN_RE.finditer(stripped):
+            fn_name = m.group(1)
+            after_p = _l0_skip_balanced(stripped, m.end() - 1, "(", ")")
+            brace = stripped.find("{", after_p)
+            if brace < 0 or ";" in stripped[after_p:brace]:
+                continue
+            end_brace = _l0_skip_balanced(stripped, brace, "{", "}")
+            if end_brace > n:
+                continue
+            start_ln = _offset_to_line(starts, m.start())
+            end_ln = _offset_to_line(starts, max(brace, end_brace - 1))
+            span_loc = end_ln - start_ln + 1
+            if span_loc > C1B_SPEC_BATCH_MAX_LOC:
+                hits.append({
+                    "line": start_ln,
+                    "rule": "family_spec_batch_ceiling",
+                    "detail": (
+                        f"Model::{fn_name}() is {span_loc} LOC (ceiling {C1B_SPEC_BATCH_MAX_LOC} LOC); "
+                        f"delegate loop/staging to src/models/common/spec/"
+                    ),
+                })
     return hits
 
 SLOP_FILENAME_ALLOWLIST: frozenset[str] = frozenset()
@@ -311,6 +375,15 @@ def check_src_guardrails(
                     "line": 1,
                     "rule": "model_family_allowlist",
                     "detail": f"stuttering filename '{name}' inside {subdir}/ (drop '{subdir}_' prefix)",
+                })
+            elif subdir == "mtp" and path.stem.lower() == "slots":
+                hits.append({
+                    "line": 1,
+                    "rule": "no_family_mtp_slots_file",
+                    "detail": (
+                        f"per-family '{subdir}/{name}' banned; route MTP slot lifecycle through "
+                        f"src/models/common/spec/mtp.{{h,cpp}} (spec::MtpHost + spec::MtpOps)"
+                    ),
                 })
 
     is_slop = bool(SLOP_FILENAME_RE.search(name))
@@ -2382,6 +2455,7 @@ def scan_repo(
             )
             hits.extend(check_java_slop_names(rel, text, pfx))
             hits.extend(check_c1a_family_ratchets(rel, lines, pfx, runtime_families))
+            hits.extend(check_c1b_family_ratchets(rel, text, lines, pfx, runtime_families))
         else:
             for idx, line in enumerate(lines, 1):
                 if Path(rel).name != "style_scan.py" and MARKER_RE.search(line):

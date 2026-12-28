@@ -564,18 +564,6 @@ void Model::allocate_state(int ctx_tokens, int initial_ctx_tokens) {
             model::bump_offset(b, sizeof(kernels::head::AcceptResult), k_align_bytes);
         const std::size_t o_hws = model::bump_offset(b, hwb.scratch_bytes, k_align_bytes);
         const std::size_t o_hct = model::bump_offset(b, hwb.counter_bytes, k_align_bytes);
-        const bool spec_enabled = (drafter_ != nullptr);
-        const std::size_t o_vp =
-            spec_enabled
-                ? model::bump_offset(
-                      b, kernels::head::verify_probs_bytes(k_max_decode_m, model_.vocab_size),
-                      k_align_bytes)
-                : 0;
-        const std::size_t o_vr =
-            spec_enabled
-                ? model::bump_offset(b, kernels::head::verify_resid_bytes(model_.vocab_size),
-                                     k_align_bytes)
-                : 0;
         const std::size_t o_ptok =
             model::bump_offset(b, k_max_step_rows * sizeof(int32_t), k_align_bytes);
         const int bm_words = kernels::head::bitmask_words(model_.vocab_size);
@@ -583,8 +571,6 @@ void Model::allocate_state(int ctx_tokens, int initial_ctx_tokens) {
         const std::size_t bm_bytes = static_cast<std::size_t>(k_max_decode_m) *
                                      static_cast<std::size_t>(bm_stride) * sizeof(uint32_t);
         const std::size_t o_bm = model::bump_offset(b, bm_bytes, k_align_bytes);
-        const std::size_t o_pen =
-            model::bump_offset(b, penalty_dev_bytes(model_.vocab_size), k_align_bytes);
         const std::size_t taps_b =
             num_taps_ > 0 ? static_cast<std::size_t>(k_max_step_rows) *
                                 static_cast<std::size_t>(num_taps_) *
@@ -625,15 +611,10 @@ void Model::allocate_state(int ctx_tokens, int initial_ctx_tokens) {
         state_->head_scratch_bytes = hwb.scratch_bytes;
         state_->head_counters = reinterpret_cast<uint32_t*>(state_->fixed_io_arena.at(o_hct));
         state_->head_counter_bytes = hwb.counter_bytes;
-        state_->verify_probs =
-            spec_enabled ? reinterpret_cast<float*>(state_->fixed_io_arena.at(o_vp)) : nullptr;
-        state_->verify_resid =
-            spec_enabled ? reinterpret_cast<float*>(state_->fixed_io_arena.at(o_vr)) : nullptr;
         state_->dev_prop_tokens = reinterpret_cast<int32_t*>(state_->fixed_io_arena.at(o_ptok));
         state_->dev_bitmask = reinterpret_cast<uint32_t*>(state_->fixed_io_arena.at(o_bm));
         state_->bitmask_words = bm_words;
         state_->bitmask_stride_words = bm_stride;
-        bind_penalty_dev(state_->fixed_io_arena.at(o_pen), model_.vocab_size, state_->penalty_buf);
         state_->dev_taps =
             taps_b > 0 ? reinterpret_cast<uint16_t*>(state_->fixed_io_arena.at(o_taps)) : nullptr;
         state_->moe_scratch = mwb.scratch_bytes > 0 ? state_->fixed_io_arena.at(o_mws) : nullptr;
@@ -688,10 +669,9 @@ void Model::allocate_state(int ctx_tokens, int initial_ctx_tokens) {
                 b.alloc<int32_t>(static_cast<std::size_t>(k_max_step_rows), k_align_bytes);
             state_->host_ple_prev_ring = b.alloc<int32_t>(512, k_align_bytes);
             state_->host_bitmask_pinned = b.alloc<uint32_t>(bm_words, k_align_bytes);
-            return b.alloc<std::byte>(penalty_host_bytes(), k_align_bytes);
         };
         Bump measure = Bump::measure();
-        (void)layout_io(measure);
+        layout_io(measure);
         const std::size_t io_bytes = measure.used_bytes(k_align_bytes);
         auto pinned = cuda::try_pin(io_bytes);
         if (!pinned) {
@@ -699,9 +679,8 @@ void Model::allocate_state(int ctx_tokens, int initial_ctx_tokens) {
         }
         state_->io_pinned = pinned ? std::move(*pinned) : cuda::PinnedHost::unpinned(io_bytes);
         Bump bind = Bump::over(state_->io_pinned.data(), io_bytes);
-        std::byte* pen_ptr = layout_io(bind);
+        layout_io(bind);
         state_->ple_prev_ring_slot = 0;
-        bind_penalty_host(pen_ptr, state_->penalty_buf);
     }
 
     if (state_->has_ple) {

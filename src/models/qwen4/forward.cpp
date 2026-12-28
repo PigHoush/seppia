@@ -522,18 +522,8 @@ void emit_solo_deferred_commit(const State& st, const Weights& w, const ModelCon
 
     const int n_full = st.kv.num_layers;
     if (compact_kv && tc_dev != nullptr) {
-        kernels::attn::GqaCompactKv ckv{
-            .format = st.kv.format, .pos0 = round_pos, .pos_dev = pos_dev, .layers = n_full,
-            .block_table = block_table, .max_pages = st.slots.max_pages_per_slot,
-            .shape = gqa_shape_of(model)};
-        std::copy_n(st.kv.k_ptrs.data(), n_full, ckv.k_cache);
-        std::copy_n(st.kv.v_ptrs.data(), n_full, ckv.v_cache);
-        std::copy_n(st.kv.aux_ptrs.data(), n_full, ckv.aux_cache);
-        std::copy_n(st.kv.k_sink_ptrs.data(), n_full, ckv.k_sink);
-        std::copy_n(st.kv.v_sink_ptrs.data(), n_full, ckv.v_sink);
-        std::copy_n(st.kv.k_win_ptrs.data(), n_full, ckv.k_win);
-        std::copy_n(st.kv.v_win_ptrs.data(), n_full, ckv.v_win);
-        kernels::attn::gqa_compact_kv(ckv, tc_dev, stream);
+        spec::commit_gqa_solo(make_gqa_commit_target(st, model), round_pos, pos_dev, 0, true, false,
+                              tc_dev, block_table, st.slots.max_pages_per_slot, stream);
     }
 
     const QsaDims d = qsa_dims_of(model);
@@ -565,12 +555,6 @@ void emit_batch_deferred_commit(const State& st, const Weights& w, const ModelCo
 
     const int n_full = st.kv.num_layers;
     const QsaDims d = qsa_dims_of(model);
-    const kernels::attn::GqaShape shape = gqa_shape_of(model);
-    const auto k_stride = static_cast<int64_t>(st.kv.k_page_bytes);
-    const auto v_stride = static_cast<int64_t>(st.kv.v_page_bytes);
-    const auto aux_stride = static_cast<int64_t>(st.kv.aux_page_bytes);
-    const auto sink_stride = static_cast<int64_t>(st.kv.sink_slot_stride_bytes);
-    const auto win_stride = static_cast<int64_t>(st.kv.win_slot_stride_bytes);
     kernels::attn::QsaIndexAppendSlots append_args{
         .layers = n_full, .tail_slot_stride_elems = st.qsa_tail_slot_stride,
         .block_tables = st.slots.dev_block_tables,
@@ -583,49 +567,10 @@ void emit_batch_deferred_commit(const State& st, const Weights& w, const ModelCo
     std::copy_n(st.qsa_k_tail, n_full, append_args.k_raw_tail_base);
     kernels::attn::qsa_index_append_slots(append_args, stream);
 
-    if (!kv::is_sealed(st.kv.format)) {
-        if (slot_commits_dev != nullptr) {
-            kernels::attn::GqaCompactKvSlots compact_args{
-                .format = st.kv.format, .layers = n_full, .slots_dev = slots_dev,
-                .slot_commits_dev = slot_commits_dev, .bucket_slots = capture_slots,
-                .block_tables = st.slots.dev_block_tables,
-                .max_pages_per_slot = st.slots.max_pages_per_slot,
-                .k_page_stride_bytes = k_stride, .v_page_stride_bytes = v_stride,
-                .aux_page_stride_bytes = aux_stride, .shape = shape};
-            std::copy_n(st.kv.k_ptrs.data(), n_full, compact_args.k_cache);
-            std::copy_n(st.kv.v_ptrs.data(), n_full, compact_args.v_cache);
-            std::copy_n(st.kv.aux_ptrs.data(), n_full, compact_args.aux_cache);
-            kernels::attn::gqa_compact_kv_slots(compact_args, stream);
-        }
-        return;
-    }
-
     static_assert(k_max_spec_verify_rows <= kv::k_seal_eff_tail_tokens - kv::k_seal_block_tokens + 1);
-    kernels::attn::GqaSealStepSlots seal_step{
-        .format = st.kv.format, .layers = n_full, .slots_dev = slots_dev,
-        .slot_accepted_dev = accepted_dev, .bucket_slots = capture_slots,
-        .block_tables = st.slots.dev_block_tables,
-        .max_pages_per_slot = st.slots.max_pages_per_slot,
-        .k_page_stride_bytes = k_stride, .v_page_stride_bytes = v_stride,
-        .aux_page_stride_bytes = aux_stride, .win_slot_stride_bytes = win_stride, .shape = shape};
-    std::copy_n(st.kv.k_ptrs.data(), n_full, seal_step.k_cache);
-    std::copy_n(st.kv.v_ptrs.data(), n_full, seal_step.v_cache);
-    std::copy_n(st.kv.aux_ptrs.data(), n_full, seal_step.aux_cache);
-    std::copy_n(st.kv.k_win_ptrs.data(), n_full, seal_step.k_win_base);
-    std::copy_n(st.kv.v_win_ptrs.data(), n_full, seal_step.v_win_base);
-    kernels::attn::gqa_seal_step_slots(seal_step, stream);
-
-    kernels::attn::GqaSealCommitSlots seal_commit{
-        .layers = n_full, .slots_dev = slots_dev, .slot_accepted_dev = accepted_dev,
-        .slot_commits_dev = slot_commits_dev, .bucket_slots = capture_slots,
-        .sink_slot_stride_bytes = sink_stride, .win_slot_stride_bytes = win_stride,
-        .shape = shape};
-    std::copy_n(st.seal_kv_stash.data(), n_full, seal_commit.seal_kv_stash);
-    std::copy_n(st.kv.k_sink_ptrs.data(), n_full, seal_commit.k_sink_base);
-    std::copy_n(st.kv.v_sink_ptrs.data(), n_full, seal_commit.v_sink_base);
-    std::copy_n(st.kv.k_win_ptrs.data(), n_full, seal_commit.k_win_base);
-    std::copy_n(st.kv.v_win_ptrs.data(), n_full, seal_commit.v_win_base);
-    kernels::attn::gqa_seal_commit_slots(seal_commit, stream);
+    spec::commit_gqa_batch(make_gqa_commit_target(st, model), slots_dev, accepted_dev,
+                           slot_commits_dev, capture_slots, slot_commits_dev != nullptr,
+                           st.slots.dev_block_tables, st.slots.max_pages_per_slot, stream);
 }
 
 kernels::gdn::DeferredConvBufs make_gdn_deferred_banks(const State& st, int gdn_idx,
@@ -3223,23 +3168,11 @@ const int32_t* Model::slot0_block_table() const noexcept {
 }
 
 void Model::seal_step_all_layers(int m, const int32_t* block_table,
-                                        cudaStream_t stream) const {
+                                 cudaStream_t stream) const {
     if (!kv::is_sealed(state_->kv.format) || state_->kv.num_layers <= 0) return;
-    const int n_full = state_->kv.num_layers;
-    kernels::attn::GqaSealStep st{
-        .format = state_->kv.format,
-        .pos = state_->step_in_dev ? state_->step_in_dev->pos : nullptr,
-        .m = m,
-        .layers = n_full,
-        .block_table = block_table,
-        .max_pages = state_->slots.max_pages_per_slot,
-        .shape = gqa_shape_of(model_)};
-    std::copy_n(state_->kv.k_ptrs.data(), n_full, st.k_cache);
-    std::copy_n(state_->kv.v_ptrs.data(), n_full, st.v_cache);
-    std::copy_n(state_->kv.aux_ptrs.data(), n_full, st.aux_cache);
-    std::copy_n(state_->kv.k_win_ptrs.data(), n_full, st.k_win);
-    std::copy_n(state_->kv.v_win_ptrs.data(), n_full, st.v_win);
-    kernels::attn::gqa_seal_step(st, stream);
+    spec::commit_gqa_solo(make_gqa_commit_target(*state_, model_), 0,
+                          state_->step_in_dev ? state_->step_in_dev->pos : nullptr, m, false, true,
+                          nullptr, block_table, state_->slots.max_pages_per_slot, stream);
 }
 
 bool Model::wants_sparse_qsa(int max_kv_tokens) const noexcept {
@@ -3310,18 +3243,24 @@ void Model::forward_step(nn::Ctx& c, const model::StepKey& key,
                                               capture_slots, c.stream);
         }
         if (is_batch && state_->step_in_dev != nullptr && state_->dev_batch_tokens != nullptr) {
-            if (step_key_batch_tree(key) && state_->dev_batch_slot_trees != nullptr) {
-                kernels_q4::patch_batch_tree_specs(
-                    state_->dev_batch_tokens, state_->dev_batch_slot_trees, slots_dev,
-                    capture_slots, &state_->step_in_dev->dev_draft_slot_trees,
-                    state_->step_in_dev->draft_src_idx, rows, c.stream);
-            } else {
-                kernels_q4::patch_batch_draft_tokens(
-                    state_->dev_batch_tokens, state_->batch_sampler.draft_token_ids_dev_mut(),
-                    slots_dev, capture_slots, &state_->step_in_dev->dev_draft_tokens,
-                    &state_->step_in_dev->dev_draft_stride, state_->step_in_dev->draft_src_idx,
-                    rows, c.stream);
-            }
+            const bool batch_tree = step_key_batch_tree(key);
+            spec::BatchStepPlan patch_plan{};
+            patch_plan.exec_rows = rows;
+            patch_plan.capture_slots = capture_slots;
+            patch_plan.use_batch_tree = batch_tree;
+            patch_plan.use_device_trees = batch_tree;
+            patch_plan.use_device_drafts = !batch_tree;
+            const spec::BatchStepStage patch_stage{
+                .sampler = &state_->batch_sampler,
+                .stream = c.stream,
+                .dev_tokens = state_->dev_batch_tokens,
+                .dev_trees = state_->dev_batch_slot_trees,
+                .dev_src_tokens_ptr = &state_->step_in_dev->dev_draft_tokens,
+                .dev_src_stride = &state_->step_in_dev->dev_draft_stride,
+                .dev_src_trees_ptr = &state_->step_in_dev->dev_draft_slot_trees,
+                .dev_src_slot_idx = state_->step_in_dev->draft_src_idx,
+            };
+            spec::emit_batch_step_patch(patch_plan, patch_stage);
         }
     }
 
@@ -4022,7 +3961,7 @@ PrefillResult Model::prefill(const PrefillRequest& req, draft::Drafter* drafter)
         short_bucket_rows <= state_->batch_logits_rows && state_->dev_batch_tokens != nullptr &&
         state_->host_batch_tokens_pinned != nullptr) {
         Stream stream = stream_.get();
-        const int next_gdn_bank = state_->pending_gdn.cur_bank ^ 1;
+        const int next_gdn_bank = state_->pending_gdn.next_bank();
         wait_step_in_consumed();
         StepInDev& in = *state_->step_io.in_host();
         in = {};
@@ -4099,13 +4038,7 @@ PrefillResult Model::prefill(const PrefillRequest& req, draft::Drafter* drafter)
         (void)run_step_graph(key, use_short_prefill_graph, nullptr);
 
         if (state_->num_gdn > 0) {
-            PendingGdnState next_pending{};
-            next_pending.batch_active = true;
-            next_pending.cur_bank = next_gdn_bank;
-            next_pending.batch_bucket_slots = 1;
-            next_pending.batch_active_count = 1;
-            next_pending.head_map = first_gdn_head_map(*weights_);
-            next_pending.batch_slots[0] = SlotInput{
+            const SlotInput slot_in{
                 .slot_id = slot_id,
                 .token_id = req.tokens[0],
                 .seq_tokens = req.start_pos,
@@ -4114,8 +4047,10 @@ PrefillResult Model::prefill(const PrefillRequest& req, draft::Drafter* drafter)
                 .draft_tokens = total - 1,
                 .offset_rows = 0,
             };
-            next_pending.batch_accepted[0] = total;
-            state_->pending_gdn = next_pending;
+            const int32_t acc = total;
+            state_->pending_gdn.arm_batch(next_gdn_bank, 1, 1, false, total,
+                                          std::span<const SlotInput>(&slot_in, 1),
+                                          std::span<const int32_t>(&acc, 1), {});
             flush_pending_gdn_if_needed(stream);
         }
 

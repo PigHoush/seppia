@@ -180,13 +180,8 @@ void Model::allocate_gdn_stash(int max_rows) {
             desc_b > 0 ? model::bump_offset(sb, desc_b, k_align) : 0;
     }
     const std::size_t flush_tc_off = model::bump_offset(sb, sizeof(kernels::TreeCommit), k_align);
-    const std::size_t flush_slots_off = model::bump_offset(
-        sb, static_cast<std::size_t>(k_max_active_slots) * sizeof(kernels::SlotInput), k_align);
-    const std::size_t flush_acc_off = model::bump_offset(
-        sb, static_cast<std::size_t>(k_max_active_slots) * sizeof(int32_t), k_align);
-    const std::size_t flush_commits_off = model::bump_offset(
-        sb, static_cast<std::size_t>(k_max_active_slots) * sizeof(kernels::SlotTreeCommit),
-        k_align);
+    const std::size_t flush_slots_off = model::bump_offset(sb, sizeof(kernels::SlotInput), k_align);
+    const std::size_t flush_acc_off = model::bump_offset(sb, sizeof(int32_t), k_align);
 
     state_->gdn_stash_arena.resize(sb.used_bytes(k_align), stream_.get());
     state_->gdn_stash_max_rows = max_rows;
@@ -232,14 +227,13 @@ void Model::allocate_gdn_stash(int max_rows) {
         reinterpret_cast<kernels::SlotInput*>(state_->gdn_stash_arena.at(flush_slots_off));
     state_->dev_flush_gdn_accepted =
         reinterpret_cast<int32_t*>(state_->gdn_stash_arena.at(flush_acc_off));
-    state_->dev_flush_gdn_commits =
-        reinterpret_cast<kernels::SlotTreeCommit*>(state_->gdn_stash_arena.at(flush_commits_off));
     if (num_full > 0 && state_->dev_qsa_k_idx_ptrs != nullptr) {
         CUDA_CHECK(cudaMemcpyAsync(state_->dev_qsa_k_idx_ptrs, host_qsa_ptrs.data(),
                                    static_cast<std::size_t>(num_full) * sizeof(uint16_t*),
                                    cudaMemcpyHostToDevice, stream_.get()));
     }
-    state_->pending_gdn = {};
+    state_->pending_gdn.init(std::max(1, state_->slots.max_slots), stream_.get());
+    state_->pending_gdn.reset();
     populate_gdn_commit_descs();
 }
 
@@ -286,108 +280,63 @@ void Model::populate_gdn_commit_descs() {
 }
 
 void Model::flush_pending_gdn_if_needed(Stream stream) {
-    if (!state_) return;
-    const PendingGdnState pending = state_->pending_gdn;
-    if (!pending.solo_active && !pending.batch_active) return;
-    state_->pending_gdn = {};
+    if (!state_ || !state_->pending_gdn.has_pending()) return;
     Stream s = stream != nullptr ? stream : stream_.get();
-    const int bank = pending.cur_bank & 1;
-    const auto bu = static_cast<std::size_t>(bank);
     const bool l2_persist_on =
         cfg_.profile.precision.paths.l2_persist == gpu::L2PersistMode::active_state;
+    const kernels::gdn::HeadMap head_map = first_gdn_head_map(*weights_);
+    const std::size_t conv_b =
+        static_cast<std::size_t>(state_->gdn_conv_slot_stride) * sizeof(float);
 
-    if (pending.solo_active && state_->num_gdn > 0 && pending.solo_commit.count > 0 &&
-        state_->dev_gdn_commit_descs[bu] != nullptr && state_->dev_flush_tree_commit != nullptr) {
-        if (state_->flush_gdn_h2d_in_flight && state_->ev_flush_gdn_h2d_done) {
-            cuda::sync_stage(state_->ev_flush_gdn_h2d_done);
-            state_->flush_gdn_h2d_in_flight = false;
-        }
-        if (state_->host_flush_tree_commit_pinned != nullptr) {
-            *state_->host_flush_tree_commit_pinned = pending.solo_commit;
-            CUDA_CHECK(cudaMemcpyAsync(state_->dev_flush_tree_commit,
-                                       state_->host_flush_tree_commit_pinned,
-                                       sizeof(kernels::TreeCommit), cudaMemcpyHostToDevice, s));
-            if (state_->ev_flush_gdn_h2d_done) {
-                state_->ev_flush_gdn_h2d_done.record(s);
-                state_->flush_gdn_h2d_in_flight = true;
+    state_->pending_gdn.flush(
+        s,
+        [&](const spec::PendingSoloUpload& up) {
+            const int bank = up.bank & 1;
+            const auto bu = static_cast<std::size_t>(bank);
+            if (state_->num_gdn <= 0 || up.count <= 0 ||
+                state_->dev_gdn_commit_descs[bu] == nullptr) {
+                return;
             }
-        } else {
-            CUDA_CHECK(cudaMemcpyAsync(state_->dev_flush_tree_commit, &pending.solo_commit,
-                                       sizeof(kernels::TreeCommit), cudaMemcpyHostToDevice, s));
-        }
-        const kernels::gdn::Shape shape =
-            make_gdn_shape(model_, state_->gdn_rec.size(), cfg_.facts.l2_bytes, pending.head_map, 1,
-                           l2_persist_on);
-        kernels::gdn::commit_all_layers(shape, state_->dev_gdn_commit_descs[bu], state_->num_gdn,
-                                        state_->dev_flush_tree_commit, 0, s);
-        if (bank == 1) {
-            const std::size_t conv_b =
-                static_cast<std::size_t>(state_->gdn_conv_slot_stride) * sizeof(float);
-            for (int g = 0; g < state_->num_gdn; ++g) {
-                const auto gi = static_cast<std::size_t>(g);
-                CUDA_CHECK(cudaMemcpyAsync(state_->gdn_conv[0][gi], state_->gdn_conv[1][gi], conv_b,
-                                           cudaMemcpyDeviceToDevice, s));
-            }
-        }
-    } else if (pending.batch_active && state_->num_gdn > 0 && pending.batch_bucket_slots > 0 &&
-               state_->dev_gdn_commit_descs[bu] != nullptr &&
-               state_->dev_flush_gdn_slots != nullptr &&
-               state_->dev_flush_gdn_accepted != nullptr) {
-        if (state_->flush_gdn_h2d_in_flight && state_->ev_flush_gdn_h2d_done) {
-            cuda::sync_stage(state_->ev_flush_gdn_h2d_done);
-            state_->flush_gdn_h2d_in_flight = false;
-        }
-        const auto n_slots = static_cast<std::size_t>(pending.batch_bucket_slots);
-        std::memcpy(state_->host_flush_gdn_slots_pinned, pending.batch_slots.data(),
-                    n_slots * sizeof(kernels::SlotInput));
-        std::memcpy(state_->host_flush_gdn_accepted_pinned, pending.batch_accepted.data(),
-                    n_slots * sizeof(int32_t));
-        CUDA_CHECK(cudaMemcpyAsync(state_->dev_flush_gdn_slots, state_->host_flush_gdn_slots_pinned,
-                                   n_slots * sizeof(kernels::SlotInput), cudaMemcpyHostToDevice,
-                                   s));
-        CUDA_CHECK(cudaMemcpyAsync(state_->dev_flush_gdn_accepted,
-                                   state_->host_flush_gdn_accepted_pinned,
-                                   n_slots * sizeof(int32_t), cudaMemcpyHostToDevice, s));
-        const kernels::SlotTreeCommit* flush_commits_dev = nullptr;
-        if (pending.batch_has_trees && state_->dev_flush_gdn_commits != nullptr &&
-            state_->host_flush_gdn_commits_pinned != nullptr) {
-            std::memcpy(state_->host_flush_gdn_commits_pinned, pending.batch_commits.data(),
-                        n_slots * sizeof(kernels::SlotTreeCommit));
-            CUDA_CHECK(cudaMemcpyAsync(state_->dev_flush_gdn_commits,
-                                       state_->host_flush_gdn_commits_pinned,
-                                       n_slots * sizeof(kernels::SlotTreeCommit),
-                                       cudaMemcpyHostToDevice, s));
-            flush_commits_dev = state_->dev_flush_gdn_commits;
-        }
-        if (state_->ev_flush_gdn_h2d_done) {
-            state_->ev_flush_gdn_h2d_done.record(s);
-            state_->flush_gdn_h2d_in_flight = true;
-        }
-        const kernels::gdn::Shape shape =
-            make_gdn_shape(model_, state_->gdn_rec.size(), cfg_.facts.l2_bytes, pending.head_map,
-                           std::max(1, pending.batch_active_count), l2_persist_on);
-        kernels::gdn::commit_all_layers_slots(shape, state_->dev_gdn_commit_descs[bu],
-                                              state_->num_gdn, state_->dev_flush_gdn_slots,
-                                              state_->dev_flush_gdn_accepted,
-                                              pending.batch_bucket_slots, s, flush_commits_dev);
-        if (bank == 1) {
-            const std::size_t conv_b =
-                static_cast<std::size_t>(state_->gdn_conv_slot_stride) * sizeof(float);
-            for (int b = 0; b < pending.batch_bucket_slots; ++b) {
-                const int32_t sid = pending.batch_slots[static_cast<std::size_t>(b)].slot_id;
-                if (sid < 0) continue;
-                const std::size_t off =
-                    static_cast<std::size_t>(sid) *
-                    static_cast<std::size_t>(state_->gdn_conv_slot_stride);
+            const kernels::gdn::Shape shape = make_gdn_shape(
+                model_, state_->gdn_rec.size(), cfg_.facts.l2_bytes, head_map, 1, l2_persist_on);
+            kernels::gdn::commit_all_layers(shape, state_->dev_gdn_commit_descs[bu],
+                                            state_->num_gdn, up.commit_dev, 0, s);
+            if (bank == 1) {
                 for (int g = 0; g < state_->num_gdn; ++g) {
                     const auto gi = static_cast<std::size_t>(g);
-                    CUDA_CHECK(cudaMemcpyAsync(state_->gdn_conv[0][gi] + off,
-                                               state_->gdn_conv[1][gi] + off, conv_b,
-                                               cudaMemcpyDeviceToDevice, s));
+                    CUDA_CHECK(cudaMemcpyAsync(state_->gdn_conv[0][gi], state_->gdn_conv[1][gi],
+                                               conv_b, cudaMemcpyDeviceToDevice, s));
                 }
             }
-        }
-    }
+        },
+        [&](const spec::PendingBatchUpload& up) {
+            const int bank = up.bank & 1;
+            const auto bu = static_cast<std::size_t>(bank);
+            if (state_->num_gdn <= 0 || up.bucket_slots <= 0 ||
+                state_->dev_gdn_commit_descs[bu] == nullptr) {
+                return;
+            }
+            const kernels::gdn::Shape shape =
+                make_gdn_shape(model_, state_->gdn_rec.size(), cfg_.facts.l2_bytes, head_map,
+                               std::max(1, up.active_count), l2_persist_on);
+            kernels::gdn::commit_all_layers_slots(
+                shape, state_->dev_gdn_commit_descs[bu], state_->num_gdn, up.slots_dev,
+                up.accepted_dev, up.bucket_slots, s, up.has_trees ? up.commits_dev : nullptr);
+            if (bank == 1) {
+                for (const kernels::SlotInput& sl : up.host_slots) {
+                    if (sl.slot_id < 0) continue;
+                    const std::size_t off =
+                        static_cast<std::size_t>(sl.slot_id) *
+                        static_cast<std::size_t>(state_->gdn_conv_slot_stride);
+                    for (int g = 0; g < state_->num_gdn; ++g) {
+                        const auto gi = static_cast<std::size_t>(g);
+                        CUDA_CHECK(cudaMemcpyAsync(state_->gdn_conv[0][gi] + off,
+                                                   state_->gdn_conv[1][gi] + off, conv_b,
+                                                   cudaMemcpyDeviceToDevice, s));
+                    }
+                }
+            }
+        });
 
     if (state_->step_in_dev != nullptr) {
         CUDA_CHECK(cudaMemsetAsync(&state_->step_in_dev->prev_tree_commit.count, 0, sizeof(int32_t),
@@ -505,17 +454,12 @@ void Model::allocate_batch_state(const PoolConfig& cfg) {
                                              sizeof(__nv_bfloat16),
                                      k_align)
                 : 0;
-        const std::size_t flush_slots_b =
-            static_cast<std::size_t>(k_max_active_slots) * sizeof(kernels::SlotInput);
-        const std::size_t flush_acc_b =
-            static_cast<std::size_t>(k_max_active_slots) * sizeof(int32_t);
-        const std::size_t flush_commits_b =
-            static_cast<std::size_t>(k_max_active_slots) * sizeof(kernels::SlotTreeCommit);
+        const std::size_t flush_slots_b = sizeof(kernels::SlotInput);
+        const std::size_t flush_acc_b = sizeof(int32_t);
         const std::size_t batch_trees_b =
             static_cast<std::size_t>(k_max_active_slots) * sizeof(kernels::TreeSpec);
         const std::size_t ho_flush_slots = model::bump_offset(hb, flush_slots_b, k_align);
         const std::size_t ho_flush_acc = model::bump_offset(hb, flush_acc_b, k_align);
-        const std::size_t ho_flush_commits = model::bump_offset(hb, flush_commits_b, k_align);
         const std::size_t ho_batch_trees = model::bump_offset(hb, batch_trees_b, k_align);
         const std::size_t ho_flush_tc = model::bump_offset(hb, sizeof(kernels::TreeCommit), k_align);
         const std::size_t prefill_tok_bytes = static_cast<std::size_t>(ring_cap) * sizeof(int32_t);
@@ -542,8 +486,6 @@ void Model::allocate_batch_state(const PoolConfig& cfg) {
         state_->host_flush_gdn_slots_pinned =
             reinterpret_cast<kernels::SlotInput*>(hbase + ho_flush_slots);
         state_->host_flush_gdn_accepted_pinned = reinterpret_cast<int32_t*>(hbase + ho_flush_acc);
-        state_->host_flush_gdn_commits_pinned =
-            reinterpret_cast<kernels::SlotTreeCommit*>(hbase + ho_flush_commits);
         state_->host_batch_slot_trees_pinned =
             reinterpret_cast<kernels::TreeSpec*>(hbase + ho_batch_trees);
         state_->host_flush_tree_commit_pinned =
@@ -556,6 +498,7 @@ void Model::allocate_batch_state(const PoolConfig& cfg) {
             reinterpret_cast<int32_t*>(hbase + ho_prefill_ple1);
     }
 
+    state_->pending_gdn.init(slots, stream_.get());
     if (max_rows > state_->gdn_stash_max_rows) {
         allocate_gdn_stash(max_rows);
     } else {

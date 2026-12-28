@@ -4,6 +4,7 @@
 #include "models/common/kv_lifecycle.h"
 #include "models/common/model.h"
 #include "models/common/sampler.h"
+#include "models/common/spec/verify.h"
 #include "models/common/step_graph.h"
 #include "models/deepseek/arch.h"
 #include "models/deepseek/dspark.h"
@@ -150,6 +151,8 @@ class Model final : public models::Model {
     };
 
     const float* run_step_impl(int m, bool allow_graph, bool record_verify_history = false);
+    bool prepare_batch_step_state(const spec::BatchStepPlan& plan, Stream s);
+    spec::VerifyStepOutcome spec_verify_step(const spec::VerifyStepRequest& req);
     PrefillResult prefill_layer_major(const PrefillRequest& req,
                                       const std::vector<EncodedImageSlice>& img_embs);
     model::StepKey make_step_key(int m, bool record_taps, bool record_verify_history,
@@ -181,25 +184,17 @@ class Model final : public models::Model {
     std::array<int64_t, 8> h_comp_pos64_stage_{};
     std::vector<int32_t> h_prefill_safe_toks_;
     std::vector<uint8_t> h_prefill_mask_;
-    cuda::DeviceBuffer sample_out_dev_;
-    cuda::DeviceBuffer sampler_ws_dev_;
-    cuda::DeviceBuffer sampler_cnt_dev_;
     cuda::DeviceBuffer q8_workspace_;
     models::Sampler batch_sampler_;
     cuda::Arena spec_buf_dev_;
     cuda::PinnedHost spec_buf_host_;
     std::vector<std::byte> spec_buf_pageable_;
-    PenaltyBuf penalty_buf_{};
     BitmaskBuf bitmask_buf_{};
-    float* spec_logits_scratch_dev_ = nullptr;
-    float* spec_verify_probs_dev_ = nullptr;
-    float* spec_verify_resid_dev_ = nullptr;
-    int32_t* spec_draft_tokens_dev_ = nullptr;
-    kernels::head::AcceptResult* spec_accept_dev_ = nullptr;
-    kernels::head::AcceptResult* spec_accept_host_ = nullptr;
     int32_t* spec_draft_tokens_host_ = nullptr;
     int32_t* spec_draft_count_host_ = nullptr;
-    int32_t* spec_out_token_host_ = nullptr;
+    int32_t* spec_out_tokens_host_ = nullptr;
+    int32_t* spec_out_accepted_host_ = nullptr;
+    SlotError* spec_out_error_host_ = nullptr;
     int max_slots_ = 1;
     int checkpoint_slots_ = 1;
     int reserved_kv_pages_ = 0;

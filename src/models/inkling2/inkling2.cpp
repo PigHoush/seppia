@@ -469,6 +469,42 @@ void Model::prepare_single_stream_graphs() {
 #else
         perf::state().spec_graph.hit(false, "built without CUDA 12.8 headers", false);
 #endif
+        if (drafter_ != nullptr && drafter_->supports_tree_mode() &&
+            has_width(k_inkling2_max_tree_nodes)) {
+            const TreeModeGuard tg{*drafter_};
+            drafter_->set_tree_config(draft::TreeConfig{
+                .enabled = true,
+                .target_nodes = k_inkling2_max_tree_nodes,
+                .evict_nodes = 0,
+                .temp = 1.25f,
+                .depth_decay = 0.95f,
+                .max_width = 4,
+            });
+            const draft::Proposal tprop = drafter_->proposal_buffers();
+            if (const auto* tree_spec =
+                    static_cast<const kernels::TreeSpec*>(tprop.tree_spec_dev)) {
+                ensure_dflash_tree(stream_.get());
+                dflash_tree_.bound_tree_spec = tree_spec;
+                const bool copy_in_graph = dflash_tree_.host_pinned;
+                const std::uint8_t tflags = static_cast<std::uint8_t>(
+                    k_step_flag_history | (record_taps ? k_step_flag_record_taps : 0u) |
+                    (copy_in_graph ? k_step_flag_copy_in_graph : 0u));
+                const HeadPath hp =
+                    pruned_unembed_.ready ? HeadPath::pruned_argmax : HeadPath::dense_logits;
+                const model::StepKey tree_key =
+                    make_step_key(k_step_dflash_tree, hp, 1, k_inkling2_max_tree_nodes, tflags, 0);
+                ctrl::set_step_inputs(zero_toks.data(), 1, 0, scratch_->token_dev,
+                                      scratch_->pos_dev, stream_.get());
+                (void)model::prepare_graph(step_graphs_, tree_key, stream_.get(), [&] {
+                    nn::Ctx c =
+                        nn::Ctx::over(scratch_->decode_base, scratch_->decode_bytes, stream_.get());
+                    forward_step(c, tree_key, nullptr, tree_spec);
+                });
+                dflash_tree_.warmed = true;
+                dflash_tree_.warmed_kv = state_->kv.format;
+                perf::state().spec_graph.hit(true);
+            }
+        }
     }
 
     state_->reset(stream_.get());
@@ -517,21 +553,6 @@ void Model::init_segments() {
     }
 }
 
-void Model::sample_one_row(const float* logits_dev, const head::SamplingParams& params,
-                           head::SamplerRng& rng, int32_t* out_dev, Stream s) {
-    nn::Ctx c = nn::Ctx::over(scratch_->decode_base, scratch_->decode_bytes, s);
-    nn::Sampler sampler{params};
-    head::Workspace hws{};
-    hws.counters = scratch_->head_counters;
-    hws.counter_bytes = scratch_->head_counter_bytes;
-    if (params.temperature <= 0.0f) {
-        sampler.argmax(c, {logits_dev, 1, arch_.vocab_unpadded}, out_dev, arch_.logits_stride, hws);
-    } else {
-        sampler.sample(c, {logits_dev, 1, arch_.vocab_unpadded}, rng, out_dev, arch_.logits_stride,
-                       hws);
-    }
-}
-
 void Model::argmax_logits(const float* logits_dev, int rows, int32_t* out_dev, Stream s) {
     nn::Ctx c = nn::Ctx::over(scratch_->decode_base, scratch_->decode_bytes, s);
     nn::Sampler sampler{};
@@ -539,15 +560,6 @@ void Model::argmax_logits(const float* logits_dev, int rows, int32_t* out_dev, S
     hws.counters = scratch_->head_counters;
     hws.counter_bytes = scratch_->head_counter_bytes;
     sampler.argmax(c, {logits_dev, rows, arch_.vocab_unpadded}, out_dev, arch_.logits_stride, hws);
-}
-
-int32_t Model::sample_host_token(const float* logits_dev, const head::SamplingParams& sp,
-                                 head::SamplerRng& rng, MappedControlBlock* host_blk,
-                                 MappedControlBlock* dev_blk, cuda::Event& done, Stream s) {
-    sample_one_row(logits_dev, sp, rng, &dev_blk->chain_tokens[0], s);
-    done.record(s);
-    cuda::sync_download(done);
-    return static_cast<const volatile int32_t*>(host_blk->chain_tokens)[0];
 }
 
 void Model::verify_logits(const float* logits_dev, int m, const draft::Proposal& prop,

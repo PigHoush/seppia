@@ -328,8 +328,10 @@ seppia_static_library(seppia_models_common_host
   src/models/common/nvfp4_reorder.cpp
   src/models/common/qcache.cpp
   src/models/common/spec/auto_budget.cpp
+  src/models/common/spec/pending_commits_host.cpp
   src/models/common/spec/policy.cpp
   src/models/common/spec/suffix.cpp
+  src/models/common/spec/verify.cpp
   src/models/common/spill/avx2.cpp
   src/models/common/spill/avx2_vnni.cpp
   src/models/common/spill/avx512.cpp
@@ -797,8 +799,11 @@ if(SEPPIA_ENABLE_CUDA)
     src/models/common/sampler.cpp
     src/models/common/step_graph.cpp
     src/models/common/spec/make.cpp
+    src/models/common/spec/mtp.cpp
     src/models/common/spec/mtp_pool.cpp
+    src/models/common/spec/pending_commits.cpp
     src/models/common/spec/suffix_drafter.cpp
+    src/models/common/spec/verify_cuda.cpp
     src/models/common/spill/forward.cpp
     src/models/common/vision/host.cpp
     src/models/common/vision/vit_merger.cpp
@@ -866,7 +871,6 @@ if(SEPPIA_ENABLE_CUDA)
     src/models/qwen35/load.cpp
     src/models/qwen35/mtp/forward.cpp
     src/models/qwen35/mtp/load.cpp
-    src/models/qwen35/mtp/slots.cpp
     src/models/qwen35/qwen35.cpp
     src/models/qwen35/state.cpp
   )
@@ -889,7 +893,6 @@ if(SEPPIA_ENABLE_CUDA)
     src/models/qwen4/load.cpp
     src/models/qwen4/mtp/forward.cpp
     src/models/qwen4/mtp/load.cpp
-    src/models/qwen4/mtp/slots.cpp
     src/models/qwen4/qwen4.cpp
     src/models/qwen4/spec.cpp
   )
@@ -931,7 +934,6 @@ if(SEPPIA_ENABLE_CUDA)
     src/models/nemochonk/load.cpp
     src/models/nemochonk/mtp/forward.cpp
     src/models/nemochonk/mtp/load.cpp
-    src/models/nemochonk/mtp/slots.cpp
     src/models/nemochonk/nemochonk.cpp
     src/models/nemochonk/prefill.cpp
     src/models/nemochonk/spec.cpp
@@ -959,7 +961,6 @@ if(SEPPIA_ENABLE_CUDA)
     src/models/muse_glimmer/kernels/ops.cu
     src/models/muse_glimmer/load.cpp
     src/models/muse_glimmer/muse_glimmer.cpp
-    src/models/muse_glimmer/spec.cpp
     src/models/muse_glimmer/state.cpp
     src/models/muse_glimmer/vision.cpp
   )
@@ -1242,6 +1243,7 @@ if(SEPPIA_BUILD_TESTS)
 
   seppia_add_test(cpu models_registry tests/cpu/models/registry.cpp seppia_models_registry_host seppia_models_common_host seppia_model_deepseek_host)
   seppia_add_test(cpu models_shared_core_stage1 tests/cpu/models/shared_core_stage1.cpp seppia_models_common_host seppia_gpu_host seppia_lora_host seppia_core_host)
+  seppia_add_test(cpu models_spec_stage1 tests/cpu/models/spec_stage1.cpp seppia_models_common_host seppia_core_host)
   seppia_add_test(cpu family_host_contract tests/cpu/models/family_host_contract.cpp
                   seppia_test_family_laws_host seppia_test_synthetic seppia_serve
                   seppia_models_registry_host ${seppia_family_hosts}

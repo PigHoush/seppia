@@ -401,11 +401,7 @@ inline std::size_t estimate_swa_stash_arena_bytes(const ArchParams& arch) noexce
         k_align);
     const std::size_t desc_b = math::align_up(
         static_cast<std::size_t>(num_swa) * sizeof(kernels_mg::SwaLayerRingArgs), k_align);
-    return static_cast<std::size_t>(num_swa) * 2u * stash_plane_b + desc_b +
-           math::align_up(sizeof(kernels::TreeCommit), k_align) +
-           math::align_up(k_max_active_slots * sizeof(kernels::SlotInput), k_align) +
-           math::align_up(k_max_active_slots * sizeof(int32_t), k_align) +
-           math::align_up(k_max_active_slots * sizeof(kernels::SlotTreeCommit), k_align);
+    return static_cast<std::size_t>(num_swa) * 2u * stash_plane_b + desc_b;
 }
 
 inline std::size_t estimate_slot_meta_fixed_bytes() noexcept {
@@ -442,13 +438,8 @@ inline std::size_t estimate_fixed_io_arena_bytes(const ArchParams& arch) noexcep
     (void)model::bump_offset(fb, head_scratch_bytes);
     (void)model::bump_offset(fb, head_counter_bytes);
     (void)model::bump_offset(fb, static_cast<std::size_t>(k_max_decode_m) *
-                                     static_cast<std::size_t>(v) * sizeof(float));
-    (void)model::bump_offset(fb, static_cast<std::size_t>(v) * sizeof(float));
-    (void)model::bump_offset(fb, static_cast<std::size_t>(k_max_step_rows) * sizeof(int32_t));
-    (void)model::bump_offset(fb, static_cast<std::size_t>(k_max_decode_m) *
                                      static_cast<std::size_t>(bitmask_stride_words) *
                                      sizeof(uint32_t));
-    (void)model::bump_offset(fb, models::penalty_dev_bytes(v));
     (void)model::bump_offset(fb, sizeof(kernels::TreeSpec));
     (void)model::bump_offset(fb, sizeof(kernels::TreeCommit));
     (void)model::bump_offset(fb, kernels::k_max_commit_tokens * sizeof(int32_t));

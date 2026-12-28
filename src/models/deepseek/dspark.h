@@ -172,6 +172,9 @@ class DeepSeekDSpark final : public draft::Drafter {
         return draft::SlotCaps{.max_neural_slots = 1, .max_suffix_slots = 0, .neural_slot_bytes = 0};
     }
     void clear_caches() override;
+    void commit_verified_kv(std::span<const int32_t> verified_tokens,
+                            const uint16_t* verified_taps_bf16_dev, int commit_start,
+                            Stream stream);
 
   private:
     void init_meta_storage();

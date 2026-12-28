@@ -78,7 +78,7 @@ void copy_slot_gdp_state(State& st, const ArchConfig& arch, int dst_slot, int sr
 
 void Model::flush_pending_gdp_if_needed(Stream s) {
     State& st = *state_;
-    if (!st.pending_gdp.solo_active && !st.pending_gdp.batch_active) return;
+    if (!st.pending_gdp.has_pending()) return;
     const ArchConfig& arch = weights_->arch;
     const kernels_nc::GdpShape gshape{
         .heads = model_.gdn_k_heads,
@@ -89,57 +89,17 @@ void Model::flush_pending_gdp_if_needed(Stream s) {
         .rms_eps = model_.rms_norm_eps,
         .decay_min = arch.gdp_decay_min,
     };
-    auto wait_flush_h2d = [&]() {
-        if (st.flush_h2d_in_flight && st.ev_flush_h2d_done) {
-            cuda::sync_stage(st.ev_flush_h2d_done);
-            st.flush_h2d_in_flight = false;
-        }
-    };
-    auto record_flush_h2d = [&]() {
-        if (!st.ev_flush_h2d_done) return;
-        try {
-            st.ev_flush_h2d_done.record(s);
-            st.flush_h2d_in_flight = true;
-        } catch (...) {
-            cuda::drain_teardown(s);
-            st.flush_h2d_in_flight = false;
-            throw;
-        }
-    };
-    if (st.pending_gdp.solo_active) {
-        wait_flush_h2d();
-        *st.host_flush_tree_commit_pinned = st.pending_gdp.solo_commit;
-        CUDA_CHECK(cudaMemcpyAsync(st.dev_flush_tree_commit, st.host_flush_tree_commit_pinned,
-                                   sizeof(kernels::TreeCommit), cudaMemcpyHostToDevice, s));
-        record_flush_h2d();
-        kernels_nc::gdp_commit_all_layers(st.dev_gdp_commit_descs, st.num_gdp,
-                                          st.dev_flush_tree_commit, gshape, s);
-        st.pending_gdp.solo_active = false;
-    }
-    if (st.pending_gdp.batch_active) {
-        wait_flush_h2d();
-        const int bs = st.pending_gdp.batch_bucket_slots;
-        std::copy_n(st.pending_gdp.batch_slots.data(), static_cast<std::size_t>(bs),
-                    st.host_flush_slots_pinned);
-        std::copy_n(st.pending_gdp.batch_accepted.data(), static_cast<std::size_t>(bs),
-                    st.host_flush_accepted_pinned);
-        std::copy_n(st.pending_gdp.batch_commits.data(), static_cast<std::size_t>(bs),
-                    st.host_flush_commits_pinned);
-        CUDA_CHECK(cudaMemcpyAsync(st.dev_flush_slots, st.host_flush_slots_pinned,
-                                   static_cast<std::size_t>(bs) * sizeof(kernels::SlotInput),
-                                   cudaMemcpyHostToDevice, s));
-        CUDA_CHECK(cudaMemcpyAsync(st.dev_flush_accepted, st.host_flush_accepted_pinned,
-                                   static_cast<std::size_t>(bs) * sizeof(int32_t),
-                                   cudaMemcpyHostToDevice, s));
-        CUDA_CHECK(cudaMemcpyAsync(st.dev_flush_commits, st.host_flush_commits_pinned,
-                                   static_cast<std::size_t>(bs) * sizeof(kernels::SlotTreeCommit),
-                                   cudaMemcpyHostToDevice, s));
-        record_flush_h2d();
-        kernels_nc::gdp_commit_slots_all_layers(st.dev_gdp_commit_descs, st.num_gdp,
-                                                st.dev_flush_slots, st.dev_flush_accepted,
-                                                st.dev_flush_commits, bs, gshape, s);
-        st.pending_gdp.batch_active = false;
-    }
+    st.pending_gdp.flush(
+        s,
+        [&](const spec::PendingSoloUpload& up) {
+            kernels_nc::gdp_commit_all_layers(st.dev_gdp_commit_descs, st.num_gdp, up.commit_dev,
+                                              gshape, s);
+        },
+        [&](const spec::PendingBatchUpload& up) {
+            kernels_nc::gdp_commit_slots_all_layers(st.dev_gdp_commit_descs, st.num_gdp,
+                                                    up.slots_dev, up.accepted_dev, up.commits_dev,
+                                                    up.bucket_slots, gshape, s);
+        });
 }
 
 void Model::allocate_state_core(int max_ctx_tokens, int max_slots, int reserved_kv_pages,
@@ -377,11 +337,7 @@ void Model::allocate_state_core(int max_ctx_tokens, int max_slots, int reserved_
         const std::size_t desc_b = math::align_up(
             static_cast<std::size_t>(st.num_gdp) * sizeof(kernels_nc::GdpCommitLayerArgs), k_align);
         const std::size_t stash_total =
-            static_cast<std::size_t>(st.num_gdp) * (cin_b + a_b + b_b) + desc_b +
-            math::align_up(sizeof(kernels::TreeCommit), k_align) +
-            math::align_up(k_max_active_slots * sizeof(kernels::SlotInput), k_align) +
-            math::align_up(k_max_active_slots * sizeof(int32_t), k_align) +
-            math::align_up(k_max_active_slots * sizeof(kernels::SlotTreeCommit), k_align);
+            static_cast<std::size_t>(st.num_gdp) * (cin_b + a_b + b_b) + desc_b;
         st.gdp_stash_arena.resize(stash_total, stream_.get());
         CUDA_CHECK(cudaMemsetAsync(st.gdp_stash_arena.data(), 0, stash_total, stream_.get()));
 
@@ -396,14 +352,7 @@ void Model::allocate_state_core(int max_ctx_tokens, int max_slots, int reserved_
             st.gdp_b_stash[gi] = reinterpret_cast<__nv_bfloat16*>(sp); sp += b_b;
         }
         st.dev_gdp_commit_descs = reinterpret_cast<kernels_nc::GdpCommitLayerArgs*>(sp);
-        sp += desc_b;
-        st.dev_flush_tree_commit = reinterpret_cast<kernels::TreeCommit*>(sp);
-        sp += math::align_up(sizeof(kernels::TreeCommit), k_align);
-        st.dev_flush_slots = reinterpret_cast<kernels::SlotInput*>(sp);
-        sp += math::align_up(k_max_active_slots * sizeof(kernels::SlotInput), k_align);
-        st.dev_flush_accepted = reinterpret_cast<int32_t*>(sp);
-        sp += math::align_up(k_max_active_slots * sizeof(int32_t), k_align);
-        st.dev_flush_commits = reinterpret_cast<kernels::SlotTreeCommit*>(sp);
+        st.pending_gdp.init(eff_max_slots, stream_.get());
 
         std::vector<kernels_nc::GdpCommitLayerArgs> h_descs(
             static_cast<std::size_t>(st.num_gdp));
@@ -509,14 +458,9 @@ void Model::allocate_state_core(int max_ctx_tokens, int max_slots, int reserved_
         const std::size_t acc_off = model::bump_offset(fb, sizeof(kernels::head::AcceptResult));
         const std::size_t hws_off = model::bump_offset(fb, st.head_scratch_bytes);
         const std::size_t hcnt_off = model::bump_offset(fb, st.head_counter_bytes);
-        const std::size_t vprob_off =
-            model::bump_offset(fb, static_cast<std::size_t>(k_max_decode_m) * v * sizeof(float));
-        const std::size_t vres_off =
-            model::bump_offset(fb, static_cast<std::size_t>(v) * sizeof(float));
         const std::size_t prop_off = model::bump_offset(fb, k_max_wide_verify_m * sizeof(int32_t));
         const std::size_t bm_off = model::bump_offset(
             fb, static_cast<std::size_t>(k_max_decode_m) * st.bitmask_stride_words * sizeof(uint32_t));
-        const std::size_t pen_off = model::bump_offset(fb, penalty_dev_bytes(v));
         const std::size_t mws_off = model::bump_offset(fb, st.moe_scratch_bytes);
         const std::size_t mcnt_off = model::bump_offset(fb, st.moe_counter_bytes);
         const std::size_t rws_off = model::bump_offset(fb, st.router_scratch_bytes);
@@ -540,11 +484,8 @@ void Model::allocate_state_core(int max_ctx_tokens, int max_slots, int reserved_
         st.dev_accept = reinterpret_cast<kernels::head::AcceptResult*>(base + acc_off);
         st.head_scratch = base + hws_off;
         st.head_counters = reinterpret_cast<uint32_t*>(base + hcnt_off);
-        st.verify_probs = reinterpret_cast<float*>(base + vprob_off);
-        st.verify_resid = reinterpret_cast<float*>(base + vres_off);
         st.dev_prop_tokens = reinterpret_cast<int32_t*>(base + prop_off);
         st.dev_bitmask = reinterpret_cast<uint32_t*>(base + bm_off);
-        bind_penalty_dev(base + pen_off, v, st.penalty_buf);
         st.moe_scratch = base + mws_off;
         st.moe_counters = reinterpret_cast<uint32_t*>(base + mcnt_off);
         st.router_scratch = base + rws_off;
@@ -562,18 +503,9 @@ void Model::allocate_state_core(int max_ctx_tokens, int max_slots, int reserved_
             math::align_up(sizeof(kernels::head::AcceptResult), k_align) +
             math::align_up(sizeof(kernels::TreeCommit), k_align) +
             math::align_up(sizeof(int32_t) * k_nemochonk_max_tree_nodes, k_align) +
-            math::align_up(sizeof(kernels::TreeCommit), k_align) +
-            math::align_up(sizeof(kernels::SlotInput) * k_max_active_slots, k_align) +
-            math::align_up(sizeof(int32_t) * k_max_active_slots, k_align) +
-            math::align_up(sizeof(kernels::SlotTreeCommit) * k_max_active_slots, k_align) +
             math::align_up(static_cast<std::size_t>(k_max_decode_m) * st.bitmask_stride_words *
                                sizeof(uint32_t),
-                           k_align) +
-            penalty_host_bytes();
-        if (st.flush_h2d_in_flight && st.ev_flush_h2d_done) {
-            cuda::drain_teardown(st.ev_flush_h2d_done);
-            st.flush_h2d_in_flight = false;
-        }
+                           k_align);
         auto pinned_opt = cuda::try_pin(pinned_bytes);
         if (!pinned_opt.has_value()) {
             perf::state().note("unpinned_host",
@@ -594,21 +526,7 @@ void Model::allocate_state_core(int max_ctx_tokens, int max_slots, int reserved_
         hp += math::align_up(sizeof(kernels::TreeCommit), k_align);
         st.host_tree_emitted_pinned = reinterpret_cast<int32_t*>(hp);
         hp += math::align_up(sizeof(int32_t) * k_nemochonk_max_tree_nodes, k_align);
-        st.host_flush_tree_commit_pinned = reinterpret_cast<kernels::TreeCommit*>(hp);
-        hp += math::align_up(sizeof(kernels::TreeCommit), k_align);
-        st.host_flush_slots_pinned = reinterpret_cast<kernels::SlotInput*>(hp);
-        hp += math::align_up(sizeof(kernels::SlotInput) * k_max_active_slots, k_align);
-        st.host_flush_accepted_pinned = reinterpret_cast<int32_t*>(hp);
-        hp += math::align_up(sizeof(int32_t) * k_max_active_slots, k_align);
-        st.host_flush_commits_pinned = reinterpret_cast<kernels::SlotTreeCommit*>(hp);
-        hp += math::align_up(sizeof(kernels::SlotTreeCommit) * k_max_active_slots, k_align);
         st.host_bitmask_pinned = reinterpret_cast<uint32_t*>(hp);
-        hp += math::align_up(static_cast<std::size_t>(k_max_decode_m) * st.bitmask_stride_words *
-                                 sizeof(uint32_t),
-                             k_align);
-        bind_penalty_host(hp, st.penalty_buf);
-        if (!st.ev_flush_h2d_done) st.ev_flush_h2d_done = cuda::Event::create();
-        st.flush_h2d_in_flight = false;
     }
 
     sampler_.init(model_.vocab_size, slots_.max_slots, st.batch_logits_rows, stream_.get(), 0.0f,
@@ -982,6 +900,9 @@ void Model::clear_caches() {
                 cuda::sync_setup(stream_.get());
                 state_->prefill_scratch.resize(0, stream_.get());
                 state_->prefill_scratch_hwm = 0;
+                state_->wide_verify_buf.reset();
+                state_->dev_wide_logits = nullptr;
+                state_->wide_verify_rows = 0;
             }
         });
 }

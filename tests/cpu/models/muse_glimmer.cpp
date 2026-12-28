@@ -1382,7 +1382,7 @@ void test_issue648b_muse_glimmer_bound_arena_ssot() {
     const std::size_t taps_5 = mg::estimate_taps_arena_bytes(arch, 5);
     const std::size_t ptaps_5 = mg::estimate_prefill_taps_arena_bytes(arch, 2048, 5);
     SEPPIA_TEST_CHECK(swa_stash > 0);
-    SEPPIA_TEST_CHECK(fixed_io > (std::size_t{20} << 20));
+    SEPPIA_TEST_CHECK(fixed_io > (std::size_t{15} << 20));
     SEPPIA_TEST_CHECK(prefill_io > (std::size_t{20} << 20));
     SEPPIA_TEST_EQ(taps_0, std::size_t{0});
     SEPPIA_TEST_CHECK(taps_5 > (std::size_t{8} << 20));
