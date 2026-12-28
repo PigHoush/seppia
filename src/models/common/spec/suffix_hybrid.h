@@ -527,8 +527,9 @@ class SuffixHybridDrafter final : public SuffixHybridMixin<Inner> {
     int active_neural_steps() const noexcept {
         if constexpr (requires(const Inner& in) { in.active_steps(); }) {
             return this->inner_.active_steps();
+        } else {
+            return this->inner_.max_tokens();
         }
-        return this->inner_.max_tokens();
     }
 
     std::string_view display_name_{};
