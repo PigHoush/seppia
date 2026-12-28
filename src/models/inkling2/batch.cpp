@@ -8,6 +8,7 @@
 #include "gpu/layout.h"
 #include "kernels/dense/dense.h"
 #include "models/common/head_policy.h"
+#include "models/common/spec/verify.h"
 #include "models/common/weight_layout.h"
 #include "seppia/vram.h"
 
@@ -237,7 +238,8 @@ void Model::allocate_batch_state() {
     }
 
     state_->slots.init(slots, state_->slots.checkpoint_slots, pages_per_slot, dev_block_tables);
-    state_->batch_sampler.init(arch_.vocab_unpadded, slots, max_rows, stream_.get(), 0.0f,
+    const int sampler_rows = std::max(max_rows, k_inkling2_max_tree_nodes);
+    state_->batch_sampler.init(arch_.vocab_unpadded, slots, sampler_rows, stream_.get(), 0.0f,
                                std::min(max_rows, 32), kernels::head::pruned::k_max_top_k);
 }
 
@@ -439,8 +441,6 @@ BatchResult Model::step_batch(const BatchRequest& req) {
     const int R = req.verify_bucket_rows > 0 ? req.verify_bucket_rows : B;
     SEPPIA_CHECK(B >= 1 && B <= state_->slots.max_slots && R >= B && R <= state_->batch_logits_rows,
                  "inkling2::step_batch: bucket dimensions out of range");
-
-    Stream s = stream_.get();
     SEPPIA_CHECK(req.active_slots >= 0 && req.active_slots <= B,
                  "inkling2::step_batch: active_slots out of range");
 
@@ -450,23 +450,28 @@ BatchResult Model::step_batch(const BatchRequest& req) {
          req.slots[0].slot_id < state_->slots.max_slots && req.slots[0].draft_tokens == 0 &&
          req.slots[0].offset_rows == 0);
 
-    BatchRequest effective_req = req;
-    int exec_b = B;
-    int exec_r = R;
+    BatchRequest plan_in = req;
     if (is_solo_c1) {
-        effective_req.bucket_slots = 1;
-        effective_req.verify_bucket_rows = 0;
-        effective_req.total_rows = 1;
-        exec_b = 1;
-        exec_r = 1;
+        plan_in.bucket_slots = 1;
+        plan_in.verify_bucket_rows = 0;
+        plan_in.total_rows = 1;
     }
+    const spec::BatchStepPlan plan = spec::plan_batch_step(
+        plan_in, state_->slots.max_slots, state_->batch_logits_rows, false, false);
+    const int exec_b = is_solo_c1 ? 1 : B;
+    const int exec_r =
+        is_solo_c1 ? 1 : (plan.effective_req.is_spec_verify() ? plan.exec_rows : exec_b);
+    BatchRequest step_req = plan.effective_req;
+    step_req.bucket_slots = exec_b;
+    step_req.verify_bucket_rows = plan.effective_req.is_spec_verify() ? exec_r : 0;
 
+    const Stream s = stream_.get();
     const bool supports_s8tc_q6k = dense::supports_s8tc_q6k_topk(weights_->unembed, exec_r, 1);
     const models::SamplerGraphKey sk = state_->batch_sampler.select_graph_key(
-        effective_req, pruned_unembed_.ready, supports_s8tc_q6k);
+        step_req, pruned_unembed_.ready, supports_s8tc_q6k);
     const std::uint8_t flags = static_cast<std::uint8_t>(
-        (effective_req.record_taps ? k_step_flag_record_taps : 0u) |
-        (effective_req.is_spec_verify() ? k_step_flag_is_spec : 0u));
+        (step_req.record_taps ? k_step_flag_record_taps : 0u) |
+        (step_req.is_spec_verify() ? k_step_flag_is_spec : 0u));
     const int graph_top_k = (sk.head_path == HeadPath::dense_logits)
                                 ? 0
                                 : ((sk.pruned_top_k <= 1) ? 1 : kernels::head::pruned::k_max_top_k);
@@ -474,7 +479,7 @@ BatchResult Model::step_batch(const BatchRequest& req) {
         is_solo_c1 ? k_step_batch_solo : k_step_batch_multi, sk.head_path, exec_b, exec_r, flags,
         graph_top_k, is_solo_c1 ? req.slots[0].slot_id : -1);
 
-    state_->batch_sampler.stage_request(effective_req, s);
+    state_->batch_sampler.stage_request(step_req, s);
     step_io_.wait_in_consumed();
     BatchStepIn* const in_h = step_io_.in_host();
     if (is_solo_c1) {
@@ -494,8 +499,8 @@ BatchResult Model::step_batch(const BatchRequest& req) {
         }
     }
 
-    const model::GraphCaptureResult replay = dispatch_step_graph(
-        key, effective_req.allow_graph, effective_req.is_spec_verify(), &effective_req);
+    const model::GraphCaptureResult replay =
+        dispatch_step_graph(key, step_req.allow_graph, step_req.is_spec_verify(), &step_req);
 
     for (int b = 0; b < req.active_slots; ++b) {
         const SlotInput& si = req.slots[static_cast<std::size_t>(b)];
@@ -512,9 +517,9 @@ BatchResult Model::step_batch(const BatchRequest& req) {
     const float* const logits_for_logprobs =
         (sk.head_path == models::HeadPath::dense_logits) ? state_->dev_batch_logits : nullptr;
     BatchResult res = state_->batch_sampler.download_and_commit(
-        effective_req, s, logits_for_logprobs, arch_.logits_stride);
+        step_req, s, logits_for_logprobs, arch_.logits_stride);
     res.was_graph_capture = (replay.status == model::GraphReplay::captured);
-    if (effective_req.record_taps && state_->dev_batch_taps != nullptr) {
+    if (step_req.record_taps && state_->dev_batch_taps != nullptr) {
         res.verified_taps_bf16_dev = state_->dev_batch_taps;
         res.tap_row_stride_elems = k_num_taps * arch_.hidden;
     }

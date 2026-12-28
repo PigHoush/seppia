@@ -456,7 +456,6 @@ struct ScratchArena {
     uint32_t* bitmask_rows_host = nullptr;
     int bitmask_words = 0;
     int bitmask_stride_words = 0;
-    PenaltyBuf penalty_buf{};
 
     std::array<DecodeOut, k_decode_widths.size()> decode_out{};
     std::array<BlockTables, k_decode_widths.size()> decode_tables{};
@@ -762,12 +761,7 @@ class Model final : public models::Model {
     void emit_topk_head1(nn::Ctx& c, int top_k, bool use_pruned);
     void run_topk_step1(int top_k, bool use_pruned, const kernels::head::SamplingParams& params,
                         kernels::head::SamplerRng& rng);
-    void sample_one_row(const float* logits_dev, const kernels::head::SamplingParams& params,
-                        kernels::head::SamplerRng& rng, int32_t* out_dev, Stream s);
     void argmax_logits(const float* logits_dev, int rows, int32_t* out_dev, Stream s);
-    int32_t sample_host_token(const float* logits_dev, const kernels::head::SamplingParams& sp,
-                              kernels::head::SamplerRng& rng, MappedControlBlock* host_blk,
-                              MappedControlBlock* dev_blk, cuda::Event& done, Stream s);
     void verify_logits(const float* logits_dev, int m, const draft::Proposal& prop,
                        const kernels::head::SamplingParams& sp, kernels::head::SamplerRng& rng,
                        const int32_t* forced_target_dev, kernels::head::AcceptResult* out_dev,
@@ -865,29 +859,36 @@ class Model final : public models::Model {
     void verify_wide_round(std::span<const int32_t> batch_tokens, int pos0, bool record_taps,
                            bool is_greedy, bool use_pruned_topk,
                            const kernels::head::SamplingParams& sp, kernels::head::SamplerRng& rng,
-                           const LogitModifier& modifier, TokenConstraint* constraint,
-                           draft::Drafter& drafter, Stream s, int& acc_out, int32_t& next_tok_out);
+                           TokenConstraint* constraint, Stream s, int& acc_out,
+                           int32_t& next_tok_out);
     void commit_wide_state(int pos0, int t_len, int commit_len, Stream s);
     int finish_linear_verify(int m, MappedControlBlock* host_blk, MappedControlBlock* dev_blk,
                              std::span<int32_t> round_tokens, Stream s);
-    void verify_constrained_round(int32_t anchor, int pos, int rem_ctx, const draft::Proposal& prop,
+    int verify_logits_with_sampler(float* logits_dev, int m, int pos,
+                                   std::span<const int32_t> draft_tokens,
+                                   const kernels::head::SamplingParams& sp,
+                                   kernels::head::SamplerRng& rng, bool has_modifiers,
+                                   MappedControlBlock* host_blk, MappedControlBlock* dev_blk,
+                                   std::span<int32_t> emitted_out, Stream s);
+    void verify_constrained_round(std::span<const int32_t> batch_in, int pos, int rem_ctx,
+                                  const draft::Proposal& prop,
                                   const kernels::head::SamplingParams& sp,
-                                  kernels::head::SamplerRng& rng, const LogitModifier& modifier,
+                                  kernels::head::SamplerRng& rng, bool has_modifiers,
                                   TokenConstraint* constraint, MappedControlBlock* host_blk,
                                   MappedControlBlock* dev_blk, Stream s, int& m_out, int& acc_out,
                                   std::span<int32_t> round_tokens);
     void verify_linear_round(int rem_ctx, bool can_switch, bool greedy, bool forced,
                              bool has_modifiers, bool use_pruned_topk, int generated_tokens,
-                             const Sampling& sampling, const kernels::control::Widths& widths,
-                             const draft::Proposal& prop, const kernels::head::SamplingParams& sp,
+                             std::span<const int32_t> forced_tokens,
+                             const kernels::control::Widths& widths, const draft::Proposal& prop,
+                             const kernels::head::SamplingParams& sp,
                              const kernels::head::SamplingParams& sp_topk,
-                             kernels::head::SamplerRng& rng, const LogitModifier& modifier,
-                             MappedControlBlock* host_blk, MappedControlBlock* dev_blk, Stream s,
-                             int& m_out, int& acc_out, std::span<int32_t> round_tokens);
-    void commit_round_state(int pos, int m, int acc, int commit_len, bool is_wide,
-                            bool round_is_tree, bool round_is_dflash_tree, bool allow_async_tree,
-                            uint16_t* taps_m, const std::array<uint8_t, 8>& round_path,
-                            bool& tree_commit_pending, Stream s);
+                             kernels::head::SamplerRng& rng, MappedControlBlock* host_blk,
+                             MappedControlBlock* dev_blk, Stream s, int& m_out, int& acc_out,
+                             std::span<int32_t> round_tokens);
+
+    struct SpecSession;
+    struct SpecHooks;
 
     RuntimeConfig cfg_;
     ArchParams arch_ = ArchParams::production();
