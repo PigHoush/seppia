@@ -143,7 +143,7 @@ class Model final : public models::Model {
     void bind_drafter(draft::Drafter* drafter) override;
 
     BatchSpec batch_spec() const noexcept override;
-    std::vector<gpu::Backing> working_arenas() const override {
+    std::vector<mem::Backing> working_arenas() const override {
         return arena_backings(decode_scratch_, prefill_io_arena_, prefill_taps_arena_,
                               fixed_io_arena_);
     }
@@ -153,7 +153,7 @@ class Model final : public models::Model {
                            std::size_t vram_floor_bytes = 0) override;
     int grow_kv_pages(int target_pages, int min_target_pages = 0) override;
     int shrink_kv_pages(int target_pages, bool release_to_driver = false) override;
-    void clamp_max_ctx_tokens(int new_max_ctx_tokens) override;
+    void clamp_max_ctx_tokens(int new_max_ctx_tokens, int checkpoint_tail_pages = 0) override;
 
     void reset_state() override;
     void reset_slot(int32_t slot_id) override;

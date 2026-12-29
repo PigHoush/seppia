@@ -80,8 +80,8 @@ class Model final : public models::Model {
                                                         int max_ctx_tokens) override;
     void bind_drafter(draft::Drafter* drafter) override { drafter_ = drafter; }
     BatchSpec batch_spec() const noexcept override;
-    std::vector<gpu::Backing> working_arenas() const override {
-        return state_ ? arena_backings(state_->scratch) : std::vector<gpu::Backing>{};
+    std::vector<mem::Backing> working_arenas() const override {
+        return state_ ? arena_backings(state_->scratch) : std::vector<mem::Backing>{};
     }
     void init_batch_pool(const PoolConfig& cfg) override;
     void warm_batch_graphs(std::span<const int> slot_buckets,
@@ -150,7 +150,7 @@ class Model final : public models::Model {
     bool wake_from_ram() override;
     void clear_caches() override;
     void invalidate_graphs() override { step_graphs_.clear(stream_.get()); }
-    void clamp_max_ctx_tokens(int new_max_ctx_tokens) override;
+    void clamp_max_ctx_tokens(int new_max_ctx_tokens, int checkpoint_tail_pages = 0) override;
     KvMemoryStats kv_memory_stats() const noexcept override;
     std::size_t graph_cache_size() const noexcept {  // dead-wiring-ok: test-hook
         return step_graphs_.entries.size();

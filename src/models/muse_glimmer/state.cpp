@@ -12,7 +12,7 @@
 #include "kernels/dense/dense.h"
 #include "kernels/head/head.h"
 #include "weights/layout.h"
-#include "seppia/vram.h"
+#include "seppia/mem.h"
 
 #include <cuda_runtime.h>
 
@@ -39,7 +39,7 @@ models::ElasticKvArgs Model::make_elastic_kv_args(std::span<const Stream> aux_st
         cfg_.has_user_vram_limit
             ? std::nullopt
             : std::optional<std::size_t>{
-                  vram::steady_floor_bytes(is_wddm, cfg_.facts.vram_bytes)};
+                  mem::steady_floor_bytes(is_wddm, cfg_.facts.vram_bytes)};
     return models::ElasticKvArgs{
         .moe_cache = nullptr,
         .spill_moe = nullptr,
@@ -581,8 +581,8 @@ int Model::shrink_kv_pages(int target_pages, bool release_to_driver) {
         .mapped_pages;
 }
 
-void Model::clamp_max_ctx_tokens(int new_max_ctx_tokens) {
-    kv_.clamp_max_ctx(new_max_ctx_tokens);
+void Model::clamp_max_ctx_tokens(int new_max_ctx_tokens, int checkpoint_tail_pages) {
+    kv_.clamp_max_ctx(new_max_ctx_tokens, checkpoint_tail_pages);
 }
 
 void Model::reset_state() {

@@ -62,7 +62,7 @@ ElasticVmmOutcome run_paged_kv_elastic(PagedKv& kv, int target_pages, int min_ta
     if (kv_res && is_grow && res.mapped_pages > prev_pages) {
         try {
             kv.resident.ensure_pages(res.mapped_pages, args.stream);
-        } catch (const admission::Exhausted&) {
+        } catch (const mem::Exhausted&) {
             ElasticVmmContext rb = ctx;
             rb.current_mapped_pages = res.mapped_pages;
             rb.init_mapped_pages = std::max(1, prev_pages);
@@ -154,10 +154,13 @@ ElasticVmmOutcome PagedKv::shrink_pages(int target_pages, bool release_to_driver
     return run_paged_kv_elastic(*this, clamped, 0, false, release_to_driver, args);
 }
 
-void PagedKv::clamp_max_ctx(int new_max_ctx_tokens) noexcept {
-    if (new_max_ctx_tokens <= 0 || new_max_ctx_tokens >= max_ctx) return;
-    max_ctx = new_max_ctx_tokens;
-    max_pages = std::min(max_pages, math::ceil_div(max_ctx, page_tokens));
+void PagedKv::clamp_max_ctx(int new_max_ctx_tokens, int checkpoint_tail_pages) noexcept {
+    if (new_max_ctx_tokens <= 0) return;
+    const int tail_pages = std::max(0, checkpoint_tail_pages);
+    const int new_max_pages = math::ceil_div(new_max_ctx_tokens, page_tokens) + tail_pages;
+    if (new_max_ctx_tokens >= max_ctx && new_max_pages >= max_pages) return;
+    max_ctx = std::min(max_ctx, new_max_ctx_tokens);
+    max_pages = std::min(max_pages, new_max_pages);
     mapped_pages = std::min(mapped_pages, max_pages);
     mapped_ctx = std::min(max_ctx, mapped_pages * page_tokens);
     init_mapped_pages = std::min(init_mapped_pages, max_pages);
@@ -424,12 +427,22 @@ void KvSlots::set_slot_pages(std::int32_t slot_id, std::span<const std::int32_t>
                  "KvSlots::set_slot_pages: slot_id out of range");
     SEPPIA_CHECK(static_cast<int>(page_ids.size()) <= max_pages_per_slot,
                  "KvSlots::set_slot_pages: page_ids exceeds max_pages_per_slot");
-    host_slot_pages[static_cast<std::size_t>(slot_id)].assign(page_ids.begin(), page_ids.end());
-    if (page_ids.empty() || dev_block_tables == nullptr) return;
+    auto& dst_pages = host_slot_pages[static_cast<std::size_t>(slot_id)];
+    if (page_ids.data() != dst_pages.data() || page_ids.size() != dst_pages.size()) {
+        if (!page_ids.empty() && !dst_pages.empty() &&
+            math::overlaps(page_ids.data(), page_ids.size_bytes(), dst_pages.data(),
+                           dst_pages.size() * sizeof(std::int32_t))) {
+            std::vector<std::int32_t> copy(page_ids.begin(), page_ids.end());
+            dst_pages = std::move(copy);
+        } else {
+            dst_pages.assign(page_ids.begin(), page_ids.end());
+        }
+    }
+    if (dst_pages.empty() || dev_block_tables == nullptr) return;
     std::int32_t* const dst = dev_block_tables + static_cast<std::size_t>(slot_id) *
                                                      static_cast<std::size_t>(max_pages_per_slot);
-    const std::size_t bytes = page_ids.size() * sizeof(std::int32_t);
-    if (ensure_staging_capacity(static_cast<int>(page_ids.size()))) {
+    const std::size_t bytes = dst_pages.size() * sizeof(std::int32_t);
+    if (ensure_staging_capacity(static_cast<int>(dst_pages.size()))) {
         const auto idx = static_cast<std::size_t>(ring_slot_);
         ring_slot_ ^= 1;
         if (h2d_in_flight_[idx]) {
@@ -437,7 +450,7 @@ void KvSlots::set_slot_pages(std::int32_t slot_id, std::span<const std::int32_t>
             h2d_in_flight_[idx] = false;
         }
         std::int32_t* const staged = staging_ring_[idx];
-        std::memcpy(staged, page_ids.data(), bytes);
+        std::memcpy(staged, dst_pages.data(), bytes);
         CUDA_CHECK(cudaMemcpyAsync(dst, staged, bytes, cudaMemcpyHostToDevice, stream));
         h2d_done_[idx].record(stream);
         h2d_in_flight_[idx] = true;
@@ -445,7 +458,7 @@ void KvSlots::set_slot_pages(std::int32_t slot_id, std::span<const std::int32_t>
     }
     perf::state().note("pageable_h2d",
                        "KvSlots::set_slot_pages: block table upload fell back to pageable H2D");
-    CUDA_CHECK(cudaMemcpyAsync(dst, page_ids.data(), bytes, cudaMemcpyHostToDevice, stream));
+    CUDA_CHECK(cudaMemcpyAsync(dst, dst_pages.data(), bytes, cudaMemcpyHostToDevice, stream));
 }
 
 void KvSlots::record_page(int slot_id, int logical_page, int phys_page) {

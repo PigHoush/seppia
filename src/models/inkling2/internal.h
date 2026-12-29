@@ -689,7 +689,7 @@ class Model final : public models::Model {
     seppia::kernels::head::pruned::Handle pruned_unembed() const noexcept;
     void bind_drafter(draft::Drafter* drafter) override;
     BatchSpec batch_spec() const noexcept override;
-    std::vector<gpu::Backing> working_arenas() const override {
+    std::vector<mem::Backing> working_arenas() const override {
         return arena_backings(scratch_->arena, state_->batch_scratch_arena, state_->batch_spec_arena);
     }
     void init_batch_pool(const PoolConfig& cfg) override;
@@ -698,7 +698,7 @@ class Model final : public models::Model {
                            std::size_t vram_floor_bytes = 0) override;
     int grow_kv_pages(int target_pages, int min_target_pages = 0) override;
     int shrink_kv_pages(int target_pages, bool release_to_driver = false) override;
-    void clamp_max_ctx_tokens(int new_max_ctx_tokens) override;
+    void clamp_max_ctx_tokens(int new_max_ctx_tokens, int checkpoint_tail_pages = 0) override;
     void reset_state() override;
     void reset_slot(int32_t slot_id) override;
     void set_slot_pages(int32_t slot_id, std::span<const int32_t> page_ids) override;

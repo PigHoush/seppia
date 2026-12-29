@@ -295,7 +295,7 @@ struct State {
     std::vector<float*> gdp_rec;
     int64_t gdp_conv_slot_stride = 0;
     int64_t gdp_rec_slot_stride = 0;
-    l2::Persist l2_persist;
+    cuda::L2Persist l2_persist;
     void* gdp_rec_slot0_base = nullptr;
     std::size_t gdp_rec_slot0_bytes = 0;
 
@@ -444,7 +444,7 @@ class Model final : public models::Model {
     void bind_drafter(draft::Drafter* drafter) override;
 
     BatchSpec batch_spec() const noexcept override;
-    std::vector<gpu::Backing> working_arenas() const override {
+    std::vector<mem::Backing> working_arenas() const override {
         return arena_backings(state_->decode_scratch, state_->prefill_scratch,
                               state_->prefill_io_arena, state_->prefill_taps_arena);
     }
@@ -454,7 +454,7 @@ class Model final : public models::Model {
                            std::size_t vram_floor_bytes = 0) override;
     int grow_kv_pages(int target_pages, int min_target_pages = 0) override;
     int shrink_kv_pages(int target_pages, bool release_to_driver = false) override;
-    void clamp_max_ctx_tokens(int new_max_ctx_tokens) override;
+    void clamp_max_ctx_tokens(int new_max_ctx_tokens, int checkpoint_tail_pages = 0) override;
 
     void reset_state() override;
     void reset_slot(int32_t slot_id) override;
