@@ -1,37 +1,75 @@
 #include "models/nemochonk/names.h"
-#include <charconv>
-#include <stdexcept>
+
 #include "core/checked.h"
 #include "core/convert.h"
 #include "core/math.h"
 #include "core/perf.h"
+#include "models/common/schema.h"
 #include "models/nemochonk/arch.h"
 #include "weights/tile_layout.h"
+
 #include <algorithm>
 #include <array>
 #include <bit>
 #include <cmath>
 #include <cstring>
 #include <limits>
+#include <stdexcept>
 #include <string>
 #include <utility>
 
 namespace seppia::models::nemochonk {
 namespace {
 
-bool parse_prefix_index(std::string_view s, std::string_view prefix, int& out_idx,
-                        std::string_view& out_rest) noexcept {
-    if (!s.starts_with(prefix)) return false;
-    s.remove_prefix(prefix.size());
-    const std::size_t dot = s.find('.');
-    if (dot == std::string_view::npos || dot == 0) return false;
-    int val = -1;
-    const auto [ptr, ec] = std::from_chars(s.data(), s.data() + dot, val);
-    if (ec != std::errc{} || ptr != s.data() + dot || val < 0) return false;
-    out_idx = val;
-    out_rest = s.substr(dot + 1);
-    return true;
-}
+constexpr auto k_block_exact_map = std::to_array<std::pair<std::string_view, std::string_view>>({
+    {"attention_connection.reader.read_logit", "hc_attn_read.weight"},
+    {"attention_connection.writer.write_logit", "hc_attn_write.weight"},
+    {"attention_connection.writer.discount.retention_logit", "hc_attn_mix.weight"},
+    {"ffn_connection.reader.read_logit", "hc_ffn_read.weight"},
+    {"ffn_connection.writer.write_logit", "hc_ffn_write.weight"},
+    {"ffn_connection.writer.discount.retention_logit", "hc_ffn_mix.weight"},
+    {"shortcut_moe_reader.read_logit", "hc_moe_read.weight"},
+    {"attention_norm.weight", "attn_norm.weight"},
+    {"ffn_norm.weight", "ffn_norm.weight"},
+    {"shortcut_moe_pre_norm.weight", "ffn_pre_exp_norm.weight"},
+    {"routed_expert_norm.weight", "ffn_routed_norm.weight"},
+    {"attention.decay.A_log", "ssm_a.weight"},
+    {"attention.decay.dt_bias", "ssm_dt.bias"},
+    {"attention.o_norm.weight", "ssm_norm.weight"},
+    {"attention.q_conv1d.weight", "ssm_q_conv1d.weight"},
+    {"attention.k_conv1d.weight", "ssm_k_conv1d.weight"},
+    {"attention.v_conv1d.weight", "ssm_v_conv1d.weight"},
+    {"attention.indexer.q_input_norm.weight", "indexer.q_norm.weight"},
+    {"attention.indexer.q_input_norm.bias", "indexer.q_norm.bias"},
+    {"attention.indexer.k_norm.weight", "indexer.k_norm.weight"},
+    {"attention.indexer.k_norm.bias", "indexer.k_norm.bias"},
+    {"router_biases", "exp_probs_b.bias"},
+});
+
+constexpr auto k_block_linear_map = std::to_array<std::pair<std::string_view, std::string_view>>({
+    {"attention.wq", "attn_q"},
+    {"attention.wk", "attn_k"},
+    {"attention.wv", "attn_v"},
+    {"attention.wo", "attn_output"},
+    {"attention.wo_gate", "attn_gate"},
+    {"attention.w_decay", "ssm_alpha"},
+    {"attention.w_beta", "ssm_beta"},
+    {"attention.indexer.wq_b", "indexer.attn_q_b"},
+    {"attention.indexer.wk", "indexer.attn_k"},
+    {"attention.indexer.weights_proj", "indexer.proj"},
+    {"ffn.ffn.w1", "ffn_up"},
+    {"ffn.ffn.w2", "ffn_down"},
+    {"feed_forward.w1", "ffn_up"},
+    {"feed_forward.w2", "ffn_down"},
+    {"gate", "ffn_gate_inp"},
+    {"routed_expert_down_proj", "ffn_latent_down"},
+    {"routed_expert_up_proj", "ffn_latent_up"},
+    {"shared_experts.w1", "ffn_up_shexp"},
+    {"shared_experts.w2", "ffn_down_shexp"},
+});
+
+constexpr std::array<std::string_view, 5> k_exl3_suffixes{
+    ".trellis", ".suh", ".svh", ".mcg", ".mul1"};
 
 std::string map_block_rest(int bid, std::string_view rest, bool is_mtp, bool& is_scale,
                            int& expert_idx) {
@@ -39,121 +77,53 @@ std::string map_block_rest(int bid, std::string_view rest, bool is_mtp, bool& is
     expert_idx = -1;
     const std::string pfx = is_mtp ? "mtp.blk.0." : ("blk." + std::to_string(bid) + ".");
 
+    for (const auto& [src, dst] : k_block_exact_map) {
+        if (rest == src) return pfx + std::string(dst);
+    }
+
     std::string_view base = rest;
-    std::string_view exl3_suf;
+    std::string_view suf;
     if (base.ends_with(".qscale_weight")) {
         is_scale = true;
         base.remove_suffix(std::string_view(".qscale_weight").size());
+        suf = ".qscale";
     } else if (base.ends_with(".weight_scale")) {
         is_scale = true;
         base.remove_suffix(std::string_view(".weight_scale").size());
+        suf = ".qscale";
+    } else if (base.ends_with(".weight")) {
+        base.remove_suffix(std::string_view(".weight").size());
+        suf = ".weight";
     } else {
-        for (std::string_view suf : {".trellis", ".suh", ".svh", ".mcg", ".mul1"}) {
-            if (base.ends_with(suf)) {
-                exl3_suf = suf;
-                base.remove_suffix(suf.size());
+        for (std::string_view ex : k_exl3_suffixes) {
+            if (base.ends_with(ex)) {
+                base.remove_suffix(ex.size());
+                suf = ex;
                 break;
             }
         }
     }
 
-    auto map_exact = [&](std::string_view src, std::string_view dst) -> std::optional<std::string> {
-        if (rest == src) return pfx + std::string(dst);
-        return std::nullopt;
-    };
-
-    if (auto m = map_exact("attention_connection.reader.read_logit", "hc_attn_read.weight"))
-        return *m;
-    if (auto m = map_exact("attention_connection.writer.write_logit", "hc_attn_write.weight"))
-        return *m;
-    if (auto m = map_exact("attention_connection.writer.discount.retention_logit",
-                           "hc_attn_mix.weight"))
-        return *m;
-    if (auto m = map_exact("ffn_connection.reader.read_logit", "hc_ffn_read.weight")) return *m;
-    if (auto m = map_exact("ffn_connection.writer.write_logit", "hc_ffn_write.weight")) return *m;
-    if (auto m = map_exact("ffn_connection.writer.discount.retention_logit", "hc_ffn_mix.weight"))
-        return *m;
-    if (auto m = map_exact("shortcut_moe_reader.read_logit", "hc_moe_read.weight")) return *m;
-
-    if (auto m = map_exact("attention_norm.weight", "attn_norm.weight")) return *m;
-    if (auto m = map_exact("ffn_norm.weight", "ffn_norm.weight")) return *m;
-    if (auto m = map_exact("shortcut_moe_pre_norm.weight", "ffn_pre_exp_norm.weight")) return *m;
-    if (auto m = map_exact("routed_expert_norm.weight", "ffn_routed_norm.weight")) return *m;
-
-    if (auto m = map_exact("attention.decay.A_log", "ssm_a.weight")) return *m;
-    if (auto m = map_exact("attention.decay.dt_bias", "ssm_dt.bias")) return *m;
-    if (auto m = map_exact("attention.o_norm.weight", "ssm_norm.weight")) return *m;
-    if (auto m = map_exact("attention.q_conv1d.weight", "ssm_q_conv1d.weight")) return *m;
-    if (auto m = map_exact("attention.k_conv1d.weight", "ssm_k_conv1d.weight")) return *m;
-    if (auto m = map_exact("attention.v_conv1d.weight", "ssm_v_conv1d.weight")) return *m;
-
-    if (auto m = map_exact("attention.indexer.q_input_norm.weight", "indexer.q_norm.weight"))
-        return *m;
-    if (auto m = map_exact("attention.indexer.q_input_norm.bias", "indexer.q_norm.bias"))
-        return *m;
-    if (auto m = map_exact("attention.indexer.k_norm.weight", "indexer.k_norm.weight")) return *m;
-    if (auto m = map_exact("attention.indexer.k_norm.bias", "indexer.k_norm.bias")) return *m;
-
-    if (auto m = map_exact("router_biases", "exp_probs_b.bias")) return *m;
-
-    auto map_linear = [&](std::string_view src_base,
-                          std::string_view dst_base) -> std::optional<std::string> {
-        if (!exl3_suf.empty()) {
-            if (base == src_base) return pfx + std::string(dst_base) + std::string(exl3_suf);
-            return std::nullopt;
+    if (!suf.empty()) {
+        for (const auto& [src, dst] : k_block_linear_map) {
+            if (base == src) return pfx + std::string(dst) + std::string(suf);
         }
-        if (is_scale) {
-            if (base == src_base) return pfx + std::string(dst_base) + ".qscale";
-            return std::nullopt;
-        }
-        if (rest == std::string(src_base) + ".weight") {
-            return pfx + std::string(dst_base) + ".weight";
-        }
-        return std::nullopt;
-    };
-
-    if (auto m = map_linear("attention.wq", "attn_q")) return *m;
-    if (auto m = map_linear("attention.wk", "attn_k")) return *m;
-    if (auto m = map_linear("attention.wv", "attn_v")) return *m;
-    if (auto m = map_linear("attention.wo", "attn_output")) return *m;
-    if (auto m = map_linear("attention.wo_gate", "attn_gate")) return *m;
-    if (auto m = map_linear("attention.w_decay", "ssm_alpha")) return *m;
-    if (auto m = map_linear("attention.w_beta", "ssm_beta")) return *m;
-
-    if (auto m = map_linear("attention.indexer.wq_b", "indexer.attn_q_b")) return *m;
-    if (auto m = map_linear("attention.indexer.wk", "indexer.attn_k")) return *m;
-    if (auto m = map_linear("attention.indexer.weights_proj", "indexer.proj")) return *m;
-
-    if (auto m = map_linear("ffn.ffn.w1", "ffn_up")) return *m;
-    if (auto m = map_linear("ffn.ffn.w2", "ffn_down")) return *m;
-    if (auto m = map_linear("feed_forward.w1", "ffn_up")) return *m;
-    if (auto m = map_linear("feed_forward.w2", "ffn_down")) return *m;
-    if (auto m = map_linear("gate", "ffn_gate_inp")) return *m;
-    if (auto m = map_linear("routed_expert_down_proj", "ffn_latent_down")) return *m;
-    if (auto m = map_linear("routed_expert_up_proj", "ffn_latent_up")) return *m;
-    if (auto m = map_linear("shared_experts.w1", "ffn_up_shexp")) return *m;
-    if (auto m = map_linear("shared_experts.w2", "ffn_down_shexp")) return *m;
+    }
 
     int eidx = -1;
     std::string_view erest;
-    if (parse_prefix_index(rest, "experts.", eidx, erest)) {
+    if (models::parse_layer_index_prefix(rest, "experts.", eidx, erest)) {
         expert_idx = eidx;
-        if (erest == "w1.weight") return pfx + "experts." + std::to_string(eidx) + ".w1.weight";
-        if (erest == "w1.weight_scale") {
+        const std::string ep = pfx + "experts." + std::to_string(eidx) + ".";
+        if (erest == "w1.weight" || erest == "w2.weight") return ep + std::string(erest);
+        if (erest == "w1.weight_scale" || erest == "w2.weight_scale") {
             is_scale = true;
-            return pfx + "experts." + std::to_string(eidx) + ".w1.weight_scale";
+            return ep + std::string(erest);
         }
-        if (erest == "w2.weight") return pfx + "experts." + std::to_string(eidx) + ".w2.weight";
-        if (erest == "w2.weight_scale") {
-            is_scale = true;
-            return pfx + "experts." + std::to_string(eidx) + ".w2.weight_scale";
-        }
-        for (std::string_view suf : {".trellis", ".suh", ".svh", ".mcg", ".mul1"}) {
-            if (erest == std::string("w1") + std::string(suf)) {
-                return pfx + "experts." + std::to_string(eidx) + ".w1" + std::string(suf);
-            }
-            if (erest == std::string("w2") + std::string(suf)) {
-                return pfx + "experts." + std::to_string(eidx) + ".w2" + std::string(suf);
+        for (std::string_view ex : k_exl3_suffixes) {
+            if (erest.ends_with(ex)) {
+                const std::string_view stem = erest.substr(0, erest.size() - ex.size());
+                if (stem == "w1" || stem == "w2") return ep + std::string(erest);
             }
         }
     }
@@ -171,25 +141,19 @@ bool is_ignored_safetensors_key(std::string_view key) noexcept {
 bool is_bf16_excluded_from_mxfp8(std::string_view canonical_key, bool is_gdp_block,
                                  bool gdp_layer_lacks_gate_scales) noexcept {
     if (canonical_key == "token_embd.weight" || canonical_key == "output.weight") return true;
-    if (canonical_key.find("ffn_latent_down") != std::string_view::npos ||
-        canonical_key.find("ffn_latent_up") != std::string_view::npos) {
-        return true;
+    constexpr std::array<std::string_view, 6> k_always_excluded{
+        "ffn_latent_down", "ffn_latent_up", "indexer.attn_k",
+        "indexer.proj",    "ffn_gate_inp",  "conv1d",
+    };
+    for (std::string_view pat : k_always_excluded) {
+        if (canonical_key.find(pat) != std::string_view::npos) return true;
     }
-    if (canonical_key.find("indexer.attn_k") != std::string_view::npos ||
-        canonical_key.find("indexer.proj") != std::string_view::npos) {
-        return true;
-    }
-    if (canonical_key.find("ffn_gate_inp") != std::string_view::npos) return true;
-    if (canonical_key.find("conv1d") != std::string_view::npos) return true;
     if (is_gdp_block && gdp_layer_lacks_gate_scales) {
-        if (canonical_key.find("attn_q") != std::string_view::npos ||
-            canonical_key.find("attn_k") != std::string_view::npos ||
-            canonical_key.find("attn_v") != std::string_view::npos ||
-            canonical_key.find("attn_output") != std::string_view::npos ||
-            canonical_key.find("attn_gate") != std::string_view::npos ||
-            canonical_key.find("ssm_alpha") != std::string_view::npos ||
-            canonical_key.find("ssm_beta") != std::string_view::npos) {
-            return true;
+        constexpr std::array<std::string_view, 7> k_gdp_excluded{
+            "attn_q", "attn_k", "attn_v", "attn_output", "attn_gate", "ssm_alpha", "ssm_beta",
+        };
+        for (std::string_view pat : k_gdp_excluded) {
+            if (canonical_key.find(pat) != std::string_view::npos) return true;
         }
     }
     return false;
@@ -209,7 +173,7 @@ std::optional<MappedKey> map_safetensors_key(std::string_view key, const Schedul
     if (key == "output.qscale_weight") {
         return MappedKey{.canonical = "output.qscale", .is_scale = true};
     }
-    for (std::string_view suf : {".trellis", ".suh", ".svh", ".mcg", ".mul1"}) {
+    for (std::string_view suf : k_exl3_suffixes) {
         if (key == std::string("output") + std::string(suf)) {
             return MappedKey{.canonical = "output" + std::string(suf)};
         }
@@ -282,7 +246,7 @@ std::optional<MappedKey> map_safetensors_key(std::string_view key, const Schedul
 
     int sublayer = -1;
     std::string_view rest;
-    if (parse_prefix_index(key, "layers.", sublayer, rest)) {
+    if (models::parse_layer_index_prefix(key, "layers.", sublayer, rest)) {
         if (sublayer < 0 || static_cast<std::size_t>(sublayer) >= sched.sublayer_to_block.size()) {
             throw std::invalid_argument("nemochonk: sublayer index out of range in key '" +
                                         std::string(key) + "'");
@@ -330,7 +294,9 @@ bool is_mtp_key(std::string_view key, int trunk_blocks) noexcept {
     if (trunk_blocks >= 0) {
         int b = -1;
         std::string_view rest;
-        if (parse_prefix_index(key, "blk.", b, rest) && b >= trunk_blocks) return true;
+        if (models::parse_layer_index_prefix(key, "blk.", b, rest) && b >= trunk_blocks) {
+            return true;
+        }
     }
     return false;
 }
@@ -523,25 +489,9 @@ lora::AliasTable build_lora_alias_table(const ArchConfig& arch) {
         const int b = arch.schedule.sublayer_to_block[sub];
         const std::string lp = "layers." + std::to_string(sub) + ".";
         const std::string bp = "blk." + std::to_string(b) + ".";
-        add(lp + "attention.wq", bp + "attn_q");
-        add(lp + "attention.wk", bp + "attn_k");
-        add(lp + "attention.wv", bp + "attn_v");
-        add(lp + "attention.wo", bp + "attn_output");
-        add(lp + "attention.wo_gate", bp + "attn_gate");
-        add(lp + "attention.w_decay", bp + "ssm_alpha");
-        add(lp + "attention.w_beta", bp + "ssm_beta");
-        add(lp + "attention.indexer.wq_b", bp + "indexer.attn_q_b");
-        add(lp + "attention.indexer.wk", bp + "indexer.attn_k");
-        add(lp + "attention.indexer.weights_proj", bp + "indexer.proj");
-        add(lp + "ffn.ffn.w1", bp + "ffn_up");
-        add(lp + "ffn.ffn.w2", bp + "ffn_down");
-        add(lp + "feed_forward.w1", bp + "ffn_up");
-        add(lp + "feed_forward.w2", bp + "ffn_down");
-        add(lp + "gate", bp + "ffn_gate_inp");
-        add(lp + "routed_expert_down_proj", bp + "ffn_latent_down");
-        add(lp + "routed_expert_up_proj", bp + "ffn_latent_up");
-        add(lp + "shared_experts.w1", bp + "ffn_up_shexp");
-        add(lp + "shared_experts.w2", bp + "ffn_down_shexp");
+        for (const auto& [hf_leaf, gguf_leaf] : k_block_linear_map) {
+            add(lp + std::string(hf_leaf), bp + std::string(gguf_leaf));
+        }
     }
     return aliases;
 }

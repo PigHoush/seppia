@@ -2,7 +2,6 @@
 
 #include "core/check.h"
 #include "core/perf.h"
-#include "core/scope.h"
 #include "cuda/check.h"
 #include "kernels/attn/gqa_qsa.h"
 #include "kernels/head/pruned_unembed.h"
@@ -90,9 +89,6 @@ void finish_batch_gdp_and_positions(State& st, models::KvSlots& slots, moe::Spil
         }
     }
 }
-
-}  // namespace
-namespace {
 
 constexpr int k_graph_top_k = seppia::kernels::head::pruned::k_max_top_k;
 
@@ -183,19 +179,11 @@ nn::BatchOut Model::step_batch(const nn::BatchRequest& req) {
         exec_rows, capture_slots, static_cast<uint8_t>(head_path),
         static_cast<uint8_t>(nn::StepKind::batch_verify), flags);
 
-    const core::ScopedRestore<bool> restore_graphs(graphs_enabled_);
-    if (!req.allow_graph) {
-        if (graphs_enabled_) {
-            perf::state().note("batch_graph_bypass", "nemochonk: disabled by batch request");
-        }
-        graphs_enabled_ = false;
+    if (!req.allow_graph && graphs_enabled_) {
+        perf::state().note("batch_graph_bypass", "nemochonk: disabled by batch request");
     }
 
-    std::optional<cuda::L2SuspendScope> l2_suspend;
-    if (capture_slots > 1) l2_suspend.emplace(stream);
-
-    const bool had_graph = step_graphs_.contains(key);
-    const auto emit_batch = [&](nn::Ctx& c) {
+    auto emit_batch = [&](nn::Ctx& c) {
         emit_step_body(c, key, exec_rows, 0, nullptr, state_->dev_batch_tokens,
                        weights_->embed_on_host ? state_->dev_embed_stage : nullptr,
                        sampler_.slot_inputs_dev(), capture_slots, false, defer_gdp,
@@ -203,8 +191,8 @@ nn::BatchOut Model::step_batch(const nn::BatchRequest& req) {
                        state_->dev_batch_logits, state_->dev_y_final, 0,
                        record_dflash_taps ? state_->dev_taps : nullptr, nullptr);
     };
-    run_or_replay_step(key, false, emit_batch);
-    const bool was_capture = graphs_enabled_ && !had_graph && step_graphs_.contains(key);
+    const cuda::GraphOutcome replay =
+        run_step_graphed(key, req.allow_graph, false, emit_batch);
 
     nn::BatchOut res = spec::finalize_batch_step(
         plan, sampler_, head_path, state_->dev_argmax, state_->dev_topk_ids,
@@ -214,14 +202,10 @@ nn::BatchOut Model::step_batch(const nn::BatchRequest& req) {
                            sampler_.slot_accepted_tokens_dev(), nullptr, capture_slots, false,
                            slots_.dev_block_tables, slots_.max_pages_per_slot, stream);
 
-    res.was_graph_capture = was_capture;
-    if (record_dflash_taps) {
-        res.verified_taps_bf16_dev = reinterpret_cast<const uint16_t*>(state_->dev_taps);
-        res.tap_row_stride_elems = num_taps_ * model_.hidden;
-    } else if (req.record_taps && state_->dev_y_final != nullptr) {
-        res.verified_taps_bf16_dev = reinterpret_cast<const uint16_t*>(state_->dev_y_final);
-        res.tap_row_stride_elems = model_.hidden;
-    }
+    res.was_graph_capture = (replay.status == cuda::GraphReplay::captured);
+    models::attach_batch_taps(res, req.record_taps, record_dflash_taps ? state_->dev_taps : nullptr,
+                              record_dflash_taps ? num_taps_ : 0, state_->dev_y_final,
+                              model_.hidden);
     finish_batch_gdp_and_positions(*state_, slots_, weights_->spill_moe.get(), req, res,
                                    capture_slots, exec_rows, defer_gdp);
     if (kv_.resident.is_active()) kv_.resident.poll_stats(stream);
@@ -390,7 +374,7 @@ void Model::warm_graphs(std::span<const int> slot_buckets, std::span<const int> 
                     nn::Embedding{weights_->embed, nullptr, &paths(), model_.rms_norm_eps}
                         .forward_host(c, tokens, {state_->dev_embed_stage, rows, model_.hidden});
                 }
-                const auto emit_solo = [&](nn::Ctx& c) {
+                auto emit_warm = [&](nn::Ctx& c) {
                     emit_step_body(c, key, rows, pos, state_->step_in_dev->pos,
                                    state_->step_in_dev->tokens,
                                    weights_->embed_on_host ? state_->dev_embed_stage : nullptr,
@@ -399,7 +383,7 @@ void Model::warm_graphs(std::span<const int> slot_buckets, std::span<const int> 
                                    state_->dev_y_final, 0, rec_taps ? state_->dev_taps : nullptr,
                                    nullptr);
                 };
-                run_or_replay_step(key, !device_handoff, emit_solo);
+                (void)run_step_graphed(key, true, !device_handoff, emit_warm);
             } catch (...) {
                 clear();
                 throw;

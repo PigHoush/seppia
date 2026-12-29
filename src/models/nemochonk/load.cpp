@@ -1,4 +1,4 @@
-#include "models/nemochonk/load.h"
+#include "models/nemochonk/internal.h"
 
 #include "mem/admission.h"
 #include "cuda/arena.h"
@@ -26,7 +26,6 @@
 #include "weights/qcache.h"
 #include "moe/isa.h"
 #include "weights/layout.h"
-#include "models/nemochonk/names.h"
 #include "models/nemochonk/names.h"
 #include "models/nemochonk/probe.h"
 #include "nn/linear.h"
@@ -79,7 +78,7 @@ std::vector<float> read_tensor_f32(const weights::checkpoint::Bundle& bundle, st
                                    std::size_t expected_elems) {
     const weights::checkpoint::TensorInfo* ti = bundle.find(name);
     SEPPIA_CHECK(ti != nullptr, "nemochonk::load: missing tensor " + std::string(name));
-    const std::size_t actual_elems = tensor_numel(*ti);
+    const std::size_t actual_elems = ti->numel();
     SEPPIA_CHECK(actual_elems == expected_elems,
                  "nemochonk::load: unexpected numel for " + std::string(name));
     return weights::read_tensor_f32(bundle, *ti);
@@ -99,7 +98,7 @@ std::vector<uint16_t> read_tensor_bf16(const weights::checkpoint::Bundle& bundle
         bundle.read_bytes(ti->name, out.data(), n * sizeof(uint16_t));
         return out;
     }
-    SEPPIA_CHECK(tensor_numel(*ti) == n, "nemochonk::load: numel mismatch for " + std::string(name));
+    SEPPIA_CHECK(ti->numel() == n, "nemochonk::load: numel mismatch for " + std::string(name));
     const std::vector<float> tmp = weights::read_tensor_f32(bundle, *ti);
     for (std::size_t i = 0; i < n; ++i) out[i] = seppia::f32_to_bf16(tmp[i]);
     return out;
@@ -960,68 +959,44 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
         cuda::Heap& heap = target_loader.heap();
         const bool lora_hit = has_lora(canonical);
 
+        auto dequant_and_fold = [&](std::string_view src_name) -> weights::Dense {
+            cuda::Heap tmp_q = cuda::Heap::make_fallback();
+            models::Loader q_loader(bundle, uploader, tmp_q, stream, weights::QuantFormat::bf16,
+                                    false, false, nullptr);
+            const weights::Dense q_w = q_loader.load_dense(src_name, rows, cols, k_nc_dense_cfg);
+            q_loader.flush();
+            const std::size_t elems = checked_mul_bytes(
+                static_cast<std::size_t>(rows), static_cast<std::size_t>(cols), "quant elems");
+            const std::size_t bf16_bytes =
+                checked_mul_bytes(elems, sizeof(uint16_t), "quant bf16");
+            if (!reorder_gdp_updates) {
+                void* dst = heap.alloc(bf16_bytes, weights::k_align_bytes);
+                seppia::kernels::dense::dequant_rows(q_w, dst, stream);
+                cuda::sync_setup(stream);
+                fold_lora_bf16_inplace(canonical, dst, rows, cols);
+                return {dst, nullptr, nullptr, nullptr, rows, cols, 0, weights::QuantFormat::bf16};
+            }
+            cuda::Arena tmp_bf16(bf16_bytes);
+            seppia::kernels::dense::dequant_rows(q_w, tmp_bf16.data(), stream);
+            return finish_reordered_bf16_dev(heap, canonical, tmp_bf16.data(), rows, cols,
+                                             gdp_heads, gdp_head_dim);
+        };
+
         if (is_gguf && !reorder_gdp_updates && !lora_hit) {
             return target_loader.load_dense(canonical, rows, cols, k_nc_dense_cfg);
         }
 
         if (is_gguf && (lora_hit || reorder_gdp_updates)) {
             const weights::checkpoint::TensorInfo& ti_g = bundle.require(canonical);
-            if (!weights::is_float_storage(ti_g.storage)) {
-                cuda::Heap tmp_q = cuda::Heap::make_fallback();
-                models::Loader q_loader(bundle, uploader, tmp_q, stream,
-                                        weights::QuantFormat::bf16, false, false, nullptr);
-                const weights::Dense q_w =
-                    q_loader.load_dense(canonical, rows, cols, k_nc_dense_cfg);
-                q_loader.flush();
-                const std::size_t elems = checked_mul_bytes(
-                    static_cast<std::size_t>(rows), static_cast<std::size_t>(cols),
-                    "gguf lora elems");
-                const std::size_t bf16_bytes =
-                    checked_mul_bytes(elems, sizeof(uint16_t), "gguf lora bf16");
-                if (!reorder_gdp_updates) {
-                    void* dst = heap.alloc(bf16_bytes, weights::k_align_bytes);
-                    seppia::kernels::dense::dequant_rows(q_w, dst, stream);
-                    cuda::sync_setup(stream);
-                    fold_lora_bf16_inplace(canonical, dst, rows, cols);
-                    return weights::Dense{dst, nullptr, nullptr, nullptr, rows, cols, 0,
-                                          weights::QuantFormat::bf16};
-                }
-                cuda::Arena tmp_bf16(bf16_bytes);
-                seppia::kernels::dense::dequant_rows(q_w, tmp_bf16.data(), stream);
-                return finish_reordered_bf16_dev(heap, canonical, tmp_bf16.data(), rows, cols,
-                                                 gdp_heads, gdp_head_dim);
-            }
+            if (!weights::is_float_storage(ti_g.storage)) return dequant_and_fold(canonical);
         }
 
         if (!is_gguf) {
             const std::string exl3_stem = resolve_exl3_stem(false, st_map, canonical);
             if (!exl3_stem.empty() && weights::has_exl3_module(bundle, exl3_stem)) {
-                if (!lora_hit) {
-                    return target_loader.load_dense(exl3_stem + ".weight", rows, cols,
-                                                    k_nc_dense_cfg);
-                }
-                cuda::Heap tmp_exl3 = cuda::Heap::make_fallback();
-                models::Loader exl3_loader(bundle, uploader, tmp_exl3, stream,
-                                           weights::QuantFormat::bf16, false, false, nullptr);
-                const weights::Dense exl3_w =
-                    exl3_loader.load_dense(exl3_stem + ".weight", rows, cols, k_nc_dense_cfg);
-                exl3_loader.flush();
-                const std::size_t elems = checked_mul_bytes(
-                    static_cast<std::size_t>(rows), static_cast<std::size_t>(cols), "exl3 elems");
-                const std::size_t bf16_bytes =
-                    checked_mul_bytes(elems, sizeof(uint16_t), "exl3 bf16");
-                if (!reorder_gdp_updates) {
-                    void* dst = heap.alloc(bf16_bytes, weights::k_align_bytes);
-                    seppia::kernels::dense::dequant_rows(exl3_w, dst, stream);
-                    cuda::sync_setup(stream);
-                    fold_lora_bf16_inplace(canonical, dst, rows, cols);
-                    return weights::Dense{dst, nullptr, nullptr, nullptr, rows, cols, 0,
-                                          weights::QuantFormat::bf16};
-                }
-                cuda::Arena tmp_bf16(bf16_bytes);
-                seppia::kernels::dense::dequant_rows(exl3_w, tmp_bf16.data(), stream);
-                return finish_reordered_bf16_dev(heap, canonical, tmp_bf16.data(), rows, cols,
-                                                 gdp_heads, gdp_head_dim);
+                const std::string exl3_w = exl3_stem + ".weight";
+                if (!lora_hit) return target_loader.load_dense(exl3_w, rows, cols, k_nc_dense_cfg);
+                return dequant_and_fold(exl3_w);
             }
         }
 
@@ -1141,7 +1116,7 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
             std::vector<uint8_t> fp8_raw(ti->bytes);
             bundle.read_bytes(ti->name, fp8_raw.data(), fp8_raw.size());
             bf16_host.resize(elems);
-            const std::size_t scale_elems = tensor_numel(*scale_ti);
+            const std::size_t scale_elems = scale_ti->numel();
             const std::size_t n_groups = (cols % 32) == 0
                                              ? (static_cast<std::size_t>(rows) *
                                                 static_cast<std::size_t>(cols / 32))

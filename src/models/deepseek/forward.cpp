@@ -1,6 +1,6 @@
 #include "nn/dispatch.h"
 #include "models/common/step.h"
-#include "models/deepseek/forward.h"
+#include "models/deepseek/internal.h"
 
 #include "core/check.h"
 #include "cuda/check.h"
@@ -80,29 +80,22 @@ seppia::kernels::attn::mla::RopeSpec layer_rope_spec(const ModelConfig& cfg, int
     return r;
 }
 
-void launch_side_mhc(nn::Ctx& c, RuntimeState* state, const void* x_bf16, int tokens,
-                     const weights::Dense& hc_fn, const float* hc_scale, const float* hc_bias,
-                     float* pre_out, float* post_out, float* comb_out,
-                     const seppia::kernels::norm::mhc::Params& params) {
-    if (c.is_measuring()) return;
-    if (state != nullptr && state->side_stream.get() != nullptr && state->fork_ev.get() != nullptr &&
-        state->join_ev.get() != nullptr) {
-        state->fork_ev.record(c.stream);
-        CUDA_CHECK(cudaStreamWaitEvent(state->side_stream.get(), state->fork_ev.get(), 0));
-        seppia::kernels::norm::mhc::compute_mixes(x_bf16, tokens, hc_fn.data, hc_scale, hc_bias, pre_out,
-                                          post_out, comb_out, params, state->side_stream.get());
-        state->join_ev.record(state->side_stream.get());
-    } else {
-        seppia::kernels::norm::mhc::compute_mixes(x_bf16, tokens, hc_fn.data, hc_scale, hc_bias, pre_out,
-                                          post_out, comb_out, params, c.stream);
+std::optional<cuda::StreamFork> fork_side_mhc(
+    nn::Ctx& c, RuntimeState* state, const void* x_bf16, int tokens, const weights::Dense& hc_fn,
+    const float* hc_scale, const float* hc_bias, float* pre_out, float* post_out, float* comb_out,
+    const seppia::kernels::norm::mhc::Params& params) {
+    if (c.is_measuring()) return std::nullopt;
+    std::optional<cuda::StreamFork> fork;
+    Stream exec_stream = c.stream;
+    if (state != nullptr && state->side_stream && state->side_stream.get() != c.stream &&
+        state->fork_ev && state->join_ev) {
+        fork.emplace(c.stream, state->side_stream.get(), state->fork_ev, state->join_ev);
+        exec_stream = fork->stream();
     }
-}
-
-void join_side_mhc(nn::Ctx& c, RuntimeState* state) {
-    if (c.is_measuring()) return;
-    if (state != nullptr && state->side_stream.get() != nullptr && state->join_ev.get() != nullptr) {
-        CUDA_CHECK(cudaStreamWaitEvent(c.stream, state->join_ev.get(), 0));
-    }
+    seppia::kernels::norm::mhc::compute_mixes(x_bf16, tokens, hc_fn.data, hc_scale, hc_bias,
+                                              pre_out, post_out, comb_out, params, exec_stream);
+    if (fork) fork->mark_done();
+    return fork;
 }
 
 void accumulate_expert_freq(std::vector<int64_t>* freq_out, const int32_t* host_idx, int tokens,
@@ -199,28 +192,29 @@ bool run_layer_moe(nn::Ctx& c, const LoadedWeights& weights, RuntimeState* state
         tokens <= max_decode_rows && lw.experts.w13 != nullptr && !has_lora_down &&
         seppia::kernels::moe::supports_fused_s8tc_decode(lw.experts, tokens, moe_layer.shape);
     const bool split_moe_fill =
-        lw.experts_in_graph_cache &&
+        tokens <= max_decode_rows && lw.experts.w13 != nullptr && lw.experts_in_graph_cache &&
+        lw.moe_cache.active() &&
         nn::can_split_moe_fill(
             tokens, lw.moe_cache, lw.experts,
             {.fused_s8tc = fused_s8tc, .aux_ready = has_side_stream, .pdl = enable_pdl});
 
     nn::Tensor<__nv_bfloat16> shared_out{};
     nn::Workspace side_ws{};
+    std::optional<cuda::StreamFork> shared_fork;
     if (has_shared && (overlap_shared || c.is_measuring())) {
         shared_out = c.alloc<__nv_bfloat16>(tokens, hidden);
         nn::Ctx side_m = nn::Ctx::measure();
         shared_mlp.forward(side_m, x, shared_out);
         side_ws = c.alloc_ws(side_m.total_bytes());
         if (overlap_shared && !c.is_measuring()) {
-            state->shared_fork_ev.record(c.stream);
-            CUDA_CHECK(
-                cudaStreamWaitEvent(state->side_stream.get(), state->shared_fork_ev.get(), 0));
+            shared_fork.emplace(c.stream, state->side_stream.get(), state->shared_fork_ev,
+                                state->join_ev);
             const weights::Q8WorkspaceView side_q8{state->side_q8_workspace.data(),
                                                    state->side_q8_workspace.bytes()};
             nn::Ctx side_c =
-                nn::Ctx::over(side_ws.data, side_ws.bytes, state->side_stream.get(), {}, side_q8);
+                nn::Ctx::over(side_ws.data, side_ws.bytes, shared_fork->stream(), {}, side_q8);
             shared_mlp.forward(side_c, x, shared_out);
-            if (!split_moe_fill) state->join_ev.record(state->side_stream.get());
+            if (!split_moe_fill) shared_fork->mark_done();
         }
     }
 
@@ -276,6 +270,7 @@ bool run_layer_moe(nn::Ctx& c, const LoadedWeights& weights, RuntimeState* state
                              .out_f32 = out_f32.data,
                              .down_ready = down_ready,
                          });
+        if (shared_fork && down_ready != nullptr) shared_fork->release_join();
         if (!c.is_measuring()) {
             seppia::kernels::norm::f32_to_bf16(out_f32.data, out.data,
                                        static_cast<std::size_t>(tokens) * hidden, c.stream);
@@ -405,11 +400,10 @@ bool run_layer_moe(nn::Ctx& c, const LoadedWeights& weights, RuntimeState* state
     if (has_shared) {
         if (overlap_shared) {
             if (!c.is_measuring()) {
-                if (down_ready == nullptr) {
-                    CUDA_CHECK(cudaStreamWaitEvent(c.stream, state->join_ev.get(), 0));
-                }
+                if (shared_fork) shared_fork->join();
                 seppia::kernels::norm::add_inplace(out.data, shared_out.data,
-                                           static_cast<std::size_t>(tokens) * hidden, c.stream);
+                                                   static_cast<std::size_t>(tokens) * hidden,
+                                                   c.stream);
             }
             return true;
         }
@@ -425,7 +419,6 @@ struct KvResidentHookContext final : nn::MlaResidentHooks {
     int batch_bucket_slots = 1;
     int idx_topk = k_indexer_topk;
     const seppia::kernels::SlotInput* step_slots_dev = nullptr;
-    bool is_multi_slot = false;
     bool read_only_verify = false;
     bool prefill_mode = false;
     bool resolve_before_attn = false;
@@ -544,6 +537,17 @@ void emit_forward(nn::Ctx& c, const LoadedWeights& weights, RuntimeState* state,
     const int last_kv_src =
         sched.kv_source_layer_ids.empty() ? -1 : sched.kv_source_layer_ids.back();
 
+    const bool do_embed = has_forward_flag(args.flags, k_fwd_embed);
+    const bool do_head = has_forward_flag(args.flags, k_fwd_head);
+    const bool use_preuploaded_engram = has_forward_flag(args.flags, k_fwd_preuploaded_engram);
+    const bool record_verify_history = has_forward_flag(args.flags, k_fwd_record_verify_history);
+    const bool skip_ffn = has_forward_flag(args.flags, k_fwd_skip_ffn);
+    const bool is_prefill = has_forward_flag(args.flags, k_fwd_prefill);
+    const bool record_taps = has_forward_flag(args.flags, k_fwd_record_taps);
+    const bool logits_last_row_only = has_forward_flag(args.flags, k_fwd_logits_last_row_only);
+    const bool allow_prompt_skip = has_forward_flag(args.flags, k_fwd_allow_prompt_skip);
+    const bool wants_logits = args.logits_out_dev != nullptr || c.is_measuring();
+
     auto frame = c.scope();
 
     auto x_a = c.alloc<__nv_bfloat16>(tokens * hc_count, hidden);
@@ -556,7 +560,7 @@ void emit_forward(nn::Ctx& c, const LoadedWeights& weights, RuntimeState* state,
     auto sub_out = c.alloc<__nv_bfloat16>(tokens, hidden);
     auto sub_in = sub_out;
     nn::Tensor<__nv_bfloat16> tap_tmp{};
-    if (args.record_taps) {
+    if (record_taps) {
         tap_tmp = c.alloc<__nv_bfloat16>(tokens, hidden);
     }
 
@@ -571,7 +575,7 @@ void emit_forward(nn::Ctx& c, const LoadedWeights& weights, RuntimeState* state,
     const std::size_t pre_bytes =
         static_cast<std::size_t>(tokens) * hc_count * sizeof(float);
 
-    if (args.do_embed) {
+    if (do_embed) {
         auto emb_scope = c.scope();
         auto embed_buf = c.alloc<__nv_bfloat16>(tokens, hidden);
         if (!c.is_measuring()) {
@@ -609,7 +613,7 @@ void emit_forward(nn::Ctx& c, const LoadedWeights& weights, RuntimeState* state,
     };
 
     const bool can_skip =
-        args.allow_prompt_skip && !args.record_taps && !args.compute_logits &&
+        allow_prompt_skip && !record_taps && !wants_logits &&
         !edit_active_after_layer(edit_plan, k_prompt_skip_layer) &&
         num_layers > k_prompt_skip_layer;
 
@@ -634,7 +638,7 @@ void emit_forward(nn::Ctx& c, const LoadedWeights& weights, RuntimeState* state,
                 const int st_idx = find_engram_stage_index(sched, l);
                 if (st_idx >= 0 &&
                     static_cast<std::size_t>(st_idx) < state->engram_stages.size()) {
-                    if (args.use_preuploaded_engram) {
+                    if (use_preuploaded_engram) {
                         execute_engram_layer_preuploaded_bf16(
                             lw.engram, lw.engram_gpu,
                             state->engram_stages[static_cast<std::size_t>(st_idx)].device_data(),
@@ -652,7 +656,7 @@ void emit_forward(nn::Ctx& c, const LoadedWeights& weights, RuntimeState* state,
             }
         }
 
-        if (args.record_taps && args.taps_out_dev != nullptr && l >= tap_first_layer &&
+        if (record_taps && args.taps_out_dev != nullptr && l >= tap_first_layer &&
             !c.is_measuring()) {
             seppia::kernels::norm::mhc::mean_streams(x_cur.data, tokens, hidden, hc_count, tap_tmp.data,
                                              c.stream);
@@ -660,8 +664,9 @@ void emit_forward(nn::Ctx& c, const LoadedWeights& weights, RuntimeState* state,
                                      l - tap_first_layer, num_taps, c.stream);
         }
 
-        launch_side_mhc(c, state, x_cur.data, tokens, lw.hc_attn_fn, lw.hc_attn_scale,
-                        lw.hc_attn_bias, nxt_pre.data, post_mix.data, comb_mix.data, mhc_params);
+        auto attn_mhc_fork =
+            fork_side_mhc(c, state, x_cur.data, tokens, lw.hc_attn_fn, lw.hc_attn_scale,
+                          lw.hc_attn_bias, nxt_pre.data, post_mix.data, comb_mix.data, mhc_params);
 
         if (!c.is_measuring()) {
             seppia::kernels::norm::mhc::pre_collapse(x_cur.data, cur_pre.data, tokens, hidden, hc_count,
@@ -750,13 +755,9 @@ void emit_forward(nn::Ctx& c, const LoadedWeights& weights, RuntimeState* state,
                 cache_view.compressed_kv = kv_src.compressed_kv_data();
                 cache_view.indexer_k = kv_src.indexer_k_data();
                 cache_view.page_tokens = kv_src.rows_per_page;
-                const bool use_bt = args.use_paged_block_table || is_multi_slot || kv_res ||
-                                    state->slot_has_pages(active_slot);
                 cache_view.block_table =
-                    use_bt ? (is_multi_slot
-                                  ? static_cast<const int32_t*>(state->block_tables_dev.data())
-                                  : state->slot_block_table_dev(active_slot))
-                           : nullptr;
+                    is_multi_slot ? static_cast<const int32_t*>(state->block_tables_dev.data())
+                                  : state->slot_block_table_dev(active_slot);
                 cache_view.compress_ratio = kv_src.ratio;
                 cache_view.max_compress_len = kv_src.max_comp_rows;
 
@@ -775,7 +776,7 @@ void emit_forward(nn::Ctx& c, const LoadedWeights& weights, RuntimeState* state,
                 } else {
                     const auto su = static_cast<std::size_t>(active_slot);
                     cache_view.compress_state = kv_src.compress_state_for_slot(
-                        active_slot, cfg.head_dim, args.record_verify_history);
+                        active_slot, cfg.head_dim, record_verify_history);
                     cache_view.compress_len = kv_src.compress_lens[su];
                     cache_view.compress_len_dev =
                         static_cast<const int32_t*>(kv_src.compress_len_dev.data()) + su;
@@ -795,9 +796,8 @@ void emit_forward(nn::Ctx& c, const LoadedWeights& weights, RuntimeState* state,
                     kv_res_ctx.batch_bucket_slots = args.batch_bucket_slots;
                     kv_res_ctx.idx_topk = idx_topk;
                     kv_res_ctx.step_slots_dev = args.step_slots_dev;
-                    kv_res_ctx.is_multi_slot = is_multi_slot;
-                    kv_res_ctx.read_only_verify = args.record_verify_history;
-                    kv_res_ctx.prefill_mode = args.is_prefill && !is_multi_slot;
+                    kv_res_ctx.read_only_verify = record_verify_history;
+                    kv_res_ctx.prefill_mode = is_prefill && !is_multi_slot;
                     kv_res_ctx.resolve_before_attn =
                         !kv_res_ctx.prefill_mode && (is_idx_src || l == kv_src_layer);
                     if (!kv_res_ctx.prefill_mode) {
@@ -859,14 +859,14 @@ void emit_forward(nn::Ctx& c, const LoadedWeights& weights, RuntimeState* state,
                          .pos_i64_dev = args.pos_i64_dev,
                          .external_selected_indices = ext_sel,
                          .out_selected_indices = out_sel,
-                         .update_cache = args.update_cache,
+                         .update_cache = true,
                          .candidate_block_mask = cand_mask_in,
                          .out_candidate_block_mask = cand_mask_out,
                          .candidate_mask_stride = cand_mask_stride,
                      });
 
         if (!c.is_measuring() && state != nullptr && !is_multi_slot && is_kv_src &&
-            kv_src_idx >= 0 && args.update_cache) {
+            kv_src_idx >= 0) {
             state->kv_sources[static_cast<std::size_t>(kv_src_idx)]
                 .compress_lens[static_cast<std::size_t>(active_slot)] = cache_view.compress_len;
         }
@@ -878,7 +878,7 @@ void emit_forward(nn::Ctx& c, const LoadedWeights& weights, RuntimeState* state,
             }
         }
 
-        join_side_mhc(c, state);
+        if (attn_mhc_fork) attn_mhc_fork->join();
 
         if (can_skip && l == k_prompt_skip_layer) {
             return;
@@ -889,14 +889,15 @@ void emit_forward(nn::Ctx& c, const LoadedWeights& weights, RuntimeState* state,
                                             tokens, hidden, hc_count, x_nxt.data, c.stream);
         }
 
-        if (args.skip_ffn) {
+        if (skip_ffn) {
             std::swap(x_cur, x_nxt);
             std::swap(cur_pre, nxt_pre);
             continue;
         }
 
-        launch_side_mhc(c, state, x_nxt.data, tokens, lw.hc_ffn_fn, lw.hc_ffn_scale, lw.hc_ffn_bias,
-                        cur_pre.data, post_mix.data, comb_mix.data, mhc_params);
+        auto ffn_mhc_fork =
+            fork_side_mhc(c, state, x_nxt.data, tokens, lw.hc_ffn_fn, lw.hc_ffn_scale,
+                          lw.hc_ffn_bias, cur_pre.data, post_mix.data, comb_mix.data, mhc_params);
 
         if (!c.is_measuring()) {
             seppia::kernels::norm::mhc::pre_collapse(x_nxt.data, nxt_pre.data, tokens, hidden, hc_count,
@@ -916,7 +917,13 @@ void emit_forward(nn::Ctx& c, const LoadedWeights& weights, RuntimeState* state,
             }
         }
 
-        if (!joined_side) join_side_mhc(c, state);
+        if (ffn_mhc_fork) {
+            if (joined_side) {
+                ffn_mhc_fork->release_join();
+            } else {
+                ffn_mhc_fork->join();
+            }
+        }
 
         if (!c.is_measuring()) {
             seppia::kernels::norm::mhc::post_expand(sub_out.data, x_nxt.data, post_mix.data, comb_mix.data,
@@ -925,14 +932,14 @@ void emit_forward(nn::Ctx& c, const LoadedWeights& weights, RuntimeState* state,
     }
 
     if (!c.is_measuring() && args.carry_x_dev != nullptr && args.carry_pre_dev != nullptr &&
-        !args.do_head) {
+        !do_head) {
         CUDA_CHECK(cudaMemcpyAsync(args.carry_x_dev, x_cur.data, x_bytes, cudaMemcpyDeviceToDevice,
                                    c.stream));
         CUDA_CHECK(cudaMemcpyAsync(args.carry_pre_dev, cur_pre.data, pre_bytes,
                                    cudaMemcpyDeviceToDevice, c.stream));
     }
 
-    if (args.do_head) {
+    if (do_head) {
         if (!c.is_measuring()) {
             seppia::kernels::norm::mhc::pre_collapse(x_cur.data, cur_pre.data, tokens, hidden, hc_count,
                                              sub_in.data, c.stream);
@@ -940,23 +947,10 @@ void emit_forward(nn::Ctx& c, const LoadedWeights& weights, RuntimeState* state,
                                     cfg.rms_norm_eps, norm_in.data, c.stream);
         }
 
-        if (args.compute_logits &&
-            (args.logits_out_dev != nullptr || args.solo_ids_out_dev != nullptr ||
-             c.is_measuring())) {
+        if (wants_logits) {
             nn::LmHead head{.w = weights.lm_head, .facts = &facts, .paths = &paths};
-            const bool has_pruned =
-                args.use_pruned_head && state != nullptr && state->pruned_head.ready;
-            const nn::HeadSamplePath hpath =
-                args.use_pruned_head
-                    ? nn::pick_head_path(nn::HeadSampleQuery{
-                          .m = tokens,
-                          .top_k = std::max(1, args.pruned_top_k),
-                          .has_pruned = has_pruned,
-                      })
-                    : nn::HeadSamplePath::dense_logits;
             nn::Tensor<__nv_bfloat16> head_in =
-                (args.logits_last_row_only && tokens > 1 &&
-                 hpath == nn::HeadSamplePath::dense_logits)
+                (logits_last_row_only && tokens > 1)
                     ? nn::Tensor<__nv_bfloat16>{
                           norm_in.data +
                               static_cast<std::size_t>(tokens - 1) * static_cast<std::size_t>(hidden),
@@ -964,14 +958,8 @@ void emit_forward(nn::Ctx& c, const LoadedWeights& weights, RuntimeState* state,
                     : norm_in;
             emit_lm_head(c, head, head_in,
                          LmHeadEmitArgs{
-                             .path = hpath,
-                             .top_k = std::max(1, args.pruned_top_k),
-                             .slots_dev = args.step_slots_dev,
-                             .capture_slots = args.batch_bucket_slots,
-                             .pruned = has_pruned ? &state->pruned_head : nullptr,
+                             .path = nn::HeadSamplePath::dense_logits,
                              .logits_dev = args.logits_out_dev,
-                             .solo_ids_out = args.solo_ids_out_dev,
-                             .solo_vals_out = args.solo_vals_out_dev,
                          });
         }
     }
@@ -1027,9 +1015,8 @@ std::size_t measure_scratch_bytes(const LoadedWeights& weights, const gpu::Facts
         ForwardArgs args{};
         args.tokens = t;
         args.max_ctx_tokens = max_ctx_tokens;
-        args.compute_logits = true;
-        args.logits_last_row_only = last_row_only;
-        args.record_taps = true;
+        args.flags = k_fwd_embed | k_fwd_head | k_fwd_record_taps |
+                     (last_row_only ? k_fwd_logits_last_row_only : k_fwd_none);
         emit_forward(c, weights, nullptr, empty_edit, facts, paths, args);
         if (kv_resident_active) {
             auto stg_sc = c.scope();

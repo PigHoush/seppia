@@ -5,7 +5,7 @@
 #include "kernels/norm/norm.h"
 #include "models/deepseek/arch.h"
 #include "models/deepseek/dspark.h"
-#include "models/deepseek/state.h"
+#include "models/deepseek/internal.h"
 
 #include <algorithm>
 #include <cmath>

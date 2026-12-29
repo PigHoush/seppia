@@ -1,4 +1,4 @@
-#include "models/nemochonk/state.h"
+#include "models/nemochonk/internal.h"
 
 #include "mem/admission.h"
 #include "core/bump.h"
@@ -119,7 +119,6 @@ void Model::allocate_state_core(int max_ctx_tokens, int max_slots, int reserved_
     const int init_pages =
         std::clamp(initial_kv_pages > 0 ? initial_kv_pages : res_pages, 1, res_pages);
     const int max_pages_per_slot = math::ceil_div(max_ctx_tokens, pt);
-    st.kv_grow_active = cfg_.kv_grow && cuda::vmm_supported() && (init_pages < res_pages);
 
     const KvLayerBytes page_b = single_layer_kv_bytes(fmt, pt, model_);
     const bool use_kv_res =
@@ -225,35 +224,10 @@ void Model::allocate_state_core(int max_ctx_tokens, int max_slots, int reserved_
             stream_.get());
     }
 
-    if (kv::is_sealed(fmt) && st.num_dsa > 0) {
-        const std::size_t sink_b =
-            seppia::kernels::attn::gqa_seal_sink_bytes(model_.kv_heads, model_.head_dim);
-        const std::size_t win_b =
-            seppia::kernels::attn::gqa_seal_win_bytes(model_.kv_heads, model_.head_dim);
-        kv_.sink_slot_stride_bytes = math::align_up(sink_b, k_align);
-        kv_.win_slot_stride_bytes = math::align_up(win_b, k_align);
-        const std::size_t total_fixed =
-            n_dsa * 2u *
-            (static_cast<std::size_t>(total_slots) * kv_.sink_slot_stride_bytes +
-             static_cast<std::size_t>(total_slots) * kv_.win_slot_stride_bytes);
-        st.kv_fixed_arena.resize(total_fixed, stream_.get());
-        CUDA_CHECK(cudaMemsetAsync(st.kv_fixed_arena.data(), 0, total_fixed, stream_.get()));
-        auto* p = static_cast<std::byte*>(st.kv_fixed_arena.data());
-        for (int f = 0; f < st.num_dsa; ++f) {
-            const auto fi = static_cast<std::size_t>(f);
-            const std::size_t sb =
-                static_cast<std::size_t>(total_slots) * kv_.sink_slot_stride_bytes;
-            const std::size_t wb =
-                static_cast<std::size_t>(total_slots) * kv_.win_slot_stride_bytes;
-            kv_.k_sink_ptrs[fi] = p;
-            p += sb;
-            kv_.v_sink_ptrs[fi] = p;
-            p += sb;
-            kv_.k_win_ptrs[fi] = p;
-            p += wb;
-            kv_.v_win_ptrs[fi] = p;
-            p += wb;
-        }
+    {
+        cuda::Arena unused_stash;
+        kv_.init_seal_buffers(total_slots, model_.kv_heads, model_.head_dim, 0, st.kv_fixed_arena,
+                              unused_stash, {}, stream_.get());
     }
 
     if (st.num_gdp > 0) {
@@ -379,11 +353,9 @@ void Model::allocate_state_core(int max_ctx_tokens, int max_slots, int reserved_
             mb, static_cast<std::size_t>(eff_max_slots) *
                     static_cast<std::size_t>(max_pages_per_slot) * sizeof(int32_t));
         const std::size_t btok_off = weights::bump_offset(mb, k_max_step_rows * sizeof(int32_t));
-        const std::size_t bsl_off =
-            weights::bump_offset(mb, nn::k_max_active_slots * sizeof(seppia::kernels::SlotInput));
         const int bl_rows = static_cast<int>(pick_step_row_bucket(
-            std::clamp(std::max({eff_max_slots, max_verify_rows, k_max_decode_m}),
-                       k_max_decode_m, k_max_step_rows)));
+            std::clamp(std::max({eff_max_slots, max_verify_rows, k_max_decode_m}), k_max_decode_m,
+                       k_max_step_rows)));
         const std::size_t blog_off = weights::bump_offset(
             mb, static_cast<std::size_t>(bl_rows) * static_cast<std::size_t>(model_.vocab_size) *
                     sizeof(float));
@@ -393,7 +365,6 @@ void Model::allocate_state_core(int max_ctx_tokens, int max_slots, int reserved_
         auto* const dev_bt = reinterpret_cast<int32_t*>(base + bt_off);
         slots_.init(eff_max_slots, eff_ckpt_slots, max_pages_per_slot, dev_bt);
         st.dev_batch_tokens = reinterpret_cast<int32_t*>(base + btok_off);
-        st.dev_batch_slots = reinterpret_cast<seppia::kernels::SlotInput*>(base + bsl_off);
         st.dev_batch_logits = reinterpret_cast<float*>(base + blog_off);
         st.batch_logits_rows = bl_rows;
     }
@@ -402,9 +373,6 @@ void Model::allocate_state_core(int max_ctx_tokens, int max_slots, int reserved_
         const int v = model_.vocab_size;
         st.bitmask_words = math::ceil_div(v, 32);
         st.bitmask_stride_words = math::align_up(st.bitmask_words, 8);
-        const auto head_ws = seppia::kernels::head::workspace_bytes(k_max_step_rows);
-        st.head_scratch_bytes = std::max<std::size_t>(head_ws.scratch_bytes, 4096);
-        st.head_counter_bytes = std::max<std::size_t>(head_ws.counter_bytes, 256);
 
         seppia::kernels::moe::Shape mshape{
             .hidden = arch.moe_latent_dim,
@@ -430,28 +398,28 @@ void Model::allocate_state_core(int max_ctx_tokens, int max_slots, int reserved_
         const std::size_t in_off = weights::bump_offset(fb, sizeof(StepInDev));
         const std::size_t emb_off =
             weights::bump_offset(fb, static_cast<std::size_t>(k_max_step_rows) * model_.hidden *
-                                       sizeof(uint16_t));
+                                         sizeof(uint16_t));
         const std::size_t yf_off =
             weights::bump_offset(fb, static_cast<std::size_t>(k_max_step_rows) * model_.hidden *
-                                       sizeof(uint16_t));
+                                         sizeof(uint16_t));
         const std::size_t prev_h_off =
             weights::bump_offset(fb, static_cast<std::size_t>(eff_max_slots) * model_.hidden *
-                                       sizeof(uint16_t));
+                                         sizeof(uint16_t));
         const std::size_t log_off =
             weights::bump_offset(fb, static_cast<std::size_t>(k_max_decode_m) * v * sizeof(float));
         const std::size_t arg_off = weights::bump_offset(fb, k_max_step_rows * sizeof(int32_t));
-        const std::size_t topk_id_off =
-            weights::bump_offset(fb, static_cast<std::size_t>(k_max_step_rows) *
-                                       seppia::kernels::head::pruned::k_max_top_k * sizeof(int32_t));
-        const std::size_t topk_val_off =
-            weights::bump_offset(fb, static_cast<std::size_t>(k_max_step_rows) *
-                                       seppia::kernels::head::pruned::k_max_top_k * sizeof(float));
-        const std::size_t acc_off = weights::bump_offset(fb, sizeof(seppia::kernels::head::Acceptance));
-        const std::size_t hws_off = weights::bump_offset(fb, st.head_scratch_bytes);
-        const std::size_t hcnt_off = weights::bump_offset(fb, st.head_counter_bytes);
+        const std::size_t topk_id_off = weights::bump_offset(
+            fb, static_cast<std::size_t>(k_max_step_rows) *
+                    seppia::kernels::head::pruned::k_max_top_k * sizeof(int32_t));
+        const std::size_t topk_val_off = weights::bump_offset(
+            fb, static_cast<std::size_t>(k_max_step_rows) *
+                    seppia::kernels::head::pruned::k_max_top_k * sizeof(float));
+        const std::size_t acc_off =
+            weights::bump_offset(fb, sizeof(seppia::kernels::head::Acceptance));
         const std::size_t prop_off = weights::bump_offset(fb, k_max_wide_verify_m * sizeof(int32_t));
         const std::size_t bm_off = weights::bump_offset(
-            fb, static_cast<std::size_t>(k_max_decode_m) * st.bitmask_stride_words * sizeof(uint32_t));
+            fb, static_cast<std::size_t>(k_max_decode_m) * st.bitmask_stride_words *
+                    sizeof(uint32_t));
         const std::size_t mws_off = weights::bump_offset(fb, st.moe_scratch_bytes);
         const std::size_t mcnt_off = weights::bump_offset(fb, st.moe_counter_bytes);
         const std::size_t rws_off = weights::bump_offset(fb, st.router_scratch_bytes);
@@ -473,8 +441,6 @@ void Model::allocate_state_core(int max_ctx_tokens, int max_slots, int reserved_
         st.dev_topk_ids = reinterpret_cast<int32_t*>(base + topk_id_off);
         st.dev_topk_vals = reinterpret_cast<float*>(base + topk_val_off);
         st.dev_accept = reinterpret_cast<seppia::kernels::head::Acceptance*>(base + acc_off);
-        st.head_scratch = base + hws_off;
-        st.head_counters = reinterpret_cast<uint32_t*>(base + hcnt_off);
         st.dev_prop_tokens = reinterpret_cast<int32_t*>(base + prop_off);
         st.dev_bitmask = reinterpret_cast<uint32_t*>(base + bm_off);
         st.moe_scratch = base + mws_off;
@@ -675,6 +641,10 @@ models::ElasticKvArgs Model::make_elastic_kv_args() {
 
 int Model::resize_kv(const KvResizeRequest& req) {
     switch (req.mode) {
+        case KvResizeMode::clamp_ctx:
+            kv_.clamp_max_ctx(req.target, req.min_or_tail);
+            sync_model_info();
+            return kv_.mapped_pages;
         case KvResizeMode::grow: {
             const std::array<Stream, 2> aux_streams{state_->prefetch_stream_.get(),
                                                     state_->shared_stream_.get()};
@@ -695,10 +665,6 @@ int Model::resize_kv(const KvResizeRequest& req) {
             sync_model_info();
             return mapped;
         }
-        case KvResizeMode::clamp_ctx:
-            kv_.clamp_max_ctx(req.target, req.min_or_tail);
-            sync_model_info();
-            return kv_.mapped_pages;
     }
     return kv_.mapped_pages;
 }

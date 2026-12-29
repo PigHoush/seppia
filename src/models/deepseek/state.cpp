@@ -1,4 +1,4 @@
-#include "models/deepseek/state.h"
+#include "models/deepseek/internal.h"
 
 #include "mem/admission.h"
 #include "core/check.h"
@@ -48,6 +48,16 @@ std::vector<models::KvVmmPlane> build_vmm_planes(std::vector<KvSourceCache>& kv_
         });
     }
     return planes;
+}
+
+int32_t* ensure_host_idx_buf(cuda::PinnedHost& pinned, std::vector<int32_t>& fallback,
+                              std::size_t count) {
+    const std::size_t bytes = count * sizeof(int32_t);
+    if (pinned && pinned.bytes() >= bytes) {
+        return reinterpret_cast<int32_t*>(pinned.data());
+    }
+    if (fallback.size() < count) fallback.resize(count);
+    return fallback.data();
 }
 
 }  // namespace
@@ -222,7 +232,6 @@ RuntimeState::RuntimeState(const ModelConfig& c, const Schedule& sched, kv::Form
     const std::size_t nvme_idx_elems = static_cast<std::size_t>(chunk_cap) *
                                        static_cast<std::size_t>(std::max(1, cfg.top_k));
     const std::size_t nvme_idx_bytes = nvme_idx_elems * sizeof(int32_t);
-    nvme_slot_idx_dev = cuda::DeviceBuffer(nvme_idx_bytes);
     if (auto p = cuda::try_pin(nvme_idx_bytes); p.has_value()) {
         host_top_idx_pinned = std::move(*p);
     }
@@ -237,8 +246,6 @@ RuntimeState::RuntimeState(const ModelConfig& c, const Schedule& sched, kv::Form
     step_io.allocate();
     step_in_dev = cuda::DeviceBuffer(sizeof(StepIn));
     CUDA_CHECK(cudaMemsetAsync(step_in_dev.data(), 0, step_in_dev.bytes(), main_stream));
-    step_out_dev = cuda::DeviceBuffer(sizeof(StepOut));
-    CUDA_CHECK(cudaMemsetAsync(step_out_dev.data(), 0, step_out_dev.bytes(), main_stream));
 
     engram_stages.resize(schedule.engram_layer_ids.size());
     taps_dev = cuda::DeviceBuffer(static_cast<std::size_t>(step_rows_cap) * 3u *
@@ -276,11 +283,6 @@ const int32_t* RuntimeState::slot_block_table_dev(int slot_id) const noexcept {
     if (slot_id < 0 || slot_id >= max_slots || block_tables_dev.data() == nullptr) return nullptr;
     return static_cast<const int32_t*>(block_tables_dev.data()) +
            static_cast<std::size_t>(slot_id) * static_cast<std::size_t>(max_pages_per_slot);
-}
-
-bool RuntimeState::slot_has_pages(int slot_id) const noexcept {
-    return slot_id >= 0 && static_cast<std::size_t>(slot_id) < slots.host_slot_pages.size() &&
-           !slots.host_slot_pages[static_cast<std::size_t>(slot_id)].empty();
 }
 
 void RuntimeState::reserve_engram_stages(std::span<const std::size_t> row_bytes_per_table) {
@@ -372,27 +374,15 @@ void RuntimeState::copy_slot(nn::SlotRef dst_ref, nn::SlotRef src_ref, Stream st
 
     const std::size_t logits_row_bytes =
         static_cast<std::size_t>(cfg.vocab_size) * sizeof(float);
-    if (dst_ref.kind == nn::SlotKind::checkpoint && src_ref.kind == nn::SlotKind::active) {
-        CUDA_CHECK(cudaMemcpyAsync(
-            static_cast<std::byte*>(ckpt_logits_dev.data()) +
-                static_cast<std::size_t>(dst_ref.id) * logits_row_bytes,
-            static_cast<const std::byte*>(logits_dev.data()) +
-                static_cast<std::size_t>(src_ref.id) * logits_row_bytes,
-            logits_row_bytes, cudaMemcpyDeviceToDevice, stream));
-    } else if (dst_ref.kind == nn::SlotKind::active && src_ref.kind == nn::SlotKind::checkpoint) {
-        CUDA_CHECK(cudaMemcpyAsync(
-            static_cast<std::byte*>(logits_dev.data()) +
-                static_cast<std::size_t>(dst_ref.id) * logits_row_bytes,
-            static_cast<const std::byte*>(ckpt_logits_dev.data()) +
-                static_cast<std::size_t>(src_ref.id) * logits_row_bytes,
-            logits_row_bytes, cudaMemcpyDeviceToDevice, stream));
-    } else if (dst_ref.kind == nn::SlotKind::active && src_ref.kind == nn::SlotKind::active) {
-        CUDA_CHECK(cudaMemcpyAsync(
-            static_cast<std::byte*>(logits_dev.data()) +
-                static_cast<std::size_t>(dst_ref.id) * logits_row_bytes,
-            static_cast<const std::byte*>(logits_dev.data()) +
-                static_cast<std::size_t>(src_ref.id) * logits_row_bytes,
-            logits_row_bytes, cudaMemcpyDeviceToDevice, stream));
+    auto slot_logits_ptr = [&](nn::SlotRef ref) -> std::byte* {
+        void* base = (ref.kind == nn::SlotKind::checkpoint) ? ckpt_logits_dev.data()
+                                                            : logits_dev.data();
+        return static_cast<std::byte*>(base) +
+               static_cast<std::size_t>(ref.id) * logits_row_bytes;
+    };
+    if (dst_ref.kind != nn::SlotKind::checkpoint || src_ref.kind != nn::SlotKind::checkpoint) {
+        CUDA_CHECK(cudaMemcpyAsync(slot_logits_ptr(dst_ref), slot_logits_ptr(src_ref),
+                                   logits_row_bytes, cudaMemcpyDeviceToDevice, stream));
     }
 }
 
@@ -566,27 +556,21 @@ void RuntimeState::rollback_draft_checkpoint(int slot_id, int start_pos, int tot
     slots.host_slot_pos[su] = start_pos + n_accepted;
 }
 
-int RuntimeState::grow_kv_pages(int target_pages, int min_target_pages,
-                                std::size_t vram_floor_bytes,
-                                std::optional<std::size_t> retry_vram_floor_bytes, bool is_wddm,
-                                models::Model* model, spec::Drafter* drafter, Stream stream) {
-    const int clamped = std::clamp(target_pages, 1, max_kv_pages);
-    if (kv_sources.empty()) {
-        mapped_kv_pages = std::max(mapped_kv_pages, clamped);
-        return mapped_kv_pages;
-    }
+int RuntimeState::run_elastic_kv(bool is_grow, int clamped_target, int min_target_pages,
+                                 bool release_to_driver, std::size_t vram_floor_bytes,
+                                 std::optional<std::size_t> retry_vram_floor_bytes, bool is_wddm,
+                                 models::Model* model, spec::Drafter* drafter, Stream stream) {
     const bool kv_res = kv_resident_active();
-    const bool is_initial = (mapped_kv_pages == 0);
+    const bool is_initial = is_grow && (mapped_kv_pages == 0);
     const int prev_pages = mapped_kv_pages;
-    if (!is_initial && clamped <= prev_pages) return mapped_kv_pages;
-
     std::vector<models::KvVmmPlane> planes = build_vmm_planes(kv_sources, kv_res);
     const std::array<Stream, 2> aux_streams{
         side_stream ? side_stream.get() : nullptr,
         engram_copy_stream ? engram_copy_stream.get() : nullptr,
     };
     const bool any_fallback = std::ranges::any_of(
-        planes, [](const models::KvVmmPlane& p) { return p.heap != nullptr && p.heap->is_fallback(); });
+        planes,
+        [](const models::KvVmmPlane& p) { return p.heap != nullptr && p.heap->is_fallback(); });
     const models::ElasticVmmContext ctx{
         .kv_planes = planes,
         .reservoir = &kv_reservoir,
@@ -602,15 +586,18 @@ int RuntimeState::grow_kv_pages(int target_pages, int min_target_pages,
         .init_mapped_pages = std::max(1, init_mapped_pages),
         .max_pages = max_kv_pages,
         .current_mapped_pages = prev_pages,
-        .min_target_pages = min_target_pages > 0 ? std::clamp(min_target_pages, 1, clamped) : 0,
+        .min_target_pages =
+            (is_grow && min_target_pages > 0) ? std::clamp(min_target_pages, 1, clamped_target) : 0,
         .is_initial_map = is_initial,
         .is_wddm = is_wddm,
-        .release_to_driver = false,
+        .release_to_driver = release_to_driver,
         .invalidate_before_remap = any_fallback,
         .log_prefix = "deepseek",
     };
-    const models::ElasticVmmOutcome res = models::elastic_vmm_grow(ctx, clamped);
-    if (kv_res && res.mapped_pages > prev_pages) {
+    const models::ElasticVmmOutcome res =
+        is_grow ? models::elastic_vmm_grow(ctx, clamped_target)
+                : models::elastic_vmm_shrink(ctx, clamped_target);
+    if (is_grow && kv_res && res.mapped_pages > prev_pages) {
         try {
             kv_resident->ensure_pages(res.mapped_pages, stream);
         } catch (const mem::Exhausted&) {
@@ -629,6 +616,20 @@ int RuntimeState::grow_kv_pages(int target_pages, int min_target_pages,
     return mapped_kv_pages;
 }
 
+int RuntimeState::grow_kv_pages(int target_pages, int min_target_pages,
+                                std::size_t vram_floor_bytes,
+                                std::optional<std::size_t> retry_vram_floor_bytes, bool is_wddm,
+                                models::Model* model, spec::Drafter* drafter, Stream stream) {
+    const int clamped = std::clamp(target_pages, 1, max_kv_pages);
+    if (kv_sources.empty()) {
+        mapped_kv_pages = std::max(mapped_kv_pages, clamped);
+        return mapped_kv_pages;
+    }
+    if (mapped_kv_pages != 0 && clamped <= mapped_kv_pages) return mapped_kv_pages;
+    return run_elastic_kv(true, clamped, min_target_pages, false, vram_floor_bytes,
+                          retry_vram_floor_bytes, is_wddm, model, drafter, stream);
+}
+
 int RuntimeState::shrink_kv_pages(int target_pages, bool release_to_driver,
                                   std::size_t vram_floor_bytes,
                                   std::optional<std::size_t> retry_vram_floor_bytes, bool is_wddm,
@@ -640,40 +641,8 @@ int RuntimeState::shrink_kv_pages(int target_pages, bool release_to_driver,
         return mapped_kv_pages;
     }
     if (clamped >= mapped_kv_pages && !release_to_driver) return mapped_kv_pages;
-
-    const bool kv_res = kv_resident_active();
-    std::vector<models::KvVmmPlane> planes = build_vmm_planes(kv_sources, kv_res);
-    const std::array<Stream, 2> aux_streams{
-        side_stream ? side_stream.get() : nullptr,
-        engram_copy_stream ? engram_copy_stream.get() : nullptr,
-    };
-    const bool any_fallback = std::ranges::any_of(
-        planes, [](const models::KvVmmPlane& p) { return p.heap != nullptr && p.heap->is_fallback(); });
-    const models::ElasticVmmContext ctx{
-        .kv_planes = planes,
-        .reservoir = &kv_reservoir,
-        .moe_cache = nullptr,
-        .spill_moe = nullptr,
-        .model = model,
-        .drafter = drafter,
-        .kv_generation = &kv_generation,
-        .stream = stream,
-        .aux_sync_streams = aux_streams,
-        .vram_floor_bytes = vram_floor_bytes,
-        .retry_vram_floor_bytes = retry_vram_floor_bytes,
-        .init_mapped_pages = min_pages,
-        .max_pages = max_kv_pages,
-        .current_mapped_pages = mapped_kv_pages,
-        .min_target_pages = 0,
-        .is_initial_map = false,
-        .is_wddm = is_wddm,
-        .release_to_driver = release_to_driver,
-        .invalidate_before_remap = any_fallback,
-        .log_prefix = "deepseek",
-    };
-    const models::ElasticVmmOutcome res = models::elastic_vmm_shrink(ctx, clamped);
-    mapped_kv_pages = res.mapped_pages;
-    return mapped_kv_pages;
+    return run_elastic_kv(false, clamped, 0, release_to_driver, vram_floor_bytes,
+                          retry_vram_floor_bytes, is_wddm, model, drafter, stream);
 }
 
 bool RuntimeState::describe_state_bundle(std::span<const int32_t> page_ids,
@@ -778,21 +747,11 @@ bool RuntimeState::apply_slot_metadata(nn::SlotRef state_slot, std::span<const i
 }
 
 int32_t* RuntimeState::host_top_idx_buf(std::size_t count) {
-    const std::size_t bytes = count * sizeof(int32_t);
-    if (host_top_idx_pinned && host_top_idx_pinned.bytes() >= bytes) {
-        return reinterpret_cast<int32_t*>(host_top_idx_pinned.data());
-    }
-    if (host_top_idx_fallback.size() < count) host_top_idx_fallback.resize(count);
-    return host_top_idx_fallback.data();
+    return ensure_host_idx_buf(host_top_idx_pinned, host_top_idx_fallback, count);
 }
 
 int32_t* RuntimeState::host_slot_idx_buf(std::size_t count) {
-    const std::size_t bytes = count * sizeof(int32_t);
-    if (host_slot_idx_pinned && host_slot_idx_pinned.bytes() >= bytes) {
-        return reinterpret_cast<int32_t*>(host_slot_idx_pinned.data());
-    }
-    if (host_slot_idx_fallback.size() < count) host_slot_idx_fallback.resize(count);
-    return host_slot_idx_fallback.data();
+    return ensure_host_idx_buf(host_slot_idx_pinned, host_slot_idx_fallback, count);
 }
 
 void RuntimeState::stage_nvme_wave_h2d(void* dev_dst, const void* host_src, std::size_t bytes,

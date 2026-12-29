@@ -5,7 +5,6 @@
 #include "cuda/check.h"
 #include "kernels/blas/blas.h"
 #include "models/deepseek/engram.h"
-#include "models/deepseek/forward.h"
 #include "nn/dispatch.h"
 
 #include <cuda_runtime.h>
@@ -121,16 +120,7 @@ bool Model::prepare_batch_step_state(const spec::BatchStepPlan& plan, Stream s) 
                          "deepseek::step_batch: slot_id out of range");
             SEPPIA_CHECK(si.draft_tokens == 0,
                          "deepseek::step_batch: draft_tokens not supported in multi-slot decode");
-            const int needed = si.seq_tokens + 1;
-            const int needed_pages = math::ceil_div(needed, state_->page_tokens);
-            if (static_cast<int>(
-                    state_->slots.host_slot_pages[static_cast<std::size_t>(si.slot_id)].size()) <
-                needed_pages) {
-                if (needed_pages > state_->mapped_kv_pages) {
-                    (void)grow_kv_pages(needed_pages, needed_pages);
-                }
-                state_->ensure_default_pages(si.slot_id, needed, s);
-            }
+            ensure_slot_pages(si.slot_id, si.seq_tokens + 1, s);
             const int32_t tok = si.token_id;
             if (tok < 0 || tok == k_image_token_id) {
                 h_in.image_mask[iu] = 1u;
@@ -241,41 +231,30 @@ nn::BatchOut Model::step_batch(const nn::BatchRequest& req) {
     StepIn* const step_in_dev = state_->step_in_ptr();
     const bool can_graph = plan.effective_req.allow_graph && cfg_.use_cuda_graphs &&
                            weights_->supports_in_graph_experts && !use_preuploaded_engram;
-    const nn::StepKey key = make_step_key(bucket, false, false, -1, bucket, true, true);
-    const models::StepRunConfig run_cfg{
-        .stream = s,
-        .allow_graph = can_graph,
-        .graphs_enabled = cfg_.use_cuda_graphs,
-        .q8_workspace = q8_workspace_.data(),
-        .q8_workspace_bytes = q8_workspace_.bytes(),
-        .kv_resident = state_->kv_resident.get(),
-        .fallback_note_tag = "decode_graph_fallback",
-        .fallback_reason = "deepseek: batch step graph capture failed",
-    };
-    auto launch = [&]() {
-        state_->step_io.emit_mapped_in(step_in_dev, s);
+    const nn::StepKey key = make_step_key({
+        .m = bucket,
+        .batch_bucket_slots = bucket,
+        .is_multi_slot = true,
+    });
+    ForwardArgs fargs{};
+    fargs.tokens = bucket;
+    fargs.batch_bucket_slots = bucket;
+    fargs.flags = k_fwd_embed | k_fwd_head |
+                  (use_preuploaded_engram ? k_fwd_preuploaded_engram : k_fwd_none);
+    fargs.pos_dev = step_in_dev->pos.data();
+    fargs.pos_i64_dev = step_in_dev->pos64.data();
+    fargs.tok_dev = step_in_dev->tokens.data();
+    fargs.batch_slot_ids_dev = step_in_dev->batch_slot_ids.data();
+    fargs.step_slots_dev = step_in_dev->slots.data();
+    fargs.image_mask_dev = step_in_dev->image_mask.data();
+    fargs.logits_out_dev = static_cast<float*>(state_->logits_dev.data());
+    auto emit_batch = [&](nn::Ctx& c) {
         spec::emit_batch_step_patch(plan, batch_stage);
-        nn::Ctx c = nn::Ctx::over(state_->scratch.data(), state_->scratch.capacity_bytes(), s, {},
-                                  {q8_workspace_.data(), q8_workspace_.bytes()});
-        ForwardArgs fargs{};
-        fargs.tokens = bucket;
-        fargs.batch_bucket_slots = bucket;
-        fargs.use_preuploaded_engram = use_preuploaded_engram;
-        fargs.use_paged_block_table = true;
-        fargs.pos_dev = step_in_dev->pos.data();
-        fargs.pos_i64_dev = step_in_dev->pos64.data();
-        fargs.tok_dev = step_in_dev->tokens.data();
-        fargs.batch_slot_ids_dev = step_in_dev->batch_slot_ids.data();
-        fargs.step_slots_dev = step_in_dev->slots.data();
-        fargs.image_mask_dev = step_in_dev->image_mask.data();
-        fargs.compute_logits = true;
-        fargs.update_cache = true;
-        fargs.logits_out_dev = static_cast<float*>(state_->logits_dev.data());
         run_forward(c, *weights_, *state_, edit_plan_, cfg_.facts, cfg_.profile.precision.paths,
                     fargs);
     };
-    (void)models::run_step_graph(step_graphs_, key, run_cfg, state_->step_io, step_in_dev,
-                                 state_->step_out_ptr(), launch);
+    (void)run_step_graphed(key, can_graph, true, "deepseek: batch step graph capture failed",
+                           emit_batch);
 
     for (const nn::SlotInput& si : plan.effective_req.slots) {
         if (si.slot_id < 0) continue;
@@ -285,9 +264,8 @@ nn::BatchOut Model::step_batch(const nn::BatchRequest& req) {
             src.compress_lens[su] += (si.seq_tokens + 1) / r - si.seq_tokens / r;
         }
         state_->slots.host_slot_pos[su] = si.seq_tokens + 1;
-        auto& recent = state_->slot_recent_tokens[su];
-        recent.push_back(si.token_id);
-        if (recent.size() > 8u) recent.erase(recent.begin());
+        const std::array<int32_t, 1> tok_one{si.token_id};
+        push_recent_tokens(state_->slot_recent_tokens[su], tok_one);
     }
 
     return spec::finalize_batch_step(plan, sampler_, nn::HeadSamplePath::dense_logits, nullptr,

@@ -1,4 +1,5 @@
 #include "models/deepseek/dspark.h"
+#include "models/deepseek/internal.h"
 
 #include "core/check.h"
 #include "cuda/check.h"
@@ -135,22 +136,18 @@ void Dspark::clear_caches() {
 void Dspark::stage_taps(const __nv_bfloat16* taps_bf16_dev, int n_rows, int base_pos,
                                 Stream stream) {
     if (n_rows <= 0 || taps_bf16_dev == nullptr) return;
-    Stream st = side_stream_.get() != nullptr ? side_stream_.get() : stream;
-    if (st != stream) {
-        if (commit_ev_recorded_) {
-            CUDA_CHECK(cudaStreamWaitEvent(st, commit_done_ev_.get(), 0));
-        }
-        fork_ev_.record(stream);
-        CUDA_CHECK(cudaStreamWaitEvent(st, fork_ev_.get(), 0));
+    std::optional<cuda::StreamFork> fork;
+    Stream st = stream;
+    if (side_stream_ && side_stream_.get() != stream) {
+        if (commit_ev_recorded_) commit_done_ev_.wait(side_stream_.get());
+        fork.emplace(stream, side_stream_.get(), fork_ev_, join_ev_);
+        st = fork->stream();
     }
     const int row_elems = weights_->hidden * 3;
     const int start_slot = base_pos % k_dspark_tap_ring_rows;
     kernels::copy_tap_rows_to_ring(taps_bf16_dev, static_cast<__nv_bfloat16*>(tap_ring_dev_.data()),
                               start_slot, n_rows, row_elems, k_dspark_tap_ring_rows, st);
-    if (st != stream) {
-        join_ev_.record(st);
-        CUDA_CHECK(cudaStreamWaitEvent(stream, join_ev_.get(), 0));
-    }
+    if (fork) fork->join();
     staged_base_pos_ = base_pos;
     staged_rows_ = n_rows;
 }
@@ -432,18 +429,16 @@ void Dspark::run_block_head(int pos_base, int n_out, float temperature, uint64_t
     }
 
     if (weights_->conf_proj != nullptr) {
-        Stream conf_st = side_stream_.get() != nullptr ? side_stream_.get() : stream;
-        if (conf_st != stream) {
-            fork_ev_.record(stream);
-            CUDA_CHECK(cudaStreamWaitEvent(conf_st, fork_ev_.get(), 0));
+        std::optional<cuda::StreamFork> fork;
+        Stream conf_st = stream;
+        if (side_stream_ && side_stream_.get() != stream) {
+            fork.emplace(stream, side_stream_.get(), fork_ev_, join_ev_);
+            conf_st = fork->stream();
         }
         kernels::eval_conf_pre_norm(static_cast<const __nv_bfloat16*>(hcout_pre_norm_dev_.data()),
                                mfeat_base, weights_->conf_proj, hidden, weights_->markov_rank,
                                n_out, static_cast<float*>(prop_conf_dev_.data()), conf_st);
-        if (conf_st != stream) {
-            join_ev_.record(conf_st);
-            CUDA_CHECK(cudaStreamWaitEvent(stream, join_ev_.get(), 0));
-        }
+        if (fork) fork->join();
     }
 
     CUDA_CHECK(cudaMemcpyAsync(

@@ -19,7 +19,7 @@
 #include "weights/nvfp4_reorder.h"
 #include "models/common/loader.h"
 #include "weights/layout.h"
-#include "models/nemochonk/load.h"
+#include "models/nemochonk/internal.h"
 #include "models/nemochonk/names.h"
 #include "models/nemochonk/probe.h"
 
@@ -62,7 +62,7 @@ const weights::checkpoint::TensorInfo* find_any(const weights::checkpoint::Bundl
 
 std::vector<float> load_f32_vec(const weights::checkpoint::Bundle& b, const weights::checkpoint::TensorInfo& ti,
                                 std::size_t expected) {
-    SEPPIA_CHECK(tensor_numel(ti) == expected, "nemochonk::mtp: numel mismatch for " + ti.name);
+    SEPPIA_CHECK(ti.numel() == expected, "nemochonk::mtp: numel mismatch for " + ti.name);
     return weights::read_tensor_f32(b, ti);
 }
 
@@ -126,7 +126,7 @@ weights::Dense upload_dense_bf16_or_raw(cuda::Heap& heap, const weights::checkpo
                      "nemochonk::mtp: bf16 byte size mismatch for " + ti.name);
         b.read_bytes(ti.name, bf16.data(), n * sizeof(uint16_t));
     } else {
-        SEPPIA_CHECK(tensor_numel(ti) == n, "nemochonk::mtp: dense numel mismatch for " + ti.name);
+        SEPPIA_CHECK(ti.numel() == n, "nemochonk::mtp: dense numel mismatch for " + ti.name);
         const std::vector<float> tmp = weights::read_tensor_f32(b, ti);
         for (std::size_t i = 0; i < n; ++i) bf16[i] = seppia::f32_to_bf16(tmp[i]);
     }

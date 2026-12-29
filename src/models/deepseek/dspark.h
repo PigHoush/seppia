@@ -4,9 +4,7 @@
 #include "cuda/buffer.h"
 #include "cuda/stream.h"
 #include "kernels/attn/mla.h"
-#include "nn/pruned_head.h"
 #include "models/deepseek/arch.h"
-#include "models/deepseek/load.h"
 #include "seppia/spec.h"
 #include "seppia/gpu_facts.h"
 #include "seppia/model_config.h"
@@ -37,7 +35,16 @@ constexpr int dspark_conf_in_dim(int hidden, int markov_rank) noexcept {
     return hidden + markov_rank;
 }
 
+struct LayerWeights;
+
 struct DSparkWeights {
+    DSparkWeights();
+    ~DSparkWeights() noexcept;
+    DSparkWeights(const DSparkWeights&) = delete;
+    DSparkWeights& operator=(const DSparkWeights&) = delete;
+    DSparkWeights(DSparkWeights&&) noexcept;
+    DSparkWeights& operator=(DSparkWeights&&) noexcept;
+
     int num_layers = k_mtp_layers;
     int target_num_layers = k_num_layers;
     int hidden = k_hidden_dim;

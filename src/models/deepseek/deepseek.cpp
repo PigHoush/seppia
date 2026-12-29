@@ -16,7 +16,6 @@
 #include "models/common/reclaim.h"
 #include "models/common/registry.h"
 #include "models/deepseek/engram.h"
-#include "models/deepseek/forward.h"
 #include "nn/ctx.h"
 #include "nn/embedding.h"
 #include "nn/head.h"
@@ -51,6 +50,42 @@ int max_page_id_in(std::span<const int32_t> page_ids) noexcept {
         if (pid > max_id) max_id = pid;
     }
     return max_id;
+}
+
+bool sanitize_prompt_tokens(std::span<const int32_t> tokens, std::vector<int32_t>& safe_toks,
+                            std::vector<uint8_t>& mask) {
+    const std::size_t n = tokens.size();
+    mask.assign(n, 0u);
+    safe_toks.assign(n, 0);
+    bool has_img = false;
+    for (std::size_t i = 0; i < n; ++i) {
+        const int32_t t = tokens[i];
+        if (t < 0 || t == k_image_token_id) {
+            mask[i] = 1u;
+            safe_toks[i] = k_pad_token_id;
+            has_img = true;
+        } else {
+            safe_toks[i] = t;
+        }
+    }
+    return has_img;
+}
+
+void splice_vision_embeddings(const std::vector<vision::EncodedImage>& img_embs, int chunk_beg,
+                              int n, int hidden, __nv_bfloat16* dst_emb, Stream stream) {
+    const int chunk_end = chunk_beg + n;
+    for (const vision::EncodedImage& sl : img_embs) {
+        const int lo = std::max(chunk_beg, sl.begin_pos);
+        const int hi = std::min(chunk_end, sl.end_pos);
+        if (lo >= hi) continue;
+        const int count = hi - lo;
+        const auto* src = static_cast<const __nv_bfloat16*>(sl.embeddings.data()) +
+                          static_cast<std::size_t>(lo - sl.begin_pos) * hidden;
+        auto* dst = dst_emb + static_cast<std::size_t>(lo - chunk_beg) * hidden;
+        CUDA_CHECK(cudaMemcpyAsync(dst, src,
+                                   static_cast<std::size_t>(count) * hidden * sizeof(uint16_t),
+                                   cudaMemcpyDeviceToDevice, stream));
+    }
 }
 
 }  // namespace
@@ -131,7 +166,7 @@ Model::Model(const RuntimeConfig& cfg, weights::edit::Plan edit_plan)
 void Model::sync_model_info() noexcept {
     kv_resident_ = state_ ? state_->kv_resident.get() : nullptr;
     info_.max_ctx_tokens = max_ctx_;
-    info_.pruned_unembed_active = state_ != nullptr && state_->pruned_head.ready;
+    info_.pruned_unembed_active = false;
     info_.has_drafter = (drafter_ != nullptr);
     info_.kv_resident_active = state_ != nullptr && state_->kv_resident_active();
     info_.supports_paged_solo_spec = !info_.kv_resident_active;
@@ -143,6 +178,7 @@ void Model::sync_model_info() noexcept {
 }
 
 Model::~Model() noexcept {
+    prefill_tok_ring_.teardown();
     step_graphs_.clear(stream_.get());
     if (stream_.get() != nullptr) cuda::drain_teardown(stream_.get());
 }
@@ -212,6 +248,7 @@ void Model::ensure_state() {
         .is_wddm = cfg_.facts.is_wddm,
     };
     state_ = std::make_unique<RuntimeState>(weights_->cfg, schedule_, kv_format_, sc, stream_.get());
+    prefill_tok_ring_.init(chunk_tokens, "deepseek: prefill token ring fell back to pageable RAM");
     reserve_state_engram_stages();
     mapped_kv_pages_ = state_->mapped_kv_pages;
     sync_model_info();
@@ -430,22 +467,48 @@ bool Model::restore_slot_state(nn::SlotRef state_slot, std::span<const int32_t> 
     return state_->apply_slot_metadata(state_slot, metadata, stream_.get());
 }
 
+void Model::ensure_slot_pages(int32_t slot_id, int needed_tokens, Stream stream) {
+    const int needed_pages = math::ceil_div(std::max(1, needed_tokens), state_->page_tokens);
+    if (static_cast<int>(state_->slots.host_slot_pages[static_cast<std::size_t>(slot_id)].size()) <
+        needed_pages) {
+        if (needed_pages > state_->mapped_kv_pages) {
+            (void)grow_kv_pages(needed_pages, needed_pages);
+        }
+        state_->ensure_default_pages(slot_id, needed_tokens, stream);
+    }
+}
+
+cuda::GraphOutcome Model::run_step_graphed(const nn::StepKey& key, bool allow_graph,
+                                           bool emit_step_io, const char* fallback_reason,
+                                           FunctionRef<void(nn::Ctx&)> emit) {
+    Stream s = stream_.get();
+    if (state_->kv_resident_active()) state_->kv_resident->wait_d2h_on_compute(s);
+    const bool is_spec = key.step_kind == static_cast<uint8_t>(nn::StepKind::solo_verify_only);
+    models::StepLaunch launch{
+        .graphs = &step_graphs_,
+        .stream = s,
+        .scratch_ptr = state_->scratch.data(),
+        .scratch_bytes = state_->scratch.capacity_bytes(),
+        .q8_ws = {q8_workspace_.data(), q8_workspace_.bytes()},
+        .step_io = emit_step_io ? state_->step_io.ref(state_->step_in_ptr()) : models::StepIoRef{},
+        .allow_graph = allow_graph,
+        .graphs_enabled = cfg_.use_cuda_graphs,
+        .metric = is_spec ? models::StepMetric::spec : models::StepMetric::decode,
+        .fallback_note_tag = "decode_graph_fallback",
+        .fallback_reason = fallback_reason,
+    };
+    return models::run_graphed_step(launch, key, emit);
+}
+
 void Model::set_inputs(std::span<const int32_t> tokens, int position) {
     ensure_state();
     pending_tokens_.assign(tokens.begin(), tokens.end());
     pending_pos_ = position;
     const int n_tok = static_cast<int>(tokens.size());
     SEPPIA_CHECK(n_tok <= k_max_step_rows, "deepseek::set_inputs: tokens exceed k_max_step_rows");
-    const int needed = position + std::max(1, n_tok);
-    const int needed_pages = math::ceil_div(needed, state_->page_tokens);
-    if (static_cast<int>(state_->slots.host_slot_pages[0].size()) < needed_pages) {
-        if (needed_pages > state_->mapped_kv_pages) {
-            (void)grow_kv_pages(needed_pages, needed_pages);
-        }
-        state_->ensure_default_pages(0, needed, stream_.get());
-    }
-
     Stream s = stream_.get();
+    ensure_slot_pages(0, position + std::max(1, n_tok), s);
+
     state_->step_io.wait_in_consumed();
     StepIn& h_in = *state_->step_io.in_host();
     if (!tokens.empty()) {
@@ -508,9 +571,7 @@ void Model::reserve_state_engram_stages() {
     state_->reserve_engram_stages(rbytes);
 }
 
-nn::StepKey Model::make_step_key(int m, bool record_taps, bool record_verify_history,
-                                     int island, int batch_bucket_slots, bool is_paged,
-                                     bool is_multi_slot) const noexcept {
+nn::StepKey Model::make_step_key(const StepKeySpec& spec) const noexcept {
     const int l2_thresh =
         (weights_->cfg.candidate_topk_blocks > 0 ? weights_->cfg.candidate_topk_blocks
                                                  : k_candidate_topk_blocks) *
@@ -518,32 +579,33 @@ nn::StepKey Model::make_step_key(int m, bool record_taps, bool record_verify_his
                                                 : k_candidate_block_size);
     uint32_t source_mode_mask = 0u;
     uint16_t pos_mode = 0u;
-    if (!is_multi_slot && batch_bucket_slots <= 1) {
+    if (!spec.is_multi_slot && spec.batch_bucket_slots <= 1) {
         const int max_r = max_compress_ratio();
         pos_mode = static_cast<uint16_t>(pending_pos_ % max_r);
         for (std::size_t si = 0; si < state_->kv_sources.size() && si < 16u; ++si) {
             const auto& kv = state_->kv_sources[si];
             const int r = std::max(1, kv.ratio);
-            const int delta = (pending_pos_ + m) / r - pending_pos_ / r;
+            const int delta = (pending_pos_ + spec.m) / r - pending_pos_ / r;
             const int post_comp = kv.compress_lens[0] + delta;
             const uint32_t mode = (post_comp > l2_thresh) ? 1u : 0u;
             source_mode_mask |= (mode << (static_cast<unsigned>(si) * 2u));
         }
     }
     const uint8_t flags = static_cast<uint8_t>(
-        (record_taps ? 1u : 0u) | (record_verify_history ? 2u : 0u) | (is_paged ? 4u : 0u) |
+        (has_forward_flag(spec.flags, k_fwd_record_taps) ? 1u : 0u) |
+        (has_forward_flag(spec.flags, k_fwd_record_verify_history) ? 2u : 0u) | 4u |
         ((state_ != nullptr && state_->kv_resident_active()) ? 8u : 0u) |
-        (is_multi_slot ? 16u : 0u));
+        (spec.is_multi_slot ? 16u : 0u));
     const uint8_t step_kind =
-        static_cast<uint8_t>((!is_multi_slot && batch_bucket_slots <= 1 && m > 1)
+        static_cast<uint8_t>((!spec.is_multi_slot && spec.batch_bucket_slots <= 1 && spec.m > 1)
                                  ? nn::StepKind::solo_verify_only
                                  : nn::StepKind::linear_decode);
     const uint64_t family_bits =
         static_cast<uint64_t>(source_mode_mask) | (static_cast<uint64_t>(pos_mode) << 32u) |
-        (static_cast<uint64_t>(static_cast<uint16_t>(island + 1)) << 48u);
+        (static_cast<uint64_t>(static_cast<uint16_t>(spec.island + 1)) << 48u);
     return nn::StepKey{
-        .bucket_rows = static_cast<uint16_t>(m),
-        .bucket_slots = static_cast<uint16_t>(batch_bucket_slots),
+        .bucket_rows = static_cast<uint16_t>(spec.m),
+        .bucket_slots = static_cast<uint16_t>(spec.batch_bucket_slots),
         .head_kind = static_cast<uint8_t>(nn::StepHeadKind::dense_logits),
         .step_kind = step_kind,
         .kv_format = static_cast<uint8_t>(state_->kv_fmt),
@@ -607,62 +669,52 @@ const float* Model::run_step_impl(int m, bool allow_graph, bool record_verify_hi
             kv.compress_lens[0] = prev_comp_lens[i] + delta;
         }
         state_->slots.host_slot_pos[0] = pending_pos_ + m;
-        auto& recent = state_->slot_recent_tokens[0];
-        for (int32_t tok : pending_tokens_) {
-            recent.push_back(tok);
-            if (recent.size() > 8u) {
-                recent.erase(recent.begin());
-            }
-        }
+        push_recent_tokens(state_->slot_recent_tokens[0], pending_tokens_);
     };
 
     Stream s = stream_.get();
     StepIn* const step_in_dev = state_->step_in_ptr();
-    const auto make_run_cfg = [&](bool use_graph, const char* fb_reason) {
-        return models::StepRunConfig{
-            .stream = s,
-            .allow_graph = use_graph,
-            .graphs_enabled = cfg_.use_cuda_graphs,
-            .is_spec_metric = (m > 1),
-            .q8_workspace = q8_workspace_.data(),
-            .q8_workspace_bytes = q8_workspace_.bytes(),
-            .kv_resident = state_->kv_resident.get(),
-            .fallback_note_tag = "decode_graph_fallback",
-            .fallback_reason = fb_reason,
-        };
+    const ForwardFlags step_flags =
+        (record_taps ? k_fwd_record_taps : k_fwd_none) |
+        (record_verify_history ? k_fwd_record_verify_history : k_fwd_none);
+    const auto make_step_fargs = [&](int start_layer, int end_layer, ForwardFlags flags,
+                                     bool eager_host_engram) {
+        ForwardArgs fargs{};
+        fargs.tokens = m;
+        fargs.pos_base = pending_pos_;
+        fargs.slot_id = 0;
+        fargs.batch_bucket_slots = 1;
+        fargs.start_layer = start_layer;
+        fargs.end_layer = end_layer;
+        fargs.flags = flags | step_flags;
+        fargs.pos_dev = step_in_dev->pos.data();
+        fargs.pos_i64_dev = step_in_dev->pos64.data();
+        fargs.tok_dev = step_in_dev->tokens.data();
+        fargs.step_slots_dev = step_in_dev->slots.data();
+        fargs.image_mask_dev = step_in_dev->image_mask.data();
+        if (start_layer > 0 || end_layer >= 0) {
+            fargs.carry_x_dev = static_cast<__nv_bfloat16*>(state_->carry_x_dev.data());
+            fargs.carry_pre_dev = static_cast<float*>(state_->carry_pre_dev.data());
+        }
+        if (eager_host_engram) {
+            fargs.host_tokens = pending_tokens_;
+            fargs.prev_tokens = state_->slot_recent_tokens[0];
+        }
+        fargs.taps_out_dev = static_cast<__nv_bfloat16*>(state_->taps_dev.data());
+        fargs.logits_out_dev = has_forward_flag(flags, k_fwd_head)
+                                   ? static_cast<float*>(state_->logits_dev.data())
+                                   : nullptr;
+        return fargs;
     };
 
     if (can_graph && active_engrams.empty()) {
-        const nn::StepKey key =
-            make_step_key(m, record_taps, record_verify_history, -1, 1, true);
-        auto launch = [&]() {
-            state_->step_io.emit_mapped_in(step_in_dev, s);
-            nn::Ctx c = nn::Ctx::over(state_->scratch.data(), state_->scratch.capacity_bytes(), s,
-                                      {}, {q8_workspace_.data(), q8_workspace_.bytes()});
-            ForwardArgs fargs{};
-            fargs.tokens = m;
-            fargs.pos_base = pending_pos_;
-            fargs.slot_id = 0;
-            fargs.batch_bucket_slots = 1;
-            fargs.use_paged_block_table = true;
-            fargs.pos_dev = step_in_dev->pos.data();
-            fargs.pos_i64_dev = step_in_dev->pos64.data();
-            fargs.tok_dev = step_in_dev->tokens.data();
-            fargs.step_slots_dev = step_in_dev->slots.data();
-            fargs.image_mask_dev = step_in_dev->image_mask.data();
-            fargs.record_taps = record_taps;
-            fargs.record_verify_history = record_verify_history;
-            fargs.compute_logits = true;
-            fargs.allow_prompt_skip = false;
-            fargs.update_cache = true;
-            fargs.taps_out_dev = static_cast<__nv_bfloat16*>(state_->taps_dev.data());
-            fargs.logits_out_dev = static_cast<float*>(state_->logits_dev.data());
-            run_forward(c, *weights_, *state_, edit_plan_, cfg_.facts, cfg_.profile.precision.paths,
-                        fargs);
+        const nn::StepKey key = make_step_key({.m = m, .flags = step_flags});
+        const ForwardArgs fargs = make_step_fargs(0, -1, k_fwd_embed | k_fwd_head, false);
+        auto emit_step = [&](nn::Ctx& c) {
+            run_forward(c, *weights_, *state_, edit_plan_, cfg_.facts,
+                        cfg_.profile.precision.paths, fargs);
         };
-        (void)models::run_step_graph(step_graphs_, key,
-                                     make_run_cfg(true, "deepseek: step graph capture failed"),
-                                     state_->step_io, step_in_dev, state_->step_out_ptr(), launch);
+        (void)run_step_graphed(key, true, true, "deepseek: step graph capture failed", emit_step);
         advance_state_after_graph();
         return static_cast<const float*>(state_->logits_dev.data());
     } else if (can_graph && !active_engrams.empty() && islands_clean()) {
@@ -686,54 +738,22 @@ const float* Model::run_step_impl(int m, bool allow_graph, bool record_verify_hi
             state_->engram_worker.submit(std::move(job));
         }
 
-        auto run_island = [&](int island_id, int l0, int l1, bool do_embed, bool do_head,
-                              bool use_preuploaded) {
+        auto run_island = [&](int island_id, int l0, int l1, bool is_last) {
             const nn::StepKey key =
-                make_step_key(m, record_taps, record_verify_history, island_id, 1, true);
-            auto launch = [&]() {
-                if (island_id == 0) state_->step_io.emit_mapped_in(step_in_dev, s);
-                nn::Ctx c =
-                    nn::Ctx::over(state_->scratch.data(), state_->scratch.capacity_bytes(), s, {},
-                                  {q8_workspace_.data(), q8_workspace_.bytes()});
-                ForwardArgs fargs{};
-                fargs.tokens = m;
-                fargs.pos_base = pending_pos_;
-                fargs.slot_id = 0;
-                fargs.batch_bucket_slots = 1;
-                fargs.start_layer = l0;
-                fargs.end_layer = l1;
-                fargs.do_embed = do_embed;
-                fargs.do_head = do_head;
-                fargs.use_preuploaded_engram = use_preuploaded;
-                fargs.record_verify_history = record_verify_history;
-                fargs.use_paged_block_table = true;
-                fargs.pos_dev = step_in_dev->pos.data();
-                fargs.pos_i64_dev = step_in_dev->pos64.data();
-                fargs.tok_dev = step_in_dev->tokens.data();
-                fargs.step_slots_dev = step_in_dev->slots.data();
-                fargs.image_mask_dev = step_in_dev->image_mask.data();
-                fargs.carry_x_dev = static_cast<__nv_bfloat16*>(state_->carry_x_dev.data());
-                fargs.carry_pre_dev = static_cast<float*>(state_->carry_pre_dev.data());
-                fargs.record_taps = record_taps;
-                fargs.compute_logits = do_head;
-                fargs.allow_prompt_skip = false;
-                fargs.update_cache = true;
-                fargs.taps_out_dev = static_cast<__nv_bfloat16*>(state_->taps_dev.data());
-                fargs.logits_out_dev =
-                    do_head ? static_cast<float*>(state_->logits_dev.data()) : nullptr;
+                make_step_key({.m = m, .island = island_id, .flags = step_flags});
+            const ForwardFlags flags =
+                (island_id == 0 ? k_fwd_embed : k_fwd_preuploaded_engram) |
+                (is_last ? k_fwd_head : k_fwd_none);
+            const ForwardArgs fargs = make_step_fargs(l0, l1, flags, false);
+            auto emit_island = [&](nn::Ctx& c) {
                 run_forward(c, *weights_, *state_, edit_plan_, cfg_.facts,
                             cfg_.profile.precision.paths, fargs);
             };
-            const auto rcfg = make_run_cfg(true, "deepseek: island graph capture failed");
-            if (island_id == 0) {
-                (void)models::run_step_graph(step_graphs_, key, rcfg, state_->step_io, step_in_dev,
-                                             state_->step_out_ptr(), launch);
-            } else {
-                (void)models::run_step_graph(step_graphs_, key, rcfg, launch);
-            }
+            (void)run_step_graphed(key, true, island_id == 0,
+                                   "deepseek: island graph capture failed", emit_island);
         };
 
-        run_island(0, 0, active_engrams[0].layer_id, true, false, false);
+        run_island(0, 0, active_engrams[0].layer_id, false);
         for (std::size_t i = 0; i < active_engrams.size(); ++i) {
             const auto& eng = active_engrams[i];
             const auto& lw = weights_->layers[static_cast<std::size_t>(eng.layer_id)];
@@ -747,11 +767,11 @@ const float* Model::run_step_impl(int m, bool allow_graph, bool record_verify_hi
             state_->engram_stages[static_cast<std::size_t>(eng.stage_idx)].upload_async(
                 upload_bytes, state_->engram_copy_stream.get());
             state_->engram_ready_ev[i].record(state_->engram_copy_stream.get());
-            CUDA_CHECK(cudaStreamWaitEvent(s, state_->engram_ready_ev[i].get(), 0));
+            state_->engram_ready_ev[i].wait(s);
             const int l_end = (i + 1u < active_engrams.size()) ? active_engrams[i + 1u].layer_id
                                                                : weights_->cfg.num_layers;
             const bool is_last = (i + 1u == active_engrams.size());
-            run_island(static_cast<int>(i + 1u), eng.layer_id, l_end, false, is_last, true);
+            run_island(static_cast<int>(i + 1u), eng.layer_id, l_end, is_last);
             state_->engram_consumed_ev[i].record(s);
             state_->engram_consumed_armed[i] = true;
         }
@@ -760,45 +780,16 @@ const float* Model::run_step_impl(int m, bool allow_graph, bool record_verify_hi
         return static_cast<const float*>(state_->logits_dev.data());
     }
 
-    const nn::StepKey eager_key =
-        make_step_key(m, record_taps, record_verify_history, -1, 1, true);
-    auto eager_launch = [&]() {
-        state_->step_io.emit_mapped_in(step_in_dev, s);
-        nn::Ctx c = nn::Ctx::over(state_->scratch.data(), state_->scratch.capacity_bytes(), s, {},
-                                  {q8_workspace_.data(), q8_workspace_.bytes()});
-        ForwardArgs fargs{};
-        fargs.tokens = m;
-        fargs.pos_base = pending_pos_;
-        fargs.slot_id = 0;
-        fargs.batch_bucket_slots = 1;
-        fargs.use_paged_block_table = true;
-        fargs.pos_dev = step_in_dev->pos.data();
-        fargs.pos_i64_dev = step_in_dev->pos64.data();
-        fargs.tok_dev = step_in_dev->tokens.data();
-        fargs.step_slots_dev = step_in_dev->slots.data();
-        fargs.image_mask_dev = step_in_dev->image_mask.data();
-        fargs.host_tokens = pending_tokens_;
-        fargs.prev_tokens = state_->slot_recent_tokens[0];
-        fargs.record_taps = record_taps;
-        fargs.record_verify_history = record_verify_history;
-        fargs.compute_logits = true;
-        fargs.allow_prompt_skip = false;
-        fargs.update_cache = true;
-        fargs.taps_out_dev = static_cast<__nv_bfloat16*>(state_->taps_dev.data());
-        fargs.logits_out_dev = static_cast<float*>(state_->logits_dev.data());
+    const nn::StepKey eager_key = make_step_key({.m = m, .flags = step_flags});
+    const ForwardArgs eager_fargs = make_step_fargs(0, -1, k_fwd_embed | k_fwd_head, true);
+    auto emit_eager = [&](nn::Ctx& c) {
         run_forward(c, *weights_, *state_, edit_plan_, cfg_.facts, cfg_.profile.precision.paths,
-                    fargs);
+                    eager_fargs);
     };
-    (void)models::run_step_graph(step_graphs_, eager_key, make_run_cfg(false, "eager"),
-                                 state_->step_io, step_in_dev, state_->step_out_ptr(),
-                                 eager_launch);
+    (void)run_step_graphed(eager_key, false, true, "eager", emit_eager);
 
     state_->slots.host_slot_pos[0] = pending_pos_ + m;
-    auto& recent = state_->slot_recent_tokens[0];
-    for (int32_t tok : pending_tokens_) {
-        recent.push_back(tok);
-        if (recent.size() > 8u) recent.erase(recent.begin());
-    }
+    push_recent_tokens(state_->slot_recent_tokens[0], pending_tokens_);
     return static_cast<const float*>(state_->logits_dev.data());
 }
 
@@ -869,26 +860,20 @@ PrefillOut Model::prefill_layer_major(const PrefillRequest& req,
                                      sizeof(__nv_bfloat16));
         cuda::StreamDrain sb_drain(stream_.get());
 
-        h_prefill_mask_.assign(static_cast<std::size_t>(sb_n), 0u);
-        h_prefill_safe_toks_.assign(static_cast<std::size_t>(sb_n), 0);
-        for (int i = 0; i < sb_n; ++i) {
-            const int32_t t = req.tokens[static_cast<std::size_t>(sb_off + i)];
-            if (t < 0 || t == k_image_token_id) {
-                h_prefill_mask_[static_cast<std::size_t>(i)] = 1u;
-                h_prefill_safe_toks_[static_cast<std::size_t>(i)] = k_pad_token_id;
-            } else {
-                h_prefill_safe_toks_[static_cast<std::size_t>(i)] = t;
-            }
-        }
+        (void)sanitize_prompt_tokens(
+            req.tokens.subspan(static_cast<std::size_t>(sb_off), static_cast<std::size_t>(sb_n)),
+            h_prefill_safe_toks_, h_prefill_mask_);
         CUDA_CHECK(cudaMemcpyAsync(sb_mask_dev.data(), h_prefill_mask_.data(),
                                    static_cast<std::size_t>(sb_n), cudaMemcpyHostToDevice,
                                    stream_.get()));
 
         for (int off = 0; off < sb_n; off += chunk_tokens) {
             const int n = std::min(chunk_tokens, sb_n - off);
-            CUDA_CHECK(cudaMemcpyAsync(chunk_toks.data(), h_prefill_safe_toks_.data() + off,
-                                       static_cast<std::size_t>(n) * sizeof(int32_t),
-                                       cudaMemcpyHostToDevice, stream_.get()));
+            prefill_tok_ring_.upload(
+                static_cast<int32_t*>(chunk_toks.data()),
+                std::span<const int32_t>(h_prefill_safe_toks_.data() + off,
+                                         static_cast<std::size_t>(n)),
+                stream_.get(), "deepseek: prefill_layer_major token H2D fallback");
             nn::Ctx c_emb = nn::Ctx::over(state_->scratch.data(), state_->scratch.capacity_bytes(),
                                           stream_.get());
             nn::Embedding emb_op{.table = weights_->embed};
@@ -896,21 +881,9 @@ PrefillOut Model::prefill_layer_major(const PrefillRequest& req,
                            nn::Tensor<__nv_bfloat16>{static_cast<__nv_bfloat16*>(chunk_emb.data()),
                                                      n, hidden});
             if (!img_embs.empty()) {
-                const int chunk_beg = req.start_pos + sb_off + off;
-                const int chunk_end = chunk_beg + n;
-                for (const vision::EncodedImage& sl : img_embs) {
-                    const int lo = std::max(chunk_beg, sl.begin_pos);
-                    const int hi = std::min(chunk_end, sl.end_pos);
-                    if (lo >= hi) continue;
-                    const int count = hi - lo;
-                    const auto* src = static_cast<const __nv_bfloat16*>(sl.embeddings.data()) +
-                                      static_cast<std::size_t>(lo - sl.begin_pos) * hidden;
-                    auto* dst = static_cast<__nv_bfloat16*>(chunk_emb.data()) +
-                                static_cast<std::size_t>(lo - chunk_beg) * hidden;
-                    CUDA_CHECK(cudaMemcpyAsync(
-                        dst, src, static_cast<std::size_t>(count) * hidden * sizeof(uint16_t),
-                        cudaMemcpyDeviceToDevice, stream_.get()));
-                }
+                splice_vision_embeddings(img_embs, req.start_pos + sb_off + off, n, hidden,
+                                         static_cast<__nv_bfloat16*>(chunk_emb.data()),
+                                         stream_.get());
             }
             auto* dst_x = static_cast<__nv_bfloat16*>(carry_x.data()) +
                           static_cast<std::size_t>(off) * hc_count * hidden;
@@ -993,11 +966,7 @@ PrefillOut Model::prefill_layer_major(const PrefillRequest& req,
                 fargs.slot_id = slot_id;
                 fargs.start_layer = l;
                 fargs.end_layer = l + 1;
-                fargs.do_embed = false;
-                fargs.do_head = false;
-                fargs.skip_ffn = skip_ffn;
-                fargs.is_prefill = true;
-                fargs.use_paged_block_table = true;
+                fargs.flags = k_fwd_prefill | (skip_ffn ? k_fwd_skip_ffn : k_fwd_none);
                 fargs.image_mask_dev =
                     static_cast<const uint8_t*>(sb_mask_dev.data()) + static_cast<std::size_t>(off);
                 fargs.carry_x_dev = static_cast<__nv_bfloat16*>(carry_x.data()) +
@@ -1014,10 +983,6 @@ PrefillOut Model::prefill_layer_major(const PrefillRequest& req,
                 fargs.host_tokens = req.tokens.subspan(static_cast<std::size_t>(global_off),
                                                        static_cast<std::size_t>(n));
                 fargs.prev_tokens = prev_buf;
-                fargs.record_taps = false;
-                fargs.compute_logits = false;
-                fargs.allow_prompt_skip = false;
-                fargs.update_cache = true;
                 fargs.expert_freq_out = &layer_freq;
                 fargs.total_prompt_tokens = total;
                 fargs.chunk_prompt_offset = global_off;
@@ -1071,8 +1036,11 @@ PrefillOut Model::prefill_layer_major(const PrefillRequest& req,
             nn::LmHead head{.w = weights_->lm_head,
                             .facts = &cfg_.facts,
                             .paths = &cfg_.profile.precision.paths};
-            nn::Tensor<float> logits_t{slot_logits_dev, 1, cfg.vocab_size};
-            head.forward(ch, norm_in, logits_t);
+            emit_lm_head(ch, head, norm_in,
+                         LmHeadEmitArgs{
+                             .path = nn::HeadSamplePath::dense_logits,
+                             .logits_dev = slot_logits_dev,
+                         });
         }
 
         res.processed_tokens = sb_off + sb_n;
@@ -1081,12 +1049,7 @@ PrefillOut Model::prefill_layer_major(const PrefillRequest& req,
     auto& recent = state_->slot_recent_tokens[su];
     const int keep_from = std::max(0, total - 8);
     if (total >= 8) recent.clear();
-    for (int i = keep_from; i < total; ++i) {
-        recent.push_back(req.tokens[static_cast<std::size_t>(i)]);
-        if (recent.size() > 8u) {
-            recent.erase(recent.begin());
-        }
-    }
+    push_recent_tokens(recent, req.tokens.subspan(static_cast<std::size_t>(keep_from)));
     state_->slots.host_slot_pos[su] = req.start_pos + total;
     res.last_logits_dev = req.wants_logits ? slot_logits_dev : nullptr;
     return res;
@@ -1116,7 +1079,6 @@ PrefillOut Model::prefill_one(const PrefillRequest& req, spec::Drafter* drafter)
     if (req.start_pos == 0) state_->reset_slot(slot_id, stream_.get());
 
     const int full_end = req.start_pos + total;
-    const int needed_pages = math::ceil_div(full_end, state_->page_tokens);
     if (!req.page_ids.empty()) {
         const int need_map = max_page_id_in(req.page_ids) + 1;
         if (need_map > state_->mapped_kv_pages) {
@@ -1124,10 +1086,7 @@ PrefillOut Model::prefill_one(const PrefillRequest& req, spec::Drafter* drafter)
         }
         state_->set_slot_pages(slot_id, req.page_ids, stream_.get());
     } else {
-        if (needed_pages > state_->mapped_kv_pages) {
-            (void)grow_kv_pages(needed_pages, needed_pages);
-        }
-        state_->ensure_default_pages(slot_id, full_end, stream_.get());
+        ensure_slot_pages(slot_id, full_end, stream_.get());
     }
 
     const int hidden = weights_->cfg.hidden;
@@ -1231,22 +1190,10 @@ PrefillOut Model::prefill_one(const PrefillRequest& req, spec::Drafter* drafter)
 
         std::span<const int32_t> tok_span =
             req.tokens.subspan(static_cast<std::size_t>(off), static_cast<std::size_t>(n));
-        h_prefill_mask_.assign(static_cast<std::size_t>(n), 0u);
-        h_prefill_safe_toks_.assign(static_cast<std::size_t>(n), 0);
-        bool has_img_in_chunk = false;
-        for (int i = 0; i < n; ++i) {
-            const int32_t t = tok_span[static_cast<std::size_t>(i)];
-            if (t < 0 || t == k_image_token_id) {
-                h_prefill_mask_[static_cast<std::size_t>(i)] = 1u;
-                h_prefill_safe_toks_[static_cast<std::size_t>(i)] = k_pad_token_id;
-                has_img_in_chunk = true;
-            } else {
-                h_prefill_safe_toks_[static_cast<std::size_t>(i)] = t;
-            }
-        }
-        CUDA_CHECK(cudaMemcpyAsync(chunk_toks_dev, h_prefill_safe_toks_.data(),
-                                   static_cast<std::size_t>(n) * sizeof(int32_t),
-                                   cudaMemcpyHostToDevice, stream_.get()));
+        const bool has_img_in_chunk =
+            sanitize_prompt_tokens(tok_span, h_prefill_safe_toks_, h_prefill_mask_);
+        prefill_tok_ring_.upload(chunk_toks_dev, h_prefill_safe_toks_, stream_.get(),
+                                 "deepseek: prefill token H2D fallback");
         CUDA_CHECK(cudaMemcpyAsync(chunk_mask_dev, h_prefill_mask_.data(),
                                    static_cast<std::size_t>(n), cudaMemcpyHostToDevice,
                                    stream_.get()));
@@ -1258,20 +1205,8 @@ PrefillOut Model::prefill_one(const PrefillRequest& req, spec::Drafter* drafter)
             nn::Embedding emb_op{.table = weights_->embed};
             emb_op.forward(c_emb, chunk_toks_dev, n,
                            nn::Tensor<__nv_bfloat16>{chunk_emb_dev, n, hidden});
-            const int chunk_beg = req.start_pos + off;
-            const int chunk_end = chunk_beg + n;
-            for (const vision::EncodedImage& sl : img_embs) {
-                const int lo = std::max(chunk_beg, sl.begin_pos);
-                const int hi = std::min(chunk_end, sl.end_pos);
-                if (lo >= hi) continue;
-                const int count = hi - lo;
-                const auto* src = static_cast<const __nv_bfloat16*>(sl.embeddings.data()) +
-                                  static_cast<std::size_t>(lo - sl.begin_pos) * hidden;
-                auto* dst = chunk_emb_dev + static_cast<std::size_t>(lo - chunk_beg) * hidden;
-                CUDA_CHECK(cudaMemcpyAsync(
-                    dst, src, static_cast<std::size_t>(count) * hidden * sizeof(uint16_t),
-                    cudaMemcpyDeviceToDevice, stream_.get()));
-            }
+            splice_vision_embeddings(img_embs, req.start_pos + off, n, hidden, chunk_emb_dev,
+                                     stream_.get());
             emb_override = chunk_emb_dev;
         }
 
@@ -1282,18 +1217,14 @@ PrefillOut Model::prefill_one(const PrefillRequest& req, spec::Drafter* drafter)
         fargs.tokens = n;
         fargs.pos_base = req.start_pos + off;
         fargs.slot_id = slot_id;
-        fargs.is_prefill = true;
-        fargs.use_paged_block_table = true;
+        fargs.flags = k_fwd_embed | k_fwd_head | k_fwd_prefill | k_fwd_logits_last_row_only |
+                      ((req.record_taps && drafter != nullptr) ? k_fwd_record_taps : k_fwd_none) |
+                      (skip_chunk ? k_fwd_allow_prompt_skip : k_fwd_none);
         fargs.tok_dev = chunk_toks_dev;
         fargs.embed_override_dev = emb_override;
         fargs.image_mask_dev = chunk_mask_dev;
         fargs.host_tokens = tok_span;
         fargs.prev_tokens = state_->slot_recent_tokens[su];
-        fargs.record_taps = req.record_taps && drafter != nullptr;
-        fargs.compute_logits = is_last_chunk && req.wants_logits;
-        fargs.logits_last_row_only = true;
-        fargs.allow_prompt_skip = skip_chunk;
-        fargs.update_cache = true;
         fargs.taps_out_dev = chunk_taps_dev;
         fargs.logits_out_dev = (is_last_chunk && req.wants_logits) ? slot_logits_dev : nullptr;
 
@@ -1308,17 +1239,18 @@ PrefillOut Model::prefill_one(const PrefillRequest& req, spec::Drafter* drafter)
         }
 
         if (drafter != nullptr && req.record_taps) {
-            drafter->note_prompt(tok_span, reinterpret_cast<const uint16_t*>(chunk_taps_dev),
-                                 req.start_pos + off, stream_.get());
+            models::notify_drafter_prefill({
+                .drafter = drafter,
+                .tokens = tok_span,
+                .taps_dev = reinterpret_cast<const uint16_t*>(chunk_taps_dev),
+                .tap_row_elems = 3 * hidden,
+                .slot_id = slot_id,
+                .pos0 = req.start_pos + off,
+                .stream = stream_.get(),
+            });
         }
 
-        auto& recent = state_->slot_recent_tokens[su];
-        for (int32_t t : tok_span) {
-            recent.push_back(t);
-            if (recent.size() > 8u) {
-                recent.erase(recent.begin());
-            }
-        }
+        push_recent_tokens(state_->slot_recent_tokens[su], tok_span);
         state_->slots.host_slot_pos[su] = req.start_pos + off + n;
         res.processed_tokens = off + n;
     }

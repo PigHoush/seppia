@@ -1,4 +1,5 @@
 #include "models/deepseek/internal.h"
+#include "models/deepseek/dspark.h"
 
 #include "core/check.h"
 #include "core/math.h"
@@ -40,11 +41,7 @@ class DeepseekVerify final : public models::ModelVerify {
         if (sc.keep_rows < sc.verified_rows) {
             m_.state_->rollback_draft_checkpoint(0, sc.round_pos, sc.verified_rows, sc.keep_rows,
                                                  m_.stream_.get());
-            auto& recent = m_.state_->slot_recent_tokens[0];
-            for (int32_t tok : sc.batch_tokens) {
-                recent.push_back(tok);
-                if (recent.size() > 8u) recent.erase(recent.begin());
-            }
+            push_recent_tokens(m_.state_->slot_recent_tokens[0], sc.batch_tokens);
         } else {
             m_.state_->draft_ckpts[0].active = false;
         }

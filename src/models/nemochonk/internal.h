@@ -1,13 +1,13 @@
 #pragma once
 
 #include "cuda/arena.h"
-#include "cuda/dma.h"
+#include "cuda/buffer.h"
+#include "cuda/graph_cache.h"
 #include "cuda/heap.h"
 #include "cuda/l2_window.h"
-#include "cuda/buffer.h"
-#include "core/perf.h"
 #include "cuda/stream.h"
 #include "cuda/vmm.h"
+#include "core/perf.h"
 #include "kernels/attn/gqa_qsa.h"
 #include "kernels/dense/dense.h"
 #include "kernels/gdn/gdn.h"
@@ -16,37 +16,38 @@
 #include "kernels/moe/cache.h"
 #include "kernels/moe/moe.h"
 #include "models/common/elastic.h"
-#include "cuda/graph_cache.h"
-#include "nn/batch.h"
-#include "nn/dispatch.h"
 #include "models/common/kv_lifecycle.h"
 #include "models/common/kv_resident.h"
 #include "models/common/model.h"
-#include "nn/pruned_head.h"
+#include "models/common/prefill_stage.h"
 #include "models/common/registry.h"
-#include "nn/sampler.h"
-#include "spec/pending_commits.h"
-#include "spec/gate.h"
-#include "spec/verify.h"
-#include "moe/spill.h"
 #include "models/common/step.h"
 #include "models/common/warm.h"
 #include "models/nemochonk/arch.h"
 #include "models/nemochonk/kernels.h"
 #include "models/nemochonk/probe.h"
 #include "models/nemochonk/vision.h"
+#include "moe/spill.h"
+#include "nn/batch.h"
 #include "nn/ctx.h"
+#include "nn/dispatch.h"
 #include "nn/embedding.h"
 #include "nn/head.h"
 #include "nn/linear.h"
 #include "nn/mlp.h"
 #include "nn/moe.h"
 #include "nn/norm.h"
-#include "seppia/spec.h"
+#include "nn/pruned_head.h"
+#include "nn/sampler.h"
 #include "seppia/kv.h"
 #include "seppia/model_config.h"
+#include "seppia/spec.h"
 #include "seppia/weights.h"
 #include "seppia/weights_policy.h"
+#include "spec/gate.h"
+#include "spec/pending_commits.h"
+#include "spec/verify.h"
+#include "weights/io/checkpoint.h"
 
 #include <cuda_bf16.h>
 
@@ -55,13 +56,12 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
-#include <functional>
 #include <memory>
 #include <optional>
 #include <span>
 #include <string>
 #include <type_traits>
-#include <variant>
+#include <utility>
 #include <vector>
 
 namespace seppia::models::nemochonk {
@@ -123,13 +123,6 @@ struct StepInDev {
     int32_t active_slots = 1;
 };
 static_assert(std::is_trivially_copyable_v<StepInDev>);
-
-struct StepOutDev {
-    int32_t argmax_tokens[k_max_step_rows]{};
-    int32_t mtp_draft_tokens[k_max_decode_m]{};
-    seppia::kernels::TreeCommit tree_commit{};
-};
-static_assert(std::is_trivially_copyable_v<StepOutDev>);
 
 struct ProjSlice {
     int run_idx = 0;
@@ -250,47 +243,21 @@ struct Weights {
     uint64_t hash = 0;
 };
 
-struct PrefetchJoinScope {
-    Stream main_stream = nullptr;
-    cudaEvent_t done_event = nullptr;
-    bool armed = false;
-
-    void join() noexcept {
-        if (!armed) return;
-        armed = false;
-        if (main_stream != nullptr && done_event != nullptr) {
-            const cudaError_t err =
-                cudaStreamWaitEvent(static_cast<cudaStream_t>(main_stream), done_event, 0);
-            if (err != cudaSuccess) (void)cudaGetLastError();
-        }
-    }
-
-    ~PrefetchJoinScope() noexcept { join(); }
-
-    PrefetchJoinScope() = default;
-    PrefetchJoinScope(Stream s, cudaEvent_t ev) noexcept
-        : main_stream(s), done_event(ev), armed(s != nullptr && ev != nullptr) {}
-    PrefetchJoinScope(const PrefetchJoinScope&) = delete;
-    PrefetchJoinScope& operator=(const PrefetchJoinScope&) = delete;
-};
-
 struct LatentMoeFork {
     nn::Tensor<int32_t> idx_raw{};
     nn::Tensor<int32_t> idx_remap{};
     nn::Tensor<float> wts{};
     nn::Tensor<__nv_bfloat16> x_lat{};
     nn::Tensor<float> lat_out_f32{};
-    std::optional<PrefetchJoinScope> join_guard;
+    std::optional<cuda::StreamFork> fork;
     bool use_remapped_idx = false;
 };
 
 struct State {
     int num_dsa = 0;
     int num_gdp = 0;
-    bool kv_grow_active = false;
 
     cuda::Arena kv_fixed_arena;
-    cuda::DmaBatch park_dma;
 
     cuda::Arena gdp_arena;
     std::vector<float*> gdp_conv;
@@ -322,7 +289,6 @@ struct State {
     cuda::Arena slot_meta_arena;
     cuda::DeviceBuffer q8_workspace;
     int32_t* dev_batch_tokens = nullptr;
-    seppia::kernels::SlotInput* dev_batch_slots = nullptr;
     float* dev_batch_logits = nullptr;
     int batch_logits_rows = 0;
 
@@ -337,10 +303,6 @@ struct State {
     int32_t* dev_topk_ids = nullptr;
     float* dev_topk_vals = nullptr;
     seppia::kernels::head::Acceptance* dev_accept = nullptr;
-    void* head_scratch = nullptr;
-    std::size_t head_scratch_bytes = 0;
-    uint32_t* head_counters = nullptr;
-    std::size_t head_counter_bytes = 0;
     int32_t* dev_prop_tokens = nullptr;
     uint32_t* dev_bitmask = nullptr;
     int bitmask_words = 0;
@@ -357,6 +319,7 @@ struct State {
     cuda::Arena decode_scratch;
     cuda::Arena prefill_scratch;
     cuda::Arena prefill_io_arena;
+    models::PinnedTokenRing prefill_tok_ring;
     int32_t* prefill_tok_dev = nullptr;
     __nv_bfloat16* prefill_emb_dev = nullptr;
     __nv_bfloat16* prefill_y_dev = nullptr;
@@ -450,7 +413,6 @@ class Model final : public models::Model {
     const nn::PrunedHead& pruned_head() const noexcept { return pruned_head_; }
     const RuntimeConfig& runtime_cfg() const noexcept { return cfg_; }
     bool graphs_enabled() const noexcept { return graphs_enabled_; }
-    uint64_t step_graph_captures() const noexcept { return step_graph_captures_; }
     std::size_t step_graph_cache_size() const noexcept { return step_graphs_.size(); }  // dead-wiring-ok: test-hook
 
     nn::StepKey make_step_key(int bucket_rows, int bucket_slots, uint8_t head_kind,
@@ -487,41 +449,33 @@ class Model final : public models::Model {
     }
 
     spec::GqaCommitTarget make_gqa_commit_target() const noexcept {
-        return spec::GqaCommitTarget{
-            .format = kv_.format,
-            .num_full_layers = state_ != nullptr ? state_->num_dsa : 0,
-            .shape = seppia::kernels::attn::GqaShape{model_.q_heads, model_.kv_heads, model_.head_dim},
-            .kv_k = kv_.k_ptrs.data(),
-            .kv_v = kv_.v_ptrs.data(),
-            .kv_aux = kv_.aux_ptrs.data(),
-            .kv_k_sink = kv_.k_sink_ptrs.data(),
-            .kv_v_sink = kv_.v_sink_ptrs.data(),
-            .kv_k_win = kv_.k_win_ptrs.data(),
-            .kv_v_win = kv_.v_win_ptrs.data(),
-            .k_page_stride_bytes = static_cast<int64_t>(kv_.k_page_bytes),
-            .v_page_stride_bytes = static_cast<int64_t>(kv_.v_page_bytes),
-            .aux_page_stride_bytes = static_cast<int64_t>(kv_.aux_page_bytes),
-            .win_slot_stride_bytes = static_cast<int64_t>(kv_.win_slot_stride_bytes),
-        };
+        return kv_.gqa_commit_target({}, {model_.q_heads, model_.kv_heads, model_.head_dim});
+    }
+
+    const int32_t* slot0_block_table() const noexcept {
+        if (!state_->batch_pool_initialized || slots_.dev_block_tables == nullptr ||
+            slots_.max_pages_per_slot <= 0 || slots_.host_slot_pages.empty() ||
+            slots_.host_slot_pages[0].empty()) {
+            return nullptr;
+        }
+        return slots_.dev_block_tables;
     }
 
     int ensure_wide_verify_ready(int want_tokens);
     void flush_pending_gdp_if_needed(Stream s);
-    void invalidate_step_graphs() noexcept {
-        step_graphs_.clear(stream_.get());
-    }
+    void invalidate_step_graphs() noexcept { step_graphs_.clear(stream_.get()); }
 
     void emit_step_body(nn::Ctx& c, const nn::StepKey& key, int rows, int pos0,
                         const int64_t* pos_dev, const int32_t* tok_dev,
-                        const __nv_bfloat16* embed_override, const seppia::kernels::SlotInput* slots_dev,
-                        int bucket_slots, bool is_prefill, bool defer_gdp,
-                        const int32_t* block_table, int max_pages, float* logits_out,
-                        __nv_bfloat16* y_final_out, int slot_id = 0,
+                        const __nv_bfloat16* embed_override,
+                        const seppia::kernels::SlotInput* slots_dev, int bucket_slots,
+                        bool is_prefill, bool defer_gdp, const int32_t* block_table, int max_pages,
+                        float* logits_out, __nv_bfloat16* y_final_out, int slot_id = 0,
                         __nv_bfloat16* taps_out = nullptr,
                         const seppia::kernels::TreeSpec* tree_spec_dev = nullptr);
 
-    void run_or_replay_step(const nn::StepKey& key, bool emit_step_io,
-                            FunctionRef<void(nn::Ctx&)> emit);
+    cuda::GraphOutcome run_step_graphed(const nn::StepKey& key, bool allow_graph,
+                                        bool emit_step_io, FunctionRef<void(nn::Ctx&)> emit);
 
     void stage_step_in(Stream s);
 
@@ -545,7 +499,7 @@ class Model final : public models::Model {
                              int initial_kv_pages, int checkpoint_slots,
                              int max_verify_rows = 0);
     void ensure_mapped_ctx(int needed_tokens, Stream s);
-    std::size_t measure_prefill_scratch_bytes(int target) const;
+    std::size_t measure_prefill_scratch_bytes(int target);
     void ensure_prefill_scratch(int chunk_tokens);
     void measure_and_alloc_decode_scratch();
     void embed_tokens_to_bf16(nn::Ctx& c, const int32_t* tok_dev,
@@ -593,7 +547,7 @@ class Model final : public models::Model {
     models::KvSlots slots_;
     mutable nn::SlotSampler sampler_;
     nn::PrunedHead pruned_head_;
-    models::StepIo<StepInDev, StepOutDev> step_io_;
+    models::StepIo<StepInDev, int32_t> step_io_;
     std::unique_ptr<State> state_;
     spec::Drafter* drafter_ = nullptr;
     spec::DraftCostModel solo_draft_cost_{};
@@ -604,7 +558,18 @@ class Model final : public models::Model {
     std::array<int, 8> verify_widths_{1, 2, 3, 4, 5, 6, 7, 8};
     models::MoeTier moe_tier_{};
     cuda::GraphCache<nn::StepKey> step_graphs_{2 * k_step_graph_cache_cap};
-    uint64_t step_graph_captures_ = 0;
 };
+
+std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfig& model,
+                                      Stream stream);
+bool can_stack_same_storage(const weights::Dense& a, const weights::Dense& b) noexcept;
+StackedProjGroup build_stacked_proj_group(
+    cuda::Heap& heap, const std::vector<std::pair<weights::Dense, bool>>& items,
+    const std::vector<std::vector<uint8_t>>& mxfp8_linear_scales, Stream stream);
+
+void clear_slot_gdp_state(State& st, const ArchConfig& arch, int slot_id, Stream stream);
+void copy_slot_gdp_state(State& st, const ArchConfig& arch, int dst_slot, int src_slot,
+                         Stream stream);
+std::size_t slot_gdp_bytes(const ArchConfig& arch) noexcept;
 
 }  // namespace seppia::models::nemochonk

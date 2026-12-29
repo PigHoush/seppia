@@ -9,7 +9,6 @@
 #include "models/common/registry.h"
 #include "weights/layout.h"
 #include "models/deepseek/arch.h"
-#include "models/deepseek/expert_layout.h"
 #include "models/deepseek/names.h"
 #include "models/deepseek/probe.h"
 #include "models/deepseek/prompt.h"

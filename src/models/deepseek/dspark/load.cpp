@@ -1,4 +1,5 @@
 #include "models/deepseek/dspark.h"
+#include "models/deepseek/internal.h"
 
 #include "core/check.h"
 #include "weights/io/checkpoint.h"
@@ -39,6 +40,12 @@
 #include <vector>
 
 namespace seppia::models::deepseek {
+
+DSparkWeights::DSparkWeights() = default;
+DSparkWeights::~DSparkWeights() noexcept = default;
+DSparkWeights::DSparkWeights(DSparkWeights&&) noexcept = default;
+DSparkWeights& DSparkWeights::operator=(DSparkWeights&&) noexcept = default;
+
 namespace {
 std::size_t dspark_scratch_bytes(const DSparkWeights& w) noexcept {
     const std::size_t h = static_cast<std::size_t>(w.hidden);

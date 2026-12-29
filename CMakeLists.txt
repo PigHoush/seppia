@@ -1042,12 +1042,11 @@ if(SEPPIA_ENABLE_CUDA)
 
   seppia_static_library(seppia_model_nemochonk
     src/models/nemochonk/batch.cpp
-    src/models/nemochonk/decode.cpp
+    src/models/nemochonk/forward.cpp
     src/models/nemochonk/load.cpp
     src/models/nemochonk/mtp/forward.cpp
     src/models/nemochonk/mtp/load.cpp
     src/models/nemochonk/nemochonk.cpp
-    src/models/nemochonk/prefill.cpp
     src/models/nemochonk/spec.cpp
     src/models/nemochonk/state.cpp
     src/models/nemochonk/vision.cpp

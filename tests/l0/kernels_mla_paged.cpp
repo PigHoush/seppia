@@ -11,7 +11,6 @@
 #include "models/common/registry.h"
 #include "models/deepseek/arch.h"
 #include "models/deepseek/internal.h"
-#include "models/deepseek/state.h"
 #include "nn/ctx.h"
 #include "seppia/spec.h"
 #include "seppia/gpu.h"

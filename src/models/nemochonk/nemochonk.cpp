@@ -6,11 +6,9 @@
 #include "core/math.h"
 #include "models/common/registry.h"
 #include "models/nemochonk/internal.h"
-#include "spec/dflash2/config.h"
-#include "models/nemochonk/load.h"
 #include "models/nemochonk/mtp.h"
-#include "models/nemochonk/state.h"
 #include "models/nemochonk/vision.h"
+#include "spec/dflash2/config.h"
 
 #include <cuda_runtime.h>
 
@@ -174,6 +172,7 @@ Model::~Model() noexcept {
         weights_->spill_moe->abort();
     }
     if (state_ != nullptr) {
+        state_->prefill_tok_ring.teardown();
         if (state_->prefetch_stream_.get() != nullptr) {
             cuda::drain_teardown(state_->prefetch_stream_.get());
         }

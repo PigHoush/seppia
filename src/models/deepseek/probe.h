@@ -2,6 +2,7 @@
 
 #include "models/common/registry.h"
 #include "models/deepseek/arch.h"
+#include "seppia/weights.h"
 #include "vision/layout.h"
 
 #include <filesystem>
@@ -9,6 +10,28 @@
 #include <vector>
 
 namespace seppia::models::deepseek {
+
+struct LayerTensorMap;
+
+struct LayerExpertMeta {
+    const weights::checkpoint::TensorInfo* w13_ti = nullptr;
+    const weights::checkpoint::TensorInfo* w1_ti = nullptr;
+    const weights::checkpoint::TensorInfo* w3_ti = nullptr;
+    const weights::checkpoint::TensorInfo* w2_ti = nullptr;
+    const weights::checkpoint::TensorInfo* w13_scale_ti = nullptr;
+    const weights::checkpoint::TensorInfo* w13_factor_ti = nullptr;
+    const weights::checkpoint::TensorInfo* w2_scale_ti = nullptr;
+    const weights::checkpoint::TensorInfo* w2_factor_ti = nullptr;
+    weights::QuantFormat w13_fmt = weights::QuantFormat::bf16;
+    weights::QuantFormat w2_fmt = weights::QuantFormat::bf16;
+    mem::LayerExpertFootprint layout{};
+};
+
+LayerExpertMeta probe_layer_experts(const weights::checkpoint::Bundle& b,
+                                      const LayerTensorMap& tm, const ModelConfig& cfg, int layer);
+mem::LayerExpertPlan expert_binding(const mem::MemoryPlan& plan,
+                                    const mem::LayerExpertFootprint& layer,
+                                    std::size_t layer_count);
 
 spec::Kind native_drafter(const weights::checkpoint::Bundle& bundle, const ModelConfig& model);
 

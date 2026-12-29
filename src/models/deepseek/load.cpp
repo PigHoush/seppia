@@ -1,4 +1,5 @@
-#include "models/deepseek/load.h"
+#include "models/deepseek/internal.h"
+#include "models/deepseek/names.h"
 #include "models/deepseek/probe.h"
 
 #include "core/check.h"
@@ -18,7 +19,6 @@
 #include "models/common/loader.h"
 #include "weights/nvfp4_reorder.h"
 #include "weights/layout.h"
-#include "models/deepseek/expert_layout.h"
 
 #include <cuda_runtime.h>
 #include <nlohmann/json.hpp>
@@ -52,12 +52,6 @@ void* alloc_zeroed(models::Loader& loader, std::size_t bytes) {
     void* dst = loader.heap().alloc(bytes, weights::k_align_bytes);
     CUDA_CHECK(cudaMemsetAsync(dst, 0, bytes, loader.stream()));
     return dst;
-}
-
-std::size_t tensor_numel(const weights::checkpoint::TensorInfo& ti) noexcept {
-    std::size_t n = 1;
-    for (int64_t d : ti.shape) n *= static_cast<std::size_t>(d > 0 ? d : 0);
-    return n;
 }
 
 std::vector<float> read_tensor_f32(const weights::checkpoint::Bundle& b, const std::string& name,
@@ -248,7 +242,7 @@ weights::Dense load_dense(models::Loader& loader, const TensorSlot& slot, int ro
         d.format = weights::QuantFormat::nvfp4;
         d.data = loader.raw_upload(*ti);
         if (sc_ti != nullptr) d.scales = loader.raw_upload(*sc_ti);
-        const auto fvals = read_tensor_f32(b, slot.factor, tensor_numel(*fac_ti));
+        const auto fvals = read_tensor_f32(b, slot.factor, fac_ti->numel());
         if (!fvals.empty()) d.global_scale = fvals[0];
         if (!slot.input_scale.empty()) {
             const weights::checkpoint::TensorInfo* in_ti = b.find(slot.input_scale);
@@ -393,7 +387,7 @@ weights::Expert load_experts_resident(models::Loader& loader, const LayerExpertM
         wptr = loader.raw_upload(*ti);
         if (sti != nullptr) sptr = loader.raw_upload(*sti);
         if (fti != nullptr) {
-            const auto fv = read_tensor_f32(b, fti->name, tensor_numel(*fti));
+            const auto fv = read_tensor_f32(b, fti->name, fti->numel());
             fptr = loader.upload_f32(fv);
         }
     };
@@ -582,7 +576,7 @@ std::unique_ptr<LoadedWeights> load_weights(const RuntimeConfig& cfg, const Sche
             lw.expert_lora = loader.load_experts_lora(l, out->cfg.inter_size, d);
         }
 
-        expert_metas[static_cast<std::size_t>(l)] = inspect_layer_experts(bundle, tm, out->cfg, l);
+        expert_metas[static_cast<std::size_t>(l)] = probe_layer_experts(bundle, tm, out->cfg, l);
 
         if (is_eng && !tm.engram_table_shards.empty()) {
             EngramHashConfig hcfg{};

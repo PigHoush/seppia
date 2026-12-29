@@ -21,17 +21,6 @@
 #include <vector>
 
 namespace seppia::models::nemochonk {
-namespace {
-
-const int32_t* slot0_block_table_of(const State& st, const models::KvSlots& slots) noexcept {
-    if (!st.batch_pool_initialized || slots.host_slot_pages.empty() ||
-        slots.host_slot_pages[0].empty()) {
-        return nullptr;
-    }
-    return slots.dev_block_tables;
-}
-
-}  // namespace
 
 class NemochonkVerify final : public models::ModelVerify {
   public:
@@ -105,7 +94,7 @@ class NemochonkVerify final : public models::ModelVerify {
             }
         }
 
-        const int32_t* const bt = slot0_block_table_of(st, m_.slots());
+        const int32_t* const bt = m_.slot0_block_table();
         const bool sparse = (req.pos + rows > m_.config().indexer_budget);
         const bool defer_gdp = (rows > 1);
         const bool record_dflash_taps =
@@ -144,8 +133,7 @@ class NemochonkVerify final : public models::ModelVerify {
         const int32_t* const tok_dev =
             is_tree ? st.dev_tree_spec->tokens : st.step_in_dev->tokens;
 
-        const uint64_t caps_before = m_.step_graph_captures();
-        const auto emit_verify = [&](nn::Ctx& c) {
+        auto emit_verify = [&](nn::Ctx& c) {
             m_.emit_step_body(c, key, rows, req.pos, st.step_in_dev->pos, tok_dev,
                               m_.weights().embed_on_host ? st.dev_embed_stage : nullptr, nullptr, 1,
                               false, defer_gdp, bt,
@@ -153,11 +141,12 @@ class NemochonkVerify final : public models::ModelVerify {
                               st.dev_y_final, 0, record_dflash_taps ? st.dev_taps : nullptr,
                               is_tree ? st.dev_tree_spec : nullptr);
         };
-        m_.run_or_replay_step(key, use_step_io, emit_verify);
+        const cuda::GraphOutcome replay =
+            m_.run_step_graphed(key, true, use_step_io, emit_verify);
 
         spec::VerifyStepOutcome out{};
         out.verified_rows = rows;
-        out.was_graph_capture = (m_.step_graph_captures() != caps_before);
+        out.was_graph_capture = (replay.status == cuda::GraphReplay::captured);
         out.is_tree_actual = is_tree;
         out.rng_counter_after = req.rng.counter;
         out.taps_dev =
@@ -307,7 +296,7 @@ class NemochonkVerify final : public models::ModelVerify {
     void commit_or_rollback(const spec::StateCommit& sc) override {
         State& st = m_.state_mut();
         const Stream s = m_.stream();
-        const int32_t* const bt = slot0_block_table_of(st, m_.slots());
+        const int32_t* const bt = m_.slot0_block_table();
         const int max_pages = bt != nullptr ? m_.slots().max_pages_per_slot : 0;
 
         if (sc.verified_rows > 1 && st.num_gdp > 0) {
