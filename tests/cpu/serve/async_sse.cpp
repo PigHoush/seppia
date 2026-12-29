@@ -77,15 +77,12 @@ class ControlledEngine final : public Engine {
     bool has_vision() const noexcept override { return false; }
     LiveStats live_stats() const override { return LiveStats{}; }
 
-    GenerateStats generate(
-        const Prompt& prompt, int max_new_tokens, const Sampling&, std::span<const int32_t>,
-        const std::function<bool(std::span<const int32_t>)>& on_tokens, CancelToken cancel = {},
-        const std::function<void(int, int)>& on_prefill = {},
-        const std::function<void(std::span<const TokenLogprob>)>& = {},
-        const std::function<void(int, int)>& = {}) override {
+    GenerateStats generate(const Prompt& prompt, int max_new_tokens, const Sampling&,
+                           std::span<const int32_t>, TokenStream& stream,
+                           CancelToken cancel = {}) override {
         GenerateStats st{};
         st.prompt_tokens = static_cast<int>(prompt.ids.size());
-        if (on_prefill) on_prefill(0, st.prompt_tokens);
+        stream.on_prefill(0, st.prompt_tokens);
 
         {
             std::lock_guard lk(mu_);
@@ -98,7 +95,7 @@ class ControlledEngine final : public Engine {
         int emitted = 0;
         if (emit_limit > 0 && !cancel.is_requested()) {
             const int32_t tok = reply_ids_[0];
-            if (!on_tokens(std::span<const int32_t>(&tok, 1))) {
+            if (!stream.on_tokens(std::span<const int32_t>(&tok, 1))) {
                 st.generated_tokens = 1;
                 st.finish = FinishReason::cancelled;
                 record_outcome(true);
@@ -129,7 +126,7 @@ class ControlledEngine final : public Engine {
                 return st;
             }
             const int32_t tok = reply_ids_[static_cast<std::size_t>(i)];
-            if (!on_tokens(std::span<const int32_t>(&tok, 1))) {
+            if (!stream.on_tokens(std::span<const int32_t>(&tok, 1))) {
                 st.generated_tokens = i + 1;
                 st.finish = FinishReason::cancelled;
                 record_outcome(true);
@@ -476,15 +473,12 @@ class LatchEngine final : public Engine {
         return st;
     }
 
-    GenerateStats generate(
-        const Prompt& prompt, int max_new_tokens, const Sampling& sampling,
-        std::span<const int32_t> stop_ids,
-        const std::function<bool(std::span<const int32_t>)>& on_tokens, CancelToken cancel,
-        const std::function<void(int, int)>& on_prefill,
-        const std::function<void(std::span<const TokenLogprob>)>&,
-        const std::function<void(int, int)>&) override {
-        if (on_prefill) on_prefill(0, 0);
-        return fn_(prompt, max_new_tokens, sampling, stop_ids, on_tokens, cancel);
+    GenerateStats generate(const Prompt& prompt, int max_new_tokens, const Sampling& sampling,
+                           std::span<const int32_t> stop_ids, TokenStream& stream,
+                           CancelToken cancel) override {
+        stream.on_prefill(0, 0);
+        return fn_(prompt, max_new_tokens, sampling, stop_ids,
+                   [&](std::span<const int32_t> t) { return stream.on_tokens(t); }, cancel);
     }
 
   private:

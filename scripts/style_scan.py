@@ -147,6 +147,7 @@ SHARED_FAMILY_DIRS: tuple[str, ...] = (
     "src/weights/",
     "src/models/common/",
     "src/nn/",
+    "src/moe/",
     "src/kernels/",
     "src/lora/",
     "src/text/",
@@ -459,7 +460,7 @@ def build_slices(root: Path) -> list[tuple[str, tuple[str, ...]]]:
     pfx = "native/" if (root / "native" / "src").is_dir() else ""
     return [
         ("1_kernels", (f"{pfx}src/kernels/",)),
-        ("2_models_nn_text", (f"{pfx}src/models/", f"{pfx}src/spec/", f"{pfx}src/vision/", f"{pfx}src/nn/", f"{pfx}src/lora/", f"{pfx}src/text/")),
+        ("2_models_nn_text", (f"{pfx}src/models/", f"{pfx}src/spec/", f"{pfx}src/vision/", f"{pfx}src/nn/", f"{pfx}src/moe/", f"{pfx}src/lora/", f"{pfx}src/text/")),
         (
             "3_core_engine_cli",
             (

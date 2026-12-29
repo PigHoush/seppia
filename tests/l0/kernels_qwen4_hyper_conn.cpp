@@ -30,7 +30,7 @@
 
 using namespace seppia;
 using namespace seppia::test::l0;
-namespace moe = seppia::kernels::moe;
+namespace kmoe = seppia::kernels::moe;
 namespace dense = seppia::kernels::dense;
 namespace q4 = seppia::models::qwen4;
 namespace q4k = seppia::models::qwen4::kernels;
@@ -74,7 +74,7 @@ bool test_sh9_hc_post_combine_pdl_and_graph_parity(const GpuContext& ctx, Rng& r
     constexpr int k_experts = 16;
     constexpr int k_top_k = 4;
     constexpr int k_hc = 4;
-    constexpr moe::Shape sh{k_hidden, k_inter, k_experts, k_top_k, false};
+    constexpr kmoe::Shape sh{k_hidden, k_inter, k_experts, k_top_k, false};
     const Stream stream = ctx.stream.get();
 
     const auto iq_sp = weights::format_spec(weights::QuantFormat::iq4_xs);
@@ -85,10 +85,10 @@ bool test_sh9_hc_post_combine_pdl_and_graph_parity(const GpuContext& ctx, Rng& r
     for (auto& b : h_w13) b = static_cast<uint8_t>(rng.uniform(1, 250));
     for (auto& b : h_w2) b = static_cast<uint8_t>(rng.uniform(1, 250));
     DeviceArray<uint8_t> d_w13(h_w13), d_w2(h_w2);
-    moe::repack_s8tc_inplace(d_w13.get(), k_experts, 2 * k_inter, k_hidden,
-                             weights::QuantFormat::iq4_xs, stream);
-    moe::repack_s8tc_inplace(d_w2.get(), k_experts, k_hidden, k_inter,
-                             weights::QuantFormat::iq4_xs, stream);
+    kmoe::repack_s8tc_inplace(d_w13.get(), k_experts, 2 * k_inter, k_hidden,
+                              weights::QuantFormat::iq4_xs, stream);
+    kmoe::repack_s8tc_inplace(d_w2.get(), k_experts, k_hidden, k_inter,
+                              weights::QuantFormat::iq4_xs, stream);
 
     weights::Expert ex{};
     ex.w13 = d_w13.get();
@@ -138,9 +138,9 @@ bool test_sh9_hc_post_combine_pdl_and_graph_parity(const GpuContext& ctx, Rng& r
                 DeviceArray<float> d_inj(inj), d_nw(nw), d_wts(wts);
                 DeviceArray<int32_t> d_idx(idx);
                 DeviceArray<uint16_t> d_sh_out(sz(m, k_hidden));
-                const std::size_t ws_b = moe::s8tc_decode_scratch_bytes(m, sh, k_inter);
+                const std::size_t ws_b = kmoe::s8tc_decode_scratch_bytes(m, sh, k_inter);
                 DeviceArray<uint8_t> d_ws(ws_b);
-                const moe::Workspace ws{d_ws.get(), d_ws.bytes(), nullptr, 0};
+                const kmoe::Workspace ws{d_ws.get(), d_ws.bytes(), nullptr, 0};
 
                 TestQ8Workspace q8_ws(stream);
                 if (x_q8_ready) {
@@ -149,14 +149,14 @@ bool test_sh9_hc_post_combine_pdl_and_graph_parity(const GpuContext& ctx, Rng& r
                 const auto q8 =
                     x_q8_ready ? dense::q8_1_scratch(q8_ws.view(), 0) : dense::Q8Scratch{};
 
-                auto run_chain = [&](const moe::LaunchConfig& pol,
+                auto run_chain = [&](const kmoe::LaunchConfig& pol,
                                      DeviceArray<uint16_t>& hc_st,
                                      DeviceArray<uint16_t>& hc_n) {
                     d_ws.poison(0xFF, stream);
                     d_sh_out.poison(0xFF, stream);
-                    moe::SharedExpert shared{
+                    kmoe::SharedExpert shared{
                         .gate = wg, .up = wu, .down = wd, .out_bf16 = d_sh_out.get()};
-                    const float* slots = moe::up_down_s8tc_slots(
+                    const float* slots = kmoe::up_down_s8tc_slots(
                         dx.get(), m, d_idx.get(), d_wts.get(), ex, ws, pol, stream, sh, nullptr,
                         x_q8_ready ? q8.qs : nullptr, x_q8_ready ? q8.ds : nullptr, &shared);
                     q4k::hc_post_combine_moe_slots(
@@ -183,9 +183,9 @@ bool test_sh9_hc_post_combine_pdl_and_graph_parity(const GpuContext& ctx, Rng& r
                 DeviceArray<uint16_t> hc_gr(to_bf16(hc0)), hn_gr(sz(m, k_hc * k_hidden));
                 cuda::Graph gr;
                 gr.capture(stream, [&] {
-                    moe::SharedExpert shared{
+                    kmoe::SharedExpert shared{
                         .gate = wg, .up = wu, .down = wd, .out_bf16 = d_sh_out.get()};
-                    const float* slots = moe::up_down_s8tc_slots(
+                    const float* slots = kmoe::up_down_s8tc_slots(
                         dx.get(), m, d_idx.get(), d_wts.get(), ex, ws, pol_graph, stream, sh,
                         nullptr, x_q8_ready ? q8.qs : nullptr, x_q8_ready ? q8.ds : nullptr,
                         &shared);

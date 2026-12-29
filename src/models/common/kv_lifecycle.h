@@ -9,8 +9,8 @@
 #include "models/common/elastic.h"
 #include "models/common/kv_resident.h"
 #include "models/common/model.h"
+#include "moe/spill.h"
 #include "nn/sampler.h"
-#include "models/common/spill_moe.h"
 #include "seppia/spec.h"
 #include "seppia/kv.h"
 #include "seppia/types.h"
@@ -30,8 +30,8 @@ class Drafter;
 namespace seppia::models {
 
 struct ElasticKvArgs {
-    MoeCache* moe_cache = nullptr;
-    SpillMoe* spill_moe = nullptr;
+    moe::MoeCache* moe_cache = nullptr;
+    moe::SpillMoe* spill_moe = nullptr;
     Model* model = nullptr;
     spec::Drafter* drafter = nullptr;
     Stream stream = nullptr;

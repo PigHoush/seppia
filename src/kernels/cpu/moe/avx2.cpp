@@ -1,4 +1,4 @@
-#include "models/common/spill/cpu.h"
+#include "kernels/cpu/moe/quant.h"
 
 #include "core/convert.h"
 
@@ -13,7 +13,7 @@
 #include <cstring>
 #include <limits>
 
-namespace seppia::models::detail {
+namespace seppia::kernels::cpu::moe {
 namespace {
 
 constexpr std::size_t k_prefetch_ahead_bytes = 272;
@@ -660,6 +660,6 @@ void fused_sqrelu_mxfp4_col_g32_avx2(const uint8_t* w1_e, const uint8_t* w2_e, i
     }
 }
 
-}  // namespace seppia::models::detail
+}  // namespace seppia::kernels::cpu::moe
 
 #endif

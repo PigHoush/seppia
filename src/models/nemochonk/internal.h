@@ -27,7 +27,7 @@
 #include "spec/pending_commits.h"
 #include "spec/gate.h"
 #include "spec/verify.h"
-#include "models/common/spill_moe.h"
+#include "moe/spill.h"
 #include "models/common/step_graph.h"
 #include "models/nemochonk/arch.h"
 #include "models/nemochonk/kernels.h"
@@ -227,8 +227,8 @@ struct Weights {
     cuda::PinnedHost embed_pinned;
     EmbedResidency embed_residency = EmbedResidency::vram;
     std::vector<cuda::PinnedHost> moe_pinned;
-    std::unique_ptr<SpillMoe> spill_moe;
-    models::MoeCache moe_cache;
+    std::unique_ptr<moe::SpillMoe> spill_moe;
+    moe::MoeCache moe_cache;
     int mtp_spill_index = -1;
     std::filesystem::path mtp_spill_source_path;
     int moe_host_layers = 0;
@@ -389,7 +389,7 @@ struct State {
     seppia::kernels::TreeCommit* dev_tree_commit = nullptr;
     int32_t* dev_tree_emitted = nullptr;
 
-    SpillMoe::PrefillScope* active_spill_prefill = nullptr;
+    moe::SpillMoe::PrefillScope* active_spill_prefill = nullptr;
     int pending_spill_settle_rows = 0;
 
     int cur_pos = 0;
@@ -519,13 +519,12 @@ class Model final : public models::Model {
     void bind_expert_dispatch(bool direct, bool trim_inactive = false) override {
         step_graphs_.bind_experts(direct, stream_.get(), trim_inactive);
     }
-    models::MoeCache* expert_cache() noexcept override {
+    moe::MoeCache* expert_cache() noexcept override {
         return weights_ ? &weights_->moe_cache : nullptr;
     }
-    ElasticCacheState elastic_cache_state() const noexcept override {
-        return weights_ ? models::summarize_elastic_cache_state(weights_->moe_cache,
-                                                               weights_->spill_moe.get())
-                        : ElasticCacheState{};
+    moe::CacheSummary cache_summary() const noexcept override {
+        return weights_ ? moe::summarize_cache(weights_->moe_cache, weights_->spill_moe.get())
+                        : moe::CacheSummary{};
     }
     int effective_prefill_chunk_tokens() const noexcept override {
         const int base = std::max(1, cfg_.profile.prefill_chunk_tokens);

@@ -48,16 +48,16 @@ void write_minimal_safetensors(const std::filesystem::path& p) {
 
 void test_rate_limiter_deterministic_clock() {
     int64_t now_ms = 1000;
-    serve::RateLimit rl(2, 100, [&] { return now_ms; });
-    SEPPIA_TEST_CHECK(rl.try_admit(40).allowed);
-    SEPPIA_TEST_CHECK(rl.try_admit(40).allowed);
-    const auto rej_rpm = rl.try_admit(10);
+    serve::RateLimit rl(2, 100);
+    SEPPIA_TEST_CHECK(rl.try_admit(40, now_ms).allowed);
+    SEPPIA_TEST_CHECK(rl.try_admit(40, now_ms).allowed);
+    const auto rej_rpm = rl.try_admit(10, now_ms);
     SEPPIA_TEST_CHECK(!rej_rpm.allowed);
     SEPPIA_TEST_CHECK(rej_rpm.retry_after_s >= 1);
 
     now_ms += 60000;
-    SEPPIA_TEST_CHECK(rl.try_admit(90).allowed);
-    const auto rej_tpm = rl.try_admit(20);
+    SEPPIA_TEST_CHECK(rl.try_admit(90, now_ms).allowed);
+    const auto rej_tpm = rl.try_admit(20, now_ms);
     SEPPIA_TEST_CHECK(!rej_tpm.allowed);
 }
 
@@ -516,18 +516,18 @@ void write_minimal_gguf(const std::filesystem::path& p) {
 void test_wave_r4_two_phase_rl_gguf_lora_concurrency_cache_409_and_max_batch() {
     {
         int64_t now_ms = 1000;
-        serve::RateLimit rl(2, 50, [&] { return now_ms; });
-        const auto rpm1 = rl.try_admit_rpm();
+        serve::RateLimit rl(2, 50);
+        const auto rpm1 = rl.try_admit_rpm(now_ms);
         SEPPIA_TEST_EQ(rpm1.status, serve::LimitStatus::ok);
-        const auto tpm1 = rl.try_admit_tpm(20);
+        const auto tpm1 = rl.try_admit_tpm(20, now_ms);
         SEPPIA_TEST_EQ(tpm1.status, serve::LimitStatus::ok);
 
-        const auto rpm2 = rl.try_admit_rpm();
+        const auto rpm2 = rl.try_admit_rpm(now_ms);
         SEPPIA_TEST_EQ(rpm2.status, serve::LimitStatus::ok);
-        const auto tpm_too_big = rl.try_admit_tpm(60);
+        const auto tpm_too_big = rl.try_admit_tpm(60, now_ms);
         SEPPIA_TEST_EQ(tpm_too_big.status, serve::LimitStatus::exceeds_tpm_limit);
 
-        const auto rpm3 = rl.try_admit_rpm();
+        const auto rpm3 = rl.try_admit_rpm(now_ms);
         SEPPIA_TEST_EQ(rpm3.status, serve::LimitStatus::rate_limited);
     }
 
@@ -784,13 +784,8 @@ void test_f4d_admin_lora_jail_sigterm_fast_cancel_zdr_and_bias_verify() {
                 if (throw_park_) throw std::runtime_error("disk full");
                 return 0;
             }
-            GenerateStats generate(const Prompt& p, int, const Sampling&,
-                                   std::span<const int32_t>,
-                                   const std::function<bool(std::span<const int32_t>)>&,
-                                   CancelToken cancel,
-                                   const std::function<void(int, int)>&,
-                                   const std::function<void(std::span<const TokenLogprob>)>&,
-                                   const std::function<void(int, int)>&) override {
+            GenerateStats generate(const Prompt& p, int, const Sampling&, std::span<const int32_t>,
+                                   TokenStream&, CancelToken cancel) override {
                 if (on_enter_) on_enter_();
                 const auto dl = std::chrono::steady_clock::now() + std::chrono::seconds(5);
                 while (!cancel.is_requested() && std::chrono::steady_clock::now() < dl) {
@@ -959,10 +954,10 @@ void test_f4d_admin_lora_jail_sigterm_fast_cancel_zdr_and_bias_verify() {
     // C02-15: RateLimit extreme custom clock delta has zero signed overflow UB.
     {
         int64_t t = std::numeric_limits<int64_t>::min() / 2;
-        serve::RateLimit rl(1, 10, [&] { return t; });
-        SEPPIA_TEST_CHECK(rl.try_admit(10).allowed);
+        serve::RateLimit rl(1, 10);
+        SEPPIA_TEST_CHECK(rl.try_admit(10, t).allowed);
         t = std::numeric_limits<int64_t>::max() / 2;
-        SEPPIA_TEST_CHECK(rl.try_admit(10).allowed);
+        SEPPIA_TEST_CHECK(rl.try_admit(10, t).allowed);
     }
 
     std::filesystem::remove_all(lora_root);

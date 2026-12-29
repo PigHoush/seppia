@@ -10,7 +10,7 @@
 #include "kernels/dense/dense.h"
 #include "kernels/norm/norm.h"
 #include "models/common/kv_resident.h"
-#include "models/common/spill_moe.h"
+#include "moe/spill.h"
 #include "nn/dispatch.h"
 #include "nn/head.h"
 #include "nn/pruned_head.h"
@@ -51,23 +51,6 @@ void prepare_decode(Model& runtime, int slots, bool fast_head, bool record_taps,
 void prepare_verify(Model& runtime, int slots, int rows, bool fast_head, bool record_taps,
                     bool use_tree, bool warm_dense = false);
 void prepare_solo(Model& runtime, int rows, FunctionRef<void(std::span<const int32_t>)> dispatch);
-
-class SpillWindow {
-  public:
-    SpillWindow(SpillMoe* spill, Stream stream, int* pending_settle_rows = nullptr);
-    ~SpillWindow() noexcept;
-    SpillWindow(const SpillWindow&) = delete;
-    SpillWindow& operator=(const SpillWindow&) = delete;
-
-    void commit(int next_pending_settle_rows = 0);
-
-  private:
-    SpillMoe* spill_ = nullptr;
-    Stream stream_ = nullptr;
-    int* pending_settle_rows_ = nullptr;
-    int uncaught_on_enter_ = 0;
-    bool committed_ = false;
-};
 
 namespace detail {
 
@@ -230,7 +213,7 @@ struct StepRunConfig {
     void* q8_workspace = nullptr;
     std::size_t q8_workspace_bytes = 0;
     KvResident* kv_resident = nullptr;
-    SpillMoe* spill_moe = nullptr;
+    moe::SpillMoe* spill_moe = nullptr;
     int* pending_spill_settle_rows = nullptr;
     int next_spill_settle_rows = 0;
     const char* fallback_note_tag = "decode_graph_fallback";
@@ -279,7 +262,7 @@ cuda::GraphOutcome run_step_graph(Cache& cache, const Key& key, const StepRunCon
     if (cfg.kv_resident != nullptr && cfg.kv_resident->is_active()) {
         cfg.kv_resident->wait_d2h_on_compute(cfg.stream);
     }
-    SpillWindow spill_window(cfg.spill_moe, cfg.stream, cfg.pending_spill_settle_rows);
+    moe::SpillWindow spill_window(cfg.spill_moe, cfg.stream, cfg.pending_spill_settle_rows);
     const cuda::GraphOutcome replay =
         detail::dispatch_step_graph(cache, key, cfg, std::forward<EmitFn>(emit_body));
     spill_window.commit(cfg.next_spill_settle_rows);
@@ -293,7 +276,7 @@ cuda::GraphOutcome run_step_graph(Cache& cache, const Key& key, const StepRunCon
     if (cfg.kv_resident != nullptr && cfg.kv_resident->is_active()) {
         cfg.kv_resident->wait_d2h_on_compute(cfg.stream);
     }
-    SpillWindow spill_window(cfg.spill_moe, cfg.stream, cfg.pending_spill_settle_rows);
+    moe::SpillWindow spill_window(cfg.spill_moe, cfg.stream, cfg.pending_spill_settle_rows);
     step_io.stage_in(in_dev, cfg.stream);
     const cuda::GraphOutcome replay =
         detail::dispatch_step_graph(cache, key, cfg, std::forward<EmitFn>(emit_body));
@@ -385,13 +368,8 @@ void emit_lm_head(nn::Ctx& c, const nn::LmHead& head, nn::Tensor<__nv_bfloat16> 
 
 class ModelVerify : public spec::VerifyModel {
   public:
-    explicit ModelVerify(Model& model, const std::vector<int32_t>* slot0_pages = nullptr,
-                         SpillMoe* spill_moe = nullptr,
-                         int* pending_spill_settle_rows = nullptr) noexcept
-        : model_(model),
-          slot0_pages_(slot0_pages),
-          spill_moe_(spill_moe),
-          pending_spill_settle_rows_(pending_spill_settle_rows) {}
+    explicit ModelVerify(Model& model, const std::vector<int32_t>* slot0_pages = nullptr) noexcept
+        : model_(model), slot0_pages_(slot0_pages) {}
 
     int max_ctx_tokens() const noexcept override;
     void sync_pending_draft_prompt() override;
@@ -399,13 +377,10 @@ class ModelVerify : public spec::VerifyModel {
                         CancelToken cancel, spec::Drafter& drafter,
                         const float** last_logits_dev_out = nullptr) override;
     const float* decode_logits(int32_t token, int pos) override;
-    float settle_spill_accepted(int raw_acc_rows) override;
 
   private:
     Model& model_;
     const std::vector<int32_t>* slot0_pages_ = nullptr;
-    SpillMoe* spill_moe_ = nullptr;
-    int* pending_spill_settle_rows_ = nullptr;
 };
 
 }  // namespace seppia::models

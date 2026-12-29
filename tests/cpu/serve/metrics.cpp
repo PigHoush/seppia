@@ -328,13 +328,9 @@ void test_cached_tokens_billing_tiers_and_perf_scope() {
                 return ls;
             }
 
-            GenerateStats generate(
-                const Prompt& prompt, int max_new_tokens, const Sampling&,
-                std::span<const int32_t>,
-                const std::function<bool(std::span<const int32_t>)>& on_tokens, CancelToken,
-                const std::function<void(int, int)>& on_prefill,
-                const std::function<void(std::span<const TokenLogprob>)>&,
-                const std::function<void(int, int)>&) override {
+            GenerateStats generate(const Prompt& prompt, int max_new_tokens, const Sampling&,
+                                   std::span<const int32_t>, TokenStream& stream,
+                                   CancelToken) override {
                 Script sc{};
                 {
                     std::lock_guard lk(mu_);
@@ -343,10 +339,10 @@ void test_cached_tokens_billing_tiers_and_perf_scope() {
                 }
                 const int prompt_n = static_cast<int>(prompt.ids.size());
                 const int safe_reused = std::clamp(sc.reused, 0, prompt_n);
-                if (on_prefill) on_prefill(safe_reused, sc.created);
+                stream.on_prefill(safe_reused, sc.created);
                 const int n = std::min<int>(static_cast<int>(reply_.size()), std::max(1, max_new_tokens));
-                if (on_tokens && n > 0) {
-                    (void)on_tokens(std::span<const int32_t>(reply_.data(), static_cast<std::size_t>(n)));
+                if (n > 0) {
+                    (void)stream.on_tokens(std::span<const int32_t>(reply_.data(), static_cast<std::size_t>(n)));
                 }
                 GenerateStats st{};
                 st.prompt_tokens = prompt_n;
@@ -624,24 +620,20 @@ class SpecStatsEngine final : public Engine {
         st.max_ctx_tokens = 4096;
         return st;
     }
-    GenerateStats generate(
-        const Prompt& prompt, int, const Sampling&, std::span<const int32_t>,
-        const std::function<bool(std::span<const int32_t>)>& on_tokens, CancelToken cancel,
-        const std::function<void(int, int)>& on_prefill,
-        const std::function<void(std::span<const TokenLogprob>)>&,
-        const std::function<void(int, int)>&) override {
-        if (on_prefill) on_prefill(0, 0);
+    GenerateStats generate(const Prompt& prompt, int, const Sampling&, std::span<const int32_t>,
+                           TokenStream& stream, CancelToken cancel) override {
+        stream.on_prefill(0, 0);
         GenerateStats st{};
         st.prompt_tokens = static_cast<int>(prompt.ids.size());
         if (flood_slow_loris_) {
             const std::vector<int32_t> chunk(1024, reply_.front());
             for (int i = 0; i < 40 && !cancel.is_requested(); ++i) {
-                if (!on_tokens(chunk)) break;
+                if (!stream.on_tokens(chunk)) break;
             }
             st.finish = FinishReason::cancelled;
             return st;
         }
-        (void)on_tokens(reply_);
+        (void)stream.on_tokens(reply_);
         st.generated_tokens = static_cast<int>(reply_.size());
         st.spec_rounds = 3;
         st.spec_draft_tokens = 12;
@@ -831,12 +823,9 @@ void test_issue567_prometheus_and_v1_stats() {
             cv_.notify_all();
         }
 
-        GenerateStats generate(
-            const Prompt& prompt, int max_new_tokens, const Sampling&, std::span<const int32_t>,
-            const std::function<bool(std::span<const int32_t>)>& on_tokens, CancelToken,
-            const std::function<void(int, int)>&,
-            const std::function<void(std::span<const TokenLogprob>)>&,
-            const std::function<void(int, int)>&) override {
+        GenerateStats generate(const Prompt& prompt, int max_new_tokens, const Sampling&,
+                               std::span<const int32_t>, TokenStream& stream,
+                               CancelToken) override {
             {
                 std::unique_lock<std::mutex> lk(mu_);
                 ++inflight_;
@@ -845,8 +834,8 @@ void test_issue567_prometheus_and_v1_stats() {
             }
             const int n =
                 std::min<int>(static_cast<int>(reply_.size()), std::max(1, max_new_tokens));
-            if (on_tokens && n > 0) {
-                (void)on_tokens(
+            if (n > 0) {
+                (void)stream.on_tokens(
                     std::span<const int32_t>(reply_.data(), static_cast<std::size_t>(n)));
             }
             GenerateStats st{};

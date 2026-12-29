@@ -11,8 +11,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
-#include <functional>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -48,33 +48,29 @@ enum class LimitStatus : uint8_t {
 
 class RateLimit {
   public:
-    using ClockFn = std::function<int64_t()>;
-
     struct Check {
         LimitStatus status = LimitStatus::ok;
         bool allowed = true;
         int retry_after_s = 0;
     };
 
-    explicit RateLimit(int rpm_limit = 0, int tpm_limit = 0, ClockFn clock_fn = {});
+    explicit RateLimit(int rpm_limit = 0, int tpm_limit = 0) noexcept;
 
     void set_limits(int rpm_limit, int tpm_limit) noexcept;
-    void set_clock(ClockFn clock_fn);
 
-    Check try_admit_rpm();
-    Check try_admit_tpm(int prompt_tokens);
-    Check try_admit(int prompt_tokens);
-    void charge_completion(int completion_tokens) noexcept;
+    Check try_admit_rpm(std::optional<int64_t> now_ms = std::nullopt) noexcept;
+    Check try_admit_tpm(int prompt_tokens, std::optional<int64_t> now_ms = std::nullopt) noexcept;
+    Check try_admit(int prompt_tokens, std::optional<int64_t> now_ms = std::nullopt) noexcept;
+    void charge_completion(int completion_tokens,
+                           std::optional<int64_t> now_ms = std::nullopt) noexcept;
 
     int rpm_limit() const noexcept;
     int tpm_limit() const noexcept;
 
   private:
-    int64_t now_ms_locked() const;
     void refill_locked(int64_t now_ms) noexcept;
 
     mutable std::mutex rate_mu_;
-    ClockFn clock_fn_;
     int rpm_limit_ = 0;
     int tpm_limit_ = 0;
     double rpm_tokens_ = 0.0;

@@ -905,7 +905,7 @@ void Model::run_moe_block(nn::Ctx& c, const MoeWeights& mw, nn::Tensor<const __n
     const bool use_prefill_path =
         use_spill_moe
             ? (is_prefill && (spill_staged_prefill || c.is_measuring() ||
-                              tokens > k_spill_max_decode_rows))
+                              tokens > moe::k_spill_max_decode_rows))
             : use_prefill_moe_path(is_prefill, tokens, decode_limit, cache.active(),
                                    cache.min_occupied_slots, cache.fetch_scratch_slots,
                                    shape.experts, shape.top_k, allow_chunked_decode);
@@ -1001,7 +1001,7 @@ void Model::run_moe_block(nn::Ctx& c, const MoeWeights& mw, nn::Tensor<const __n
             kernels::control::mask_inactive_router_rows(top_idx.data, top_wts.data, tokens, shape.top_k,
                                                   active_rows_dev, c.stream);
         }
-        const bool spill_wave_decode = use_spill_moe && tokens > k_spill_max_decode_rows;
+        const bool spill_wave_decode = use_spill_moe && tokens > moe::k_spill_max_decode_rows;
         cudaEvent_t down_ready = nullptr;
         if (use_spill_moe && !spill_wave_decode) {
             weights_->spill_moe->record_layer_ring(
@@ -1029,8 +1029,8 @@ void Model::run_moe_block(nn::Ctx& c, const MoeWeights& mw, nn::Tensor<const __n
 
         if (spill_wave_decode) {
             const auto [next_ptr, next_bytes] = next_layer_dense_prefetch(*weights_, mw);
-            for (int row0 = 0; row0 < tokens; row0 += k_spill_max_decode_rows) {
-                const int wave = spill_decode_wave_rows(tokens, row0);
+            for (int row0 = 0; row0 < tokens; row0 += moe::k_spill_max_decode_rows) {
+                const int wave = moe::spill_decode_wave_rows(tokens, row0);
                 const std::size_t x_off =
                     static_cast<std::size_t>(row0) * static_cast<std::size_t>(hidden);
                 const std::size_t k_off =

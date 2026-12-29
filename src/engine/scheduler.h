@@ -8,7 +8,6 @@
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
-#include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -97,11 +96,7 @@ class Job {
     const bool cache_prompt;
 
     void cancel(CancelReason reason = CancelReason::client_disconnect) noexcept {
-        if (reason == CancelReason::none) return;
-        uint8_t expected = 0;
-        cancel_reason_.compare_exchange_strong(expected, static_cast<uint8_t>(reason),
-                                               std::memory_order_acq_rel,
-                                               std::memory_order_acquire);
+        CancelToken::request(cancel_reason_, reason);
     }
 
     bool is_cancelled() const noexcept {
@@ -114,7 +109,9 @@ class Job {
 
     CancelToken cancel_token() const noexcept { return CancelToken{&cancel_reason_}; }
 
-    void set_wake_callback(std::function<void()> cb);
+    using WakeFn = void (*)(const std::shared_ptr<void>&) noexcept;
+    void set_wake(WakeFn fn, std::weak_ptr<void> ctx) noexcept;
+    void clear_wake() noexcept;
     void set_completion_sentinel(std::shared_ptr<void> sentinel);
     void release_completion_sentinel() noexcept;
 
@@ -164,7 +161,8 @@ class Job {
     std::atomic<int> generated_tokens_{0};
     mutable std::mutex mu_;
     mutable std::condition_variable cv_;
-    std::function<void()> wake_cb_;
+    WakeFn wake_fn_ = nullptr;
+    std::weak_ptr<void> wake_ctx_;
     std::shared_ptr<void> completion_sentinel_;
     std::deque<int32_t> tokens_;
     std::deque<TokenLogprob> logprobs_;

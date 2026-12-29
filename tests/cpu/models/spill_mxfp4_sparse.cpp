@@ -2,7 +2,7 @@
 #include "core/os.h"
 #include "core/perf.h"
 #include "models/common/footprint.h"
-#include "models/common/spill/cpu.h"
+#include "moe/cpu_pool.h"
 #include "models/nemochonk/names.h"
 #include "test_support.h"
 
@@ -24,7 +24,8 @@
 namespace {
 
 using namespace seppia;
-using namespace seppia::models;
+using namespace seppia::moe;
+namespace nemochonk = seppia::models::nemochonk;
 
 constexpr std::size_t k_mxfp4_block_bytes = 17;
 constexpr std::array<double, 16> k_e2m1_f64 = {
@@ -153,8 +154,8 @@ std::vector<double> reference_expert_sqrelu_f64(const uint8_t* w1_row, const uin
                                            : static_cast<double>(x_f32[d]);
             dot += w1[static_cast<std::size_t>(i) * hidden + d] * xv;
         }
-        const float a = bf16_to_f32(f32_to_bf16(eval_up_act_host(
-            models::UpActMode::nongated_sqrelu_tanh, static_cast<float>(dot), 0.0f, 0.0f,
+        const float a = bf16_to_f32(f32_to_bf16(kernels::cpu::moe::eval_up_act_host(
+            kernels::cpu::moe::UpActMode::nongated_sqrelu_tanh, static_cast<float>(dot), 0.0f, 0.0f,
             act_clamp)));
         act[static_cast<std::size_t>(i)] = static_cast<double>(a);
     }
@@ -217,10 +218,10 @@ void test_repack_bijection_and_validation() {
                                                    k_hidden, k_inter);
 
     std::vector<uint8_t> col_via_row(exp_bytes);
-    repack_mxfp4_row_to_col_g32(row_major.data(), col_via_row.data(), k_hidden, k_inter);
+    weights::repack_mxfp4_row_to_col_g32(row_major.data(), col_via_row.data(), k_hidden, k_inter);
 
     std::vector<uint8_t> col_direct(exp_bytes);
-    repack_mxfp4_even_odd_to_col_g32(raw_u8.data(), raw_sc.data(), col_direct.data(), k_hidden,
+    weights::repack_mxfp4_even_odd_to_col_g32(raw_u8.data(), raw_sc.data(), col_direct.data(), k_hidden,
                                      k_inter);
     SEPPIA_TEST_CHECK(col_via_row == col_direct);
 
@@ -239,26 +240,26 @@ void test_repack_bijection_and_validation() {
         const auto m = make_mxfp4_matrix(rng, k_hidden, k_inter, true);
         std::memcpy(multi_row.data() + static_cast<std::size_t>(e) * exp_bytes, m.data(),
                     exp_bytes);
-        repack_mxfp4_row_to_col_g32(
+        weights::repack_mxfp4_row_to_col_g32(
             multi_row.data() + static_cast<std::size_t>(e) * exp_bytes,
             multi_expected.data() + static_cast<std::size_t>(e) * exp_bytes, k_hidden, k_inter);
     }
 
     std::vector<uint8_t> inplace_1t = multi_row;
-    repack_mxfp4_experts_col_g32_inplace(inplace_1t.data(), k_experts, k_hidden, k_inter, 1);
+    weights::repack_mxfp4_experts_col_g32_inplace(inplace_1t.data(), k_experts, k_hidden, k_inter, 1);
     SEPPIA_TEST_CHECK(inplace_1t == multi_expected);
 
     std::vector<uint8_t> inplace_4t = multi_row;
-    repack_mxfp4_experts_col_g32_inplace(inplace_4t.data(), k_experts, k_hidden, k_inter, 4);
+    weights::repack_mxfp4_experts_col_g32_inplace(inplace_4t.data(), k_experts, k_hidden, k_inter, 4);
     SEPPIA_TEST_CHECK(inplace_4t == multi_expected);
 
-    SEPPIA_TEST_THROWS(repack_mxfp4_row_to_col_g32(nullptr, col_direct.data(), k_hidden, k_inter),
+    SEPPIA_TEST_THROWS(weights::repack_mxfp4_row_to_col_g32(nullptr, col_direct.data(), k_hidden, k_inter),
                        std::runtime_error);
     SEPPIA_TEST_THROWS(
-        repack_mxfp4_row_to_col_g32(row_major.data(), col_direct.data(), 64, k_inter),
+        weights::repack_mxfp4_row_to_col_g32(row_major.data(), col_direct.data(), 64, k_inter),
         std::runtime_error);
     SEPPIA_TEST_THROWS(
-        repack_mxfp4_row_to_col_g32(row_major.data(), col_direct.data(), k_hidden, 48),
+        weights::repack_mxfp4_row_to_col_g32(row_major.data(), col_direct.data(), k_hidden, 48),
         std::runtime_error);
     SEPPIA_TEST_CHECK(supports_cpu_miss_compute_format(weights::QuantFormat::mxfp4,
                                                        weights::ExpertLayout::mxfp4_col_g32));
@@ -292,7 +293,7 @@ void test_fused_parity_sparsity_and_slices() {
                         w2_stride);
         }
         std::vector<uint8_t> w2_col_all = w2_row_all;
-        repack_mxfp4_experts_col_g32_inplace(w2_col_all.data(), k_experts, k_hidden, k_inter, 4);
+        weights::repack_mxfp4_experts_col_g32_inplace(w2_col_all.data(), k_experts, k_hidden, k_inter, 4);
 
         std::vector<float> x_all(static_cast<std::size_t>(8) * k_hidden);
         for (float& v : x_all) v = rng.uniform(0.05f, 0.35f);
@@ -528,7 +529,7 @@ void test_8thread_tsan_stress_and_speedup_bench() {
                     w2_stride);
     }
     std::vector<uint8_t> w2_col_all = w2_row_all;
-    repack_mxfp4_experts_col_g32_inplace(w2_col_all.data(), k_experts, k_hidden, k_inter, 8);
+    weights::repack_mxfp4_experts_col_g32_inplace(w2_col_all.data(), k_experts, k_hidden, k_inter, 8);
 
     std::vector<float> x_host(static_cast<std::size_t>(4) * k_hidden);
     for (float& v : x_host) v = rng.uniform(0.05f, 0.30f);
@@ -627,11 +628,11 @@ void test_8thread_tsan_stress_and_speedup_bench() {
             void operator()(void* p) const noexcept { os::free_aligned(p); }
         };
         const std::size_t fused_bytes =
-            static_cast<std::size_t>(k_spill_tile_nt) * 2u * k_hidden * sizeof(float);
+            static_cast<std::size_t>(kernels::cpu::moe::k_spill_tile_nt) * 2u * k_hidden * sizeof(float);
         std::unique_ptr<void, AlignedFree> fused_mem(os::alloc_aligned(fused_bytes, 64));
         auto* const fused_buf = static_cast<float*>(fused_mem.get());
-        const std::size_t plane = static_cast<std::size_t>(k_spill_tile_nt) * (k_hidden / 2);
-        models::detail::FusedColG32Scratch fsc{fused_buf, fused_buf + plane, fused_buf + 2u * plane,
+        const std::size_t plane = static_cast<std::size_t>(kernels::cpu::moe::k_spill_tile_nt) * (k_hidden / 2);
+        kernels::cpu::moe::FusedColG32Scratch fsc{fused_buf, fused_buf + plane, fused_buf + 2u * plane,
                                                fused_buf + 3u * plane};
 
         std::vector<float> y_w1(static_cast<std::size_t>(k_inter), 0.0f);
@@ -646,11 +647,11 @@ void test_8thread_tsan_stress_and_speedup_bench() {
                                         for (int e = 0; e < k_experts; ++e) {
                                             const uint8_t* w1_e =
                                                 w1_all.data() + static_cast<std::size_t>(e) * w1_stride;
-                                            models::detail::mxfp4_matvec_avx2(
+                                            kernels::cpu::moe::mxfp4_matvec_avx2(
                                                 w1_e, 0, k_inter, k_hidden, x_host.data(), 1,
                                                 y_w1.data(), k_inter);
-                                            models::detail::eval_up_act_row_avx2(
-                                                models::UpActMode::nongated_sqrelu_tanh, y_w1.data(),
+                                            kernels::cpu::moe::eval_up_act_row_avx2(
+                                                kernels::cpu::moe::UpActMode::nongated_sqrelu_tanh, y_w1.data(),
                                                 nullptr, k_inter, 0.0f, 7.0f, act_f32.data());
                                         }
                                     }));
@@ -659,7 +660,7 @@ void test_8thread_tsan_stress_and_speedup_bench() {
                                             const uint8_t* w2_e =
                                                 w2_row_all.data() +
                                                 static_cast<std::size_t>(e) * w2_stride;
-                                            models::detail::mxfp4_matvec_avx2(
+                                            kernels::cpu::moe::mxfp4_matvec_avx2(
                                                 w2_e, 0, k_hidden, k_inter, act_f32.data(), 1,
                                                 y_w2.data(), k_hidden);
                                         }
@@ -671,7 +672,7 @@ void test_8thread_tsan_stress_and_speedup_bench() {
                                            const uint8_t* w2_e =
                                                w2_col_all.data() +
                                                static_cast<std::size_t>(e) * w2_stride;
-                                           models::detail::fused_sqrelu_mxfp4_col_g32_avx2(
+                                           kernels::cpu::moe::fused_sqrelu_mxfp4_col_g32_avx2(
                                                w1_e, w2_e, k_hidden, 0, k_inter / 32, 7.0f,
                                                x_host.data(), 1, fsc, y_w2.data(), k_hidden);
                                        }
@@ -697,11 +698,11 @@ void test_8thread_tsan_stress_and_speedup_bench() {
                                              const uint8_t* w1_e =
                                                  w1_all.data() +
                                                  static_cast<std::size_t>(e) * w1_stride;
-                                             models::detail::mxfp4_matvec_avx512_f32(
+                                             kernels::cpu::moe::mxfp4_matvec_avx512_f32(
                                                  w1_e, 0, k_inter, k_hidden, x_host.data(), 1,
                                                  y_w1.data(), k_inter);
-                                             models::detail::eval_up_act_row_avx2(
-                                                 models::UpActMode::nongated_sqrelu_tanh,
+                                             kernels::cpu::moe::eval_up_act_row_avx2(
+                                                 kernels::cpu::moe::UpActMode::nongated_sqrelu_tanh,
                                                  y_w1.data(), nullptr, k_inter, 0.0f, 7.0f,
                                                  act_f32.data());
                                          }
@@ -711,7 +712,7 @@ void test_8thread_tsan_stress_and_speedup_bench() {
                                                  const uint8_t* w2_e =
                                                      w2_row_all.data() +
                                                      static_cast<std::size_t>(e) * w2_stride;
-                                                 models::detail::mxfp4_matvec_avx512_f32(
+                                                 kernels::cpu::moe::mxfp4_matvec_avx512_f32(
                                                      w2_e, 0, k_hidden, k_inter, act_f32.data(), 1,
                                                      y_w2.data(), k_hidden);
                                              }
@@ -724,7 +725,7 @@ void test_8thread_tsan_stress_and_speedup_bench() {
                                                 const uint8_t* w2_e =
                                                     w2_col_all.data() +
                                                     static_cast<std::size_t>(e) * w2_stride;
-                                                models::detail::fused_sqrelu_mxfp4_col_g32_avx512_f32(
+                                                kernels::cpu::moe::fused_sqrelu_mxfp4_col_g32_avx512_f32(
                                                     w1_e, w2_e, k_hidden, 0, k_inter / 32, 7.0f,
                                                     x_host.data(), 1, fsc, y_w2.data(), k_hidden);
                                             }

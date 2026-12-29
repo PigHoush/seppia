@@ -112,82 +112,6 @@ std::filesystem::path canonicalize_lora_dir(const std::filesystem::path& p) {
     return canon;
 }
 
-HistorySample collect_history_sample(const ModelRouter& router) {
-    HistorySample sample{};
-    sample.ts_utc = os::utc_time_iso8601_ms();
-    sample.ts_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-                       std::chrono::system_clock::now().time_since_epoch())
-                       .count();
-    const std::vector<ModelSnapshot> snapshots = router.list();
-    std::vector<int> devices;
-    for (const ModelSnapshot& snapshot : snapshots) {
-        if (snapshot.phase == ModelPhase::ready) {
-            sample.running += snapshot.queue.running;
-            sample.waiting += snapshot.queue.waiting;
-        }
-        for (int d : snapshot.device_indices) {
-            if (std::find(devices.begin(), devices.end(), d) == devices.end()) devices.push_back(d);
-        }
-        if (snapshot.phase == ModelPhase::ready && snapshot.live.has_value()) {
-            const LiveStats& live = *snapshot.live;
-            sample.kv_used_tokens = live.used_ctx_tokens;
-            sample.kv_max_tokens = live.max_ctx_tokens;
-            sample.batch_size = std::max(sample.batch_size, live.batch_size_current);
-            if (live.max_ctx_tokens > 0) {
-                sample.kv_l1_ratio = std::clamp(static_cast<double>(live.used_ctx_tokens) /
-                                                    static_cast<double>(live.max_ctx_tokens),
-                                                0.0, 1.0);
-            }
-            if (live.parking.host.has_value() && live.parking.host->budget_bytes > 0) {
-                sample.kv_l2_ratio =
-                    std::clamp(static_cast<double>(live.parking.host->used_bytes) /
-                                   static_cast<double>(live.parking.host->budget_bytes),
-                               0.0, 1.0);
-            }
-            if (live.parking.disk.has_value() && live.parking.disk->budget_bytes > 0) {
-                sample.kv_l3_ratio =
-                    std::clamp(static_cast<double>(live.parking.disk->used_bytes) /
-                                   static_cast<double>(live.parking.disk->budget_bytes),
-                               0.0, 1.0);
-            }
-            const GenerateStats& last = live.last_request;
-            if (last.decode_s > 0.0 && last.generated_tokens > 1) {
-                sample.decode_tok_s = static_cast<double>(last.generated_tokens - 1) / last.decode_s;
-            }
-            const int prefilled = std::max(0, last.prompt_tokens - last.reused_tokens);
-            if (last.prefill_s > 0.0 && prefilled > 0) {
-                sample.prefill_tok_s = static_cast<double>(prefilled) / last.prefill_s;
-            }
-            if (last.spec_rounds > 0) {
-                sample.spec_accept_rate = static_cast<double>(last.spec_accepted_tokens) /
-                                          static_cast<double>(last.spec_rounds);
-            }
-        }
-    }
-    std::sort(devices.begin(), devices.end());
-    const telemetry::Snapshot system_snapshot = telemetry::sample(devices.empty() ? 0 : devices[0]);
-    sample.ram_used_bytes = system_snapshot.system.ram_used_bytes;
-    sample.ram_total_bytes = system_snapshot.system.ram_total_bytes;
-    sample.cpu_pct = system_snapshot.system.cpu_pct;
-
-    if (devices.empty()) devices.push_back(0);
-    for (int d : devices) {
-        const telemetry::GpuMetrics gpu_metrics =
-            (d == devices[0]) ? system_snapshot.gpu : telemetry::sample_gpu(d);
-        sample.gpus.push_back(GpuHistorySample{
-            .device_index = d,
-            .vram_used_bytes = gpu_metrics.vram_used_bytes,
-            .vram_total_bytes = gpu_metrics.vram_total_bytes,
-            .util_pct = gpu_metrics.util_pct,
-            .mem_util_pct = gpu_metrics.mem_util_pct,
-            .temp_c = gpu_metrics.temp_c,
-            .power_w = gpu_metrics.power_w,
-            .throttle_mask = gpu_metrics.throttle_reasons_mask,
-        });
-    }
-    return sample;
-}
-
 }  // namespace
 
 struct Server::Impl {
@@ -227,7 +151,8 @@ struct Server::Impl {
     const bool lazy_models;
     const int stats_interval_ms;
     const AsyncServerOptions http_opts;
-    ServerGate gate;
+    std::shared_ptr<ServerGate> gate_owner;
+    ServerGate& gate;
     Chat chat;
     ListenerRoutes public_routes;
     ListenerRoutes admin_routes;
@@ -262,7 +187,9 @@ struct Server::Impl {
           lazy_models(options.lazy_models),
           stats_interval_ms(options.stats_history_interval_ms),
           http_opts(options.http),
-          gate(options.initially_ready ? ServerPhase::ready : ServerPhase::loading),
+          gate_owner(std::make_shared<ServerGate>(
+              options.initially_ready ? ServerPhase::ready : ServerPhase::loading)),
+          gate(*gate_owner),
           chat(router, metrics, options, stats_history.get(), &rate_limit),
           public_routes{this, false},
           admin_routes{this, true} {
@@ -316,9 +243,7 @@ struct Server::Impl {
             admin_cancels.clear();
         }
         for (const auto& p : live) {
-            uint8_t expected = 0;
-            p->compare_exchange_strong(expected, static_cast<uint8_t>(reason),
-                                       std::memory_order_acq_rel, std::memory_order_acquire);
+            CancelToken::request(*p, reason);
         }
     }
 
@@ -653,12 +578,13 @@ struct Server::Impl {
             }
             auto cancel_reason = std::make_shared<std::atomic<uint8_t>>(0);
             register_admin_cancel(cancel_reason);
-            handle.set_disconnect_callback([this, cancel_reason] {
-                uint8_t expected = 0;
-                cancel_reason->compare_exchange_strong(
-                    expected, static_cast<uint8_t>(CancelReason::client_disconnect),
-                    std::memory_order_acq_rel, std::memory_order_acquire);
-                gate.notify_waiters();
+            auto notify_gate = [](const std::shared_ptr<void>& ctx) noexcept {
+                static_cast<ServerGate*>(ctx.get())->notify_waiters();
+            };
+            handle.set_disconnect(OnDisconnect{
+                .cancel_reason = cancel_reason,
+                .notify = notify_gate,
+                .notify_ctx = gate_owner,
             });
             handle.send(
                 admin->on_request(request, std::move(headers), CancelToken{cancel_reason.get()}));
@@ -754,8 +680,7 @@ struct Server::Impl {
                 std::memory_order_release);
         }
         if (stats_history->capacity() > 0) {
-            stats_history->start_sampler([this] { return collect_history_sample(router); },
-                                         stats_interval_ms);
+            stats_history->start_sampler(router, stats_interval_ms);
         }
     }
 

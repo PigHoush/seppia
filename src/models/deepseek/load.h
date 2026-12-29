@@ -5,7 +5,7 @@
 #include "cuda/buffer.h"
 #include "kernels/moe/cache.h"
 #include "kernels/moe/moe.h"
-#include "models/common/expert_tier.h"
+#include "moe/cache.h"
 #include "models/common/model.h"
 #include "models/deepseek/arch.h"
 #include "models/deepseek/engram.h"
@@ -81,7 +81,7 @@ struct LoadedWeights {
     cuda::Heap weight_heap;
     std::vector<cuda::PinnedHost> host_pinned_bufs;
     std::unique_ptr<weights::checkpoint::Bundle> backing_bundle;
-    std::unique_ptr<ExpertTier> expert_tier;
+    std::unique_ptr<moe::ExpertTier> expert_tier;
     bool has_offloaded_experts = false;
     bool supports_in_graph_experts = true;
     bool has_dspark_weights = false;

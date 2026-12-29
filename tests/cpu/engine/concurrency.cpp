@@ -14,7 +14,7 @@
 #include "kernels/common/attr_cache.h"
 #include "seppia/weights.h"
 #include "kernels/dense/dense.h"
-#include "models/common/expert_tier_plan.h"
+#include "moe/cache_plan.h"
 #include "nn/dispatch.h"
 #include "models/common/model.h"
 #include "weights/nvfp4_reorder.h"
@@ -1779,7 +1779,7 @@ void test_tokenizer_parallel_tsan_stress() {
 
 void test_expert_tier_policy_concurrent_stress() {
     const std::array<int, 4> experts_per_layer = {64, 64, 64, 64};
-    models::ExpertTierSchedule policy(experts_per_layer, 0x5E991A0011223344ULL);
+    moe::ExpertTierSchedule policy(experts_per_layer, 0x5E991A0011223344ULL);
 
     constexpr int k_threads = 8;
     StartGate gate(k_threads);
@@ -1815,10 +1815,10 @@ void test_expert_tier_policy_concurrent_stress() {
                     }
 
                     if ((t & 3) == 0 && policy.try_start_swap()) {
-                        (void)policy.advance_swap(models::SwapState::usage_in_flight,
-                                                  models::SwapState::demote_copy);
-                        (void)policy.advance_swap(models::SwapState::demote_copy,
-                                                  models::SwapState::promote_copy);
+                        (void)policy.advance_swap(moe::SwapState::usage_in_flight,
+                                                  moe::SwapState::demote_copy);
+                        (void)policy.advance_swap(moe::SwapState::demote_copy,
+                                                  moe::SwapState::promote_copy);
                         policy.unwind_swap();
                     } else if ((t & 3) == 1 && policy.start_vmm_reclaim()) {
                         (void)policy.is_vmm_reclaim_active();
@@ -1841,7 +1841,7 @@ void test_expert_tier_policy_concurrent_stress() {
     join_all(workers);
     SEPPIA_TEST_EQ(failures.load(std::memory_order_acquire), 0);
     SEPPIA_TEST_CHECK(policy.total_tokens() > 0);
-    SEPPIA_TEST_CHECK(policy.swap_state() == models::SwapState::idle);
+    SEPPIA_TEST_CHECK(policy.swap_state() == moe::SwapState::idle);
     SEPPIA_TEST_CHECK(!policy.is_vmm_reclaim_active());
 }
 
@@ -1938,7 +1938,7 @@ void test_stats_history_metrics_and_router_concurrent_stress() {
     ropts.max_queue_per_model = 16;
     ropts.ram_park_budget_bytes = std::size_t{2} << 30;
     ropts.ram_floor_bytes = 0;
-    ropts.mem_avail_fn = [] { return std::size_t{16} << 30; };
+    ropts.mem_avail_override = std::make_shared<std::atomic<std::size_t>>(std::size_t{16} << 30);
     if (!os::supports_vmm_ram_parking()) {
         SEPPIA_TEST_THROWS((void)serve::ModelRouter({spec}, ropts, factory),
                            std::invalid_argument);
@@ -2363,9 +2363,7 @@ void test_issue_684_async_checkpoint_park_restore_evict_tsan() {
         threads.emplace_back([&, s] {
             gate.arrive_and_wait();
             try {
-                struct Sink final : engine::TokenStream {
-                    bool on_tokens(std::span<const int32_t>) override { return true; }
-                } sink{};
+                NullTokenStream sink{};
                 std::vector<int32_t> base(64);
                 for (int i = 0; i < 64; ++i) base[static_cast<std::size_t>(i)] = s * 1000 + i + 1;
                 for (int turn = 0; turn < 6; ++turn) {

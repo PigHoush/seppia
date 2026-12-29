@@ -8,7 +8,8 @@
 #include "cuda/vmm.h"
 #include "models/common/elastic.h"
 #include "models/common/model.h"
-#include "models/common/spill_moe.h"
+#include "moe/cache.h"
+#include "moe/spill.h"
 #include "seppia/spec.h"
 
 #include <cuda_runtime.h>
@@ -23,6 +24,7 @@ VramLoan::~VramLoan() noexcept { release(); }
 VramLoan::VramLoan(VramLoan&& other) noexcept
     : moe_cache_(std::exchange(other.moe_cache_, nullptr)),
       spill_moe_(std::exchange(other.spill_moe_, nullptr)),
+      model_(std::exchange(other.model_, nullptr)),
       stream_(std::exchange(other.stream_, nullptr)),
       prev_lent_bytes_(std::exchange(other.prev_lent_bytes_, 0)),
       lent_bytes_(std::exchange(other.lent_bytes_, 0)),
@@ -34,6 +36,7 @@ VramLoan& VramLoan::operator=(VramLoan&& other) noexcept {
     release();
     moe_cache_ = std::exchange(other.moe_cache_, nullptr);
     spill_moe_ = std::exchange(other.spill_moe_, nullptr);
+    model_ = std::exchange(other.model_, nullptr);
     stream_ = std::exchange(other.stream_, nullptr);
     prev_lent_bytes_ = std::exchange(other.prev_lent_bytes_, 0);
     lent_bytes_ = std::exchange(other.lent_bytes_, 0);
@@ -56,7 +59,10 @@ void VramLoan::release() noexcept {
             }
         } else if (moe_cache_ != nullptr) {
             if (moe_cache_->lent_bytes() > prev_lent_bytes_) {
-                moe_cache_->restore_vram(prev_lent_bytes_, stream_);
+                const auto bind_dispatch = [m = model_](bool direct, bool trim_inactive) {
+                    if (m != nullptr) m->bind_expert_dispatch(direct, trim_inactive);
+                };
+                moe_cache_->restore_vram(prev_lent_bytes_, stream_, bind_dispatch);
             }
         }
     } catch (...) {
@@ -64,6 +70,7 @@ void VramLoan::release() noexcept {
     }
     moe_cache_ = nullptr;
     spill_moe_ = nullptr;
+    model_ = nullptr;
     stream_ = nullptr;
     prev_lent_bytes_ = 0;
     lent_bytes_ = 0;
@@ -73,10 +80,10 @@ VramLoan reclaim_vram(const ReclaimTargets& targets, std::size_t need_bytes) {
     VramLoan loan{};
     if (need_bytes == 0) return loan;
 
-    SpillMoe* const spill =
+    moe::SpillMoe* const spill =
         targets.spill_moe ? targets.spill_moe
                           : (targets.moe_cache ? targets.moe_cache->spill : nullptr);
-    MoeCache* const cache =
+    moe::MoeCache* const cache =
         (spill == nullptr && targets.moe_cache && targets.moe_cache->has_planes())
             ? targets.moe_cache
             : nullptr;
@@ -165,11 +172,15 @@ VramLoan reclaim_vram(const ReclaimTargets& targets, std::size_t need_bytes) {
                         loan.did_reclaim_ = true;
                     }
                 } else if (cache != nullptr) {
+                    const auto bind_dispatch = [m = targets.model](bool direct, bool trim_inactive) {
+                        if (m != nullptr) m->bind_expert_dispatch(direct, trim_inactive);
+                    };
                     actual = cache->lend_vram(step.target_lent_bytes, targets.stream,
-                                              targets.reservoir);
+                                              targets.reservoir, bind_dispatch);
                     if (actual > prev_lent) {
                         loan.spill_moe_ = nullptr;
                         loan.moe_cache_ = cache;
+                        loan.model_ = targets.model;
                         loan.stream_ = targets.stream;
                         loan.prev_lent_bytes_ = prev_lent;
                         loan.lent_bytes_ = actual;

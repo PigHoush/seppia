@@ -389,13 +389,12 @@ struct AsyncResponseHandle::Inbox {
     struct Item {
         Kind kind = Kind::wake_sse;
         uint64_t conn_id = 0;
-        std::variant<std::monostate, HttpResponse, StartSse, std::function<void()>,
-                     os::SocketHandle, FallbackError>
+        std::variant<std::monostate, HttpResponse, StartSse, OnDisconnect, os::SocketHandle,
+                     FallbackError>
             payload;
     };
 
     os::NetReactor reactor;
-    std::weak_ptr<TaskPool> parse_pool;
     std::mutex mu;
     std::deque<Item> queue;
 
@@ -416,13 +415,8 @@ struct AsyncResponseHandle::Inbox {
                 }
             }
         } else if (item.kind == Kind::set_disconnect) {
-            if (auto* cb = std::get_if<std::function<void()>>(&item.payload);
-                cb != nullptr && *cb) {
-                try {
-                    (*cb)();
-                } catch (...) {
-                }
-                *cb = nullptr;
+            if (auto* action = std::get_if<OnDisconnect>(&item.payload); action != nullptr) {
+                action->invoke();
             }
         }
     }
@@ -503,42 +497,23 @@ void AsyncResponseHandle::wake_sse() const noexcept {
     if (auto in = inbox_.lock()) in->wake_conn(conn_id_);
 }
 
-bool AsyncResponseHandle::post_work(std::function<void()> fn) const {
-    if (!fn) return false;
-    if (auto in = inbox_.lock()) {
-        if (auto pool = in->parse_pool.lock()) {
-            return pool->submit(std::move(fn));
-        }
-    }
-    return false;
-}
-
 bool AsyncResponseHandle::is_closed() const noexcept {
     return closed_ == nullptr || closed_->load(std::memory_order_acquire);
 }
 
-void AsyncResponseHandle::set_disconnect_callback(std::function<void()> cb) const {
-    auto run_now = [](std::function<void()>& fn) noexcept {
-        if (fn) {
-            try {
-                fn();
-            } catch (...) {
-            }
-            fn = nullptr;
-        }
-    };
+void AsyncResponseHandle::set_disconnect(OnDisconnect action) const {
     if (is_closed()) {
-        run_now(cb);
+        action.invoke();
         return;
     }
     if (auto in = inbox_.lock()) {
         Inbox::Item item;
         item.kind = Inbox::Kind::set_disconnect;
         item.conn_id = conn_id_;
-        item.payload.emplace<std::function<void()>>(std::move(cb));
+        item.payload.emplace<OnDisconnect>(std::move(action));
         in->push(std::move(item));
     } else {
-        run_now(cb);
+        action.invoke();
     }
 }
 
@@ -668,19 +643,14 @@ struct AsyncServer::Impl {
         shard.active_conns.store(static_cast<int>(shard.conns.size()), std::memory_order_relaxed);
 
         std::shared_ptr<SseStream> stream = std::move(c->sse);
-        std::function<void()> extra_disc = std::move(c->disconnect_cb);
+        OnDisconnect extra_disc = std::move(c->disconnect);
         if (stream) {
             try {
                 stream->on_disconnect();
             } catch (...) {
             }
         }
-        if (extra_disc) {
-            try {
-                extra_disc();
-            } catch (...) {
-            }
-        }
+        extra_disc.invoke();
         os::close_socket(c->fd);
         c->fd = os::k_invalid_socket;
     }
@@ -725,7 +695,7 @@ struct AsyncServer::Impl {
         c.decoded_body.clear();
         c.decoded_body.shrink_to_fit();
         c.pending_request = HttpRequest{};
-        c.disconnect_cb = nullptr;
+        c.disconnect = {};
         c.sse.reset();
         if (c.closed_flag) c.closed_flag->store(true, std::memory_order_release);
         update_conn_interest(shard, c, false);
@@ -1238,12 +1208,12 @@ struct AsyncServer::Impl {
             }
             if (item.kind == AsyncResponseHandle::Inbox::Kind::response) {
                 if (c.phase == Conn::Phase::waiting_dispatch) {
-                    c.disconnect_cb = nullptr;
+                    c.disconnect = {};
                     start_write_response(shard, c, std::get<HttpResponse>(item.payload));
                 }
             } else if (item.kind == AsyncResponseHandle::Inbox::Kind::fallback_error) {
                 if (c.phase == Conn::Phase::waiting_dispatch) {
-                    c.disconnect_cb = nullptr;
+                    c.disconnect = {};
                     const auto& fallback =
                         std::get<AsyncResponseHandle::Inbox::FallbackError>(item.payload);
                     send_error_and_close(shard, c, fallback.status, fallback.message,
@@ -1251,7 +1221,7 @@ struct AsyncServer::Impl {
                 }
             } else if (item.kind == AsyncResponseHandle::Inbox::Kind::start_sse) {
                 if (c.phase == Conn::Phase::waiting_dispatch) {
-                    c.disconnect_cb = nullptr;
+                    c.disconnect = {};
                     c.decoded_body.clear();
                     c.decoded_body.shrink_to_fit();
                     c.pending_request = HttpRequest{};
@@ -1271,7 +1241,7 @@ struct AsyncServer::Impl {
             } else if (item.kind == AsyncResponseHandle::Inbox::Kind::wake_sse) {
                 pump_sse(shard, c);
             } else if (item.kind == AsyncResponseHandle::Inbox::Kind::set_disconnect) {
-                c.disconnect_cb = std::move(std::get<std::function<void()>>(item.payload));
+                c.disconnect = std::move(std::get<OnDisconnect>(item.payload));
             }
         }
     }
@@ -1397,7 +1367,7 @@ struct AsyncServer::Impl {
                 if (const auto it = shard.conns.find(item.conn_id); it != shard.conns.end()) {
                     Conn& c = *it->second;
                     if (c.phase == Conn::Phase::waiting_dispatch) {
-                        c.disconnect_cb = nullptr;
+                        c.disconnect = {};
                         c.keep_alive = false;
                         try {
                             start_write_response(shard, c, std::get<HttpResponse>(item.payload));
@@ -1508,9 +1478,7 @@ struct AsyncServer::Impl {
         shards.clear();
         shards.reserve(static_cast<std::size_t>(opts.reactor_shards));
         for (int i = 0; i < opts.reactor_shards; ++i) {
-            auto s = std::make_unique<Shard>();
-            s->inbox->parse_pool = parse_pool;
-            shards.push_back(std::move(s));
+            shards.push_back(std::make_unique<Shard>());
         }
         if (!shards[0]->inbox->reactor.add(listen_fd, k_listen_tag, os::NetEventMask::readable)) {
             parse_pool->stop();

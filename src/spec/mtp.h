@@ -7,6 +7,7 @@
 #include "kernels/common/slot_input.h"
 #include "kernels/head/head.h"
 #include "kernels/head/pruned_unembed.h"
+#include "moe/spill.h"
 #include "nn/ctx.h"
 #include "nn/pruned_head.h"
 #include "seppia/function_ref.h"
@@ -110,6 +111,7 @@ struct MtpBuffers {
     std::size_t q8_workspace_bytes = 0;
     const uint16_t* prev_chunk_last_h = nullptr;
     std::span<const int> prev_chunk_last_pos{};
+    moe::SpillMoe* spill_moe = nullptr;
     bool can_batch_observe = true;
     bool has_pruned_head = false;
 };
@@ -133,7 +135,6 @@ class MtpBackend {
                                      int32_t /*top_k*/, float /*top_p*/, Stream /*s*/) {}
     virtual void on_reset(Stream /*s*/) noexcept {}
     virtual void on_clear_caches() noexcept {}
-    virtual void run_in_spill_window(Stream /*s*/, FunctionRef<void()> body) { body(); }
 
     const MtpBuffers& buffers() const noexcept { return buffers_; }
     void bind_drafter(const MtpDrafter* d) noexcept { drafter_ = d; }

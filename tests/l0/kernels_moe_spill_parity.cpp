@@ -5,8 +5,7 @@
 #include "core/os.h"
 #include "kernels/dense/dense.h"
 #include "kernels/moe/moe.h"
-#include "models/common/spill/cpu.h"
-#include "models/common/spill_moe.h"
+#include "moe/spill.h"
 #include "nn/moe.h"
 #include "seppia/weights.h"
 
@@ -24,7 +23,7 @@
 namespace {
 
 using namespace seppia;
-using namespace seppia::models;
+using namespace seppia::moe;
 using namespace seppia::test::l0;
 namespace kdense = seppia::kernels::dense;
 namespace kmoe = seppia::kernels::moe;

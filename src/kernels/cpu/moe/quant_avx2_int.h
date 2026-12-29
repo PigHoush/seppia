@@ -1,6 +1,6 @@
 #pragma once
 
-#include "models/common/spill/quant.h"
+#include "kernels/cpu/moe/quant.h"
 
 #if defined(__x86_64__) || defined(_M_X64)
 
@@ -11,9 +11,8 @@
 #include <cstdint>
 #include <cstring>
 
-namespace seppia::models::detail::quant {
+namespace seppia::kernels::cpu::moe::detail {
 namespace {
-namespace avx2_int {
 
 using namespace seppia::weights::iq_tables;
 
@@ -770,8 +769,7 @@ inline bool dispatch_int_matvec(const QuantMatvecArgs& args) noexcept {
     return false;
 }
 
-}  // namespace avx2_int
 }  // namespace
-}  // namespace seppia::models::detail::quant
+}  // namespace seppia::kernels::cpu::moe::detail
 
 #endif

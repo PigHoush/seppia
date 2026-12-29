@@ -14,7 +14,7 @@
 #include "mem/plan.h"
 #include "models/common/adapter_stage.h"
 #include "models/common/registry.h"
-#include "models/common/spill/cpu.h"
+#include "moe/isa.h"
 #include "vision/probe.h"
 #include "seppia/kv.h"
 #include "seppia/model_config.h"
@@ -1072,7 +1072,7 @@ inline mem::ModelFootprint probe_standard_footprint(
                     has_moe_weight_tensor = true;
                     const auto fmt = infer_moe_expert_format(ti, bundle);
                     if (!fmt.has_value() ||
-                        !supports_cpu_miss_compute_format(*fmt, weights::ExpertLayout::row_major)) {
+                        !moe::supports_cpu_miss_compute_format(*fmt, weights::ExpertLayout::row_major)) {
                         all_moe_cpu_miss_supported = false;
                     }
                 }
@@ -1155,7 +1155,7 @@ inline mem::ModelFootprint probe_standard_footprint(
         fp.supports_cpu_miss_compute =
             has_moe_weight_tensor && all_moe_cpu_miss_supported && !fp.moe_layers.empty();
         if (fp.supports_cpu_miss_compute) {
-            fp.measure_hybrid_stage_bytes = measure_spill_hybrid_stage_bytes;
+            fp.measure_hybrid_stage_bytes = moe::measure_spill_hybrid_stage_bytes;
         }
     }
 

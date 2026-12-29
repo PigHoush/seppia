@@ -125,16 +125,16 @@ void repack_moe_s8tc_weights(Weights& w, int experts, int inter, int hidden, Str
 
 bool try_build_hybrid_spill(Weights& w, const RuntimeConfig& cfg, const ModelConfig& model,
                             Stream stream) {
-    std::vector<PinnedSpillLayerBinding> bindings;
+    std::vector<moe::PinnedSpillLayerBinding> bindings;
     bindings.reserve(w.layers.size());
     for (std::size_t il = 0; il < w.layers.size(); ++il) {
-        bindings.push_back(PinnedSpillLayerBinding{
+        bindings.push_back(moe::PinnedSpillLayerBinding{
             .layer_id = static_cast<int>(il),
             .experts = &w.layers[il].moe.experts,
             .spill_index = &w.layers[il].moe.spill_index,
         });
     }
-    w.spill_moe = try_create_pinned_hybrid_spill(
+    w.spill_moe = moe::try_create_pinned_hybrid_spill(
         cfg.memory_plan, nn::moe_shape(model, false), w.moe_pinned, bindings, cfg.kv_grow,
         cfg.facts, stream, "qwen4");
     if (!w.spill_moe) return false;

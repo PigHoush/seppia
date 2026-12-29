@@ -7,7 +7,7 @@
 #include "core/os.h"
 #include "core/perf.h"
 #include "engine/schedule.h"
-#include "models/common/spill/cpu.h"
+#include "moe/isa.h"
 #include "seppia/mem.h"
 #include "spec/dflash2/config.h"
 #include "spec/gate.h"
@@ -1553,7 +1553,7 @@ PlannedMemory plan_model_memory(const Options& options, models::DetectedModel de
             .requested_checkpoint_slots = resolved.options.checkpoint_slots,
             .cache_isolation_enabled = resolved.options.cache_isolation != tier::CacheIsolation::off,
             .use_multi_slot_spec = resolved.options.use_multi_slot_spec,
-            .hybrid_max_decode_rows = models::k_spill_max_decode_rows,
+            .hybrid_max_decode_rows = moe::k_spill_max_decode_rows,
             .auto_expand_slots = resolved.options.max_batch_slots == 0,
         };
         if (enable_spec && with_drafter && batch.max_spec_verify_rows > 0) {

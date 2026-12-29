@@ -523,7 +523,7 @@ void check_weights(const FamilyFixtureSpec& spec, EncodedRow row,
                 : weights::storage_to_quant_format(row.storage);
         const bool expect_cpu_miss =
             expected_fmt.has_value() &&
-            supports_cpu_miss_compute_format(*expected_fmt, weights::ExpertLayout::row_major);
+            moe::supports_cpu_miss_compute_format(*expected_fmt, weights::ExpertLayout::row_major);
         SEPPIA_TEST_EQ(fp.supports_cpu_miss_compute, expect_cpu_miss);
         SEPPIA_TEST_EQ(fp.measure_hybrid_stage_bytes != nullptr, expect_cpu_miss);
         if (spec.id == ArchFamily::nemochonk) {

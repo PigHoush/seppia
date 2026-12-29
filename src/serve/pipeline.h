@@ -6,12 +6,13 @@
 
 #include <array>
 #include <atomic>
+#include <concepts>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
-#include <functional>
 #include <limits>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <span>
@@ -62,6 +63,44 @@ struct WriteBuf {
     void clear_and_trim(std::size_t max_keep_capacity) noexcept;
 };
 
+class MoveOnlyTask {
+  public:
+    MoveOnlyTask() noexcept = default;
+    MoveOnlyTask(std::nullptr_t) noexcept {}
+
+    template <class Fn>
+        requires(!std::same_as<std::decay_t<Fn>, MoveOnlyTask> && std::invocable<std::decay_t<Fn>&>)
+    MoveOnlyTask(Fn&& fn)
+        : impl_(std::make_unique<Callable<std::decay_t<Fn>>>(std::forward<Fn>(fn))) {}
+
+    MoveOnlyTask(MoveOnlyTask&&) noexcept = default;
+    MoveOnlyTask& operator=(MoveOnlyTask&&) noexcept = default;
+    MoveOnlyTask(const MoveOnlyTask&) = delete;
+    MoveOnlyTask& operator=(const MoveOnlyTask&) = delete;
+
+    explicit operator bool() const noexcept { return impl_ != nullptr; }
+    void operator()() {
+        if (impl_) impl_->run();
+    }
+    void reset() noexcept { impl_.reset(); }
+
+  private:
+    struct Node {
+        virtual ~Node() = default;
+        virtual void run() = 0;
+    };
+
+    template <class Fn>
+    struct Callable final : Node {
+        Fn fn;
+        explicit Callable(Fn&& f) : fn(std::move(f)) {}
+        explicit Callable(const Fn& f) : fn(f) {}
+        void run() override { fn(); }
+    };
+
+    std::unique_ptr<Node> impl_;
+};
+
 class TaskPool {
   public:
     TaskPool(int num_threads, std::string_view label,
@@ -72,8 +111,8 @@ class TaskPool {
     TaskPool& operator=(const TaskPool&) = delete;
 
     uint64_t alloc_id() noexcept;
-    bool submit(uint64_t id, std::function<void()> fn);
-    bool submit(std::function<void()> fn);
+    bool submit(uint64_t id, MoveOnlyTask fn);
+    bool submit(MoveOnlyTask fn);
     bool cancel_queued(uint64_t id) noexcept;
     void stop() noexcept;
 
@@ -96,7 +135,7 @@ class TaskPool {
     bool stopped_ = false;
     std::mutex mu_;
     std::condition_variable cv_;
-    std::deque<std::pair<uint64_t, std::function<void()>>> tasks_;
+    std::deque<std::pair<uint64_t, MoveOnlyTask>> tasks_;
     bool stopping_ = false;
     std::vector<std::thread> threads_;
 };

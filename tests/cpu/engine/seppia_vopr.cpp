@@ -6,6 +6,7 @@
 #include "engine/kv_pool.h"
 #include "engine/kv_state.h"
 #include "engine/loop.h"
+#include "engine/schedule.h"
 #include "lora/lora.h"
 #include "lora/stack_types.h"
 #include "models/common/kv_slabs.h"
@@ -42,7 +43,7 @@ namespace {
 using namespace seppia;
 using namespace seppia::engine;
 
-struct SinkStream final : engine::TokenStream {
+struct SinkStream final : TokenStream {
     std::vector<int32_t>* out = nullptr;
     SinkStream() = default;
     explicit SinkStream(std::vector<int32_t>* o) : out(o) {}

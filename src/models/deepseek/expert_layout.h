@@ -1,7 +1,7 @@
 #pragma once
 
 #include "seppia/weights.h"
-#include "models/common/expert_tier_plan.h"
+#include "moe/cache_plan.h"
 #include "weights/layout.h"
 #include "models/deepseek/names.h"
 #include "seppia/model_config.h"
@@ -37,7 +37,7 @@ inline LayerExpertMeta inspect_layer_experts(const weights::checkpoint::Bundle& 
     layout.experts = experts;
     layout.top_k = cfg.top_k;
     layout.supports_peer_vram = false;
-    layout.measure_tier = measure_expert_tier;
+    layout.measure_tier = moe::measure_expert_tier;
     auto& strides = layout.plane_strides;
     const auto projection = [&](int plane, const weights::checkpoint::TensorInfo& src, int rows, int cols,
                                 const weights::checkpoint::TensorInfo* scale,

@@ -532,6 +532,14 @@ class AlignedBuffer {
 
     void* data() noexcept { return ptr_; }
     const void* data() const noexcept { return ptr_; }
+    template <class T>
+    T* as() noexcept {
+        return static_cast<T*>(ptr_);
+    }
+    template <class T>
+    const T* as() const noexcept {
+        return static_cast<const T*>(ptr_);
+    }
     std::size_t bytes() const noexcept { return bytes_; }
     explicit operator bool() const noexcept { return ptr_ != nullptr; }
 

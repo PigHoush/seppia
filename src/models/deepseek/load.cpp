@@ -636,7 +636,7 @@ std::unique_ptr<LoadedWeights> load_weights(const RuntimeConfig& cfg, const Sche
 
     out->has_dspark_weights = native_drafter(bundle, cfg.model) == spec::Kind::dspark;
 
-    std::vector<ExpertLayerSpec> tier_descs;
+    std::vector<moe::ExpertLayerSpec> tier_descs;
     tier_descs.reserve(expert_metas.size());
     for (const auto& em : expert_metas) {
         const auto lp = expert_binding(cfg.memory_plan, em.layout, expert_metas.size());
@@ -645,7 +645,7 @@ std::unique_ptr<LoadedWeights> load_weights(const RuntimeConfig& cfg, const Sche
             lw.experts = load_experts_resident(loader, em, out->cfg.experts, d, out->cfg.inter_size);
             continue;
         }
-        ExpertLayerSpec desc{};
+        moe::ExpertLayerSpec desc{};
         desc.layer = lp.layer;
         desc.experts = em.layout.experts;
         desc.fetch_scratch_slots = lp.fetch_scratch_slots;
@@ -684,7 +684,7 @@ std::unique_ptr<LoadedWeights> load_weights(const RuntimeConfig& cfg, const Sche
     if (!tier_descs.empty()) {
         int active_dev = 0;
         CUDA_CHECK(cudaGetDevice(&active_dev));
-        out->expert_tier = std::make_unique<ExpertTier>();
+        out->expert_tier = std::make_unique<moe::ExpertTier>();
         out->expert_tier->init(active_dev, tier_descs, cfg.memory_plan.expert_ram_bytes, 0xD541ULL,
                                stream);
         out->has_offloaded_experts = true;

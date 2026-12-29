@@ -1,4 +1,4 @@
-#include "models/common/spill/quant_avx2_int.h"
+#include "kernels/cpu/moe/quant_avx2_int.h"
 
 #if defined(__x86_64__) || defined(_M_X64)
 
@@ -10,7 +10,7 @@
 #include <cstdint>
 #include <cstring>
 
-namespace seppia::models::detail::quant {
+namespace seppia::kernels::cpu::moe {
 namespace {
 
 inline float hsum_ps(__m256 v) noexcept {
@@ -483,7 +483,7 @@ void quantize_row_q8_0_avx2(const float* src, int cols, BlockQ8_0* dst) noexcept
         _mm_storeu_si128(reinterpret_cast<__m128i*>(out.qs), q0);
         _mm_storeu_si128(reinterpret_cast<__m128i*>(out.qs + 16), q1);
         out.d = d;
-        out.bsum = static_cast<int16_t>(avx2_int::hsum_epi8_16(q0) + avx2_int::hsum_epi8_16(q1));
+        out.bsum = static_cast<int16_t>(detail::hsum_epi8_16(q0) + detail::hsum_epi8_16(q1));
         out.pad = 0;
     }
     const int rem = cols - full_blocks * 32;
@@ -526,7 +526,7 @@ void quantize_row_q8_k_avx2(const float* src, int cols, BlockQ8_K* dst) noexcept
             const __m256 v1 = _mm256_loadu_ps(x + g * 16 + 8);
             const __m128i q = quantize_16_avx2(v0, v1, vinv);
             _mm_storeu_si128(reinterpret_cast<__m128i*>(out.qs + g * 16), q);
-            out.bsums[g] = static_cast<int16_t>(avx2_int::hsum_epi8_16(q));
+            out.bsums[g] = static_cast<int16_t>(detail::hsum_epi8_16(q));
         }
         out.d = d;
     }
@@ -554,7 +554,7 @@ void fwht128_row_avx2(const float* src, const uint16_t* suh, int cols, float* ds
 }
 
 void matvec_avx2(const QuantMatvecArgs& args) noexcept {
-    if (avx2_int::dispatch_int_matvec<avx2_int::IntDotIsa::avx2>(args)) return;
+    if (detail::dispatch_int_matvec<detail::IntDotIsa::avx2>(args)) return;
     using F = weights::QuantFormat;
     switch (args.format) {
         case F::bf16:          run_matvec_rows<4>(args, Bf16Avx2Kernel{}); return;
@@ -605,6 +605,6 @@ void matvec_avx2(const QuantMatvecArgs& args) noexcept {
     }
 }
 
-}  // namespace seppia::models::detail::quant
+}  // namespace seppia::kernels::cpu::moe
 
 #endif

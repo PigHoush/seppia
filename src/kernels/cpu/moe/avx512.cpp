@@ -1,4 +1,4 @@
-#include "models/common/spill/cpu.h"
+#include "kernels/cpu/moe/quant.h"
 
 #if defined(__x86_64__) || defined(_M_X64)
 
@@ -10,7 +10,7 @@
 #include <cstdint>
 #include <cstring>
 
-namespace seppia::models::detail {
+namespace seppia::kernels::cpu::moe {
 namespace {
 
 constexpr std::size_t k_prefetch_ahead_bytes = 272;
@@ -669,6 +669,6 @@ void fused_sqrelu_mxfp4_col_g32_avx512_bf16(const uint8_t* w1_e, const uint8_t* 
         });
 }
 
-}  // namespace seppia::models::detail
+}  // namespace seppia::kernels::cpu::moe
 
 #endif

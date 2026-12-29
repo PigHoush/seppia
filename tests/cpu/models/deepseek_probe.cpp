@@ -5,7 +5,7 @@
 #include "vision/image.h"
 #include "seppia/weights.h"
 #include "kernels/dense/dense.h"
-#include "models/common/expert_tier_plan.h"
+#include "moe/cache_plan.h"
 #include "models/common/registry.h"
 #include "weights/layout.h"
 #include "models/deepseek/arch.h"
@@ -64,7 +64,7 @@ void test_expert_tier_geometry() {
                                     .expert_slab_bytes = 6912000,
                                     .plane_strides = {4608000, 0, 0, 2304000},
                                     .fetch_slots = 48,
-                                    .measure_tier = models::measure_expert_tier};
+                                    .measure_tier = moe::measure_expert_tier};
     const auto floor = layer.measure_tier(layer, 0, 0, 2097152, 4096);
     constexpr std::size_t k_table = 384 * 4 + 6 * 256;
     SEPPIA_TEST_EQ(floor.device_bytes, (106u + 53u) * 2097152u + k_table);

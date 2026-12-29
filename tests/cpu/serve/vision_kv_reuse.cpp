@@ -39,7 +39,7 @@ namespace {
 using namespace seppia;
 using namespace seppia::engine;
 
-struct SinkStream final : engine::TokenStream {
+struct SinkStream final : TokenStream {
     bool on_tokens(std::span<const int32_t>) override { return true; }
 };
 using OJson = serve::Json;

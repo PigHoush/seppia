@@ -13,7 +13,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <deque>
-#include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -124,7 +123,7 @@ class StatsHistory {
         return static_cast<double>(interval_ms_.load(std::memory_order_acquire)) / 1000.0;
     }
 
-    void start_sampler(std::function<HistorySample()> sample_fn, int interval_ms = 1000);
+    void start_sampler(const ModelRouter& router, int interval_ms = 1000);
     void stop_sampler() noexcept;
 
     void record_sample(HistorySample sample);

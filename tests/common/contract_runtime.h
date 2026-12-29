@@ -156,8 +156,7 @@ class ContractEngine final : public Engine {
     };
 
     explicit ContractEngine(ContractConfig config = {}, tier::Store* store = nullptr,
-                            std::unique_ptr<engine::LoopDevice> device = {},
-                            engine::ClockFn clock = {});
+                            std::unique_ptr<engine::LoopDevice> device = {});
     ~ContractEngine() override;
 
     std::string_view model_id() const noexcept override { return config_.model_id; }
@@ -180,12 +179,8 @@ class ContractEngine final : public Engine {
     LiveStats live_stats() const override;
     MemoryMap memory_map() const override { std::lock_guard lk(mu_); return stats_.memory_map; }
     GenerateStats generate(const Prompt& prompt, int max_new_tokens, const Sampling& sampling,
-                           std::span<const int32_t> stop_ids,
-                           const std::function<bool(std::span<const int32_t>)>& on_tokens,
-                           CancelToken cancel = {},
-                           const std::function<void(int, int)>& on_prefill = {},
-                           const std::function<void(std::span<const TokenLogprob>)>& on_token_logprobs = {},
-                           const std::function<void(int, int)>& on_prefill_progress = {}) override;
+                           std::span<const int32_t> stop_ids, TokenStream& stream,
+                           CancelToken cancel = {}) override;
 
     void set_supports_logprobs(bool v) noexcept { runtime_->set_supports_logprobs(v); }
     std::vector<Call> calls() const { std::lock_guard lk(mu_); return calls_; }

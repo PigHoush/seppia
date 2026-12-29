@@ -33,7 +33,7 @@ std::size_t mapped_target_bytes(const Plane& plane, std::size_t count, std::size
 
 std::vector<cuda::VmmTarget> build_kv_only_shrink_targets(
     int target_pages, std::span<const KvPlaneSpec> kv_planes,
-    std::span<const MoePlaneSpec> moe_planes) {
+    std::span<const moe::MoePlaneSpec> moe_planes) {
     std::vector<cuda::VmmTarget> targets;
     targets.reserve(kv_planes.size() + moe_planes.size());
     for (const auto& plane : kv_planes) {
@@ -144,169 +144,14 @@ StartupElasticFillPlan plan_startup_elastic_fill(const StartupElasticFillInput& 
     return out;
 }
 
-void finalize_startup_fill_max_slots(std::span<mem::CacheLayer> layers,
-                                     std::span<const int> committed_counts) {
-    if (layers.size() != committed_counts.size()) {
-        throw std::invalid_argument("VMM: startup fill layer count mismatch");
-    }
-    for (std::size_t i = 0; i < layers.size(); ++i) {
-        if (committed_counts[i] < layers[i].floor_slots ||
-            committed_counts[i] > layers[i].max_slots) {
-            throw std::invalid_argument("VMM: committed startup slots outside bounds");
-        }
-        layers[i].max_slots = committed_counts[i];
-    }
-}
-
 std::size_t kv_plane_target_bytes(const KvPlaneSpec& plane, int pages) {
     if (pages < 0) throw std::invalid_argument("VMM: negative page count");
     return mapped_target_bytes(plane, static_cast<std::size_t>(pages), plane.page_stride_bytes);
 }
 
-std::size_t moe_plane_target_bytes(const MoePlaneSpec& plane, int slots) {
-    if (plane.is_fallback) return plane.mapped_bytes;
-    if (slots < 0 || plane.fetch_scratch_slots < 0 || plane.max_slots < 0) {
-        throw std::invalid_argument("VMM: negative slot count");
-    }
-    const int capped = plane.max_slots > 0 ? std::min(slots, plane.max_slots) : slots;
-    const auto count =
-        static_cast<std::size_t>(capped) + static_cast<std::size_t>(plane.fetch_scratch_slots);
-    return mapped_target_bytes(plane, count, plane.stride_bytes);
-}
-
-std::size_t moe_bytes_to_full_direct(std::span<const MoePlaneSpec> planes) {
-    std::size_t total = 0;
-    for (const auto& plane : planes) {
-        const std::size_t target = moe_plane_target_bytes(plane, plane.max_slots);
-        if (target > plane.mapped_bytes) {
-            total = mem::sat_add(total, target - plane.mapped_bytes);
-        }
-    }
-    return total;
-}
-
-std::vector<int> fit_cache_prefix(const mem::Snapshot& snapshot, int device,
-                                  std::span<const mem::CacheLayer> layers,
-                                  std::span<const MoePlaneSpec> planes) {
-    const mem::CacheSchedule schedule(layers);
-    const mem::Interval range{0, checked::narrow<int>(schedule.extra_slots()), true};
-    const auto fits_prefix = [&](int n) {
-        const auto counts = schedule.prefix(static_cast<std::size_t>(n));
-        mem::PhaseCost cost{mem::Phase::fill, 1, {mem::ResourceKind::device, device}};
-        for (const auto& plane : planes) {
-            const auto idx = plane.layer_index;
-            if (idx >= layers.size() || plane.max_slots != layers[idx].max_slots ||
-                moe_plane_target_bytes(plane, layers[idx].floor_slots) > plane.mapped_bytes) {
-                throw std::logic_error("unbacked expert cache floor");
-            }
-            const auto target = moe_plane_target_bytes(plane, counts[idx]);
-            if (target > plane.mapped_bytes) {
-                cost.acquire_bytes = checked::add(cost.acquire_bytes, target - plane.mapped_bytes);
-            }
-        }
-        const auto fit = mem::simulate(snapshot, std::span(&cost, 1));
-        if (fit.status == mem::FitStatus::exhausted) return false;
-        if (!fit) throw std::runtime_error("invalid expert cache constraints");
-        return true;
-    };
-    const auto best = mem::largest_fitting(std::span(&range, 1), fits_prefix);
-    if (!best) {
-        throw mem::Exhausted({mem::ResourceKind::device, device}, "expert cache floor");
-    }
-    return schedule.prefix(static_cast<std::size_t>(*best));
-}
-
-MoeBorrowPlan plan_moe_borrow_counts(std::span<const mem::CacheLayer> layers,
-                                     std::span<const int> live,
-                                     std::span<const MoePlaneSpec> planes,
-                                     std::size_t need_bytes) {
-    MoeBorrowPlan out{};
-    out.counts.assign(live.begin(), live.end());
-    if (need_bytes == 0 || layers.empty() || planes.empty()) return out;
-    if (layers.size() != live.size()) throw std::logic_error("incomplete cache counts");
-
-    std::size_t live_prefix = 0;
-    for (std::size_t i = 0; i < layers.size(); ++i) {
-        if (live[i] < layers[i].floor_slots || live[i] > layers[i].max_slots) {
-            throw std::logic_error("cache occupancy outside admitted bounds");
-        }
-        live_prefix = checked::add(live_prefix, live[i] - layers[i].floor_slots);
-    }
-    if (live_prefix == 0) return out;
-
-    const mem::CacheSchedule schedule(layers);
-    const auto freed_for_counts = [&](std::span<const int> counts) {
-        std::size_t freed = 0;
-        for (const auto& plane : planes) {
-            if (plane.is_fallback) continue;
-            const std::size_t target = moe_plane_target_bytes(plane, counts[plane.layer_index]);
-            if (target < plane.mapped_bytes) {
-                freed = checked::add(freed, plane.mapped_bytes - target);
-            }
-        }
-        return freed;
-    };
-
-    const mem::Interval range{0, checked::narrow<int>(live_prefix), true};
-    const auto fits_borrow = [&](int prefix) {
-        const auto counts = schedule.prefix(static_cast<std::size_t>(prefix));
-        return freed_for_counts(counts) >= need_bytes;
-    };
-    const auto best = mem::largest_fitting(std::span(&range, 1), fits_borrow);
-    const std::size_t chosen = best ? static_cast<std::size_t>(*best) : std::size_t{0};
-    out.counts = schedule.prefix(chosen);
-    out.freed_bytes = freed_for_counts(out.counts);
-    return out;
-}
-
-std::vector<int> plan_moe_restore_counts(std::span<const mem::CacheLayer> layers,
-                                         std::span<const int> live,
-                                         std::span<const int> desired,
-                                         std::span<const MoePlaneSpec> planes,
-                                         std::size_t initial_vmm_bytes,
-                                         std::size_t target_lent_bytes) {
-    if (layers.size() != live.size() || layers.size() != desired.size()) {
-        throw std::logic_error("incomplete restore cache counts");
-    }
-    std::vector<mem::CacheLayer> capped(layers.begin(), layers.end());
-    std::vector<int> out(live.begin(), live.end());
-    if (layers.empty()) return out;
-    for (std::size_t i = 0; i < capped.size(); ++i) {
-        capped[i].max_slots = std::min(capped[i].max_slots, desired[i]);
-        if (capped[i].max_slots < capped[i].floor_slots) {
-            capped[i].max_slots = capped[i].floor_slots;
-        }
-        out[i] = std::min(out[i], capped[i].max_slots);
-    }
-    if (target_lent_bytes == 0) {
-        for (std::size_t i = 0; i < capped.size(); ++i) out[i] = capped[i].max_slots;
-        return out;
-    }
-    const mem::CacheSchedule schedule(capped);
-    const std::size_t max_bytes = mem::sat_sub(initial_vmm_bytes, target_lent_bytes);
-    const auto mapped_for = [&](std::span<const int> counts) {
-        std::size_t total = 0;
-        for (const auto& plane : planes) {
-            if (plane.is_fallback) continue;
-            total = checked::add(total, moe_plane_target_bytes(plane, counts[plane.layer_index]));
-        }
-        return total;
-    };
-    const mem::Interval range{0, checked::narrow<int>(schedule.extra_slots()), true};
-    const auto fits_restore = [&](int prefix) {
-        return mapped_for(schedule.prefix(static_cast<std::size_t>(prefix))) <= max_bytes;
-    };
-    const auto best = mem::largest_fitting(std::span(&range, 1), fits_restore);
-    const auto target = schedule.prefix(static_cast<std::size_t>(best.value_or(0)));
-    for (std::size_t i = 0; i < out.size(); ++i) {
-        out[i] = std::max(out[i], target[i]);
-    }
-    return out;
-}
-
 ElasticStepPlan plan_elastic_step(const ElasticRequest& in,
                                   std::span<const KvPlaneSpec> kv_planes,
-                                  std::span<const MoePlaneSpec> moe_planes) {
+                                  std::span<const moe::MoePlaneSpec> moe_planes) {
     ElasticStepPlan out;
     const auto cur = std::max(0, in.current_mapped_pages);
     const auto floor = std::min(cur, std::max(1, in.init_mapped_pages));
@@ -366,7 +211,8 @@ ElasticStepPlan plan_elastic_step(const ElasticRequest& in,
         if (plane.is_fallback) continue;
         inspect(plane.granularity_bytes);
         auto tail = plane.mapped_bytes;
-        const auto base = moe_plane_target_bytes(plane, in.layers[plane.layer_index].floor_slots);
+        const auto base =
+            moe::moe_plane_target_bytes(plane, in.layers[plane.layer_index].floor_slots);
         if (base > tail) throw std::logic_error("unbacked cache floor");
         for (auto it = plane.chunks.rbegin(); it != plane.chunks.rend() && tail > base; ++it) {
             if (!*it || *it > tail - base) throw std::logic_error("invalid cache tail extent");
@@ -395,7 +241,7 @@ ElasticStepPlan plan_elastic_step(const ElasticRequest& in,
         };
         for (std::size_t i = 0; i < kv_planes.size(); ++i) append(kv_planes[i], kv_targets[i]);
         for (const auto& plane : moe_planes) {
-            append(plane, moe_plane_target_bytes(plane, out.counts.at(plane.layer_index)));
+            append(plane, moe::moe_plane_target_bytes(plane, out.counts.at(plane.layer_index)));
         }
 
         out.cold_bytes = 0;
@@ -517,7 +363,7 @@ ElasticStepPlan plan_elastic_step(const ElasticRequest& in,
 
 std::optional<ElasticStepPlan> plan_largest_fitting_grow(
     const ElasticRequest& base, int min_pages, int max_pages,
-    std::span<const KvPlaneSpec> kv_planes, std::span<const MoePlaneSpec> moe_planes) {
+    std::span<const KvPlaneSpec> kv_planes, std::span<const moe::MoePlaneSpec> moe_planes) {
     if (min_pages > max_pages) return std::nullopt;
     std::optional<ElasticStepPlan> best;
     int lo = min_pages;
@@ -584,7 +430,7 @@ ElasticCmd step_bisect_moe_restore(const ElasticRequest& req, ElasticState& stat
         retry_in.layers = capped_layers;
         retry_in.budget = state.budget;
         retry_in.reservoir = state.pool;
-        std::vector<MoePlaneSpec> capped_moe(state.moe_planes.begin(), state.moe_planes.end());
+        std::vector<moe::MoePlaneSpec> capped_moe(state.moe_planes.begin(), state.moe_planes.end());
         for (auto& mp : capped_moe) {
             mp.max_slots = capped_layers[mp.layer_index].max_slots;
         }
@@ -872,45 +718,6 @@ ElasticCmd step_elastic(const ElasticRequest& req, ElasticState& state) {
     ElasticCmd cmd{};
     cmd.kind = ElasticCmdKind::done;
     return cmd;
-}
-
-SpillStats summarize_spill_stats_plan(const MoeCacheSnapshot& cache,
-                                      const SpillStats* spill_moe_stats,
-                                      const mem::MemoryPlan& plan) noexcept {
-    int elastic = 0;
-    int planned_spilled = 0;
-    for (const mem::LayerExpertPlan& lp : plan.expert_layers) {
-        if (lp.is_elastic) {
-            ++elastic;
-        } else if (lp.peer_vram_slots == 0 && (lp.ram_slots > 0 || lp.nvme_slots > 0)) {
-            ++planned_spilled;
-        }
-    }
-    if (spill_moe_stats != nullptr) {
-        SpillStats s = *spill_moe_stats;
-        s.elastic_layers = elastic;
-        return s;
-    }
-    SpillStats s{};
-    const bool cache_spilled = plan.has_spilled_experts || cache.is_degraded;
-    s.is_active = cache_spilled;
-    s.mode = SpillMode::gpu;
-    s.elastic_layers = elastic;
-    if (cache.is_degraded) {
-        s.spilled_layers = std::max(planned_spilled, cache.table_count);
-    } else if (plan.has_spilled_experts) {
-        s.spilled_layers = planned_spilled > 0 ? planned_spilled : cache.table_count;
-    }
-    if (cache.has_planes || cache.table_count > 0) {
-        s.min_layer_live_slots = cache.live_slots;
-        s.max_layer_slots = cache.max_slots;
-        s.direct_experts = cache.direct_experts;
-    }
-    if (s.is_active) {
-        s.off_gpu_expert_bytes = cache.off_gpu_expert_bytes > 0 ? cache.off_gpu_expert_bytes
-                                                                : plan.expert_disjoint_host_bytes;
-    }
-    return s;
 }
 
 }  // namespace seppia::models

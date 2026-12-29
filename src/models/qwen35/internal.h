@@ -21,7 +21,7 @@
 #include "models/common/model.h"
 #include "nn/pruned_head.h"
 #include "nn/sampler.h"
-#include "models/common/spill_moe.h"
+#include "moe/spill.h"
 #include "models/common/step_graph.h"
 #include "models/qwen35/arch.h"
 #include "models/qwen35/probe.h"
@@ -188,8 +188,8 @@ struct Weights {
     cuda::PinnedHost embed_pinned;
     bool embed_on_host = false;
     std::vector<cuda::PinnedHost> moe_pinned;
-    std::unique_ptr<SpillMoe> spill_moe;
-    models::MoeCache moe_cache;
+    std::unique_ptr<moe::SpillMoe> spill_moe;
+    moe::MoeCache moe_cache;
     int moe_host_layers = 0;
     weights::Dense embed{};
     const float* final_norm = nullptr;
@@ -333,13 +333,12 @@ class Model final : public models::Model {
     void bind_expert_dispatch(bool direct, bool trim_inactive = false) override {
         step_graphs_.bind_experts(direct, stream_.get(), trim_inactive);
     }
-    models::MoeCache* expert_cache() noexcept override {
+    moe::MoeCache* expert_cache() noexcept override {
         return weights_ ? &weights_->moe_cache : nullptr;
     }
-    ElasticCacheState elastic_cache_state() const noexcept override {
-        return weights_ ? models::summarize_elastic_cache_state(weights_->moe_cache,
-                                                                weights_->spill_moe.get())
-                        : ElasticCacheState{};
+    moe::CacheSummary cache_summary() const noexcept override {
+        return weights_ ? moe::summarize_cache(weights_->moe_cache, weights_->spill_moe.get())
+                        : moe::CacheSummary{};
     }
     int effective_prefill_chunk_tokens() const noexcept override { return prefill_chunk_cap(); }
 
@@ -542,7 +541,7 @@ class Model final : public models::Model {
     std::array<Stream, 1> aux_sync_streams_{nullptr};
 
     cuda::DmaBatch dma_batch_;
-    SpillMoe::PrefillScope* active_spill_prefill_ = nullptr;
+    moe::SpillMoe::PrefillScope* active_spill_prefill_ = nullptr;
     int pending_spill_settle_rows_ = 0;
     cuda::L2Persist l2_persist_;
 

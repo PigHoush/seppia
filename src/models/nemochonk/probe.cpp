@@ -443,7 +443,7 @@ mem::ModelFootprint probe_nemochonk_footprint(const FootprintProbeInput& in) {
                                 : uint8_t{0};
                         const uint8_t req_flags = static_cast<uint8_t>(
                             weights::k_exl3_flag_moe_strips | weights::k_exl3_flag_shared_w13_suh);
-                        exl3_cpu_miss_ok = supports_cpu_miss_compute_layer(
+                        exl3_cpu_miss_ok = moe::supports_cpu_miss_compute_layer(
                             weights::QuantFormat::exl3, weights::ExpertLayout::row_major,
                             weights::QuantFormat::exl3, weights::ExpertLayout::row_major,
                             weights::GateUpLayout::nongated, arch.moe_latent_dim,
@@ -489,7 +489,7 @@ mem::ModelFootprint probe_nemochonk_footprint(const FootprintProbeInput& in) {
             fp.supports_cpu_miss_compute &&
             (bundle_is_safetensors ? (!is_exl3 && has_mxfp4_scales) : is_single_plane_gguf);
         fp.measure_hybrid_stage_bytes =
-            fp.supports_cpu_miss_compute ? measure_spill_hybrid_stage_bytes : nullptr;
+            fp.supports_cpu_miss_compute ? moe::measure_spill_hybrid_stage_bytes : nullptr;
 
         if (fp.moe_layers.size() == k_moe_miss_weights.size()) {
             for (std::size_t mi = 0; mi < fp.moe_layers.size(); ++mi) {

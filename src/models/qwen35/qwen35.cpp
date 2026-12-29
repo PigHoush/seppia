@@ -43,7 +43,7 @@ void report_cache(const Weights& w, Stream stream) noexcept {
     for (const LayerWeights& lw : w.layers) {
         if (lw.moe.cache.is_backed()) stat_ptrs.push_back(lw.moe.cache.stats);
     }
-    models::report_moe_cache_stats("qwen35", stat_ptrs, stream);
+    moe::report_moe_cache_stats("qwen35", stat_ptrs, stream);
 }
 
 uint64_t hash_edit_plan(const weights::edit::Plan& plan) noexcept {
@@ -97,7 +97,6 @@ Model::Model(const RuntimeConfig& cfg, weights::edit::Plan edit_plan)
         .paths = &cfg_.profile.precision.paths,
         .valid_vocab = model_.vocab_size,
     };
-    weights_->moe_cache.bind_dispatch_owner(this);
     if (weights_->spill_moe != nullptr) {
         weights_->spill_moe->set_reservoir(&kv_.reservoir);
     }
@@ -153,8 +152,8 @@ bool Model::has_native_mtp() const noexcept {
 
 SpillStats Model::spill_stats() const noexcept {
     if (weights_ == nullptr) return {};
-    return models::summarize_spill_stats(weights_->moe_cache, weights_->spill_moe.get(),
-                                         cfg_.memory_plan);
+    return moe::summarize_spill_stats(weights_->moe_cache, weights_->spill_moe.get(),
+                                      cfg_.memory_plan);
 }
 
 spec::SharedWeights Model::shared_drafter_weights() const noexcept {
@@ -536,9 +535,9 @@ PrefillOut Model::prefill(const PrefillRequest& req, spec::Drafter* drafter) {
 
     spec::Drafter* const active_drafter = drafter;
     const int chunk_cap = prefill_chunk_cap();
-    SpillMoe::PrefillScope spill_guard;
+    moe::SpillMoe::PrefillScope spill_guard;
     struct SpillPrefillBind {
-        SpillMoe::PrefillScope** slot = nullptr;
+        moe::SpillMoe::PrefillScope** slot = nullptr;
         ~SpillPrefillBind() noexcept {
             if (slot != nullptr) *slot = nullptr;
         }
@@ -573,7 +572,8 @@ PrefillOut Model::prefill(const PrefillRequest& req, spec::Drafter* drafter) {
             }
         } else {
             eff_chunk_cap = std::min(
-                chunk_cap, std::min(k_spill_tile_nt, 128 / std::max(1, model_.top_k)));
+                chunk_cap, std::min(kernels::cpu::moe::k_spill_tile_nt,
+                                    128 / std::max(1, model_.top_k)));
         }
     }
     int done = 0;
@@ -641,7 +641,7 @@ PrefillOut Model::prefill(const PrefillRequest& req, spec::Drafter* drafter) {
         const bool spill_decode_chunk =
             weights_->spill_moe != nullptr && !spill_guard.is_staged();
         {
-            models::SpillWindow spill_win(spill_decode_chunk ? weights_->spill_moe.get() : nullptr,
+            moe::SpillWindow spill_win(spill_decode_chunk ? weights_->spill_moe.get() : nullptr,
                                     stream);
             run_prefill_chunk(chunk_toks, std::span<const PrefillSlotSlice>(&slice, 1), vis_emb_dev,
                               vis_rows, mrope_dev, is_last && req.wants_logits, req.record_taps,

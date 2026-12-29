@@ -1,8 +1,8 @@
 #include "core/convert.h"
 #include "core/os.h"
 #include "weights/iq_grids.h"
-#include "models/common/spill/cpu.h"
-#include "models/common/spill/quant.h"
+#include "moe/cpu_pool.h"
+#include "kernels/cpu/moe/quant.h"
 #include "seppia/weights.h"
 #include "test_support.h"
 
@@ -24,8 +24,8 @@
 namespace {
 
 using namespace seppia;
-using namespace seppia::models;
-using namespace seppia::models::detail::quant;
+using namespace seppia::moe;
+using namespace seppia::kernels::cpu::moe;
 using namespace seppia::weights::iq_tables;
 using Fmt = weights::QuantFormat;
 
@@ -1180,18 +1180,18 @@ std::vector<float> run_matvec_isa(const WeightFixture& wf, TestIsa isa, const Pr
     std::vector<float> y(static_cast<std::size_t>(nt) * wf.rows, 0.0f);
     if (wf.format == Fmt::mxfp4) {
         if (isa == TestIsa::scalar) {
-            models::detail::mxfp4_matvec_scalar_f32(wf.data.data(), 0, wf.rows, wf.cols, act.view.f32, nt,
+            kernels::cpu::moe::mxfp4_matvec_scalar_f32(wf.data.data(), 0, wf.rows, wf.cols, act.view.f32, nt,
                                             y.data(), wf.rows);
         }
 #if defined(__x86_64__) || defined(_M_X64)
         else if (isa == TestIsa::avx2 || isa == TestIsa::avx2_vnni) {
-            models::detail::mxfp4_matvec_avx2(wf.data.data(), 0, wf.rows, wf.cols, act.view.f32, nt,
+            kernels::cpu::moe::mxfp4_matvec_avx2(wf.data.data(), 0, wf.rows, wf.cols, act.view.f32, nt,
                                       y.data(), wf.rows);
         } else if (isa == TestIsa::avx512_vnni) {
-            models::detail::mxfp4_matvec_avx512_f32(wf.data.data(), 0, wf.rows, wf.cols, act.view.f32, nt,
+            kernels::cpu::moe::mxfp4_matvec_avx512_f32(wf.data.data(), 0, wf.rows, wf.cols, act.view.f32, nt,
                                             y.data(), wf.rows);
         } else {
-            models::detail::mxfp4_matvec_avx512_bf16(wf.data.data(), 0, wf.rows, wf.cols, act.view.bf16, nt,
+            kernels::cpu::moe::mxfp4_matvec_avx512_bf16(wf.data.data(), 0, wf.rows, wf.cols, act.view.bf16, nt,
                                              y.data(), wf.rows);
         }
 #endif
@@ -2106,7 +2106,7 @@ void test_expert_pool_all29_and_heterogeneous_e2e() {
         std::vector<float> out_host(static_cast<std::size_t>(rows) * k_top_k * k_hidden, -777.0f);
         pool.run_layer(b.ex, shape, b.strides, rows, ids_host, x_host, out_host);
 
-        const models::UpActMode act_mode = models::resolve_up_act_mode(b.gate_up, shape);
+        const UpActMode act_mode = resolve_up_act_mode(b.gate_up, shape);
         const bool is_exl3_w13 = (b.w13_fmt == Fmt::exl3);
         const bool has_q8_w13 = is_int_vnni_format(b.w13_fmt);
         const bool has_q8_w2 = is_int_vnni_format(b.w2_fmt);

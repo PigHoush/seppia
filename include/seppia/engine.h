@@ -14,10 +14,10 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <concepts>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
-#include <functional>
 #include <memory>
 #include <optional>
 #include <span>
@@ -307,6 +307,19 @@ struct Options {
     std::optional<int> checkpoint_slots{};
 };
 
+class TokenStream {
+  public:
+    virtual ~TokenStream() = default;
+    virtual bool on_tokens(std::span<const int32_t> tokens) = 0;
+    virtual void on_prefill(int /*reused_tokens*/, int /*cache_created_tokens*/) {}
+    virtual void on_token_logprobs(std::span<const TokenLogprob> /*logprobs*/) {}
+    virtual void on_prefill_progress(int /*done*/, int /*total*/) {}
+};
+
+struct NullTokenStream final : TokenStream {
+    bool on_tokens(std::span<const int32_t>) override { return true; }
+};
+
 class Engine {
   public:
     virtual ~Engine() = default;
@@ -337,17 +350,14 @@ class Engine {
     virtual LiveStats live_stats() const = 0;
     virtual MemoryMap memory_map() const { return {}; }
 
-    virtual GenerateStats generate(
-        const Prompt& prompt, int max_new_tokens, const Sampling& sampling,
-        std::span<const int32_t> stop_ids,
-        const std::function<bool(std::span<const int32_t>)>& on_tokens,
-        CancelToken cancel = {},
-        const std::function<void(int reused_tokens, int cache_created_tokens)>& on_prefill = {},
-        const std::function<void(std::span<const TokenLogprob>)>& on_token_logprobs = {},
-        const std::function<void(int done, int total)>& on_prefill_progress = {}) = 0;
+    virtual GenerateStats generate(const Prompt& prompt, int max_new_tokens,
+                                   const Sampling& sampling,
+                                   std::span<const int32_t> stop_ids, TokenStream& stream,
+                                   CancelToken cancel = {}) = 0;
 
     virtual WarmStats warm_prefix(std::span<const int32_t> prefix) {
-        const GenerateStats g = generate(Prompt{prefix, {}}, 0, Sampling{}, {}, {});
+        NullTokenStream sink{};
+        const GenerateStats g = generate(Prompt{prefix, {}}, 0, Sampling{}, {}, sink);
         WarmStats out;
         out.prefix_tokens = g.prompt_tokens;
         out.reused_tokens = g.reused_tokens;
@@ -360,6 +370,27 @@ class Engine {
   protected:
     int device_index_ = 0;
 };
+
+template <class Fn>
+    requires std::invocable<Fn&, std::span<const int32_t>>
+inline GenerateStats generate_tokens(Engine& engine, const Prompt& prompt, int max_new_tokens,
+                                     const Sampling& sampling, std::span<const int32_t> stop_ids,
+                                     Fn&& on_tokens, CancelToken cancel = {}) {
+    struct LambdaStream final : TokenStream {
+        Fn& fn;
+        explicit LambdaStream(Fn& f) noexcept : fn(f) {}
+        bool on_tokens(std::span<const int32_t> tokens) override {
+            if constexpr (std::is_void_v<std::invoke_result_t<Fn&, std::span<const int32_t>>>) {
+                fn(tokens);
+                return true;
+            } else {
+                return static_cast<bool>(fn(tokens));
+            }
+        }
+    };
+    LambdaStream stream(on_tokens);
+    return engine.generate(prompt, max_new_tokens, sampling, stop_ids, stream, cancel);
+}
 
 std::unique_ptr<Engine> open_engine(const Options& options);
 

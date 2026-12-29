@@ -35,10 +35,8 @@ const int32_t* slot0_block_table_of(const State& st, const models::KvSlots& slot
 
 class NemochonkVerify final : public models::ModelVerify {
   public:
-    NemochonkVerify(Model& model, const std::vector<int32_t>* slot0_pages,
-                    models::SpillMoe* spill_moe, int* pending_spill_settle_rows) noexcept
-        : models::ModelVerify(model, slot0_pages, spill_moe, pending_spill_settle_rows),
-          m_(model) {}
+    NemochonkVerify(Model& model, const std::vector<int32_t>* slot0_pages) noexcept
+        : models::ModelVerify(model, slot0_pages), m_(model) {}
 
     spec::VerifyMode mode(const Sampling& s, bool has_modifiers, const spec::Drafter& d,
                           int /*pos*/, int want_wide_tokens) override {
@@ -438,6 +436,8 @@ spec::Stats Model::run_spec_decode(
     const spec::VerifyConfig cfg{
         .sampler = &sampler_,
         .solo_draft_cost = &solo_draft_cost_,
+        .spill_moe = weights_->spill_moe.get(),
+        .pending_spill_settle_rows = &state_->pending_spill_settle_rows,
         .slot0_pos = !slots_.host_slot_pos.empty() ? &slots_.host_slot_pos[0] : nullptr,
         .cur_pos = &state_->cur_pos,
         .taps_dev = taps_ptr,
@@ -455,8 +455,7 @@ spec::Stats Model::run_spec_decode(
         .use_decode_logits_for_m1 = true,
         .use_spec_gate = true,
     };
-    NemochonkVerify vm(*this, slot0_pages, weights_->spill_moe.get(),
-                       &state_->pending_spill_settle_rows);
+    NemochonkVerify vm(*this, slot0_pages);
     return spec::run_verify(vm, cfg, first_logits_dev, start_pos, max_new_tokens, sampling,
                             stop_ids, drafter, on_tokens, cancel, prompt_ids, sink,
                             &draft_host_io_);

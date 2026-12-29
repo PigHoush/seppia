@@ -6,6 +6,7 @@
 #include "kernels/common/slot_input.h"
 #include "kernels/common/tree_spec.h"
 #include "kernels/head/head.h"
+#include "moe/spill.h"
 #include "nn/batch.h"
 #include "nn/ctx.h"
 #include "nn/dispatch.h"
@@ -62,6 +63,8 @@ class DraftHostIo {
 struct VerifyConfig {
     nn::SlotSampler* sampler = nullptr;
     DraftCostModel* solo_draft_cost = nullptr;
+    moe::SpillMoe* spill_moe = nullptr;
+    int* pending_spill_settle_rows = nullptr;
     int* slot0_pos = nullptr;
     int* cur_pos = nullptr;
     const uint16_t* taps_dev = nullptr;
@@ -101,7 +104,6 @@ class VerifyModel {
         return false;
     }
     virtual const float* decode_logits(int32_t /*token*/, int /*pos*/) { return nullptr; }
-    virtual float settle_spill_accepted(int /*raw_acc_rows*/) { return -1.0f; }
 };
 
 Stats run_verify(VerifyModel& vm, const VerifyConfig& cfg, const float* first_logits_dev,

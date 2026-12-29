@@ -857,7 +857,7 @@ void Model::fork_latent_moe(nn::Ctx& c, const LatentMoeWeights& moe_w,
     const seppia::kernels::moe::Shape mshape = make_latent_moe_shape(arch, model_);
     const int max_resident = std::max(seppia::kernels::moe::decode_chunk_limit(moe_w.experts, mshape),
                                       seppia::kernels::dense::k_max_batch_decode_m);
-    const bool overlap_spill = use_spill_moe && rows <= k_spill_max_decode_rows;
+    const bool overlap_spill = use_spill_moe && rows <= moe::k_spill_max_decode_rows;
     const bool overlap_resident =
         !use_spill_moe && !moe_w.cache.active() && rows <= max_resident &&
         state_->shared_stream_.get() != nullptr;
@@ -985,8 +985,9 @@ void Model::run_latent_moe_exec(
         use_spill_moe && state_->active_spill_prefill != nullptr &&
         state_->active_spill_prefill->is_staged();
     const bool spill_decode_path =
-        use_spill_moe && !spill_staged_prefill && (!is_prefill || rows <= k_spill_max_decode_rows);
-    const bool spill_wave_decode = spill_decode_path && rows > k_spill_max_decode_rows;
+        use_spill_moe && !spill_staged_prefill &&
+        (!is_prefill || rows <= moe::k_spill_max_decode_rows);
+    const bool spill_wave_decode = spill_decode_path && rows > moe::k_spill_max_decode_rows;
 
     nn::Tensor<const __nv_bfloat16> x_lat_view{};
     nn::Tensor<__nv_bfloat16> x_lat_buf{};
@@ -1144,12 +1145,12 @@ void Model::run_latent_moe_exec(
             if (spill_wave_decode) {
                 if (c.is_measuring()) {
                     const nn::Tensor<const __nv_bfloat16> x_lat_wave{
-                        nullptr, k_spill_max_decode_rows, arch.moe_latent_dim};
+                        nullptr, moe::k_spill_max_decode_rows, arch.moe_latent_dim};
                     moe.decode_chunked(c, nn::MoeDecodeArgs{.x = x_lat_wave, .ws = mws});
                 } else {
                     const auto* x_lat_u16 = reinterpret_cast<const uint16_t*>(x_lat_view.data);
-                    for (int row0 = 0; row0 < rows; row0 += k_spill_max_decode_rows) {
-                        const int wave = spill_decode_wave_rows(rows, row0);
+                    for (int row0 = 0; row0 < rows; row0 += moe::k_spill_max_decode_rows) {
+                        const int wave = moe::spill_decode_wave_rows(rows, row0);
                         const std::size_t lat_off = static_cast<std::size_t>(row0) *
                                                     static_cast<std::size_t>(arch.moe_latent_dim);
                         const std::size_t k_off =
@@ -1570,7 +1571,7 @@ void Model::measure_and_alloc_decode_scratch() {
         std::max({k_max_wide_verify_m, slots_.max_slots, state_->batch_logits_rows}),
         k_max_wide_verify_m, k_max_step_rows);
     const std::array<int, 4> probe_rows{1, k_max_decode_m,
-                                        std::min(k_spill_max_decode_rows, max_r), max_r};
+                                        std::min(moe::k_spill_max_decode_rows, max_r), max_r};
     for (int r : probe_rows) {
         for (bool sp : {false, true}) {
             for (bool paged : {false, true}) {

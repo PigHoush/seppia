@@ -1,7 +1,7 @@
 #include "core/convert.h"
 #include "core/os.h"
-#include "models/common/spill_moe.h"
-#include "models/common/spill/cpu.h"
+#include "moe/cpu_pool.h"
+#include "seppia/engine.h"
 #include "test_support.h"
 
 #include <algorithm>
@@ -20,7 +20,7 @@
 namespace {
 
 using namespace seppia;
-using namespace seppia::models;
+using namespace seppia::moe;
 
 constexpr std::size_t k_mxfp4_block_bytes = 17;
 constexpr std::array<double, 16> k_e2m1_f64 = {
@@ -112,7 +112,7 @@ void test_lru_in_flight_evict_before_land_and_accepted_only() {
     cfg.max_claims_per_row = 128;
     cfg.look_cap = 15;
 
-    LayerLruState lru(8, 2, cfg);
+    LayerLru lru(8, 2, cfg);
     lru.seed_initial(2);
     SEPPIA_TEST_EQ(lru.expert_to_slot()[0], 0);
     SEPPIA_TEST_EQ(lru.expert_to_slot()[1], 1);
@@ -163,7 +163,7 @@ void test_lru_in_flight_evict_before_land_and_accepted_only() {
     SEPPIA_TEST_EQ(lru.slot_stamp(1), stamp1_before);
     SEPPIA_TEST_EQ(lru.slot_looks(1), looks1_before);
 
-    LayerLruState cap_lru(16, 4, LruConfig{.admit_uses = 1, .admit_margin = 0, .max_claims_per_row = 1});
+    LayerLru cap_lru(16, 4, LruConfig{.admit_uses = 1, .admit_margin = 0, .max_claims_per_row = 1});
     std::vector<PromoClaim> cap_claims;
     const std::array<int32_t, 4> four_misses{4, 5, 6, 7};
     cap_lru.observe_window(1, 4, four_misses, 0, cap_claims);
@@ -172,7 +172,7 @@ void test_lru_in_flight_evict_before_land_and_accepted_only() {
     cap_lru.observe_window(0, 4, {}, 0, cap_claims);
     SEPPIA_TEST_EQ(cap_claims.size(), std::size_t{1});
 
-    LayerLruState decay_lru(8, 2, LruConfig{.use_half_life_tokens = 4, .victim_half_life_tokens = 8});
+    LayerLru decay_lru(8, 2, LruConfig{.use_half_life_tokens = 4, .victim_half_life_tokens = 8});
     decay_lru.seed_initial(2);
     const std::array<int32_t, 1> hit0{0};
     for (int i = 0; i < 3; ++i) decay_lru.observe_window(1, 1, hit0, 0, cap_claims);
@@ -182,7 +182,7 @@ void test_lru_in_flight_evict_before_land_and_accepted_only() {
     decay_lru.observe_window(1, 1, hit1, 0, cap_claims);
     SEPPIA_TEST_CHECK(decay_lru.use_count(0) < use_before);
 
-    LayerLruState seed_lru(16, 4, LruConfig{.admit_uses = 2, .admit_margin = 0});
+    LayerLru seed_lru(16, 4, LruConfig{.admit_uses = 2, .admit_margin = 0});
     const std::array<int32_t, 5> ranked{12, 13, 12, 14, 15};
     seed_lru.seed_experts(ranked);
     SEPPIA_TEST_EQ(seed_lru.slot_to_expert(0), 12);
@@ -205,7 +205,7 @@ void test_lru_in_flight_evict_before_land_and_accepted_only() {
     SEPPIA_TEST_EQ(settle_claims.size(), std::size_t{1});
     SEPPIA_TEST_EQ(settle_claims[0].new_expert, 7);
 
-    LayerLruState warm_lru(16, 4);
+    LayerLru warm_lru(16, 4);
     warm_lru.seed_initial(2);
     const std::array<int32_t, 1> bump0{0};
     std::vector<PromoClaim> warm_claims;
@@ -249,7 +249,7 @@ void test_lru_in_flight_evict_before_land_and_accepted_only() {
     warm_lru.warm_slot(3, 99);
     SEPPIA_TEST_EQ(warm_lru.slot_to_expert(3), -1);
 
-    LayerLruState flight_lru(16, 2, LruConfig{.admit_uses = 1, .admit_margin = 0});
+    LayerLru flight_lru(16, 2, LruConfig{.admit_uses = 1, .admit_margin = 0});
     flight_lru.seed_initial(1);
     flight_lru.resize_live_slots(2);
     std::vector<PromoClaim> flight_claims;
@@ -488,16 +488,16 @@ void test_mxfp4_quant_and_isa_parity() {
 
                 std::vector<float> y_scalar_bf16(static_cast<std::size_t>(nt) * rows, 0.0f);
                 std::vector<float> y_scalar_f32(static_cast<std::size_t>(nt) * rows, 0.0f);
-                models::detail::mxfp4_matvec_scalar_bf16(w_raw.data(), 0, rows, cols, x_bf16.data(), nt,
+                kernels::cpu::moe::mxfp4_matvec_scalar_bf16(w_raw.data(), 0, rows, cols, x_bf16.data(), nt,
                                                  y_scalar_bf16.data(), rows);
-                models::detail::mxfp4_matvec_scalar_f32(w_raw.data(), 0, rows, cols, x_f32.data(), nt,
+                kernels::cpu::moe::mxfp4_matvec_scalar_f32(w_raw.data(), 0, rows, cols, x_f32.data(), nt,
                                                 y_scalar_f32.data(), rows);
                 SEPPIA_TEST_CHECK(rel_l2_f64(y_scalar_bf16, ref_f64) < 1e-5);
                 SEPPIA_TEST_CHECK(rel_l2_f64(y_scalar_f32, ref_f64) < 1e-5);
 
                 if (feats.has_avx2 && feats.has_fma) {
                     std::vector<float> y_avx2(static_cast<std::size_t>(nt) * rows, 0.0f);
-                    models::detail::mxfp4_matvec_avx2(w_raw.data(), 0, rows, cols, x_f32.data(), nt,
+                    kernels::cpu::moe::mxfp4_matvec_avx2(w_raw.data(), 0, rows, cols, x_f32.data(), nt,
                                               y_avx2.data(), rows);
                     SEPPIA_TEST_CHECK(rel_l2_f64(y_avx2, ref_f64) < 1e-5);
                     SEPPIA_TEST_CHECK(rel_l2_f32(y_avx2, y_scalar_f32) < 1e-5);
@@ -505,7 +505,7 @@ void test_mxfp4_quant_and_isa_parity() {
                 if (feats.has_avx512f && feats.has_avx512bw && feats.has_avx512vl &&
                     feats.has_avx512dq && feats.has_avx512_vnni) {
                     std::vector<float> y_avx512(static_cast<std::size_t>(nt) * rows, 0.0f);
-                    models::detail::mxfp4_matvec_avx512_f32(w_raw.data(), 0, rows, cols, x_f32.data(), nt,
+                    kernels::cpu::moe::mxfp4_matvec_avx512_f32(w_raw.data(), 0, rows, cols, x_f32.data(), nt,
                                                     y_avx512.data(), rows);
                     SEPPIA_TEST_CHECK(rel_l2_f64(y_avx512, ref_f64) < 1e-5);
                     SEPPIA_TEST_CHECK(rel_l2_f32(y_avx512, y_scalar_f32) < 1e-5);
@@ -513,7 +513,7 @@ void test_mxfp4_quant_and_isa_parity() {
                 if (feats.has_avx512f && feats.has_avx512bw && feats.has_avx512vl &&
                     feats.has_avx512dq && feats.has_avx512_bf16 && feats.has_avx512_vbmi) {
                     std::vector<float> y_bf16(static_cast<std::size_t>(nt) * rows, 0.0f);
-                    models::detail::mxfp4_matvec_avx512_bf16(w_raw.data(), 0, rows, cols, x_bf16.data(), nt,
+                    kernels::cpu::moe::mxfp4_matvec_avx512_bf16(w_raw.data(), 0, rows, cols, x_bf16.data(), nt,
                                                      y_bf16.data(), rows);
                     SEPPIA_TEST_CHECK(rel_l2_f64(y_bf16, ref_f64) < 2e-3);
                     SEPPIA_TEST_CHECK(rel_l2_f32(y_bf16, y_scalar_bf16) < 1e-3);
@@ -528,55 +528,55 @@ void test_mxfp4_quant_and_isa_parity() {
     std::vector<uint16_t> x_one_bf16(32);
     convert_row_bf16(x_one.data(), 32, x_one_bf16.data());
     float y_nan = 0.0f;
-    models::detail::mxfp4_matvec_scalar_bf16(nan_blk.data(), 0, 1, 32, x_one_bf16.data(), 1, &y_nan, 1);
+    kernels::cpu::moe::mxfp4_matvec_scalar_bf16(nan_blk.data(), 0, 1, 32, x_one_bf16.data(), 1, &y_nan, 1);
     SEPPIA_TEST_CHECK(std::isnan(y_nan));
     y_nan = 0.0f;
-    models::detail::mxfp4_matvec_scalar_f32(nan_blk.data(), 0, 1, 32, x_one.data(), 1, &y_nan, 1);
+    kernels::cpu::moe::mxfp4_matvec_scalar_f32(nan_blk.data(), 0, 1, 32, x_one.data(), 1, &y_nan, 1);
     SEPPIA_TEST_CHECK(std::isnan(y_nan));
     if (feats.has_avx2 && feats.has_fma) {
         y_nan = 0.0f;
-        models::detail::mxfp4_matvec_avx2(nan_blk.data(), 0, 1, 32, x_one.data(), 1, &y_nan, 1);
+        kernels::cpu::moe::mxfp4_matvec_avx2(nan_blk.data(), 0, 1, 32, x_one.data(), 1, &y_nan, 1);
         SEPPIA_TEST_CHECK(std::isnan(y_nan));
     }
     if (feats.has_avx512f && feats.has_avx512bw && feats.has_avx512vl && feats.has_avx512dq &&
         feats.has_avx512_vnni) {
         y_nan = 0.0f;
-        models::detail::mxfp4_matvec_avx512_f32(nan_blk.data(), 0, 1, 32, x_one.data(), 1, &y_nan, 1);
+        kernels::cpu::moe::mxfp4_matvec_avx512_f32(nan_blk.data(), 0, 1, 32, x_one.data(), 1, &y_nan, 1);
         SEPPIA_TEST_CHECK(std::isnan(y_nan));
     }
     if (feats.has_avx512f && feats.has_avx512bw && feats.has_avx512vl && feats.has_avx512dq &&
         feats.has_avx512_bf16 && feats.has_avx512_vbmi) {
         y_nan = 0.0f;
-        models::detail::mxfp4_matvec_avx512_bf16(nan_blk.data(), 0, 1, 32, x_one_bf16.data(), 1, &y_nan, 1);
+        kernels::cpu::moe::mxfp4_matvec_avx512_bf16(nan_blk.data(), 0, 1, 32, x_one_bf16.data(), 1, &y_nan, 1);
         SEPPIA_TEST_CHECK(std::isnan(y_nan));
     }
 
-    SEPPIA_TEST_EQ(eval_up_act_host(models::UpActMode::nongated_sqrelu_tanh, -3.5f, 0.0f, 0.0f,
+    SEPPIA_TEST_EQ(kernels::cpu::moe::eval_up_act_host(kernels::cpu::moe::UpActMode::nongated_sqrelu_tanh, -3.5f, 0.0f, 0.0f,
                                     10.0f),
                    0.0f);
     SEPPIA_TEST_EQ(
-        eval_up_act_host(models::UpActMode::nongated_sqrelu_tanh, 0.0f, 0.0f, 0.0f, 10.0f), 0.0f);
-    SEPPIA_TEST_CHECK(std::isnan(eval_up_act_host(
-        models::UpActMode::nongated_sqrelu_tanh, std::numeric_limits<float>::quiet_NaN(), 0.0f,
+        kernels::cpu::moe::eval_up_act_host(kernels::cpu::moe::UpActMode::nongated_sqrelu_tanh, 0.0f, 0.0f, 0.0f, 10.0f), 0.0f);
+    SEPPIA_TEST_CHECK(std::isnan(kernels::cpu::moe::eval_up_act_host(
+        kernels::cpu::moe::UpActMode::nongated_sqrelu_tanh, std::numeric_limits<float>::quiet_NaN(), 0.0f,
         0.0f, 10.0f)));
     const float pos_sq =
-        eval_up_act_host(models::UpActMode::nongated_sqrelu_tanh, 2.0f, 0.0f, 0.0f, 10.0f);
+        kernels::cpu::moe::eval_up_act_host(kernels::cpu::moe::UpActMode::nongated_sqrelu_tanh, 2.0f, 0.0f, 0.0f, 10.0f);
     const float ref_sq = (10.0f * std::tanh(2.0f / 10.0f)) * (10.0f * std::tanh(2.0f / 10.0f));
     SEPPIA_TEST_CHECK(std::fabs(pos_sq - ref_sq) < 1e-6f);
 
     if (feats.has_avx2 && feats.has_fma) {
         struct ActParityCase {
-            models::UpActMode mode;
+            kernels::cpu::moe::UpActMode mode;
             float swiglu_limit;
             float act_clamp;
         };
         const std::array<ActParityCase, 6> act_cases{{
-            {models::UpActMode::nongated_sqrelu_tanh, 0.0f, 16.0f},
-            {models::UpActMode::nongated_sqrelu_tanh, 0.0f, 0.0f},
-            {models::UpActMode::gated_interleaved, 0.0f, 0.0f},
-            {models::UpActMode::gated_interleaved_softcap, 0.0f, 0.0f},
-            {models::UpActMode::gated_split, 7.0f, 0.0f},
-            {models::UpActMode::gated_split_softcap, 0.0f, 0.0f},
+            {kernels::cpu::moe::UpActMode::nongated_sqrelu_tanh, 0.0f, 16.0f},
+            {kernels::cpu::moe::UpActMode::nongated_sqrelu_tanh, 0.0f, 0.0f},
+            {kernels::cpu::moe::UpActMode::gated_interleaved, 0.0f, 0.0f},
+            {kernels::cpu::moe::UpActMode::gated_interleaved_softcap, 0.0f, 0.0f},
+            {kernels::cpu::moe::UpActMode::gated_split, 7.0f, 0.0f},
+            {kernels::cpu::moe::UpActMode::gated_split_softcap, 0.0f, 0.0f},
         }};
         for (int count : {1, 7, 8, 13, 67}) {
             std::vector<float> gate(static_cast<std::size_t>(2 * count));
@@ -597,14 +597,14 @@ void test_mxfp4_quant_and_isa_parity() {
             std::vector<float> got(static_cast<std::size_t>(count), 0.0f);
             for (const ActParityCase& ac : act_cases) {
                 const bool is_interleaved =
-                    (ac.mode == models::UpActMode::gated_interleaved ||
-                     ac.mode == models::UpActMode::gated_interleaved_softcap);
+                    (ac.mode == kernels::cpu::moe::UpActMode::gated_interleaved ||
+                     ac.mode == kernels::cpu::moe::UpActMode::gated_interleaved_softcap);
                 const float* up_ptr =
-                    (ac.mode == models::UpActMode::gated_split ||
-                     ac.mode == models::UpActMode::gated_split_softcap)
+                    (ac.mode == kernels::cpu::moe::UpActMode::gated_split ||
+                     ac.mode == kernels::cpu::moe::UpActMode::gated_split_softcap)
                         ? up.data()
                         : nullptr;
-                models::detail::eval_up_act_row_avx2(ac.mode, gate.data(), up_ptr, count, ac.swiglu_limit,
+                kernels::cpu::moe::eval_up_act_row_avx2(ac.mode, gate.data(), up_ptr, count, ac.swiglu_limit,
                                              ac.act_clamp, got.data());
                 for (int i = 0; i < count; ++i) {
                     const float g = is_interleaved ? gate[static_cast<std::size_t>(2 * i)]
@@ -612,7 +612,7 @@ void test_mxfp4_quant_and_isa_parity() {
                     const float u = is_interleaved ? gate[static_cast<std::size_t>(2 * i + 1)]
                                                    : (up_ptr != nullptr ? up_ptr[i] : 0.0f);
                     const float ref = bf16_to_f32(f32_to_bf16(
-                        eval_up_act_host(ac.mode, g, u, ac.swiglu_limit, ac.act_clamp)));
+                        kernels::cpu::moe::eval_up_act_host(ac.mode, g, u, ac.swiglu_limit, ac.act_clamp)));
                     const float abs_diff = std::fabs(got[static_cast<std::size_t>(i)] - ref);
                     const float tol = std::max(1e-5f, std::fabs(ref) * 1e-4f);
                     SEPPIA_TEST_CHECK(abs_diff <= tol);
@@ -622,7 +622,7 @@ void test_mxfp4_quant_and_isa_parity() {
         std::array<float, 8> nan_in{-1.0f, -2.0f, std::numeric_limits<float>::quiet_NaN(), 0.0f,
                                     -3.0f, -4.0f, -5.0f, -6.0f};
         std::array<float, 8> nan_out{};
-        models::detail::eval_up_act_row_avx2(models::UpActMode::nongated_sqrelu_tanh, nan_in.data(),
+        kernels::cpu::moe::eval_up_act_row_avx2(kernels::cpu::moe::UpActMode::nongated_sqrelu_tanh, nan_in.data(),
                                      nullptr, 8, 0.0f, 16.0f, nan_out.data());
         SEPPIA_TEST_CHECK(std::isnan(nan_out[2]));
         SEPPIA_TEST_EQ(nan_out[0], 0.0f);
@@ -633,7 +633,7 @@ void test_mxfp4_quant_and_isa_parity() {
         std::array<float, 8> ext_g{-1e30f, -inf, inf, qnan, -200.0f, 200.0f, -10.0f, 10.0f};
         std::array<float, 8> ext_u{1e20f, 1.0f, 2.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f};
         std::array<float, 8> ext_out{};
-        models::detail::eval_up_act_row_avx2(models::UpActMode::gated_split, ext_g.data(), ext_u.data(), 8,
+        kernels::cpu::moe::eval_up_act_row_avx2(kernels::cpu::moe::UpActMode::gated_split, ext_g.data(), ext_u.data(), 8,
                                      0.0f, 0.0f, ext_out.data());
         SEPPIA_TEST_EQ(ext_out[0], 0.0f);
         SEPPIA_TEST_CHECK(std::isnan(ext_out[1]));
@@ -732,7 +732,7 @@ void test_expert_pool_end_to_end_and_quarter_tail() {
             const CpuMoeIsa used_isa = pool.active_isa(rows);
             (void)used_isa;
             constexpr double max_err = 3e-3;
-            const models::UpActMode act_mode = models::resolve_up_act_mode(mc.layout, shape);
+            const kernels::cpu::moe::UpActMode act_mode = kernels::cpu::moe::resolve_up_act_mode(mc.layout, shape);
             for (int r = 0; r < rows; ++r) {
                 for (int k = 0; k < top_k; ++k) {
                     const int pid = r * top_k + k;
@@ -764,7 +764,7 @@ void test_expert_pool_end_to_end_and_quarter_tail() {
                             }
                         }
                         act_ref[static_cast<std::size_t>(c)] = static_cast<double>(
-                            eval_up_act_host(act_mode, static_cast<float>(g), static_cast<float>(u),
+                            kernels::cpu::moe::eval_up_act_host(act_mode, static_cast<float>(g), static_cast<float>(u),
                                              mc.swiglu_limit, mc.act_clamp));
                     }
                     std::vector<double> out_ref(static_cast<std::size_t>(hidden), 0.0);
@@ -1143,8 +1143,8 @@ void test_crossover_pcie_noise_and_outlier_matrix() {
 }
 
 void test_spill_decode_verify_wave_chunking() {
-    using seppia::models::k_spill_max_decode_rows;
-    using seppia::models::spill_decode_wave_rows;
+    using seppia::moe::k_spill_max_decode_rows;
+    using seppia::moe::spill_decode_wave_rows;
 
     SEPPIA_TEST_EQ(k_spill_max_decode_rows, 32);
     SEPPIA_TEST_EQ(spill_decode_wave_rows(0, 0), 0);
@@ -1166,9 +1166,9 @@ void test_spill_decode_verify_wave_chunking() {
 }
 
 void test_spill_prefill_crossover_boundary() {
-    using seppia::models::compute_crossover_tokens;
-    using seppia::models::CrossoverInput;
-    using seppia::models::should_stage_spill_prefill;
+    using seppia::moe::compute_crossover_tokens;
+    using seppia::moe::CrossoverInput;
+    using seppia::moe::should_stage_spill_prefill;
 
     const std::size_t slab_2048_512 = static_cast<std::size_t>(3) * 2048u * 512u * 17u / 32u;
     CrossoverInput saturated{};
@@ -1201,10 +1201,10 @@ void test_spill_prefill_crossover_boundary() {
 
 void test_issue661b_measure_spill_hybrid_stage_bytes_control_buffers() {
     using seppia::mem::LayerExpertFootprint;
-    using seppia::models::k_spill_max_decode_rows;
-    using seppia::models::k_spill_pe128_tail_tokens;
-    using seppia::models::k_spill_prefill_stage_wave_slots;
-    using seppia::models::measure_spill_hybrid_stage_bytes;
+    using seppia::moe::k_spill_max_decode_rows;
+    using seppia::moe::k_spill_pe128_tail_tokens;
+    using seppia::moe::k_spill_prefill_stage_wave_slots;
+    using seppia::moe::measure_spill_hybrid_stage_bytes;
 
     std::vector<LayerExpertFootprint> layers;
     for (int l = 0; l < 4; ++l) {

@@ -107,16 +107,18 @@ std::vector<int32_t> make_tokens(const LawConfig& cfg, int vocab_size, int count
 GenResult run_gen(Engine& engine, const Prompt& prompt, int max_new_tokens,
                   const Sampling& sampling) {
     GenResult out{};
-    out.stats = engine.generate(
-        prompt, max_new_tokens, sampling, {},
-        [&](std::span<const int32_t> chunk) {
-            out.tokens.insert(out.tokens.end(), chunk.begin(), chunk.end());
+    struct CollectStream final : TokenStream {
+        GenResult& dst;
+        explicit CollectStream(GenResult& d) noexcept : dst(d) {}
+        bool on_tokens(std::span<const int32_t> chunk) override {
+            dst.tokens.insert(dst.tokens.end(), chunk.begin(), chunk.end());
             return true;
-        },
-        {}, {},
-        [&](std::span<const TokenLogprob> lps) {
-            out.logprobs.insert(out.logprobs.end(), lps.begin(), lps.end());
-        });
+        }
+        void on_token_logprobs(std::span<const TokenLogprob> lps) override {
+            dst.logprobs.insert(dst.logprobs.end(), lps.begin(), lps.end());
+        }
+    } stream(out);
+    out.stats = engine.generate(prompt, max_new_tokens, sampling, {}, stream);
     return out;
 }
 
@@ -818,8 +820,8 @@ void run_u9_cancel_mid_generation(const LawConfig& cfg, MatrixLedger& ledger) {
 
         std::atomic<uint8_t> cancel_flag{0};
         std::vector<int32_t> partial;
-        const GenerateStats cancelled_st = eng->generate(
-            p, target_tokens, greedy, {},
+        const GenerateStats cancelled_st = generate_tokens(
+            *eng, p, target_tokens, greedy, {},
             [&](std::span<const int32_t> toks) {
                 partial.insert(partial.end(), toks.begin(), toks.end());
                 if (partial.size() >= 2u) {

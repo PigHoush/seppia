@@ -278,16 +278,11 @@ int map_router_status(RouterError err) noexcept {
 
 }  // namespace
 
-RateLimit::RateLimit(int rpm_limit, int tpm_limit, ClockFn clock_fn)
-    : clock_fn_(std::move(clock_fn)),
-      rpm_limit_(std::max(0, rpm_limit)),
+RateLimit::RateLimit(int rpm_limit, int tpm_limit) noexcept
+    : rpm_limit_(std::max(0, rpm_limit)),
       tpm_limit_(std::max(0, tpm_limit)),
       rpm_tokens_(static_cast<double>(rpm_limit_)),
       tpm_tokens_(static_cast<double>(tpm_limit_)) {}
-
-int64_t RateLimit::now_ms_locked() const {
-    return clock_fn_ ? clock_fn_() : steady_now_ms();
-}
 
 void RateLimit::refill_locked(int64_t now_ms) noexcept {
     if (!initialized_) {
@@ -319,16 +314,10 @@ void RateLimit::set_limits(int rpm_limit, int tpm_limit) noexcept {
     initialized_ = false;
 }
 
-void RateLimit::set_clock(ClockFn clock_fn) {
-    std::lock_guard lk(rate_mu_);
-    clock_fn_ = std::move(clock_fn);
-    initialized_ = false;
-}
-
-RateLimit::Check RateLimit::try_admit_rpm() {
+RateLimit::Check RateLimit::try_admit_rpm(std::optional<int64_t> now_ms) noexcept {
     std::lock_guard lk(rate_mu_);
     if (rpm_limit_ == 0) return {LimitStatus::ok, true, 0};
-    refill_locked(now_ms_locked());
+    refill_locked(now_ms.value_or(steady_now_ms()));
     if (rpm_tokens_ < 1.0) {
         return {LimitStatus::rate_limited, false,
                 retry_after_seconds(1.0 - rpm_tokens_, rpm_limit_)};
@@ -337,13 +326,14 @@ RateLimit::Check RateLimit::try_admit_rpm() {
     return {LimitStatus::ok, true, 0};
 }
 
-RateLimit::Check RateLimit::try_admit_tpm(int prompt_tokens) {
+RateLimit::Check RateLimit::try_admit_tpm(int prompt_tokens,
+                                          std::optional<int64_t> now_ms) noexcept {
     std::lock_guard lk(rate_mu_);
     if (tpm_limit_ == 0 || prompt_tokens <= 0) return {LimitStatus::ok, true, 0};
     if (prompt_tokens > tpm_limit_) {
         return {LimitStatus::exceeds_tpm_limit, false, 0};
     }
-    refill_locked(now_ms_locked());
+    refill_locked(now_ms.value_or(steady_now_ms()));
     const double need_tok = static_cast<double>(prompt_tokens);
     if (tpm_tokens_ < need_tok) {
         return {LimitStatus::rate_limited, false,
@@ -353,13 +343,13 @@ RateLimit::Check RateLimit::try_admit_tpm(int prompt_tokens) {
     return {LimitStatus::ok, true, 0};
 }
 
-RateLimit::Check RateLimit::try_admit(int prompt_tokens) {
+RateLimit::Check RateLimit::try_admit(int prompt_tokens, std::optional<int64_t> now_ms) noexcept {
     std::lock_guard lk(rate_mu_);
     if (rpm_limit_ == 0 && tpm_limit_ == 0) return {LimitStatus::ok, true, 0};
     if (tpm_limit_ > 0 && prompt_tokens > tpm_limit_) {
         return {LimitStatus::exceeds_tpm_limit, false, 0};
     }
-    refill_locked(now_ms_locked());
+    refill_locked(now_ms.value_or(steady_now_ms()));
 
     const double need_tok = static_cast<double>(std::max(0, prompt_tokens));
     int retry_s = 0;
@@ -376,11 +366,11 @@ RateLimit::Check RateLimit::try_admit(int prompt_tokens) {
     return {LimitStatus::ok, true, 0};
 }
 
-void RateLimit::charge_completion(int completion_tokens) noexcept {
+void RateLimit::charge_completion(int completion_tokens, std::optional<int64_t> now_ms) noexcept {
     if (completion_tokens <= 0) return;
     std::lock_guard lk(rate_mu_);
     if (tpm_limit_ <= 0) return;
-    refill_locked(now_ms_locked());
+    refill_locked(now_ms.value_or(steady_now_ms()));
     tpm_tokens_ = std::max(0.0, tpm_tokens_ - static_cast<double>(completion_tokens));
 }
 
@@ -892,35 +882,20 @@ HttpResponse Admin::on_lora_load(const HttpRequest& request,
     const std::string adapter_id = id_field->get<std::string>();
     bool duplicate = false;
     int revalidate_status = 0;
-    const RouterStatus status = router_.mutate_loras(
+    const auto revalidate_fn = [&](std::filesystem::path& rechecked, int& recheck_status,
+                                   std::string& recheck_error) {
+        return resolve_lora_path(config_.canonical_lora_dir, request_path, rechecked,
+                                 recheck_status, recheck_error);
+    };
+    const RouterStatus status = router_.add_lora(
         model,
-        [&](std::vector<LoraAdapterSpec>& loras) -> RouterStatus {
-            for (const LoraAdapterSpec& existing : loras) {
-                if (existing.id == adapter_id) {
-                    duplicate = true;
-                    return {RouterError::busy, "duplicate adapter_id '" + adapter_id + "'"};
-                }
-            }
-            if (loras.size() >= k_max_stacked_adapters) {
-                return {RouterError::unsupported, "maximum of 4 stacked LoRA adapters exceeded"};
-            }
-            std::filesystem::path rechecked;
-            int recheck_status = 400;
-            std::string recheck_error;
-            if (!resolve_lora_path(config_.canonical_lora_dir, request_path, rechecked,
-                                   recheck_status, recheck_error)) {
-                revalidate_status = recheck_status;
-                return {RouterError::unsupported, std::move(recheck_error)};
-            }
-            loras.push_back(LoraAdapterSpec{
-                .id = adapter_id,
-                .path = std::move(rechecked),
-                .strength = static_cast<float>(strength),
-                .mode = LoraMode::folded,
-            });
-            return {RouterError::none, {}};
+        LoraAdapterSpec{
+            .id = adapter_id,
+            .path = std::move(resolved),
+            .strength = static_cast<float>(strength),
+            .mode = LoraMode::folded,
         },
-        cancel, timeout_s);
+        k_max_stacked_adapters, &duplicate, revalidate_fn, &revalidate_status, cancel, timeout_s);
     if (!status.ok()) {
         return fail_router(status, "LoRA load failed", std::move(headers),
                            revalidate_status > 0 ? revalidate_status : (duplicate ? 409 : 0));
@@ -955,20 +930,8 @@ HttpResponse Admin::on_lora_unload(const HttpRequest& request,
     }
     const std::string adapter_id = id_field->get<std::string>();
     bool missing = false;
-    const RouterStatus status = router_.mutate_loras(
-        model,
-        [&](std::vector<LoraAdapterSpec>& loras) -> RouterStatus {
-            const std::size_t before = loras.size();
-            loras.erase(std::remove_if(loras.begin(), loras.end(),
-                                       [&](const LoraAdapterSpec& l) { return l.id == adapter_id; }),
-                        loras.end());
-            if (loras.size() == before) {
-                missing = true;
-                return {RouterError::unknown_model, "unknown adapter_id '" + adapter_id + "'"};
-            }
-            return {RouterError::none, {}};
-        },
-        cancel, timeout_s);
+    const RouterStatus status =
+        router_.remove_lora(model, adapter_id, &missing, cancel, timeout_s);
     if (!status.ok()) {
         return fail_router(status, "LoRA unload failed", std::move(headers), missing ? 404 : 0,
                            missing ? std::optional<RejectReason>(RejectReason::not_found)

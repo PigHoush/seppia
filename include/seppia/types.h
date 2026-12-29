@@ -221,20 +221,47 @@ constexpr std::string_view name_of(CancelReason r) noexcept {
 
 struct CancelToken {
     const std::atomic<uint8_t>* reason = nullptr;
+    const std::atomic<uint8_t>* secondary = nullptr;
 
-    bool is_requested() const noexcept {
-        return reason != nullptr && reason->load(std::memory_order_acquire) != 0;
+    static void request(std::atomic<uint8_t>& state, CancelReason next) noexcept {
+        if (next == CancelReason::none) return;
+        const uint8_t desired = static_cast<uint8_t>(next);
+        uint8_t expected = state.load(std::memory_order_acquire);
+        for (;;) {
+            const auto cur = static_cast<CancelReason>(expected);
+            if (cur == CancelReason::shutdown) return;
+            if (cur != CancelReason::none && next != CancelReason::shutdown) return;
+            if (state.compare_exchange_weak(expected, desired, std::memory_order_acq_rel,
+                                            std::memory_order_acquire)) {
+                return;
+            }
+        }
     }
+
+    bool has_source() const noexcept { return reason != nullptr || secondary != nullptr; }
 
     CancelReason cancel_reason() const noexcept {
-        if (reason == nullptr) return CancelReason::none;
-        return static_cast<CancelReason>(reason->load(std::memory_order_acquire));
+        const auto primary =
+            reason != nullptr
+                ? static_cast<CancelReason>(reason->load(std::memory_order_acquire))
+                : CancelReason::none;
+        const auto alt =
+            secondary != nullptr
+                ? static_cast<CancelReason>(secondary->load(std::memory_order_acquire))
+                : CancelReason::none;
+        if (primary == CancelReason::shutdown || alt == CancelReason::shutdown) {
+            return CancelReason::shutdown;
+        }
+        return primary != CancelReason::none ? primary : alt;
     }
+
+    bool is_requested() const noexcept { return cancel_reason() != CancelReason::none; }
 
     bool is_stop_sequence() const noexcept {
         return cancel_reason() == CancelReason::stop_sequence;
     }
 };
+static_assert(std::is_trivially_copyable_v<CancelToken>);
 
 
 class DeviceError : public std::runtime_error {

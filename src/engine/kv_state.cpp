@@ -493,7 +493,7 @@ int KvState::kv_shrink(int desired_pages, bool release_to_driver) {
 }
 
 void KvState::restore_expert_cache(int mapped_pages) {
-    if (!runtime_.elastic_cache_state().is_degraded() ||
+    if (!runtime_.cache_summary().is_degraded() ||
         pool_.stats().mapped_pages != mapped_pages) {
         return;
     }

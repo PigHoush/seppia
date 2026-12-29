@@ -6,49 +6,6 @@
 #include <numeric>
 #include <stdexcept>
 
-namespace seppia::models {
-
-SpillWindow::SpillWindow(SpillMoe* spill, Stream stream, int* pending_settle_rows)
-    : spill_(spill),
-      stream_(stream),
-      pending_settle_rows_(pending_settle_rows),
-      uncaught_on_enter_(std::uncaught_exceptions()) {
-    if (spill_ == nullptr) return;
-    if (pending_settle_rows_ != nullptr && *pending_settle_rows_ > 0) {
-        spill_->settle_accepted(*pending_settle_rows_);
-        *pending_settle_rows_ = 0;
-    }
-    spill_->start_window(stream_);
-}
-
-SpillWindow::~SpillWindow() noexcept {
-    if (spill_ == nullptr || committed_) return;
-    if (std::uncaught_exceptions() > uncaught_on_enter_) {
-        try {
-            spill_->recover(stream_);
-        } catch (...) {
-            spill_->abort();
-        }
-        return;
-    }
-    try {
-        spill_->after_graph_launch(stream_);
-    } catch (...) {
-        spill_->abort();
-    }
-}
-
-void SpillWindow::commit(int next_pending_settle_rows) {
-    if (spill_ == nullptr || committed_) return;
-    spill_->after_graph_launch(stream_);
-    committed_ = true;
-    if (pending_settle_rows_ != nullptr && next_pending_settle_rows > 0) {
-        *pending_settle_rows_ = next_pending_settle_rows;
-    }
-}
-
-}  // namespace seppia::models
-
 namespace seppia::models::detail {
 
 void record_step_io_event(cuda::Event& ev, Stream stream) {
@@ -332,13 +289,6 @@ bool ModelVerify::prefill_forced(std::span<const int32_t> tokens, int start_pos,
 
 const float* ModelVerify::decode_logits(int32_t token, int pos) {
     return model_.decode_logits(token, pos);
-}
-
-float ModelVerify::settle_spill_accepted(int raw_acc_rows) {
-    if (spill_moe_ == nullptr) return -1.0f;
-    spill_moe_->settle_accepted(raw_acc_rows);
-    if (pending_spill_settle_rows_ != nullptr) *pending_spill_settle_rows_ = 0;
-    return spill_moe_->stats().miss_frac_ema;
 }
 
 }  // namespace seppia::models

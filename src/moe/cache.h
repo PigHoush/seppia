@@ -1,23 +1,150 @@
 #pragma once
 
+#include "core/math.h"
+#include "core/os.h"
+#include "cuda/buffer.h"
 #include "cuda/dma.h"
 #include "cuda/heap.h"
-#include "cuda/buffer.h"
-#include "core/os.h"
 #include "cuda/stream.h"
+#include "cuda/vmm.h"
 #include "kernels/moe/cache.h"
-#include "models/common/expert_tier_plan.h"
 #include "mem/plan.h"
+#include "moe/cache_plan.h"
+#include "seppia/engine.h"
+#include "seppia/function_ref.h"
 #include "seppia/types.h"
+#include "seppia/weights.h"
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
 #include <span>
+#include <string_view>
 #include <vector>
 
-namespace seppia::models {
+namespace seppia::moe {
+
+class SpillMoe;
+
+struct MoeCacheView {
+    std::vector<mem::CacheLayer> layers;
+    std::vector<int> live;
+    std::vector<MoePlaneSpec> planes;
+    std::vector<cuda::Heap*> heaps;
+};
+
+struct MoeCachePlane {
+    cuda::Heap heap;
+    std::size_t stride_bytes = 0;
+    std::size_t chunk_bytes = 0;
+    int fetch_scratch_slots = 0;
+    int max_slots = 0;
+    std::size_t layer_index = 0;
+
+    MoePlaneSpec spec() const noexcept {
+        return MoePlaneSpec{
+            .mapped_bytes = heap.mapped_bytes(),
+            .stride_bytes = stride_bytes,
+            .granularity_bytes = heap.granularity_bytes(),
+            .fetch_scratch_slots = fetch_scratch_slots,
+            .max_slots = max_slots,
+            .is_fallback = heap.is_fallback(),
+            .used_bytes = heap.used_bytes(),
+            .chunks = heap.chunk_sizes(),
+            .reserved_bytes = heap.reserved_bytes(),
+            .layer_index = layer_index,
+        };
+    }
+};
+
+struct MoeCache {
+    std::vector<MoeCachePlane> planes;
+    std::vector<mem::CacheLayer> layers;
+    std::vector<kernels::moe::cache::Table*> tables;
+    std::vector<int> layer_live_slots;
+    std::vector<int> layer_max_slots;
+    int max_slots = 0;
+    int live_slots = 0;
+    int floor_slots = 0;
+    std::size_t runtime_headroom_bytes = 0;
+    SpillMoe* spill = nullptr;
+    bool partial = false;
+
+    bool has_planes() const noexcept { return !planes.empty(); }
+    bool can_become_direct() const noexcept;
+    std::size_t bytes_to_full_direct() const;
+    bool is_degraded() const noexcept {
+        if (!has_planes()) return false;
+        if (partial) return true;
+        if (layer_live_slots.size() == layer_max_slots.size() && !layer_live_slots.empty()) {
+            for (std::size_t i = 0; i < layer_live_slots.size(); ++i) {
+                if (layer_live_slots[i] < layer_max_slots[i]) return true;
+            }
+            return false;
+        }
+        return live_slots < max_slots;
+    }
+
+    std::size_t add_layer(int id, int experts, int slots, int fetch, int floor, bool elastic,
+                          weights::Expert& weights, kernels::moe::cache::Table& table,
+                          std::span<const cuda::PinnedHost> pinned, cuda::Heap& storage,
+                          Stream stream);
+    void bind_spill(SpillMoe& owner);
+    int direct_experts() const noexcept;
+    void report(std::span<mem::LayerExpertPlan> placement) const;
+    void fill(int device, Stream stream,
+              FunctionRef<void(bool, bool)> bind_dispatch = {}, bool allow_direct = true);
+    void finalize_floor_slots();
+    MoeCacheView cache_view();
+    void commit_slots(std::span<const int> counts, Stream stream,
+                      FunctionRef<void(bool, bool)> bind_dispatch = {});
+
+    std::size_t lent_bytes() const noexcept { return lent_bytes_; }
+    std::size_t live_vram_bytes() const noexcept { return mapped_bytes(); }
+    std::size_t live_reclaimable_bytes() const noexcept;
+    std::size_t lend_vram(std::size_t target_lent_bytes, Stream stream,
+                          cuda::VmmReservoir* reservoir = nullptr,
+                          FunctionRef<void(bool, bool)> bind_dispatch = {});
+    void restore_vram(std::size_t target_lent_bytes, Stream stream,
+                      FunctionRef<void(bool, bool)> bind_dispatch = {});
+    void restore_vram(Stream stream, FunctionRef<void(bool, bool)> bind_dispatch = {}) {
+        restore_vram(0, stream, bind_dispatch);
+    }
+
+  private:
+    struct FillPass {
+        std::vector<int> counts;
+        bool ready_for_direct = false;
+        bool partial = false;
+        int kept_min = 0;
+        int req_min = 0;
+    };
+    bool fill_prepare(int device, Stream stream);
+    FillPass fill_pass(int device, Stream stream, bool remap_only);
+    void fill_verify_device(int device, Stream stream);
+    void fill_rollback_direct(int device, Stream stream);
+    void fill_finalize_counts(std::span<const int> counts, bool partial, int kept_min, int req_min);
+
+    std::size_t mapped_bytes() const noexcept;
+    void sync_slot_summary() noexcept;
+
+    std::vector<int> desired_live_slots_{};
+    std::size_t initial_vmm_bytes_ = 0;
+    std::size_t lent_bytes_ = 0;
+    bool direct_dispatch_ready_ = false;
+};
+
+std::vector<int> restore_moe_vmm(const MoeCacheView& view, int device,
+                                 cuda::VmmReservoir* reservoir, Stream stream);
+
+CacheSummary summarize_cache(const MoeCache& cache, const SpillMoe* spill) noexcept;
+SpillStats summarize_spill_stats(const MoeCache& cache, const SpillMoe* spill,
+                                 const mem::MemoryPlan& plan) noexcept;
+void report_moe_cache_stats(std::string_view tag,
+                            std::span<const kernels::moe::cache::Stats* const> stat_ptrs,
+                            Stream stream) noexcept;
 
 struct ExpertPlaneSpec {
     std::size_t stride_bytes = 0;
@@ -166,7 +293,7 @@ class ExpertTier {
     std::byte* nvme_stage_buffer(std::size_t min_bytes);
     const std::byte* stage_nvme_expert(const PlaneRuntime& pr, int expert_id);
     PlaneSourceKind pick_promote_source(const LayerRuntime& lr, const PlaneRuntime& pr,
-                                          int expert_id) const noexcept;
+                                        int expert_id) const noexcept;
     void drain_streams_noexcept(Stream compute_stream) noexcept;
     void sync_layer_live_slots(LayerRuntime& lr, int next_live, Stream compute_stream);
 
@@ -190,4 +317,4 @@ class ExpertTier {
     std::optional<ExpertSwapJob> active_swap_;
 };
 
-}  // namespace seppia::models
+}  // namespace seppia::moe

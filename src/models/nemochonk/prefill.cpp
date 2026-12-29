@@ -204,7 +204,7 @@ PrefillOut Model::prefill(const PrefillRequest& req, spec::Drafter* drafter) {
             kv_.max_ctx, std::max(staged_chunk_cap, k_spill_staged_prefill_chunk_tokens));
     }
     VramLoan scratch_loan;
-    SpillMoe::PrefillScope spill_guard;
+    moe::SpillMoe::PrefillScope spill_guard;
     struct ClearSpillPrefill {
         State* st = nullptr;
         Stream stream = nullptr;
@@ -271,7 +271,7 @@ PrefillOut Model::prefill(const PrefillRequest& req, spec::Drafter* drafter) {
     const int cur_ceiling = state_->prefill_chunk_ceiling.load(std::memory_order_acquire);
     const PrefillChunkDecision chunk_dec = resolve_prefill_chunk_decision(
         effective_profile_cap, base_chunk_cap, cur_ceiling, unstaged_spill,
-        k_spill_max_decode_rows);
+        moe::k_spill_max_decode_rows);
     if (chunk_dec.updated_ceiling != cur_ceiling) {
         state_->prefill_chunk_ceiling.store(chunk_dec.updated_ceiling, std::memory_order_release);
     }
@@ -427,7 +427,7 @@ PrefillOut Model::prefill(const PrefillRequest& req, spec::Drafter* drafter) {
                 avail_span_bytes = *avail / 2u;
             }
         }
-        const PrefillSpanPlan span_plan = plan_prefill_span(
+        const moe::PrefillSpanPlan span_plan = moe::plan_prefill_span(
             n_tok, chunk_cap, stream_bytes_per_tok + taps_bytes_per_tok, avail_span_bytes);
 
         if (span_plan.chunks_per_span >= 2) {
@@ -611,7 +611,7 @@ PrefillOut Model::prefill(const PrefillRequest& req, spec::Drafter* drafter) {
         const bool spill_decode_chunk =
             weights_->spill_moe != nullptr && !spill_guard.is_staged();
         {
-            models::SpillWindow spill_win(spill_decode_chunk ? weights_->spill_moe.get() : nullptr, s);
+            moe::SpillWindow spill_win(spill_decode_chunk ? weights_->spill_moe.get() : nullptr, s);
             emit_step_body(pc, key, cur, pos0, nullptr, chunk_tok_dev, emb_override, nullptr, 1,
                            true, false, block_table, max_pages,
                            (is_last && req.wants_logits) ? slot_logits_dst : nullptr,

@@ -6,7 +6,6 @@
 #include <chrono>
 #include <cstdio>
 #include <exception>
-#include <functional>
 #include <iterator>
 #include <random>
 #include <span>
@@ -35,23 +34,9 @@ JobSpec make_simple_spec(std::vector<int32_t>&& prompt_ids, int max_new_tokens,
     return spec;
 }
 
-void invoke_wake_noexcept(const std::function<void()>& cb) noexcept {
-    if (!cb) return;
-    try {
-        cb();
-    } catch (const std::exception& e) {
-        try {
-            if (!log::is_zdr()) {
-                log::warn(std::string("scheduler wake callback threw: ") + e.what());
-            }
-        } catch (...) {
-        }
-    } catch (...) {
-        try {
-            if (!log::is_zdr()) log::warn("scheduler wake callback threw: unknown exception");
-        } catch (...) {
-        }
-    }
+void invoke_wake_noexcept(Job::WakeFn fn, const std::weak_ptr<void>& ctx) noexcept {
+    if (fn == nullptr) return;
+    if (auto strong = ctx.lock()) fn(strong);
 }
 
 }  // namespace
@@ -77,24 +62,37 @@ Job::Job(JobSpec spec)
 Job::Job(std::vector<int32_t>&& prompt_ids_in, int max_new_tokens_in, Sampling sampling_in)
     : Job(make_simple_spec(std::move(prompt_ids_in), max_new_tokens_in, std::move(sampling_in))) {}
 
-void Job::set_wake_callback(std::function<void()> cb) {
+void Job::set_wake(WakeFn fn, std::weak_ptr<void> ctx) noexcept {
     bool should_fire = false;
-    std::function<void()> fire_cb;
+    WakeFn fire_fn = nullptr;
+    std::weak_ptr<void> fire_ctx;
     {
         std::lock_guard lock(mu_);
         if (finished_) {
-            should_fire = static_cast<bool>(cb);
-            fire_cb = std::move(cb);
-            wake_cb_ = {};
+            should_fire = (fn != nullptr);
+            fire_fn = fn;
+            fire_ctx = std::move(ctx);
+            wake_fn_ = nullptr;
+            wake_ctx_.reset();
         } else {
-            wake_cb_ = std::move(cb);
-            should_fire = wake_cb_ && (!tokens_.empty() || !logprobs_.empty() ||
-                                       failure_.has_value() || end_ ||
-                                       prefill_done_.load(std::memory_order_acquire));
-            if (should_fire) fire_cb = wake_cb_;
+            wake_fn_ = fn;
+            wake_ctx_ = std::move(ctx);
+            should_fire = wake_fn_ != nullptr && (!tokens_.empty() || !logprobs_.empty() ||
+                                                  failure_.has_value() || end_ ||
+                                                  prefill_done_.load(std::memory_order_acquire));
+            if (should_fire) {
+                fire_fn = wake_fn_;
+                fire_ctx = wake_ctx_;
+            }
         }
     }
-    if (should_fire) invoke_wake_noexcept(fire_cb);
+    if (should_fire) invoke_wake_noexcept(fire_fn, fire_ctx);
+}
+
+void Job::clear_wake() noexcept {
+    std::lock_guard lock(mu_);
+    wake_fn_ = nullptr;
+    wake_ctx_.reset();
 }
 
 void Job::set_completion_sentinel(std::shared_ptr<void> sentinel) {
@@ -192,13 +190,15 @@ void Job::record_prefill(int reused, int created) {
     prefill_total_tokens_.store(to_prefill, std::memory_order_release);
     prefill_done_tokens_.store(to_prefill, std::memory_order_release);
     prefill_done_.store(true, std::memory_order_release);
-    std::function<void()> cb;
+    WakeFn wake_fn = nullptr;
+    std::weak_ptr<void> wake_ctx;
     {
         std::lock_guard lock(mu_);
-        cb = wake_cb_;
+        wake_fn = wake_fn_;
+        wake_ctx = wake_ctx_;
     }
     cv_.notify_all();
-    invoke_wake_noexcept(cb);
+    invoke_wake_noexcept(wake_fn, wake_ctx);
 }
 
 void Job::record_generated(int count) noexcept {
@@ -220,7 +220,8 @@ void Job::push(std::span<const int32_t> tokens, std::span<TokenLogprob> logprobs
 
 bool Job::push_bounded(std::span<const int32_t> tokens, std::span<TokenLogprob> logprobs) {
     if (tokens.empty() && logprobs.empty()) return true;
-    std::function<void()> cb;
+    WakeFn wake_fn = nullptr;
+    std::weak_ptr<void> wake_ctx;
     bool overflow = false;
     {
         std::lock_guard lock(mu_);
@@ -237,35 +238,40 @@ bool Job::push_bounded(std::span<const int32_t> tokens, std::span<TokenLogprob> 
             logprobs_.insert(logprobs_.end(), std::make_move_iterator(logprobs.begin()),
                              std::make_move_iterator(logprobs.end()));
         }
-        cb = wake_cb_;
+        wake_fn = wake_fn_;
+        wake_ctx = wake_ctx_;
     }
     cv_.notify_all();
-    invoke_wake_noexcept(cb);
+    invoke_wake_noexcept(wake_fn, wake_ctx);
     return !overflow;
 }
 
 void Job::fail(std::string message, int status) {
-    std::function<void()> cb;
+    WakeFn wake_fn = nullptr;
+    std::weak_ptr<void> wake_ctx;
     {
         std::lock_guard lock(mu_);
         failure_ = std::move(message);
         failure_status_ = status;
-        cb = wake_cb_;
+        wake_fn = wake_fn_;
+        wake_ctx = wake_ctx_;
     }
     cv_.notify_all();
-    invoke_wake_noexcept(cb);
+    invoke_wake_noexcept(wake_fn, wake_ctx);
 }
 
 void Job::finish() {
-    std::function<void()> cb;
+    WakeFn wake_fn = nullptr;
+    std::weak_ptr<void> wake_ctx;
     {
         std::lock_guard lock(mu_);
         end_ = true;
         finished_ = true;
-        cb = std::move(wake_cb_);
+        wake_fn = std::exchange(wake_fn_, nullptr);
+        wake_ctx = std::move(wake_ctx_);
     }
     cv_.notify_all();
-    invoke_wake_noexcept(cb);
+    invoke_wake_noexcept(wake_fn, wake_ctx);
 }
 
 JobSnapshot Job::snapshot(bool is_active, Clock::time_point now) const {
@@ -523,97 +529,105 @@ void Scheduler::run_job(Job& job) {
         log::emit("start", started);
     }
 
-    int emitted = 0;
-    std::vector<int32_t> batch;
-    batch.reserve(16);
-    std::vector<TokenLogprob> lp_batch;
-    std::vector<TokenLogprob> pending_lp;
-    std::size_t lp_idx = 0;
-    auto last_report = std::chrono::steady_clock::now();
-    const bool want_lp = job.sampling.logprobs;
-    if (want_lp) lp_batch.reserve(16);
-    std::function<void(std::span<const TokenLogprob>)> on_token_logprobs;
-    if (want_lp) {
-        on_token_logprobs = [&](std::span<const TokenLogprob> rows) {
-            pending_lp.insert(pending_lp.end(), rows.begin(), rows.end());
-        };
-    }
-    const auto on_tokens = [&](std::span<const int32_t> tokens) -> bool {
-        batch.clear();
-        lp_batch.clear();
-        if (tokens.size() > batch.capacity()) batch.reserve(tokens.size());
-        if (want_lp && tokens.size() > lp_batch.capacity()) lp_batch.reserve(tokens.size());
-        bool keep_going = true;
-        for (int32_t tok : tokens) {
-            if (job.is_cancelled()) {
-                keep_going = false;
-                break;
-            }
-            batch.push_back(tok);
-            ++emitted;
-            const bool is_stop = stop_set_.contains(tok);
-            const bool have_lp =
-                want_lp && lp_idx < pending_lp.size() && pending_lp[lp_idx].token_id == tok;
-            if (is_stop) {
-                if (have_lp) ++lp_idx;
-                keep_going = false;
-                break;
-            }
-            if (have_lp) {
-                lp_batch.push_back(std::move(pending_lp[lp_idx]));
-                ++lp_idx;
-            }
-            if (emitted >= job.max_new_tokens || job.is_cancelled()) {
-                keep_going = false;
-                break;
-            }
-        }
-        job.record_generated(emitted);
-        if (!batch.empty() && keep_going) {
-            const auto now = std::chrono::steady_clock::now();
-            if (now - last_report >= std::chrono::milliseconds(200)) {
-                last_report = now;
-                char progress[96];
-                std::snprintf(progress, sizeof(progress), "id=%s generated=%d", job.id.c_str(),
-                              emitted);
-                log::progress("decode", progress);
-            }
-        }
-        if (want_lp) {
-            if (keep_going) {
-                pending_lp.erase(pending_lp.begin(),
-                                 pending_lp.begin() + static_cast<std::ptrdiff_t>(lp_idx));
-            } else {
-                pending_lp.clear();
-            }
-            lp_idx = 0;
-        }
-        if (!batch.empty() && job.sampling.constraint != nullptr) {
-            job.sampling.constraint->commit();
-        }
-        if (!job.push_bounded(batch, lp_batch)) {
-            keep_going = false;
-        }
-        return keep_going;
-    };
+    struct JobTokenStream final : TokenStream {
+        Job& job;
+        const std::unordered_set<int32_t>& stop_set;
+        const bool want_lp;
+        int emitted = 0;
+        std::vector<int32_t> batch;
+        std::vector<TokenLogprob> lp_batch;
+        std::vector<TokenLogprob> pending_lp;
+        std::size_t lp_idx = 0;
+        std::chrono::steady_clock::time_point last_report = std::chrono::steady_clock::now();
 
-    try {
-        const Prompt prompt{job.prompt_ids, job.images, job.checkpoint_splits,
-                            job.checkpoint_split_count, job.tenant_ns, job.cache_parkable,
-                            job.cache_prompt};
-        const auto on_prefill = [&](int reused, int created) {
+        JobTokenStream(Job& j, const std::unordered_set<int32_t>& stops)
+            : job(j), stop_set(stops), want_lp(j.sampling.logprobs) {
+            batch.reserve(16);
+            if (want_lp) lp_batch.reserve(16);
+        }
+
+        void on_prefill(int reused, int created) override {
             job.record_prefill(reused, created);
             char done[128];
             std::snprintf(done, sizeof(done), "id=%s reused=%d created=%d", job.id.c_str(), reused,
                           created);
             log::progress("prefilled", done);
-        };
-        const auto on_prefill_progress = [&](int done, int total) {
+        }
+
+        void on_prefill_progress(int done, int total) override {
             job.record_prefill_progress(done, total);
-        };
-        GenerateStats st = engine_.generate(
-            prompt, job.max_new_tokens, job.sampling, stop_list_, on_tokens, job.cancel_token(),
-            on_prefill, on_token_logprobs, on_prefill_progress);
+        }
+
+        void on_token_logprobs(std::span<const TokenLogprob> rows) override {
+            if (want_lp) pending_lp.insert(pending_lp.end(), rows.begin(), rows.end());
+        }
+
+        bool on_tokens(std::span<const int32_t> tokens) override {
+            batch.clear();
+            lp_batch.clear();
+            if (tokens.size() > batch.capacity()) batch.reserve(tokens.size());
+            if (want_lp && tokens.size() > lp_batch.capacity()) lp_batch.reserve(tokens.size());
+            bool keep_going = true;
+            for (int32_t tok : tokens) {
+                if (job.is_cancelled()) {
+                    keep_going = false;
+                    break;
+                }
+                batch.push_back(tok);
+                ++emitted;
+                const bool is_stop = stop_set.contains(tok);
+                const bool have_lp =
+                    want_lp && lp_idx < pending_lp.size() && pending_lp[lp_idx].token_id == tok;
+                if (is_stop) {
+                    if (have_lp) ++lp_idx;
+                    keep_going = false;
+                    break;
+                }
+                if (have_lp) {
+                    lp_batch.push_back(std::move(pending_lp[lp_idx]));
+                    ++lp_idx;
+                }
+                if (emitted >= job.max_new_tokens || job.is_cancelled()) {
+                    keep_going = false;
+                    break;
+                }
+            }
+            job.record_generated(emitted);
+            if (!batch.empty() && keep_going) {
+                const auto now = std::chrono::steady_clock::now();
+                if (now - last_report >= std::chrono::milliseconds(200)) {
+                    last_report = now;
+                    char progress[96];
+                    std::snprintf(progress, sizeof(progress), "id=%s generated=%d", job.id.c_str(),
+                                  emitted);
+                    log::progress("decode", progress);
+                }
+            }
+            if (want_lp) {
+                if (keep_going) {
+                    pending_lp.erase(pending_lp.begin(),
+                                     pending_lp.begin() + static_cast<std::ptrdiff_t>(lp_idx));
+                } else {
+                    pending_lp.clear();
+                }
+                lp_idx = 0;
+            }
+            if (!batch.empty() && job.sampling.constraint != nullptr) {
+                job.sampling.constraint->commit();
+            }
+            if (!job.push_bounded(batch, lp_batch)) {
+                keep_going = false;
+            }
+            return keep_going;
+        }
+    } stream(job, stop_set_);
+
+    try {
+        const Prompt prompt{job.prompt_ids, job.images, job.checkpoint_splits,
+                            job.checkpoint_split_count, job.tenant_ns, job.cache_parkable,
+                            job.cache_prompt};
+        GenerateStats st = engine_.generate(prompt, job.max_new_tokens, job.sampling, stop_list_,
+                                            stream, job.cancel_token());
         st.queue_wait_s = queue_wait_s;
         job.record_stats(st);
         char fields[256];

@@ -350,23 +350,18 @@ bool pick_target_model(const ModelRouter& router, const Json& body, bool allow_f
 
 void trigger_cancel_reason(const std::shared_ptr<std::atomic<uint8_t>>& cancel_reason,
                            CancelReason reason) noexcept {
-    if (!cancel_reason || reason == CancelReason::none) return;
-    uint8_t expected = 0;
-    cancel_reason->compare_exchange_strong(expected, static_cast<uint8_t>(reason),
-                                           std::memory_order_acq_rel, std::memory_order_acquire);
+    if (!cancel_reason) return;
+    CancelToken::request(*cancel_reason, reason);
 }
 
 std::shared_ptr<std::atomic<uint8_t>> attach_disconnect_cancel(
-    AsyncResponseHandle& handle, std::function<void()> on_disconnect_extra = {}) {
+    AsyncResponseHandle& handle, OnDisconnect::NotifyFn on_disconnect = nullptr,
+    std::weak_ptr<void> notify_ctx = {}) {
     auto cancel_reason = std::make_shared<std::atomic<uint8_t>>(0);
-    handle.set_disconnect_callback([cancel_reason, extra = std::move(on_disconnect_extra)]() mutable {
-        trigger_cancel_reason(cancel_reason, CancelReason::client_disconnect);
-        if (extra) {
-            try {
-                extra();
-            } catch (...) {
-            }
-        }
+    handle.set_disconnect(OnDisconnect{
+        .cancel_reason = cancel_reason,
+        .notify = on_disconnect,
+        .notify_ctx = std::move(notify_ctx),
     });
     return cancel_reason;
 }
@@ -447,6 +442,7 @@ struct Chat::PendingCall {
 };
 
 struct Chat::PendingSwapEntry {
+    Chat* chat = nullptr;
     std::string request_id;
     std::string trace_id;
     std::string model_id;
@@ -891,16 +887,21 @@ void Chat::enqueue_work(TaskPool& pool, std::string_view busy_message, bool pref
     entry->protocol = std::string(protocol_name(call.protocol));
     entry->pool = &pool;
     entry->task_id = task_id;
+    entry->chat = this;
     entry->handle = call.handle;
     entry->api_protocol = call.protocol;
     entry->headers = call.base_headers;
     entry->tracked = !call.count_tokens_only;
-    std::weak_ptr<PendingSwapEntry> weak_entry(entry);
-    entry->cancel_reason = attach_disconnect_cancel(call.handle, [this, weak_entry] {
-        if (auto locked = weak_entry.lock()) {
-            (void)try_cancel_queued_swap(locked, CancelReason::client_disconnect);
+    auto on_swap_disconnect = [](const std::shared_ptr<void>& ctx) noexcept {
+        auto locked = std::static_pointer_cast<PendingSwapEntry>(ctx);
+        if (locked && locked->chat != nullptr) {
+            try {
+                (void)locked->chat->try_cancel_queued_swap(locked, CancelReason::client_disconnect);
+            } catch (...) {
+            }
         }
-    });
+    };
+    entry->cancel_reason = attach_disconnect_cancel(call.handle, on_swap_disconnect, entry);
     if (!call.count_tokens_only) register_pending_swap(entry);
 
     const AsyncResponseHandle fail_handle = call.handle;
@@ -1753,15 +1754,15 @@ void Chat::start_session(ModelPin pin, ChatRequest request, ApiProtocol protocol
     }
 
     if (mode == JobSession::DeliveryMode::sync) {
-        std::weak_ptr<JobSession> weak_session(session);
-        session->job->set_wake_callback([weak_session = std::move(weak_session)] {
-            if (auto s = weak_session.lock()) JobSession::schedule_sync_drain(s);
-        });
+        auto wake_sync = [](const std::shared_ptr<void>& ctx) noexcept {
+            JobSession::schedule_sync_drain(std::static_pointer_cast<JobSession>(ctx));
+        };
+        session->job->set_wake(wake_sync, session);
     }
 
     std::shared_ptr<engine::Scheduler> scheduler = keepalive->pin->scheduler;
     if (!scheduler || !scheduler->submit(session->job)) {
-        session->job->set_wake_callback(nullptr);
+        session->job->clear_wake();
         job->release_completion_sentinel();
         metrics_.record_rejection(RejectReason::server_busy);
         if (mode == JobSession::DeliveryMode::sync) {
@@ -1782,21 +1783,20 @@ void Chat::start_session(ModelPin pin, ChatRequest request, ApiProtocol protocol
     try {
         if (mode == JobSession::DeliveryMode::sse) {
             handle.start_sse(session, std::move(base_headers));
-            std::weak_ptr<JobSession> weak_session(session);
-            session->job->set_wake_callback([weak_session = std::move(weak_session), handle] {
-                if (auto s = weak_session.lock()) {
-                    if (s->job->try_stats().has_value()) {
-                        if (!s->terminal_wake_sent.exchange(true, std::memory_order_acq_rel)) {
-                            handle.wake_sse();
-                        }
-                    } else if (!s->wake_pending.exchange(true, std::memory_order_seq_cst)) {
-                        handle.wake_sse();
+            auto wake_sse = [](const std::shared_ptr<void>& ctx) noexcept {
+                auto s = std::static_pointer_cast<JobSession>(ctx);
+                if (s->job->try_stats().has_value()) {
+                    if (!s->terminal_wake_sent.exchange(true, std::memory_order_acq_rel)) {
+                        s->handle.wake_sse();
                     }
+                } else if (!s->wake_pending.exchange(true, std::memory_order_seq_cst)) {
+                    s->handle.wake_sse();
                 }
-            });
+            };
+            session->job->set_wake(wake_sse, session);
             if (handle.is_closed()) session->on_disconnect();
         } else {
-            handle.set_disconnect_callback([session] { session->on_disconnect(); });
+            handle.set_disconnect(OnDisconnect{.stream = session});
             if (handle.is_closed()) session->on_disconnect();
         }
     } catch (...) {

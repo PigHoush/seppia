@@ -175,11 +175,8 @@ void commit_solo_seal_wide_slots(State& st, const ModelConfig& model, int keep_t
 
 class Qwen4Verify final : public models::ModelVerify {
   public:
-    Qwen4Verify(Model& rt, const std::vector<int32_t>* slot0_pages, models::SpillMoe* spill_moe,
-                int* pending_spill_settle_rows, spec::Drafter& drafter) noexcept
-        : models::ModelVerify(rt, slot0_pages, spill_moe, pending_spill_settle_rows),
-          rt_(rt),
-          drafter_(drafter) {}
+    Qwen4Verify(Model& rt, const std::vector<int32_t>* slot0_pages, spec::Drafter& drafter) noexcept
+        : models::ModelVerify(rt, slot0_pages), rt_(rt), drafter_(drafter) {}
 
     const uint16_t* taps_ptr() const noexcept {
         return rt_.wants_raw_hc_ ? reinterpret_cast<const uint16_t*>(rt_.state_->dev_hc_mid)
@@ -947,11 +944,12 @@ spec::Stats Model::run_spec_decode(
         (slot0_block_table() != nullptr && !state_->slots.host_slot_pages.empty())
             ? &state_->slots.host_slot_pages[0]
             : nullptr;
-    Qwen4Verify vm(*this, slot0_pages, weights_->spill_moe.get(), &state_->pending_spill_settle_rows,
-                   drafter);
+    Qwen4Verify vm(*this, slot0_pages, drafter);
     spec::VerifyConfig cfg{};
     cfg.sampler = &sampler_;
     cfg.solo_draft_cost = &solo_draft_cost_;
+    cfg.spill_moe = weights_->spill_moe.get();
+    cfg.pending_spill_settle_rows = &state_->pending_spill_settle_rows;
     cfg.cur_pos = &state_->cur_pos;
     cfg.slot0_pos =
         !state_->slots.host_slot_pos.empty() ? &state_->slots.host_slot_pos[0] : nullptr;

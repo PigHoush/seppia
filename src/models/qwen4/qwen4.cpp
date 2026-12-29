@@ -45,7 +45,7 @@ void report_cache(const Weights& w, Stream stream) noexcept {
     for (const LayerWeights& lw : w.layers) {
         if (lw.moe.cache.is_backed()) stat_ptrs.push_back(lw.moe.cache.stats);
     }
-    models::report_moe_cache_stats("qwen4", stat_ptrs, stream);
+    moe::report_moe_cache_stats("qwen4", stat_ptrs, stream);
 }
 
 template <class MeasureFn>
@@ -95,7 +95,6 @@ Model::Model(const RuntimeConfig& cfg, weights::edit::Plan edit_plan)
     tap_slot_.assign(static_cast<std::size_t>(model_.num_layers), -1);
 
     weights_ = load_weights(cfg_, model_, stream_.get());
-    weights_->moe_cache.bind_dispatch_owner(this);
     if (weights_->spill_moe != nullptr) {
         weights_->spill_moe->set_reservoir(&state_->kv.reservoir);
     }
@@ -209,8 +208,8 @@ bool Model::has_native_mtp() const noexcept {
 
 SpillStats Model::spill_stats() const noexcept {
     if (weights_ == nullptr) return {};
-    return models::summarize_spill_stats(weights_->moe_cache, weights_->spill_moe.get(),
-                                         cfg_.memory_plan);
+    return moe::summarize_spill_stats(weights_->moe_cache, weights_->spill_moe.get(),
+                                      cfg_.memory_plan);
 }
 
 std::unique_ptr<spec::Drafter> Model::make_native_drafter(spec::Kind kind,

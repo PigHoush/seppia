@@ -1,6 +1,8 @@
 #include "serve/history.h"
 
 #include "core/os.h"
+#include "serve/router.h"
+#include "serve/telemetry.h"
 
 #include <algorithm>
 #include <chrono>
@@ -37,6 +39,82 @@ Json gpu_sample_json(const GpuHistorySample& g) {
         {"power_w", opt_json(g.power_w)},
         {"throttle_mask", g.throttle_mask},
     };
+}
+
+HistorySample collect_history_sample(const ModelRouter& router) {
+    HistorySample sample{};
+    sample.ts_utc = os::utc_time_iso8601_ms();
+    sample.ts_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                       std::chrono::system_clock::now().time_since_epoch())
+                       .count();
+    const std::vector<ModelSnapshot> snapshots = router.list();
+    std::vector<int> devices;
+    for (const ModelSnapshot& snapshot : snapshots) {
+        if (snapshot.phase == ModelPhase::ready) {
+            sample.running += snapshot.queue.running;
+            sample.waiting += snapshot.queue.waiting;
+        }
+        for (int d : snapshot.device_indices) {
+            if (std::find(devices.begin(), devices.end(), d) == devices.end()) devices.push_back(d);
+        }
+        if (snapshot.phase == ModelPhase::ready && snapshot.live.has_value()) {
+            const LiveStats& live = *snapshot.live;
+            sample.kv_used_tokens = live.used_ctx_tokens;
+            sample.kv_max_tokens = live.max_ctx_tokens;
+            sample.batch_size = std::max(sample.batch_size, live.batch_size_current);
+            if (live.max_ctx_tokens > 0) {
+                sample.kv_l1_ratio = std::clamp(static_cast<double>(live.used_ctx_tokens) /
+                                                    static_cast<double>(live.max_ctx_tokens),
+                                                0.0, 1.0);
+            }
+            if (live.parking.host.has_value() && live.parking.host->budget_bytes > 0) {
+                sample.kv_l2_ratio =
+                    std::clamp(static_cast<double>(live.parking.host->used_bytes) /
+                                   static_cast<double>(live.parking.host->budget_bytes),
+                               0.0, 1.0);
+            }
+            if (live.parking.disk.has_value() && live.parking.disk->budget_bytes > 0) {
+                sample.kv_l3_ratio =
+                    std::clamp(static_cast<double>(live.parking.disk->used_bytes) /
+                                   static_cast<double>(live.parking.disk->budget_bytes),
+                               0.0, 1.0);
+            }
+            const GenerateStats& last = live.last_request;
+            if (last.decode_s > 0.0 && last.generated_tokens > 1) {
+                sample.decode_tok_s = static_cast<double>(last.generated_tokens - 1) / last.decode_s;
+            }
+            const int prefilled = std::max(0, last.prompt_tokens - last.reused_tokens);
+            if (last.prefill_s > 0.0 && prefilled > 0) {
+                sample.prefill_tok_s = static_cast<double>(prefilled) / last.prefill_s;
+            }
+            if (last.spec_rounds > 0) {
+                sample.spec_accept_rate = static_cast<double>(last.spec_accepted_tokens) /
+                                          static_cast<double>(last.spec_rounds);
+            }
+        }
+    }
+    std::sort(devices.begin(), devices.end());
+    const telemetry::Snapshot system_snapshot = telemetry::sample(devices.empty() ? 0 : devices[0]);
+    sample.ram_used_bytes = system_snapshot.system.ram_used_bytes;
+    sample.ram_total_bytes = system_snapshot.system.ram_total_bytes;
+    sample.cpu_pct = system_snapshot.system.cpu_pct;
+
+    if (devices.empty()) devices.push_back(0);
+    for (int d : devices) {
+        const telemetry::GpuMetrics gpu_metrics =
+            (d == devices[0]) ? system_snapshot.gpu : telemetry::sample_gpu(d);
+        sample.gpus.push_back(GpuHistorySample{
+            .device_index = d,
+            .vram_used_bytes = gpu_metrics.vram_used_bytes,
+            .vram_total_bytes = gpu_metrics.vram_total_bytes,
+            .util_pct = gpu_metrics.util_pct,
+            .mem_util_pct = gpu_metrics.mem_util_pct,
+            .temp_c = gpu_metrics.temp_c,
+            .power_w = gpu_metrics.power_w,
+            .throttle_mask = gpu_metrics.throttle_reasons_mask,
+        });
+    }
+    return sample;
 }
 
 Json sample_to_json(const HistorySample& s) {
@@ -430,8 +508,8 @@ StatsHistory::~StatsHistory() noexcept {
     close_all_sse();
 }
 
-void StatsHistory::start_sampler(std::function<HistorySample()> sample_fn, int interval_ms) {
-    if (capacity_ == 0 || !sample_fn) return;
+void StatsHistory::start_sampler(const ModelRouter& router, int interval_ms) {
+    if (capacity_ == 0) return;
     std::lock_guard lifecycle_lk(sampler_lifecycle_mu_);
     stop_sampler_locked();
     const int clamped_ms = std::max(10, interval_ms);
@@ -440,12 +518,12 @@ void StatsHistory::start_sampler(std::function<HistorySample()> sample_fn, int i
         std::lock_guard lk(sampler_mu_);
         stop_sampler_ = false;
     }
-    sampler_thread_ = std::thread([this, fn = std::move(sample_fn), ms = clamped_ms] {
+    sampler_thread_ = std::thread([this, &router, ms = clamped_ms] {
         std::unique_lock lk(sampler_mu_);
         while (!stop_sampler_) {
             lk.unlock();
             try {
-                HistorySample s = fn();
+                HistorySample s = collect_history_sample(router);
                 {
                     std::lock_guard hlk(history_mu_);
                     last_error_.clear();

@@ -3328,7 +3328,7 @@ def find_c1a_family_collapse_hazards(
                         )
                     )
 
-    if not rel.startswith(("src/models/common/step_graph.", "src/models/common/spill")):
+    if not rel.startswith(("src/models/common/step_graph.", "src/moe/")):
         for m in C1A_SPILL_WINDOW_RAW_RE.finditer(masked):
             ln = masked.count("\n", 0, m.start()) + 1
             if not is_allowed(raw_lines, ln - 1):

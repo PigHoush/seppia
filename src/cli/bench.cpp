@@ -40,15 +40,15 @@ void warmup_engine(Engine& engine, const text::ChatFormat& fmt, const std::strin
 
     const auto hi = fmt.render(nlohmann::ordered_json::array({{{"role", "user"}, {"content", "Say hi."}}}),
                                nlohmann::ordered_json(), chat_opts);
-    engine.generate(Prompt{hi.ids, {}}, 8, greedy, stop, [](std::span<const int32_t>) { return true; });
+    NullTokenStream sink{};
+    engine.generate(Prompt{hi.ids, {}}, 8, greedy, stop, sink);
 
     if (long_item != nullptr && engine.max_ctx_tokens() >= 4096) {
         const std::string p = bench::long_prompt(*long_item, 12000);
         const auto probe = fmt.render(nlohmann::ordered_json::array({{{"role", "user"}, {"content", p}}}),
                                       nlohmann::ordered_json(), chat_opts);
         if (static_cast<int>(probe.ids.size()) + 8 < engine.max_ctx_tokens()) {
-            engine.generate(Prompt{probe.ids, {}}, 8, greedy, stop,
-                            [](std::span<const int32_t>) { return true; });
+            engine.generate(Prompt{probe.ids, {}}, 8, greedy, stop, sink);
         }
     }
 }
@@ -74,11 +74,10 @@ int run_smoke(Engine& engine, const text::ChatFormat& fmt, int tokens, int runs,
             Sampling sampling;
             sampling.temperature = static_cast<float>(temperature);
             sampling.seed = static_cast<uint64_t>(r);
-            last = engine.generate(
-                Prompt{ids, {}}, tokens, sampling, stop,
+            last = generate_tokens(
+                engine, Prompt{ids, {}}, tokens, sampling, stop,
                 [&](std::span<const int32_t> chunk) {
                     out_ids.insert(out_ids.end(), chunk.begin(), chunk.end());
-                    return true;
                 });
             const double tok_s =
                 last.decode_s > 0.0 ? static_cast<double>(std::max(0, last.generated_tokens - 1)) / last.decode_s : 0.0;
@@ -150,20 +149,18 @@ int run_concurrent_bench(Engine& engine, const text::ChatFormat& fmt, const Benc
         Sampling greedy{};
         greedy.temperature = 0.0f;
         for (std::size_t i = 0; i < rendered.size(); ++i) {
-            engine.generate(Prompt{rendered[i], {}}, f.tokens, greedy, stop,
+            generate_tokens(engine, Prompt{rendered[i], {}}, f.tokens, greedy, stop,
                             [&](std::span<const int32_t> ch) {
                                 ref_outs[i].insert(ref_outs[i].end(), ch.begin(), ch.end());
-                                return true;
                             });
         }
         std::vector<std::vector<int32_t>> par_outs(rendered.size());
         std::vector<std::thread> threads;
         for (std::size_t i = 0; i < rendered.size(); ++i) {
             threads.emplace_back([&, i] {
-                engine.generate(Prompt{rendered[i], {}}, f.tokens, greedy, stop,
+                generate_tokens(engine, Prompt{rendered[i], {}}, f.tokens, greedy, stop,
                                 [&](std::span<const int32_t> ch) {
                                     par_outs[i].insert(par_outs[i].end(), ch.begin(), ch.end());
-                                    return true;
                                 });
             });
         }
@@ -213,9 +210,9 @@ int run_concurrent_bench(Engine& engine, const text::ChatFormat& fmt, const Benc
                         s.seed = static_cast<uint64_t>(idx + 1);
                         const auto& ids =
                             rendered[static_cast<std::size_t>((idx + w) % rendered.size())];
-                        req_stats[static_cast<std::size_t>(idx)] = engine.generate(
-                            Prompt{ids, {}}, f.tokens, s, stop,
-                            [](std::span<const int32_t>) { return true; });
+                        NullTokenStream sink{};
+                        req_stats[static_cast<std::size_t>(idx)] =
+                            engine.generate(Prompt{ids, {}}, f.tokens, s, stop, sink);
                     }
                 } catch (...) {
                     std::lock_guard<std::mutex> lk(err_mu);

@@ -127,11 +127,10 @@ void run_generate(const Options& opt, const std::vector<nlohmann::json>& cases, 
         std::vector<int32_t> got;
         Sampling greedy;
         greedy.temperature = 0.0f;
-        const GenerateStats st = engine->generate(
-            Prompt{ids, {}}, static_cast<int>(want.size()), greedy, {},
+        const GenerateStats st = generate_tokens(
+            *engine, Prompt{ids, {}}, static_cast<int>(want.size()), greedy, {},
             [&](std::span<const int32_t> chunk) {
                 got.insert(got.end(), chunk.begin(), chunk.end());
-                return true;
             });
         std::size_t match = 0;
         while (match < want.size() && match < got.size() && want[match] == got[match]) ++match;
@@ -190,11 +189,10 @@ void run_path(Options opt, const std::vector<nlohmann::json>& cases, int path_to
         greedy.temperature = 0.0f;
         for (std::size_t i = 0; i < cases.size(); ++i) {
             const std::vector<int32_t> ids = cases[i].at("prompt_ids").get<std::vector<int32_t>>();
-            const GenerateStats st = engine->generate(
-                Prompt{ids, {}}, path_tokens, greedy, {},
+            const GenerateStats st = generate_tokens(
+                *engine, Prompt{ids, {}}, path_tokens, greedy, {},
                 [&](std::span<const int32_t> chunk) {
                     emitted[i].insert(emitted[i].end(), chunk.begin(), chunk.end());
-                    return true;
                 });
             const std::string name = cases[i].at("name").get<std::string>();
             std::printf("%-22s generated %zu tokens at %.1f tok/s%s\n", name.c_str(), emitted[i].size(),
@@ -629,11 +627,10 @@ int run_gen_prompts(const Options& opt, const std::filesystem::path& prompts_pat
         sampling.seed = 0;
 
         std::vector<int32_t> out_ids;
-        const GenerateStats st = engine->generate(
-            Prompt{rendered.ids, {}}, cap, sampling, stop,
+        const GenerateStats st = generate_tokens(
+            *engine, Prompt{rendered.ids, {}}, cap, sampling, stop,
             [&](std::span<const int32_t> chunk) {
                 out_ids.insert(out_ids.end(), chunk.begin(), chunk.end());
-                return true;
             });
 
         const text::Completion comp = fmt.parse(out_ids, rendered.prefill_ids);

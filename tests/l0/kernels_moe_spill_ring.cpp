@@ -5,7 +5,7 @@
 #include "kernels/moe/cache.h"
 #include "kernels/moe/moe.h"
 #include "kernels/moe/spill_ring.h"
-#include "models/common/spill/cpu.h"
+#include "moe/cpu_pool.h"
 #include "nn/moe.h"
 #include "seppia/weights.h"
 
@@ -191,9 +191,9 @@ void test_cpu_vs_gpu_mxfp4_parity_and_100pct_miss(const GpuContext& ctx) {
         {weights::GateUpLayout::split, Activation::swiglu, true, 0.0f, 0.0f},
     }};
 
-    models::ExpertPoolPlan pplan{};
+    moe::ExpertPoolPlan pplan{};
     pplan.worker_count = 4;
-    models::ExpertPool pool(pplan, hidden, inter, 16, top_k);
+    moe::ExpertPool pool(pplan, hidden, inter, 16, top_k);
 
     LockGen gen(0x55AA1234ULL);
     for (const ModeSpec& ms : modes) {
@@ -357,9 +357,9 @@ void test_cpu_vs_gpu_mxfp4_parity_and_100pct_miss(const GpuContext& ctx) {
 
                 const auto hyb_vec = d_out_hyb.download();
                 for (float v : hyb_vec) SEPPIA_TEST_CHECK(std::isfinite(v));
-                const models::CpuMoeIsa isa = pool.active_isa(rows);
+                const moe::CpuMoeIsa isa = pool.active_isa(rows);
                 const bool is_q8 =
-                    (isa == models::CpuMoeIsa::avx512_vnni || isa == models::CpuMoeIsa::avx2);
+                    (isa == moe::CpuMoeIsa::avx512_vnni || isa == moe::CpuMoeIsa::avx2);
                 const double tol = is_q8 ? 5e-2 : 3e-3;
                 SEPPIA_TEST_CHECK(rel_l2(hyb_vec, ref_vec) < tol);
             }
@@ -613,9 +613,9 @@ void test_per_slot_abort_graph_and_warmer(const GpuContext& ctx, bool fast_mode)
         DeviceArray<uint8_t> d_pref(256u * 1024u);
 
         MappedRingState ring(rows, top_k, hidden);
-        models::ExpertPoolPlan pplan{};
+        moe::ExpertPoolPlan pplan{};
         pplan.worker_count = 4;
-        models::ExpertPool pool(pplan, hidden, inter, 8, top_k);
+        moe::ExpertPool pool(pplan, hidden, inter, 8, top_k);
 
         const int replays = fast_mode ? 4 : 100;
         const uint32_t total_expected = static_cast<uint32_t>(1 + replays);

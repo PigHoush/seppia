@@ -1,10 +1,11 @@
 #pragma once
 
 #include "core/checked.h"
+#include "cuda/vmm_layout.h"
 #include "mem/admission.h"
 #include "mem/plan.h"
 #include "mem/solver.h"
-#include "cuda/vmm_layout.h"
+#include "moe/cache_plan.h"
 #include "seppia/engine.h"
 
 #include <algorithm>
@@ -17,20 +18,6 @@
 #include <vector>
 
 namespace seppia::models {
-
-struct MoePlaneSpec {
-    std::size_t mapped_bytes = 0;
-    std::size_t stride_bytes = 0;
-    std::size_t granularity_bytes = 0;
-    int fetch_scratch_slots = 0;
-    int max_slots = 0;
-    bool is_fallback = false;
-    std::size_t used_bytes = 0;
-    std::span<const std::size_t> chunks{};
-    std::size_t reserved_bytes = std::numeric_limits<std::size_t>::max();
-    std::size_t layer_index = 0;
-};
-static_assert(std::is_trivially_copyable_v<MoePlaneSpec>);
 
 struct KvPlaneSpec {
     std::size_t mapped_bytes = 0;
@@ -118,7 +105,7 @@ struct ElasticState {
     mem::Snapshot budget{};
     std::span<const cuda::VmmExtent> pool{};
     std::span<const KvPlaneSpec> kv_planes{};
-    std::span<const MoePlaneSpec> moe_planes{};
+    std::span<const moe::MoePlaneSpec> moe_planes{};
     bool vmm_commit_failed = false;
     mem::Resource failed_resource{};
     std::optional<std::size_t> failed_shortfall_bytes{};
@@ -176,153 +163,20 @@ struct StartupElasticFillPlan {
     ElasticFillCeilings fill_ceilings{};
 };
 
-struct CacheFill {
-    std::vector<int> requested_counts;
-    std::vector<int> committed_counts;
-    std::size_t requested_extra_slots = 0;
-    std::size_t committed_extra_slots = 0;
-    bool partial = false;
-    int attempts = 0;
-};
-
-struct MoeBorrowPlan {
-    std::vector<int> counts;
-    std::size_t freed_bytes = 0;
-};
-
 ElasticFillCeilings compute_elastic_fill_ceilings(std::size_t vram_floor_bytes,
                                                   std::size_t budget_cap_bytes,
                                                   std::size_t cur_free_bytes,
                                                   std::size_t cur_owned_bytes,
                                                   std::size_t headroom_bytes) noexcept;
 StartupElasticFillPlan plan_startup_elastic_fill(const StartupElasticFillInput& in) noexcept;
-void finalize_startup_fill_max_slots(std::span<mem::CacheLayer> layers,
-                                     std::span<const int> committed_counts);
 std::size_t kv_plane_target_bytes(const KvPlaneSpec& plane, int pages);
-std::size_t moe_plane_target_bytes(const MoePlaneSpec& plane, int slots);
-constexpr bool allow_direct_expert_dispatch(bool direct_graphs_prepared,
-                                            bool all_slots_direct) noexcept {
-    return direct_graphs_prepared && all_slots_direct;
-}
-
-std::size_t moe_bytes_to_full_direct(std::span<const MoePlaneSpec> planes);
-std::vector<int> fit_cache_prefix(const mem::Snapshot& snapshot, int device,
-                                  std::span<const mem::CacheLayer> layers,
-                                  std::span<const MoePlaneSpec> planes);
-MoeBorrowPlan plan_moe_borrow_counts(std::span<const mem::CacheLayer> layers,
-                                     std::span<const int> live,
-                                     std::span<const MoePlaneSpec> planes,
-                                     std::size_t need_bytes);
-std::vector<int> plan_moe_restore_counts(std::span<const mem::CacheLayer> layers,
-                                         std::span<const int> live,
-                                         std::span<const int> desired,
-                                         std::span<const MoePlaneSpec> planes,
-                                         std::size_t initial_vmm_bytes,
-                                         std::size_t target_lent_bytes);
-
-template <typename ObserveFn, typename ApplyFn, typename RollbackFn>
-CacheFill fill_cache(int device, std::span<const mem::CacheLayer> layers,
-                     std::span<const MoePlaneSpec> base_planes, ObserveFn&& observe_snapshot,
-                     ApplyFn&& apply_prefix, RollbackFn&& rollback_to_prefix) {
-    constexpr int k_max_backoff_probes = 8;
-    const mem::CacheSchedule schedule(layers);
-    const auto extra_of = [&](std::span<const int> counts) {
-        std::size_t sum = 0;
-        for (std::size_t i = 0; i < layers.size(); ++i) {
-            if (counts[i] > layers[i].floor_slots) {
-                sum += static_cast<std::size_t>(counts[i] - layers[i].floor_slots);
-            }
-        }
-        return sum;
-    };
-
-    const std::vector<int> requested =
-        fit_cache_prefix(observe_snapshot(), device, layers, base_planes);
-    const std::size_t requested_extra = extra_of(requested);
-    CacheFill out{
-        .requested_counts = requested,
-        .committed_counts = requested,
-        .requested_extra_slots = requested_extra,
-        .committed_extra_slots = requested_extra,
-        .partial = false,
-        .attempts = 0,
-    };
-    if (requested_extra == 0) return out;
-
-    ++out.attempts;
-    try {
-        apply_prefix(requested);
-        return out;
-    } catch (const mem::Exhausted&) {
-        rollback_to_prefix(schedule.prefix(0));
-    }
-
-    std::size_t lo = 0;
-    std::size_t hi = requested_extra - 1;
-    int probes = 0;
-
-    std::size_t refreshed_extra = 0;
-    try {
-        refreshed_extra =
-            extra_of(fit_cache_prefix(observe_snapshot(), device, layers, base_planes));
-    } catch (const mem::Exhausted&) {
-        refreshed_extra = 0;
-    }
-    if (refreshed_extra > 0 && refreshed_extra <= hi) {
-        const auto counts = schedule.prefix(refreshed_extra);
-        ++out.attempts;
-        ++probes;
-        try {
-            apply_prefix(counts);
-            lo = refreshed_extra;
-            hi = refreshed_extra;
-        } catch (const mem::Exhausted&) {
-            rollback_to_prefix(schedule.prefix(lo));
-            hi = refreshed_extra - 1;
-        }
-    }
-
-    while (lo < hi && probes < k_max_backoff_probes) {
-        const std::size_t mid = lo + (hi - lo + 1) / 2;
-        const auto counts = schedule.prefix(mid);
-        ++out.attempts;
-        ++probes;
-        try {
-            apply_prefix(counts);
-            lo = mid;
-        } catch (const mem::Exhausted&) {
-            rollback_to_prefix(schedule.prefix(lo));
-            hi = mid - 1;
-        }
-    }
-
-    out.committed_counts = schedule.prefix(lo);
-    out.committed_extra_slots = lo;
-    out.partial = lo < requested_extra;
-    return out;
-}
 
 ElasticStepPlan plan_elastic_step(const ElasticRequest& in,
                                   std::span<const KvPlaneSpec> kv_planes,
-                                  std::span<const MoePlaneSpec> moe_planes);
+                                  std::span<const moe::MoePlaneSpec> moe_planes);
 
 std::optional<ElasticStepPlan> plan_largest_fitting_grow(
     const ElasticRequest& base, int min_pages, int max_pages,
-    std::span<const KvPlaneSpec> kv_planes, std::span<const MoePlaneSpec> moe_planes);
-
-struct MoeCacheSnapshot {
-    bool has_planes = false;
-    bool is_degraded = false;
-    int table_count = 0;
-    int live_slots = 0;
-    int max_slots = 0;
-    int direct_experts = 0;
-    std::size_t off_gpu_expert_bytes = 0;
-};
-static_assert(std::is_trivially_copyable_v<MoeCacheSnapshot>);
-
-SpillStats summarize_spill_stats_plan(const MoeCacheSnapshot& cache,
-                                      const SpillStats* spill_moe_stats,
-                                      const mem::MemoryPlan& plan) noexcept;
+    std::span<const KvPlaneSpec> kv_planes, std::span<const moe::MoePlaneSpec> moe_planes);
 
 }  // namespace seppia::models

@@ -181,14 +181,14 @@ void test_factory_throw_rollback() {
 
 void test_ram_park_and_watchdog() {
     const text::ChatFormat fmt = test::make_qwen4_chat_format();
-    std::atomic<std::size_t> fake_avail_bytes{std::size_t{64} << 30};
+    auto fake_avail_bytes = std::make_shared<std::atomic<std::size_t>>(std::size_t{64} << 30);
 
     serve::RouterOptions opts;
     opts.max_loaded_models = 1;
     opts.ram_park_budget_bytes = std::size_t{2} << 30;
     opts.ram_floor_bytes = std::size_t{8} << 30;
     opts.park_monitor_interval_ms = 20;
-    opts.mem_avail_fn = [&]() noexcept { return fake_avail_bytes.load(std::memory_order_acquire); };
+    opts.mem_avail_override = fake_avail_bytes;
 
     if (!os::supports_vmm_ram_parking()) {
         SEPPIA_TEST_THROWS(
@@ -220,7 +220,7 @@ void test_ram_park_and_watchdog() {
         const auto sb = router.find("p-b");
         SEPPIA_TEST_CHECK(sb.has_value() && sb->phase == serve::ModelPhase::parked);
 
-        fake_avail_bytes.store(std::size_t{2} << 30, std::memory_order_release);
+        fake_avail_bytes->store(std::size_t{2} << 30, std::memory_order_release);
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
         while (router.parked_bytes() > 0 && std::chrono::steady_clock::now() < deadline) {
             std::this_thread::sleep_for(std::chrono::milliseconds(10));
@@ -493,10 +493,7 @@ class BatchCapEngine final : public Engine {
         return st;
     }
     GenerateStats generate(const Prompt&, int, const Sampling&, std::span<const int32_t>,
-                           const std::function<bool(std::span<const int32_t>)>&, CancelToken,
-                           const std::function<void(int, int)>&,
-                           const std::function<void(std::span<const TokenLogprob>)>&,
-                           const std::function<void(int, int)>&) override {
+                           TokenStream&, CancelToken) override {
         return {};
     }
 
@@ -683,10 +680,7 @@ class TrackingEngine final : public Engine {
         return st;
     }
     GenerateStats generate(const Prompt& p, int, const Sampling&, std::span<const int32_t>,
-                           const std::function<bool(std::span<const int32_t>)>&, CancelToken,
-                           const std::function<void(int, int)>&,
-                           const std::function<void(std::span<const TokenLogprob>)>&,
-                           const std::function<void(int, int)>&) override {
+                           TokenStream&, CancelToken) override {
         GenerateStats st{};
         st.prompt_tokens = static_cast<int>(p.ids.size());
         return st;
@@ -933,7 +927,8 @@ void test_f4d_router_c02_c05_invariants() {
         opts.max_loaded_models = 2;
         opts.ram_park_budget_bytes = std::size_t{96} << 20;
         opts.ram_floor_bytes = 0;
-        opts.mem_avail_fn = [] { return std::size_t{16} << 30; };
+        opts.mem_avail_override =
+            std::make_shared<std::atomic<std::size_t>>(std::size_t{16} << 30);
         serve::ModelRouter router(
             {make_spec("pk-0", {0}), make_spec("pk-1", {1})}, opts,
             [&](const serve::ModelSpec& spec) -> serve::LoadedModel {

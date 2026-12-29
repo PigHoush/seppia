@@ -7,6 +7,7 @@
 #include "core/os.h"
 #include "core/parse.h"
 #include "core/perf.h"
+#include "core/scope.h"
 #include "cuda/buffer.h"
 #include "cuda/check.h"
 #include "cuda/dma.h"
@@ -114,38 +115,6 @@ PlannedMemory plan_engine_memory(const Options& options, bool enable_spec,
 }
 
 namespace {
-
-class CallbackTokenStream final : public TokenStream {
-  public:
-    CallbackTokenStream(
-        const std::function<bool(std::span<const int32_t>)>& on_tokens_fn,
-        const std::function<void(int, int)>& on_prefill_fn,
-        const std::function<void(std::span<const TokenLogprob>)>& on_logprobs_fn,
-        const std::function<void(int, int)>& on_progress_fn) noexcept
-        : on_tokens_(on_tokens_fn),
-          on_prefill_(on_prefill_fn),
-          on_logprobs_(on_logprobs_fn),
-          on_progress_(on_progress_fn) {}
-
-    bool on_tokens(std::span<const int32_t> tokens) override {
-        return !on_tokens_ || on_tokens_(tokens);
-    }
-    void on_prefill(int reused, int created) override {
-        if (on_prefill_) on_prefill_(reused, created);
-    }
-    void on_token_logprobs(std::span<const TokenLogprob> logprobs) override {
-        if (on_logprobs_) on_logprobs_(logprobs);
-    }
-    void on_prefill_progress(int done, int total) override {
-        if (on_progress_) on_progress_(done, total);
-    }
-
-  private:
-    const std::function<bool(std::span<const int32_t>)>& on_tokens_;
-    const std::function<void(int, int)>& on_prefill_;
-    const std::function<void(std::span<const TokenLogprob>)>& on_logprobs_;
-    const std::function<void(int, int)>& on_progress_;
-};
 
 double seconds_since(std::chrono::steady_clock::time_point t0) noexcept {
     return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
@@ -518,13 +487,7 @@ class LiveEngine final : public Engine {
                 ? mem::pick_vram_park_bounce_bytes(full_snapshot_bytes, vram_headroom_bytes)
                 : std::size_t{0};
         if (park_chunk_bytes > 0 && tier_settings.host_mode != tier::HostMode::disabled) {
-            park_bounce_ = cuda::DeviceBuffer(park_chunk_bytes);
-            if (auto stage = cuda::try_pin(park_chunk_bytes)) {
-                park_pinned_stage_ = std::move(*stage);
-            } else {
-                perf::state().note("kv_park_pageable_stage",
-                                   "KV park chunk staging fell back to pageable host RAM");
-            }
+            init_park_stage(park_chunk_bytes);
         }
 
         return std::make_unique<CudaLoopDevice>(
@@ -672,37 +635,35 @@ class LiveEngine final : public Engine {
                         {{mem::ResourceKind::device, device_index_},
                          fill_plan.fill_ceilings.floor_bytes,
                          fill_plan.fill_ceilings.cap_bytes}});
-                cache->fill(
-                    device_index_, runtime_->stream(),
-                    [&](bool direct, bool trim_inactive) {
-                        if (direct) fill_budget.reset();
-                        runtime_->bind_expert_dispatch(direct, trim_inactive);
-                        prepare_worker(committed_plan_.pool, steady_primary_floor,
-                                       params.use_graphs);
-                        if (direct) prepared_after_fill = true;
-                        if (!direct && !fill_budget) {
-                            charges.refresh(cuda::observe_memory);
-                            const auto dev_retry =
-                                charges.probe({mem::ResourceKind::device, device_index_});
-                            const std::size_t retry_free =
-                                dev_retry ? dev_retry->account.free_bytes : 0;
-                            const std::size_t retry_owned =
-                                dev_retry
-                                    ? std::max(dev_retry->account.owned_bytes,
-                                               dev_retry->account.observed_used_bytes)
-                                    : 0;
-                            const models::ElasticFillCeilings retry_ceilings =
-                                models::compute_elastic_fill_ceilings(
-                                    steady_primary_floor, params.budget_cap, retry_free,
-                                    retry_owned, mem::k_min_safety_bytes);
-                            fill_budget = std::make_unique<mem::CeilingScope>(
-                                charges,
-                                std::vector<mem::Ceiling>{
-                                    {{mem::ResourceKind::device, device_index_},
-                                     retry_ceilings.floor_bytes, retry_ceilings.cap_bytes}});
-                        }
-                    },
-                    fill_plan.allow_direct);
+                const auto bind_after_fill = [&](bool direct, bool trim_inactive) {
+                    if (direct) fill_budget.reset();
+                    runtime_->bind_expert_dispatch(direct, trim_inactive);
+                    prepare_worker(committed_plan_.pool, steady_primary_floor, params.use_graphs);
+                    if (direct) prepared_after_fill = true;
+                    if (!direct && !fill_budget) {
+                        charges.refresh(cuda::observe_memory);
+                        const auto dev_retry =
+                            charges.probe({mem::ResourceKind::device, device_index_});
+                        const std::size_t retry_free =
+                            dev_retry ? dev_retry->account.free_bytes : 0;
+                        const std::size_t retry_owned =
+                            dev_retry
+                                ? std::max(dev_retry->account.owned_bytes,
+                                           dev_retry->account.observed_used_bytes)
+                                : 0;
+                        const models::ElasticFillCeilings retry_ceilings =
+                            models::compute_elastic_fill_ceilings(
+                                steady_primary_floor, params.budget_cap, retry_free, retry_owned,
+                                mem::k_min_safety_bytes);
+                        fill_budget = std::make_unique<mem::CeilingScope>(
+                            charges,
+                            std::vector<mem::Ceiling>{
+                                {{mem::ResourceKind::device, device_index_},
+                                 retry_ceilings.floor_bytes, retry_ceilings.cap_bytes}});
+                    }
+                };
+                cache->fill(device_index_, runtime_->stream(), bind_after_fill,
+                            fill_plan.allow_direct);
                 if (params.use_graphs && !prepared_after_fill && was_offloaded_before_fill &&
                     !runtime_->batch_spec().has_offloaded_experts) {
                     fill_budget.reset();
@@ -747,7 +708,7 @@ class LiveEngine final : public Engine {
                 pin_in.commit_available_bytes = avail_commit;
                 pin_in.pinned_bytes = pinned_now;
                 pin_in.pin_limit_bytes = pin_limit_now;
-                pin_in.pin_headroom_bytes = mem::k_min_host_headroom_bytes;
+                pin_in.pin_headroom_bytes = os::host_pin_headroom_bytes();
                 pin_in.has_pin_limit_override = os::has_host_pin_limit_override();
                 pin_in.is_windows = os::k_is_windows;
                 pin_in.is_wddm_host = params.is_wddm || os::k_is_windows || os::is_wddm_host();
@@ -810,25 +771,35 @@ class LiveEngine final : public Engine {
         worker_perf_scope_ = std::move(scope);
     }
 
+    void init_park_stage(std::size_t chunk_bytes) {
+        park_bounce_ = cuda::DeviceBuffer(chunk_bytes);
+        if (!park_pinned_stage_) {
+            if (auto stage = cuda::try_pin(chunk_bytes)) {
+                park_pinned_stage_ = std::move(*stage);
+            } else {
+                perf::state().note("kv_park_pageable_stage",
+                                   "KV park chunk staging fell back to pageable host RAM");
+            }
+        }
+    }
+
     std::size_t park_capacity(std::size_t need, std::size_t park_chunk_bytes) {
         if (!park_bounce_ && store_ && park_chunk_bytes > 0) {
             try {
-                const std::size_t lazy_chunk = std::min(park_chunk_bytes, std::size_t{16} << 20);
-                park_bounce_ = cuda::DeviceBuffer(lazy_chunk);
-                if (!park_pinned_stage_) {
-                    if (auto stage = cuda::try_pin(lazy_chunk)) {
-                        park_pinned_stage_ = std::move(*stage);
-                    } else {
-                        perf::state().note(
-                            "kv_park_pageable_stage",
-                            "KV park chunk staging fell back to pageable host RAM");
-                    }
-                }
+                init_park_stage(std::min(park_chunk_bytes, std::size_t{16} << 20));
             } catch (const mem::Exhausted&) {
                 return std::size_t{0};
             }
         }
         return std::min(park_bounce_.bytes(), need);
+    }
+
+    bool prepare_bundle(std::span<const int32_t> page_ids, std::optional<nn::SlotRef> state_slot,
+                        models::StateBundle& bundle, const char* context) {
+        runtime_->prepare_transfer(runtime_->stream(), state_slot);
+        if (!runtime_->describe_state_bundle(page_ids, state_slot, bundle)) return false;
+        SEPPIA_CHECK(bundle.family_magic != 0u && bundle.schema_version >= 1u, context);
+        return bundle.total_bytes() > 0;
     }
 
     std::byte* pinned_stage(std::size_t need) noexcept {
@@ -897,16 +868,15 @@ class LiveEngine final : public Engine {
                                  std::optional<nn::SlotRef> state_slot,
                                  std::vector<std::byte>& out_blob,
                                  std::size_t park_chunk_bytes) {
-        if (!runtime_) return false;
-        runtime_->prepare_transfer(runtime_->stream(), state_slot);
         models::StateBundle bundle{};
-        if (!runtime_->describe_state_bundle(page_ids, state_slot, bundle)) return false;
-        SEPPIA_CHECK(bundle.family_magic != 0u && bundle.schema_version >= 1u,
-                     "invalid StateBundle header in snapshot_pages_to_bytes");
+        if (!runtime_ ||
+            !prepare_bundle(page_ids, state_slot, bundle,
+                            "invalid StateBundle header in snapshot_pages_to_bytes")) {
+            return false;
+        }
         const std::size_t vram_bytes = bundle.vram_segments.total_bytes;
         const std::size_t host_bytes = bundle.host_mirror_bytes;
         const std::size_t total_bytes = bundle.total_bytes();
-        if (total_bytes == 0) return false;
         if (vram_bytes == 0) {
             out_blob.resize(host_bytes);
             runtime_->pack_host_kv_pages(page_ids, 0, host_bytes, out_blob.data());
@@ -929,15 +899,14 @@ class LiveEngine final : public Engine {
     bool park_pages(const tier::Entry& entry, std::span<const int32_t> page_ids,
                     std::optional<nn::SlotRef> state_slot, uint64_t protected_id,
                     uint64_t& out_store_id, std::size_t park_chunk_bytes) {
-        if (!store_ || !runtime_) return false;
-        runtime_->prepare_transfer(runtime_->stream(), state_slot);
         models::StateBundle bundle{};
-        if (!runtime_->describe_state_bundle(page_ids, state_slot, bundle)) return false;
-        SEPPIA_CHECK(bundle.family_magic != 0u && bundle.schema_version >= 1u,
-                     "invalid StateBundle header in park_pages");
+        if (!store_ || !runtime_ ||
+            !prepare_bundle(page_ids, state_slot, bundle,
+                            "invalid StateBundle header in park_pages")) {
+            return false;
+        }
         const std::size_t vram_bytes = bundle.vram_segments.total_bytes;
         const std::size_t total_bytes = bundle.total_bytes();
-        if (total_bytes == 0) return false;
         auto write_combined = [&](std::size_t offset_bytes, std::size_t chunk_bytes,
                                   std::byte* host_dst, bool host_is_pinned, Stream stream) {
             std::size_t done = 0;
@@ -951,40 +920,34 @@ class LiveEngine final : public Engine {
             }
             if (done < chunk_bytes) {
                 const std::size_t host_off = (offset_bytes + done) - vram_bytes;
-                const std::size_t take_host = chunk_bytes - done;
-                runtime_->pack_host_kv_pages(page_ids, host_off, take_host, host_dst + done);
+                runtime_->pack_host_kv_pages(page_ids, host_off, chunk_bytes - done,
+                                             host_dst + done);
             }
             return true;
         };
-        if (vram_bytes == 0) {
-            const auto id = store_->park_chunked(entry, total_bytes, write_combined,
-                                                 aux_park_stream_.get(), protected_id);
-            if (!id) return false;
-            out_store_id = *id;
-            return true;
-        }
-        return submit_park(bundle.vram_segments, park_chunk_bytes, [&](Stream aux) {
+        auto commit_park = [&](Stream aux) {
             const auto id =
                 store_->park_chunked(entry, total_bytes, write_combined, aux, protected_id);
             if (!id) return false;
             out_store_id = *id;
             return true;
-        });
+        };
+        if (vram_bytes == 0) return commit_park(aux_park_stream_.get());
+        return submit_park(bundle.vram_segments, park_chunk_bytes, commit_park);
     }
 
     bool restore_pages(uint64_t store_id, std::span<const int32_t> page_ids,
                        std::optional<nn::SlotRef> state_slot, CancelToken cancel,
                        std::size_t park_chunk_bytes) {
-        if (!store_ || !runtime_ || cancel.is_requested()) return false;
-        runtime_->prepare_transfer(runtime_->stream(), state_slot);
         models::StateBundle bundle{};
-        if (!runtime_->describe_state_bundle(page_ids, state_slot, bundle)) return false;
-        SEPPIA_CHECK(bundle.family_magic != 0u && bundle.schema_version >= 1u,
-                     "invalid StateBundle header in restore_pages");
+        if (!store_ || !runtime_ || cancel.is_requested() ||
+            !prepare_bundle(page_ids, state_slot, bundle,
+                            "invalid StateBundle header in restore_pages")) {
+            return false;
+        }
         const std::size_t vram_bytes = bundle.vram_segments.total_bytes;
         const std::size_t host_bytes = bundle.host_mirror_bytes;
         const std::size_t total_bytes = bundle.total_bytes();
-        if (total_bytes == 0) return false;
         const std::size_t chunk_cap_bytes =
             vram_bytes > 0 ? park_capacity(vram_bytes, park_chunk_bytes) : 1;
         if (chunk_cap_bytes == 0) return false;
@@ -1025,30 +988,23 @@ class LiveEngine final : public Engine {
             }
             if (consumed < chunk_bytes) {
                 const std::size_t host_off = (offset_bytes + consumed) - vram_bytes;
-                const std::size_t take_host = chunk_bytes - consumed;
                 host_pages_unpacked = true;
-                runtime_->unpack_host_kv_pages(page_ids, host_off, take_host, host_src + consumed);
+                runtime_->unpack_host_kv_pages(page_ids, host_off, chunk_bytes - consumed,
+                                               host_src + consumed);
             }
             restored_pos += chunk_bytes;
             return !cancel.is_requested();
         };
         park_src_ready_ev_.record(runtime_->stream());
         park_src_ready_ev_.wait(aux);
-        struct RestoreInvalidateScope {
-            models::Model* rt = nullptr;
-            std::span<const int32_t> pages{};
-            Stream sync_stream = nullptr;
-            bool* dirty = nullptr;
-            ~RestoreInvalidateScope() noexcept {
-                if (dirty != nullptr && *dirty && rt != nullptr) {
-                    if (sync_stream != nullptr) cuda::drain_teardown(sync_stream);
-                    try {
-                        invalidate_restored_host_pages(*rt, pages);
-                    } catch (...) {
-                    }
-                }
+        auto invalidate_scope = core::ScopeExit([&]() noexcept {
+            if (!host_pages_unpacked || !runtime_) return;
+            cuda::drain_teardown(aux);
+            try {
+                invalidate_restored_host_pages(*runtime_, page_ids);
+            } catch (...) {
             }
-        } invalidate_scope{runtime_.get(), page_ids, aux, &host_pages_unpacked};
+        });
         bool restored = false;
         try {
             restored = store_->restore_chunked(store_id, total_bytes, read_chunk, aux, cancel,
@@ -1319,39 +1275,40 @@ class LiveEngine final : public Engine {
         return parked;
     }
 
+    static void apply_loop_stats(LiveStats& dst, const LoopStats& ls,
+                                 std::size_t kv_page_bytes) noexcept {
+        dst.active_slots = ls.active_slots;
+        dst.max_slots = ls.max_slots;
+        dst.batch_size_current = ls.active_slots;
+        dst.batch_size_max = std::max(1, ls.max_slots);
+        dst.used_ctx_tokens = ls.used_ctx_tokens;
+        dst.preemptions = ls.preemptions;
+        dst.parked_requests = ls.parked_requests;
+        dst.live_prefill_tok_s = ls.live_prefill_tok_s;
+        dst.live_decode_tok_s = ls.live_decode_tok_s;
+        dst.moe_cache_live_slots = ls.moe_cache_live_slots;
+        dst.moe_cache_max_slots = ls.moe_cache_max_slots;
+        dst.moe_cache_direct_experts = ls.moe_cache_direct_experts;
+        dst.moe_vram_used_bytes = ls.moe_vram_used_bytes;
+        dst.spill.direct_experts = ls.moe_cache_direct_experts;
+        dst.kv_mapped_pages = ls.kv.mapped_pages;
+        dst.kv_reserved_pages = ls.kv.reserved_max_pages;
+        if (kv_page_bytes > 0) {
+            dst.kv_bytes = static_cast<std::size_t>(std::max(0, ls.kv.mapped_pages)) * kv_page_bytes;
+        }
+        if (ls.kv_vmm_reserved_bytes > 0) {
+            dst.kv_vmm_committed_bytes = ls.kv_vmm_committed_bytes;
+            dst.kv_vmm_reserved_bytes = ls.kv_vmm_reserved_bytes;
+        }
+    }
+
     LiveStats live_stats() const override {
         LiveStats out;
         {
             std::lock_guard lock(stats_mu_);
             out = cached_stats_;
         }
-        if (loop_) {
-            const engine::LoopStats ls = loop_->stats();
-            out.active_slots = ls.active_slots;
-            out.max_slots = ls.max_slots;
-            out.batch_size_current = ls.active_slots;
-            out.batch_size_max = std::max(1, ls.max_slots);
-            out.used_ctx_tokens = ls.used_ctx_tokens;
-            out.preemptions = ls.preemptions;
-            out.parked_requests = ls.parked_requests;
-            out.live_prefill_tok_s = ls.live_prefill_tok_s;
-            out.live_decode_tok_s = ls.live_decode_tok_s;
-            out.moe_cache_live_slots = ls.moe_cache_live_slots;
-            out.moe_cache_max_slots = ls.moe_cache_max_slots;
-            out.moe_cache_direct_experts = ls.moe_cache_direct_experts;
-            out.moe_vram_used_bytes = ls.moe_vram_used_bytes;
-            out.spill.direct_experts = ls.moe_cache_direct_experts;
-            out.kv_mapped_pages = ls.kv.mapped_pages;
-            out.kv_reserved_pages = ls.kv.reserved_max_pages;
-            if (kv_page_bytes_ > 0) {
-                out.kv_bytes = static_cast<std::size_t>(std::max(0, ls.kv.mapped_pages)) *
-                               kv_page_bytes_;
-            }
-            if (ls.kv_vmm_reserved_bytes > 0) {
-                out.kv_vmm_committed_bytes = ls.kv_vmm_committed_bytes;
-                out.kv_vmm_reserved_bytes = ls.kv_vmm_reserved_bytes;
-            }
-        }
+        if (loop_) apply_loop_stats(out, loop_->stats(), kv_page_bytes_);
         const int live_chunk = runtime_ ? runtime_->effective_prefill_chunk_tokens() : 0;
         if (live_chunk > 0) {
             out.prefill_chunk_tokens = live_chunk;
@@ -1385,18 +1342,10 @@ class LiveEngine final : public Engine {
     }
 
     GenerateStats generate(const Prompt& prompt, int max_new_tokens, const Sampling& sampling,
-                           std::span<const int32_t> stop_ids,
-                           const std::function<bool(std::span<const int32_t>)>& on_tokens,
-                           CancelToken cancel,
-                           const std::function<void(int reused_tokens, int cache_created_tokens)>&
-                               on_prefill,
-                           const std::function<void(std::span<const TokenLogprob>)>&
-                               on_token_logprobs,
-                           const std::function<void(int done, int total)>&
-                               on_prefill_progress) override {
+                           std::span<const int32_t> stop_ids, TokenStream& stream,
+                           CancelToken cancel) override {
         perf::RequestScope perf_scope(&engine_perf_);
         const auto replays_before = engine_perf_.snapshot_replays();
-        CallbackTokenStream stream(on_tokens, on_prefill, on_token_logprobs, on_prefill_progress);
         GenerateStats stats{};
         try {
             stats = loop_->generate(prompt, max_new_tokens, sampling, stop_ids, stream, cancel);
@@ -1565,20 +1514,7 @@ class LiveEngine final : public Engine {
             cached_stats_.kv_vmm_committed_bytes = kv_mem.committed_bytes;
             cached_stats_.kv_vmm_reserved_bytes = kv_mem.reserved_bytes;
             cached_stats_.drafter_workspace_bytes = draft_ws;
-            if (loop_) {
-                const LoopStats ls = loop_->stats();
-                cached_stats_.used_ctx_tokens = ls.used_ctx_tokens;
-                cached_stats_.active_slots = ls.active_slots;
-                cached_stats_.max_slots = ls.max_slots;
-                cached_stats_.batch_size_current = ls.active_slots;
-                cached_stats_.batch_size_max = std::max(1, ls.max_slots);
-                cached_stats_.preemptions = ls.preemptions;
-                cached_stats_.parked_requests = ls.parked_requests;
-                cached_stats_.moe_cache_live_slots = ls.moe_cache_live_slots;
-                cached_stats_.moe_cache_max_slots = ls.moe_cache_max_slots;
-                cached_stats_.moe_cache_direct_experts = ls.moe_cache_direct_experts;
-                cached_stats_.moe_vram_used_bytes = ls.moe_vram_used_bytes;
-            }
+            if (loop_) apply_loop_stats(cached_stats_, loop_->stats(), kv_page_bytes_);
             if (store_) cached_stats_.parking = store_->stats();
             if (runtime_) {
                 cached_stats_.spill = runtime_->spill_stats();

@@ -7,7 +7,6 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
-#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
@@ -69,6 +68,34 @@ struct SseStream {
     virtual void on_disconnect() {}
 };
 
+struct OnDisconnect {
+    using NotifyFn = void (*)(const std::shared_ptr<void>&) noexcept;
+
+    std::shared_ptr<std::atomic<uint8_t>> cancel_reason;
+    std::shared_ptr<SseStream> stream;
+    NotifyFn notify = nullptr;
+    std::weak_ptr<void> notify_ctx;
+
+    void invoke() noexcept {
+        if (cancel_reason) {
+            CancelToken::request(*cancel_reason, CancelReason::client_disconnect);
+        }
+        std::shared_ptr<SseStream> s = std::move(stream);
+        NotifyFn fn = std::exchange(notify, nullptr);
+        std::weak_ptr<void> ctx = std::move(notify_ctx);
+        cancel_reason.reset();
+        if (s) {
+            try {
+                s->on_disconnect();
+            } catch (...) {
+            }
+        }
+        if (fn != nullptr) {
+            if (auto strong = ctx.lock()) fn(strong);
+        }
+    }
+};
+
 struct Conn {
     enum class Phase : uint8_t {
         reading_headers,
@@ -100,7 +127,7 @@ struct Conn {
     WriteBuf write_buf;
     HttpRequest pending_request;
     std::shared_ptr<SseStream> sse;
-    std::function<void()> disconnect_cb;
+    OnDisconnect disconnect;
     std::shared_ptr<std::atomic<bool>> closed_flag;
 };
 
@@ -137,9 +164,8 @@ class AsyncResponseHandle {
     void start_sse(std::shared_ptr<SseStream> stream,
                    std::vector<std::pair<std::string, std::string>> headers = {}) const;
     void wake_sse() const noexcept;
-    bool post_work(std::function<void()> fn) const;
     bool is_closed() const noexcept;
-    void set_disconnect_callback(std::function<void()> cb) const;
+    void set_disconnect(OnDisconnect action) const;
 
   private:
     std::weak_ptr<Inbox> inbox_;

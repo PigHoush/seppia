@@ -2587,7 +2587,7 @@ void Model::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
     const bool use_prefill_moe =
         use_spill_moe
             ? (is_prefill && (spill_staged_prefill || c.is_measuring() ||
-                              tokens > k_spill_max_decode_rows))
+                              tokens > moe::k_spill_max_decode_rows))
             : (!chunk_s8tc_cache &&
                should_use_prefill_moe(is_prefill, tokens, decode_limit, cache.active(),
                                       cache.min_occupied_slots, cache.fetch_scratch_slots,
@@ -2848,7 +2848,7 @@ void Model::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
             if (hc_cache != nullptr) hc_cache->valid = false;
             return;
         }
-        const bool spill_wave_decode = use_spill_moe && tokens > k_spill_max_decode_rows;
+        const bool spill_wave_decode = use_spill_moe && tokens > moe::k_spill_max_decode_rows;
         cudaEvent_t down_ready = nullptr;
         if (use_spill_moe && !spill_wave_decode) {
             weights_->spill_moe->record_layer_ring(lw.moe.spill_index, tokens, top_idx.data,
@@ -2876,8 +2876,8 @@ void Model::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
             fused_nvfp4_combine && next_norm_w == nullptr && cvec_dir == nullptr &&
             hc_count == k_hc_count && shared_out.cols == hidden && shared_gate.cols == 1;
         if (spill_wave_decode) {
-            for (int row0 = 0; row0 < tokens; row0 += k_spill_max_decode_rows) {
-                const int wave = spill_decode_wave_rows(tokens, row0);
+            for (int row0 = 0; row0 < tokens; row0 += moe::k_spill_max_decode_rows) {
+                const int wave = moe::spill_decode_wave_rows(tokens, row0);
                 const std::size_t x_off =
                     static_cast<std::size_t>(row0) * static_cast<std::size_t>(hidden);
                 const std::size_t k_off =
@@ -4168,7 +4168,7 @@ PrefillOut Model::prefill(const PrefillRequest& req, spec::Drafter* drafter) {
         if (st != nullptr && st->has_ple) st->ple_prefetch.cancel_noexcept();
     });
     VramLoan scratch_loan;
-    SpillMoe::PrefillScope spill_guard;
+    moe::SpillMoe::PrefillScope spill_guard;
     struct SpillPrefillBind {
         State* st = nullptr;
         ~SpillPrefillBind() noexcept {
@@ -4201,7 +4201,8 @@ PrefillOut Model::prefill(const PrefillRequest& req, spec::Drafter* drafter) {
             }
         } else {
             eff_chunk_cap = std::min(
-                chunk_cap, std::min(k_spill_tile_nt, 128 / std::max(1, model_.top_k)));
+                chunk_cap, std::min(seppia::kernels::cpu::moe::k_spill_tile_nt,
+                                    128 / std::max(1, model_.top_k)));
         }
     }
     const std::size_t need_prefill_scratch =
@@ -4282,7 +4283,7 @@ PrefillOut Model::prefill(const PrefillRequest& req, spec::Drafter* drafter) {
             .wants_logits = (done + n == total && req.wants_logits),
             .logits_out = last_logits_ptr,
         };
-        std::optional<models::SpillWindow> spill_win;
+        std::optional<moe::SpillWindow> spill_win;
         if (weights_->spill_moe != nullptr && !spill_guard.is_staged()) {
             spill_win.emplace(weights_->spill_moe.get(), stream_.get());
         }

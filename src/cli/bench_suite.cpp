@@ -189,11 +189,10 @@ PromptRun run_rendered(Engine& engine, const text::ChatFormat& fmt,
 
     std::vector<int32_t> out_ids;
     const std::vector<int32_t> stop = fmt.stop_ids();
-    const GenerateStats st = engine.generate(
-        Prompt{rendered.ids, {}}, cap, sampling, stop,
+    const GenerateStats st = generate_tokens(
+        engine, Prompt{rendered.ids, {}}, cap, sampling, stop,
         [&](std::span<const int32_t> chunk) {
             out_ids.insert(out_ids.end(), chunk.begin(), chunk.end());
-            return true;
         });
 
     const text::Completion comp = fmt.parse(out_ids, rendered.prefill_ids);

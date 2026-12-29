@@ -200,15 +200,10 @@ class BorrowedEngine final : public Engine {
     bool set_max_batch_limit(int n) noexcept override { return inner_.set_max_batch_limit(n); }
     LiveStats live_stats() const override { return inner_.live_stats(); }
 
-    GenerateStats generate(
-        const Prompt& prompt, int max_new_tokens, const Sampling& sampling,
-        std::span<const int32_t> stop_ids,
-        const std::function<bool(std::span<const int32_t>)>& on_tokens, CancelToken cancel = {},
-        const std::function<void(int reused_tokens, int cache_created_tokens)>& on_prefill = {},
-        const std::function<void(std::span<const TokenLogprob>)>& on_token_logprobs = {},
-        const std::function<void(int done, int total)>& on_prefill_progress = {}) override {
-        return inner_.generate(prompt, max_new_tokens, sampling, stop_ids, on_tokens, cancel,
-                               on_prefill, on_token_logprobs, on_prefill_progress);
+    GenerateStats generate(const Prompt& prompt, int max_new_tokens, const Sampling& sampling,
+                           std::span<const int32_t> stop_ids, TokenStream& stream,
+                           CancelToken cancel = {}) override {
+        return inner_.generate(prompt, max_new_tokens, sampling, stop_ids, stream, cancel);
     }
 
   private:

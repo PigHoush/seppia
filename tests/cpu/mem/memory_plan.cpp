@@ -7,7 +7,7 @@
 #include "pool_case.h"
 #include "gguf_writer.h"
 #include "spec/dflash2/config.h"
-#include "models/common/expert_tier_plan.h"
+#include "moe/cache_plan.h"
 #include "models/common/footprint.h"
 #include "models/common/model.h"
 #include "nn/pruned_head.h"
@@ -4879,7 +4879,7 @@ void test_m3_deepseek_nvme_tier_static_prefix_retry_and_fit() {
         layer.expert_slab_bytes = 6 * k_mib;
         layer.fetch_slots = 48;
         layer.supports_peer_vram = false;
-        layer.measure_tier = models::measure_expert_tier;
+        layer.measure_tier = moe::measure_expert_tier;
         fp.moe_layers.push_back(layer);
     }
 

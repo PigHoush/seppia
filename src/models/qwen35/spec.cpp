@@ -394,10 +394,8 @@ spec::Stats Model::run_spec_decode(const float* first_logits_dev, int start_pos,
 
     class Qwen35Verify final : public models::ModelVerify {
       public:
-        Qwen35Verify(Model& self, const std::vector<int32_t>* slot0_pages,
-                     models::SpillMoe* spill_moe, int* pending_spill_settle_rows) noexcept
-            : models::ModelVerify(self, slot0_pages, spill_moe, pending_spill_settle_rows),
-              self_(self) {}
+        Qwen35Verify(Model& self, const std::vector<int32_t>* slot0_pages) noexcept
+            : models::ModelVerify(self, slot0_pages), self_(self) {}
 
         spec::VerifyMode mode(const Sampling& s, bool has_modifiers, const spec::Drafter&, int,
                               int) override {
@@ -449,6 +447,8 @@ spec::Stats Model::run_spec_decode(const float* first_logits_dev, int start_pos,
     const spec::VerifyConfig cfg{
         .sampler = &sampler_,
         .solo_draft_cost = &solo_draft_cost_,
+        .spill_moe = weights_->spill_moe.get(),
+        .pending_spill_settle_rows = &pending_spill_settle_rows_,
         .taps_dev = taps_ptr,
         .stream = stream_.get(),
         .vocab_size = model_.vocab_size,
@@ -466,7 +466,7 @@ spec::Stats Model::run_spec_decode(const float* first_logits_dev, int start_pos,
         .has_offloaded_experts = batch_spec().has_offloaded_experts,
     };
 
-    Qwen35Verify vm(*this, slot0_pages, weights_->spill_moe.get(), &pending_spill_settle_rows_);
+    Qwen35Verify vm(*this, slot0_pages);
     return spec::run_verify(vm, cfg, first_logits_dev, start_pos, max_new_tokens, sampling,
                             stop_ids, drafter, on_tokens, cancel, prompt_ids, sink,
                             &draft_host_io_);

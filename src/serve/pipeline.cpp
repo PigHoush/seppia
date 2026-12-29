@@ -146,7 +146,7 @@ uint64_t TaskPool::alloc_id() noexcept {
     return next_id_.fetch_add(1, std::memory_order_relaxed);
 }
 
-bool TaskPool::submit(uint64_t id, std::function<void()> fn) {
+bool TaskPool::submit(uint64_t id, MoveOnlyTask fn) {
     {
         std::lock_guard lk(mu_);
         if (stopping_ || tasks_.size() >= max_pending_) return false;
@@ -156,10 +156,10 @@ bool TaskPool::submit(uint64_t id, std::function<void()> fn) {
     return true;
 }
 
-bool TaskPool::submit(std::function<void()> fn) { return submit(0, std::move(fn)); }
+bool TaskPool::submit(MoveOnlyTask fn) { return submit(0, std::move(fn)); }
 
 bool TaskPool::cancel_queued(uint64_t id) noexcept {
-    std::function<void()> dropped;
+    MoveOnlyTask dropped;
     {
         std::lock_guard lk(mu_);
         for (auto it = tasks_.begin(); it != tasks_.end(); ++it) {
@@ -171,7 +171,7 @@ bool TaskPool::cancel_queued(uint64_t id) noexcept {
         }
     }
     const bool removed = static_cast<bool>(dropped);
-    dropped = nullptr;
+    dropped.reset();
     return removed;
 }
 
@@ -187,7 +187,7 @@ void TaskPool::stop() noexcept {
         stop_in_progress_ = true;
         local_threads.swap(threads_);
     }
-    std::deque<std::pair<uint64_t, std::function<void()>>> dropped;
+    std::deque<std::pair<uint64_t, MoveOnlyTask>> dropped;
     {
         std::lock_guard lk(mu_);
         stopping_ = true;
@@ -209,7 +209,7 @@ void TaskPool::stop() noexcept {
 
 void TaskPool::worker() noexcept {
     for (;;) {
-        std::function<void()> fn;
+        MoveOnlyTask fn;
         {
             std::unique_lock lk(mu_);
             cv_.wait(lk, [&] { return stopping_ || !tasks_.empty(); });

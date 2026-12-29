@@ -42,9 +42,6 @@ std::size_t count_tmp_files(const fs::path& dir) {
 void test_soak_7day_virtual_clock() {
     const auto epoch = std::chrono::steady_clock::now();
     std::atomic<int64_t> virtual_s{0};
-    auto steady_clock_fn = [&]() -> std::chrono::steady_clock::time_point {
-        return epoch + std::chrono::seconds(virtual_s.load(std::memory_order_acquire));
-    };
     auto ms_clock_fn = [&]() -> int64_t {
         int64_t jump_s = 0;
         const int64_t base_s = virtual_s.load(std::memory_order_acquire);
@@ -62,7 +59,7 @@ void test_soak_7day_virtual_clock() {
     auto disk_store = tier::disk::open(tmp.path(), k_disk_budget_bytes, fp);
     constexpr std::size_t k_slab_budget_bytes = std::size_t{128} << 10;
     tier::Slab slab(k_slab_budget_bytes, 64);
-    serve::RateLimit limiter(60, 10000, ms_clock_fn);
+    serve::RateLimit limiter(60, 10000);
 
     const text::ChatFormat fmt = test::make_qwen4_chat_format();
     serve::ModelSpec spec_a{};
@@ -92,7 +89,14 @@ void test_soak_7day_virtual_clock() {
 
     struct SoakDevice final : engine::LoopDevice {
         tier::Store* store = nullptr;
-        explicit SoakDevice(tier::Store* s) : store(s) {}
+        std::chrono::steady_clock::time_point epoch{};
+        std::atomic<int64_t>* virtual_s = nullptr;
+        SoakDevice(tier::Store* s, std::chrono::steady_clock::time_point ep,
+                   std::atomic<int64_t>* vs)
+            : store(s), epoch(ep), virtual_s(vs) {}
+        std::chrono::steady_clock::time_point now() const override {
+            return epoch + std::chrono::seconds(virtual_s->load(std::memory_order_acquire));
+        }
         bool transfer_pages(engine::PageTransfer& req) override {
             if (req.probe_only) {
                 return req.kind == engine::PageTransfer::Kind::park ||
@@ -119,7 +123,7 @@ void test_soak_7day_virtual_clock() {
     lcfg.idle_vmm_reclaim_ms = 60000;
     lcfg.sync_bg_park = true;
     engine::Loop loop(rt, nullptr, disk_store.get(), lcfg,
-                      std::make_unique<SoakDevice>(disk_store.get()), steady_clock_fn);
+                      std::make_unique<SoakDevice>(disk_store.get(), epoch, &virtual_s));
 
     uint64_t baseline_fds = 0;
     const test::Timer wall_timer;
@@ -144,9 +148,7 @@ void test_soak_7day_virtual_clock() {
             Prompt p{};
             p.ids = pids;
             p.tenant_ns = static_cast<uint64_t>(step % 4);
-            struct SinkStream final : engine::TokenStream {
-                bool on_tokens(std::span<const int32_t>) override { return true; }
-            } sink{};
+            NullTokenStream sink{};
             const GenerateStats st = loop.generate(p, 3, Sampling{}, {}, sink);
             SEPPIA_TEST_EQ(st.generated_tokens, 3);
         }
@@ -157,8 +159,8 @@ void test_soak_7day_virtual_clock() {
             const std::array<int32_t, 4> rids{1, 2, 3, step};
             Prompt rp{};
             rp.ids = rids;
-            const GenerateStats rst = acq.pin->engine->generate(
-                rp, 2, Sampling{}, {}, [](std::span<const int32_t>) { return true; });
+            NullTokenStream sink{};
+            const GenerateStats rst = acq.pin->engine->generate(rp, 2, Sampling{}, {}, sink);
             SEPPIA_TEST_EQ(rst.generated_tokens, 2);
             acq.pin.release();
             if (os::supports_vmm_ram_parking() && (step % 128) == 0) {
@@ -167,7 +169,7 @@ void test_soak_7day_virtual_clock() {
             }
         }
 
-        const auto rl = limiter.try_admit(16);
+        const auto rl = limiter.try_admit(16, ms_clock_fn());
         SEPPIA_TEST_CHECK(rl.allowed);
 
         tier::Entry e{};

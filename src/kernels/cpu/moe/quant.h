@@ -1,12 +1,13 @@
 #pragma once
 
 #include "core/convert.h"
-#include "weights/iq_grids.h"
-#include "models/common/spill/cpu.h"
 #include "seppia/weights.h"
+#include "weights/iq_grids.h"
+#include "weights/tile_layout.h"
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -16,27 +17,70 @@
 #include <xmmintrin.h>
 #endif
 
-namespace seppia::models::detail::quant {
+namespace seppia::kernels::cpu::moe {
 
-namespace {
+inline constexpr int k_spill_tile_nt = 8;
+inline constexpr std::size_t k_mxfp4_block_bytes = 17;
+inline constexpr int k_mxfp4_qk = 32;
+inline constexpr int k_max_fused_parts = 4;
 
-constexpr weights::ActMode act_kind_for(weights::QuantFormat fmt, bool prefer_bf16 = false) noexcept {
-    const uint32_t caps = weights::format_spec(fmt).caps;
-    if (weights::has_cap(caps, weights::QuantCap::cpu_vnni_q8_0)) return weights::ActMode::q8_0;
-    if (weights::has_cap(caps, weights::QuantCap::cpu_vnni_q8_k)) return weights::ActMode::q8_k;
-    if (fmt == weights::QuantFormat::exl3) return weights::ActMode::exl3_had128;
-    if (fmt == weights::QuantFormat::bf16 || fmt == weights::QuantFormat::mxfp4) {
-        return prefer_bf16 ? weights::ActMode::a16 : weights::ActMode::f32;
+enum class UpActMode : uint8_t {
+    nongated_sqrelu_tanh = 0,
+    gated_interleaved = 1,
+    gated_interleaved_softcap = 2,
+    gated_split = 3,
+    gated_split_softcap = 4,
+};
+
+constexpr UpActMode resolve_up_act_mode(weights::GateUpLayout layout,
+                                        const weights::MoeShape& shape) noexcept {
+    if (layout == weights::GateUpLayout::nongated) return UpActMode::nongated_sqrelu_tanh;
+    if (layout == weights::GateUpLayout::split) {
+        return shape.softcap_act ? UpActMode::gated_split_softcap : UpActMode::gated_split;
     }
-    return weights::ActMode::f32;
+    return shape.softcap_act ? UpActMode::gated_interleaved_softcap : UpActMode::gated_interleaved;
 }
 
-constexpr bool is_int_vnni_format(weights::QuantFormat fmt) noexcept {
-    const weights::ActMode kind = act_kind_for(fmt, false);
-    return kind == weights::ActMode::q8_0 || kind == weights::ActMode::q8_k;
+float eval_up_act_host(UpActMode mode, float gate, float up, float swiglu_limit, float act_clamp,
+                       bool is_exl3 = false) noexcept;
+
+struct FusedColG32Scratch {
+    float* out_even = nullptr;
+    float* out_odd = nullptr;
+    float* grp_even = nullptr;
+    float* grp_odd = nullptr;
+};
+static_assert(std::is_trivially_copyable_v<FusedColG32Scratch>);
+
+constexpr std::array<float, 256> make_e8m0_lut() noexcept {
+    std::array<float, 256> lut{};
+    for (int i = 0; i < 256; ++i) {
+        const uint32_t u = (i == 0xFF) ? 0x7FC00000u
+                         : (i == 0x00) ? 0x00400000u
+                                       : (static_cast<uint32_t>(i) << 23);
+        lut[static_cast<std::size_t>(i)] = std::bit_cast<float>(u);
+    }
+    return lut;
 }
 
-}  // namespace
+constexpr std::array<float, 256> make_e8m0_half_lut() noexcept {
+    std::array<float, 256> lut{};
+    for (int i = 0; i < 256; ++i) {
+        const uint32_t u = (i == 0xFF) ? 0x7FC00000u
+                         : (i < 2)     ? (0x00200000u << static_cast<unsigned>(i))
+                                       : (static_cast<uint32_t>(i - 1) << 23);
+        lut[static_cast<std::size_t>(i)] = std::bit_cast<float>(u);
+    }
+    return lut;
+}
+
+inline constexpr std::array<float, 256> k_e8m0_lut = make_e8m0_lut();
+inline constexpr std::array<float, 256> k_e8m0_half_lut = make_e8m0_half_lut();
+
+alignas(16) inline constexpr int8_t k_mxfp4_s8_lut[16] = {
+    0, 1, 2, 3, 4, 6, 8, 12,
+    0, -1, -2, -3, -4, -6, -8, -12,
+};
 
 struct BlockQ8_0 {
     float d = 0.0f;
@@ -96,6 +140,56 @@ inline constexpr float k_exl3_had_scale = 0.08838834764831845f;
 inline constexpr std::size_t k_prefetch_bytes = 256;
 
 namespace {
+
+constexpr weights::ActMode act_kind_for(weights::QuantFormat fmt, bool prefer_bf16 = false) noexcept {
+    const uint32_t caps = weights::format_spec(fmt).caps;
+    if (weights::has_cap(caps, weights::QuantCap::cpu_vnni_q8_0)) return weights::ActMode::q8_0;
+    if (weights::has_cap(caps, weights::QuantCap::cpu_vnni_q8_k)) return weights::ActMode::q8_k;
+    if (fmt == weights::QuantFormat::exl3) return weights::ActMode::exl3_had128;
+    if (fmt == weights::QuantFormat::bf16 || fmt == weights::QuantFormat::mxfp4) {
+        return prefer_bf16 ? weights::ActMode::a16 : weights::ActMode::f32;
+    }
+    return weights::ActMode::f32;
+}
+
+constexpr bool is_int_vnni_format(weights::QuantFormat fmt) noexcept {
+    const weights::ActMode kind = act_kind_for(fmt, false);
+    return kind == weights::ActMode::q8_0 || kind == weights::ActMode::q8_k;
+}
+
+inline int gather_col_g32_active_cols(const uint8_t* grp_cols, int half_d,
+                                      const float (&act_row)[k_mxfp4_qk], uint32_t mask,
+                                      const uint8_t* (&col_ptrs)[k_mxfp4_qk],
+                                      float (&act_vals)[k_mxfp4_qk]) noexcept {
+    int count = 0;
+    while (mask != 0u) {
+        const int k = std::countr_zero(mask);
+        mask &= (mask - 1u);
+        col_ptrs[count] = grp_cols + static_cast<std::size_t>(k) * half_d;
+        act_vals[count] = act_row[k];
+        ++count;
+    }
+    return count;
+}
+
+inline int gather_active_tokens(const uint32_t (&nz_mask_t)[k_spill_tile_nt], int nt, int k,
+                                int (&active_ts)[k_spill_tile_nt]) noexcept {
+    int count = 0;
+    const uint32_t k_bit = uint32_t{1} << static_cast<unsigned>(k);
+    for (int t = 0; t < nt; ++t) {
+        if ((nz_mask_t[t] & k_bit) != 0u) active_ts[count++] = t;
+    }
+    return count;
+}
+
+inline int gather_flagged_tokens(const bool (&flags)[k_spill_tile_nt], int nt,
+                                 int (&out_ts)[k_spill_tile_nt]) noexcept {
+    int count = 0;
+    for (int t = 0; t < nt; ++t) {
+        if (flags[t]) out_ts[count++] = t;
+    }
+    return count;
+}
 
 inline void prefetch_t0(const void* ptr) noexcept {
 #if defined(__GNUC__) || defined(__clang__)
@@ -332,6 +426,45 @@ void quantize_row_q8_k_scalar(const float* src, int cols, BlockQ8_K* dst) noexce
 void fwht128_row_scalar(const float* src, const uint16_t* suh, int cols, float* dst) noexcept;
 void matvec_scalar(const QuantMatvecArgs& args) noexcept;
 
+void mxfp4_matvec_scalar_bf16(const uint8_t* w_base, int row_begin, int row_end, int cols,
+                              const uint16_t* x_bf16, int nt, float* y_out,
+                              int y_stride) noexcept;
+void mxfp4_matvec_scalar_f32(const uint8_t* w_base, int row_begin, int row_end, int cols,
+                             const float* x_f32, int nt, float* y_out, int y_stride) noexcept;
+void mxfp4_matvec_avx2(const uint8_t* w_base, int row_begin, int row_end, int cols,
+                       const float* x_f32, int nt, float* y_out, int y_stride) noexcept;
+void mxfp4_matvec_avx512_f32(const uint8_t* w_base, int row_begin, int row_end, int cols,
+                             const float* x_f32, int nt, float* y_out, int y_stride) noexcept;
+void mxfp4_matvec_avx512_bf16(const uint8_t* w_base, int row_begin, int row_end, int cols,
+                              const uint16_t* x_bf16, int nt, float* y_out,
+                              int y_stride) noexcept;
+void eval_up_act_row_avx2(UpActMode mode, const float* gate, const float* up, int count,
+                          float swiglu_limit, float act_clamp, float* dst) noexcept;
+void eval_up_act_row_scalar(UpActMode mode, const float* gate, const float* up, int count,
+                            float swiglu_limit, float act_clamp, float* dst,
+                            bool is_exl3 = false) noexcept;
+
+void fused_sqrelu_mxfp4_col_g32_scalar(const uint8_t* w1_e, const uint8_t* w2_e, int hidden,
+                                       int g_begin, int g_end, float act_clamp,
+                                       const uint16_t* x_bf16, int nt,
+                                       const FusedColG32Scratch& scratch, float* out_f32,
+                                       int out_stride) noexcept;
+void fused_sqrelu_mxfp4_col_g32_avx2(const uint8_t* w1_e, const uint8_t* w2_e, int hidden,
+                                     int g_begin, int g_end, float act_clamp,
+                                     const float* x_f32, int nt,
+                                     const FusedColG32Scratch& scratch, float* out_f32,
+                                     int out_stride) noexcept;
+void fused_sqrelu_mxfp4_col_g32_avx512_f32(const uint8_t* w1_e, const uint8_t* w2_e, int hidden,
+                                           int g_begin, int g_end, float act_clamp,
+                                           const float* x_f32, int nt,
+                                           const FusedColG32Scratch& scratch, float* out_f32,
+                                           int out_stride) noexcept;
+void fused_sqrelu_mxfp4_col_g32_avx512_bf16(const uint8_t* w1_e, const uint8_t* w2_e, int hidden,
+                                            int g_begin, int g_end, float act_clamp,
+                                            const uint16_t* x_bf16, int nt,
+                                            const FusedColG32Scratch& scratch, float* out_f32,
+                                            int out_stride) noexcept;
+
 #if defined(__x86_64__) || defined(_M_X64)
 void quantize_row_q8_0_avx2(const float* src, int cols, BlockQ8_0* dst) noexcept;
 void quantize_row_q8_k_avx2(const float* src, int cols, BlockQ8_K* dst) noexcept;
@@ -345,4 +478,4 @@ void fwht128_row_avx512(const float* src, const uint16_t* suh, int cols, float* 
 void matvec_avx512(const QuantMatvecArgs& args, bool use_bf16 = false) noexcept;
 #endif
 
-}  // namespace seppia::models::detail::quant
+}  // namespace seppia::kernels::cpu::moe

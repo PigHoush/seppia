@@ -1,4 +1,4 @@
-#include "models/common/spill/quant_avx2_int.h"
+#include "kernels/cpu/moe/quant_avx2_int.h"
 
 #if defined(__x86_64__) || defined(_M_X64)
 
@@ -11,7 +11,7 @@
 #include <cstdint>
 #include <cstring>
 
-namespace seppia::models::detail::quant {
+namespace seppia::kernels::cpu::moe {
 namespace {
 
 using namespace seppia::weights::iq_tables;
@@ -40,8 +40,8 @@ inline float dot_q2_0_512(const uint8_t* blk, const BlockQ8_0* xb) noexcept {
     const __m512i x64 = _mm512_inserti64x4(_mm512_castsi256_si512(x0), x1, 1);
     const __m512i dp = _mm512_dpbusd_epi32(_mm512_setzero_si512(), u64, x64);
     const int32_t dp0 =
-        avx2_int::hsum_epi32(_mm512_castsi512_si256(dp)) - static_cast<int32_t>(xb[0].bsum);
-    const int32_t dp1 = avx2_int::hsum_epi32(_mm512_extracti64x4_epi64(dp, 1)) -
+        detail::hsum_epi32(_mm512_castsi512_si256(dp)) - static_cast<int32_t>(xb[0].bsum);
+    const int32_t dp1 = detail::hsum_epi32(_mm512_extracti64x4_epi64(dp, 1)) -
                         static_cast<int32_t>(xb[1].bsum);
     return d * (xb[0].d * static_cast<float>(dp0) + xb[1].d * static_cast<float>(dp1));
 }
@@ -67,8 +67,8 @@ inline float dot_q4_k_512(const uint8_t* blk, const BlockQ8_K& xb) noexcept {
         const __m512i x64 =
             _mm512_loadu_si512(reinterpret_cast<const void*>(xb.qs + sub0 * 32));
         const __m512i dp = _mm512_dpbusd_epi32(_mm512_setzero_si512(), u64, x64);
-        sum_d += static_cast<int32_t>(sc0) * avx2_int::hsum_epi32(_mm512_castsi512_si256(dp)) +
-                 static_cast<int32_t>(sc1) * avx2_int::hsum_epi32(_mm512_extracti64x4_epi64(dp, 1));
+        sum_d += static_cast<int32_t>(sc0) * detail::hsum_epi32(_mm512_castsi512_si256(dp)) +
+                 static_cast<int32_t>(sc1) * detail::hsum_epi32(_mm512_extracti64x4_epi64(dp, 1));
         sum_m += static_cast<int32_t>(mn0) *
                      (static_cast<int32_t>(xb.bsums[2 * sub0]) +
                       static_cast<int32_t>(xb.bsums[2 * sub0 + 1])) +
@@ -108,8 +108,8 @@ inline float dot_q5_k_512(const uint8_t* blk, const BlockQ8_K& xb) noexcept {
         const __m512i x64 =
             _mm512_loadu_si512(reinterpret_cast<const void*>(xb.qs + sub0 * 32));
         const __m512i dp = _mm512_dpbusd_epi32(_mm512_setzero_si512(), u64, x64);
-        sum_d += static_cast<int32_t>(sc0) * avx2_int::hsum_epi32(_mm512_castsi512_si256(dp)) +
-                 static_cast<int32_t>(sc1) * avx2_int::hsum_epi32(_mm512_extracti64x4_epi64(dp, 1));
+        sum_d += static_cast<int32_t>(sc0) * detail::hsum_epi32(_mm512_castsi512_si256(dp)) +
+                 static_cast<int32_t>(sc1) * detail::hsum_epi32(_mm512_extracti64x4_epi64(dp, 1));
         sum_m += static_cast<int32_t>(mn0) *
                      (static_cast<int32_t>(xb.bsums[2 * sub0]) +
                       static_cast<int32_t>(xb.bsums[2 * sub0 + 1])) +
@@ -150,10 +150,10 @@ inline float dot_q6_k_512(const uint8_t* blk, const BlockQ8_K& xb) noexcept {
             const __m256i d_lo = _mm512_castsi512_si256(dp);
             const __m256i d_hi = _mm512_extracti64x4_epi64(dp, 1);
             const int32_t vals[4] = {
-                avx2_int::hsum_epi32_128(_mm256_castsi256_si128(d_lo)),
-                avx2_int::hsum_epi32_128(_mm256_extracti128_si256(d_lo, 1)),
-                avx2_int::hsum_epi32_128(_mm256_castsi256_si128(d_hi)),
-                avx2_int::hsum_epi32_128(_mm256_extracti128_si256(d_hi, 1)),
+                detail::hsum_epi32_128(_mm256_castsi256_si128(d_lo)),
+                detail::hsum_epi32_128(_mm256_extracti128_si256(d_lo, 1)),
+                detail::hsum_epi32_128(_mm256_castsi256_si128(d_hi)),
+                detail::hsum_epi32_128(_mm256_extracti128_si256(d_hi, 1)),
             };
             for (int k = 0; k < 4; ++k) {
                 sumi += static_cast<int32_t>(scales[is0 + k]) *
@@ -176,8 +176,8 @@ inline float dot_iq4_xs_512(const uint8_t* blk, const BlockQ8_K& xb) noexcept {
     for (int p = 0; p < 4; ++p) {
         const int ib0 = 2 * p;
         const int ib1 = ib0 + 1;
-        const __m256i n0 = avx2_int::unpack_nibbles_split32(qs + ib0 * 16);
-        const __m256i n1 = avx2_int::unpack_nibbles_split32(qs + ib1 * 16);
+        const __m256i n0 = detail::unpack_nibbles_split32(qs + ib0 * 16);
+        const __m256i n1 = detail::unpack_nibbles_split32(qs + ib1 * 16);
         const __m512i u64 =
             _mm512_shuffle_epi8(lut_u8, _mm512_inserti64x4(_mm512_castsi256_si512(n0), n1, 1));
         const __m512i x64 = _mm512_loadu_si512(reinterpret_cast<const void*>(xb.qs + ib0 * 32));
@@ -192,8 +192,8 @@ inline float dot_iq4_xs_512(const uint8_t* blk, const BlockQ8_K& xb) noexcept {
             static_cast<int32_t>(xb.bsums[2 * ib0]) + static_cast<int32_t>(xb.bsums[2 * ib0 + 1]);
         const int32_t bs1 =
             static_cast<int32_t>(xb.bsums[2 * ib1]) + static_cast<int32_t>(xb.bsums[2 * ib1 + 1]);
-        sumi += ls0 * (avx2_int::hsum_epi32(_mm512_castsi512_si256(dp)) - 127 * bs0) +
-                ls1 * (avx2_int::hsum_epi32(_mm512_extracti64x4_epi64(dp, 1)) - 127 * bs1);
+        sumi += ls0 * (detail::hsum_epi32(_mm512_castsi512_si256(dp)) - 127 * bs0) +
+                ls1 * (detail::hsum_epi32(_mm512_extracti64x4_epi64(dp, 1)) - 127 * bs1);
     }
     return d * xb.d * static_cast<float>(sumi);
 }
@@ -229,9 +229,9 @@ struct Int8Avx512Kernel {
                     const __m256i x1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xb[1].qs));
                     const __m512i x64 = _mm512_inserti64x4(_mm512_castsi256_si512(x0), x1, 1);
                     const __m512i dp = _mm512_dpbusd_epi32(_mm512_setzero_si512(), wu, x64);
-                    const int32_t d0 = avx2_int::hsum_epi32(_mm512_castsi512_si256(dp)) -
+                    const int32_t d0 = detail::hsum_epi32(_mm512_castsi512_si256(dp)) -
                                        128 * static_cast<int32_t>(xb[0].bsum);
-                    const int32_t d1 = avx2_int::hsum_epi32(_mm512_extracti64x4_epi64(dp, 1)) -
+                    const int32_t d1 = detail::hsum_epi32(_mm512_extracti64x4_epi64(dp, 1)) -
                                        128 * static_cast<int32_t>(xb[1].bsum);
                     acc[dr][dt] += xb[0].d * static_cast<float>(d0) + xb[1].d * static_cast<float>(d1);
                 }
@@ -248,7 +248,7 @@ struct Int8Avx512Kernel {
                     const __m256i x = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xb.qs));
                     acc[dr][dt] +=
                         xb.d * static_cast<float>(
-                                   avx2_int::dp32_u8_s8<avx2_int::IntDotIsa::avx512_vnni>(wu, x) -
+                                   detail::dp32_u8_s8<detail::IntDotIsa::avx512_vnni>(wu, x) -
                                    128 * static_cast<int32_t>(xb.bsum));
                 }
             }
@@ -794,7 +794,7 @@ void quantize_row_q8_0_avx512(const float* src, int cols, BlockQ8_0* dst) noexce
         _mm_storeu_si128(reinterpret_cast<__m128i*>(out.qs), q0);
         _mm_storeu_si128(reinterpret_cast<__m128i*>(out.qs + 16), q1);
         out.d = d;
-        out.bsum = static_cast<int16_t>(avx2_int::hsum_epi8_16(q0) + avx2_int::hsum_epi8_16(q1));
+        out.bsum = static_cast<int16_t>(detail::hsum_epi8_16(q0) + detail::hsum_epi8_16(q1));
         out.pad = 0;
     }
     const int rem = cols - full_blocks * 32;
@@ -836,7 +836,7 @@ void quantize_row_q8_k_avx512(const float* src, int cols, BlockQ8_K* dst) noexce
         for (int g = 0; g < 16; ++g) {
             const __m128i q = quantize_16_avx512(_mm512_loadu_ps(x + g * 16), vinv);
             _mm_storeu_si128(reinterpret_cast<__m128i*>(out.qs + g * 16), q);
-            out.bsums[g] = static_cast<int16_t>(avx2_int::hsum_epi8_16(q));
+            out.bsums[g] = static_cast<int16_t>(detail::hsum_epi8_16(q));
         }
         out.d = d;
     }
@@ -865,28 +865,28 @@ void fwht128_row_avx512(const float* src, const uint16_t* suh, int cols, float* 
 
 void matvec_avx512(const QuantMatvecArgs& args, bool use_bf16) noexcept {
     using F = weights::QuantFormat;
-    constexpr auto k_isa = avx2_int::IntDotIsa::avx512_vnni;
+    constexpr auto k_isa = detail::IntDotIsa::avx512_vnni;
     switch (args.format) {
-        case F::q4_0:          run_matvec_rows<8>(args, BlockQ8_0Driver{18, 32, avx2_int::dot_q4_0<k_isa>}); return;
-        case F::q4_1:          run_matvec_rows<8>(args, BlockQ8_0Driver{20, 32, avx2_int::dot_q4_1<k_isa>}); return;
-        case F::q5_0:          run_matvec_rows<8>(args, BlockQ8_0Driver{22, 32, avx2_int::dot_q5_0<k_isa>}); return;
-        case F::q5_1:          run_matvec_rows<8>(args, BlockQ8_0Driver{24, 32, avx2_int::dot_q5_1<k_isa>}); return;
-        case F::q8_0:          run_matvec_rows<8>(args, BlockQ8_0Driver{34, 32, avx2_int::dot_q8_0<k_isa>}); return;
-        case F::iq4_nl:        run_matvec_rows<8>(args, BlockQ8_0Driver{18, 32, avx2_int::dot_iq4_nl<k_isa>}); return;
+        case F::q4_0:          run_matvec_rows<8>(args, BlockQ8_0Driver{18, 32, detail::dot_q4_0<k_isa>}); return;
+        case F::q4_1:          run_matvec_rows<8>(args, BlockQ8_0Driver{20, 32, detail::dot_q4_1<k_isa>}); return;
+        case F::q5_0:          run_matvec_rows<8>(args, BlockQ8_0Driver{22, 32, detail::dot_q5_0<k_isa>}); return;
+        case F::q5_1:          run_matvec_rows<8>(args, BlockQ8_0Driver{24, 32, detail::dot_q5_1<k_isa>}); return;
+        case F::q8_0:          run_matvec_rows<8>(args, BlockQ8_0Driver{34, 32, detail::dot_q8_0<k_isa>}); return;
+        case F::iq4_nl:        run_matvec_rows<8>(args, BlockQ8_0Driver{18, 32, detail::dot_iq4_nl<k_isa>}); return;
         case F::q2_0:          run_matvec_rows<8>(args, BlockQ8_0Driver{18, 64, dot_q2_0_512}); return;
-        case F::q2_k:          run_matvec_rows<8>(args, BlockQ8_KDriver{84, avx2_int::dot_q2_k<k_isa>}); return;
-        case F::q3_k:          run_matvec_rows<8>(args, BlockQ8_KDriver{110, avx2_int::dot_q3_k<k_isa>}); return;
+        case F::q2_k:          run_matvec_rows<8>(args, BlockQ8_KDriver{84, detail::dot_q2_k<k_isa>}); return;
+        case F::q3_k:          run_matvec_rows<8>(args, BlockQ8_KDriver{110, detail::dot_q3_k<k_isa>}); return;
         case F::q4_k:          run_matvec_rows<8>(args, BlockQ8_KDriver{144, dot_q4_k_512}); return;
         case F::q5_k:          run_matvec_rows<8>(args, BlockQ8_KDriver{176, dot_q5_k_512}); return;
         case F::q6_k:          run_matvec_rows<8>(args, BlockQ8_KDriver{210, dot_q6_k_512}); return;
         case F::iq4_xs:        run_matvec_rows<8>(args, BlockQ8_KDriver{136, dot_iq4_xs_512}); return;
-        case F::iq3_s:         run_matvec_rows<8>(args, BlockQ8_KDriver{110, avx2_int::dot_iq3_s<k_isa>}); return;
-        case F::iq3_xxs:       run_matvec_rows<8>(args, BlockQ8_KDriver{98, avx2_int::dot_iq3_xxs<k_isa>}); return;
-        case F::iq2_s:         run_matvec_rows<8>(args, BlockQ8_KDriver{82, avx2_int::dot_iq2_s<k_isa>}); return;
-        case F::iq2_xs:        run_matvec_rows<8>(args, BlockQ8_KDriver{74, avx2_int::dot_iq2_xs<k_isa>}); return;
-        case F::iq2_xxs:       run_matvec_rows<8>(args, BlockQ8_KDriver{66, avx2_int::dot_iq2_xxs<k_isa>}); return;
-        case F::iq1_s:         run_matvec_rows<8>(args, BlockQ8_KDriver{50, avx2_int::dot_iq1_s<k_isa>}); return;
-        case F::iq1_m:         run_matvec_rows<8>(args, BlockQ8_KDriver{56, avx2_int::dot_iq1_m<k_isa>}); return;
+        case F::iq3_s:         run_matvec_rows<8>(args, BlockQ8_KDriver{110, detail::dot_iq3_s<k_isa>}); return;
+        case F::iq3_xxs:       run_matvec_rows<8>(args, BlockQ8_KDriver{98, detail::dot_iq3_xxs<k_isa>}); return;
+        case F::iq2_s:         run_matvec_rows<8>(args, BlockQ8_KDriver{82, detail::dot_iq2_s<k_isa>}); return;
+        case F::iq2_xs:        run_matvec_rows<8>(args, BlockQ8_KDriver{74, detail::dot_iq2_xs<k_isa>}); return;
+        case F::iq2_xxs:       run_matvec_rows<8>(args, BlockQ8_KDriver{66, detail::dot_iq2_xxs<k_isa>}); return;
+        case F::iq1_s:         run_matvec_rows<8>(args, BlockQ8_KDriver{50, detail::dot_iq1_s<k_isa>}); return;
+        case F::iq1_m:         run_matvec_rows<8>(args, BlockQ8_KDriver{56, detail::dot_iq1_m<k_isa>}); return;
         case F::int8:          run_matvec_rows<8>(args, Int8Avx512Kernel{}); return;
         case F::bf16:
             if (use_bf16 && args.act.kind == weights::ActMode::a16 && args.act.bf16 != nullptr) {
@@ -921,6 +921,6 @@ void matvec_avx512(const QuantMatvecArgs& args, bool use_bf16) noexcept {
     }
 }
 
-}  // namespace seppia::models::detail::quant
+}  // namespace seppia::kernels::cpu::moe
 
 #endif

@@ -33,7 +33,7 @@ void report_moe_cache_stats(const Weights& w, Stream stream) noexcept {
     for (const LayerWeights& lw : w.layers) {
         if (lw.moe.cache.is_backed()) stat_ptrs.push_back(lw.moe.cache.stats);
     }
-    models::report_moe_cache_stats("nemochonk", stat_ptrs, stream);
+    moe::report_moe_cache_stats("nemochonk", stat_ptrs, stream);
 }
 
 }  // namespace
@@ -81,7 +81,6 @@ Model::Model(const RuntimeConfig& cfg, weights::edit::Plan edit_plan)
         (cfg_.kv_grow && cuda::vmm_supported()) ? std::min(max_ctx, k_kv_grow_init_tokens) : max_ctx;
     const int init_pages = std::clamp(math::ceil_div(init_tokens, pt), 1, res_pages);
     allocate_state_core(max_ctx, 1, res_pages, init_pages, 0);
-    weights_->moe_cache.bind_dispatch_owner(this);
     if (weights_->spill_moe != nullptr) {
         weights_->spill_moe->set_reservoir(&kv_.reservoir);
     }
@@ -149,8 +148,8 @@ spec::SharedWeights Model::shared_drafter_weights() const noexcept {
 
 SpillStats Model::spill_stats() const noexcept {
     if (weights_ == nullptr) return {};
-    return models::summarize_spill_stats(weights_->moe_cache, weights_->spill_moe.get(),
-                                        cfg_.memory_plan);
+    return moe::summarize_spill_stats(weights_->moe_cache, weights_->spill_moe.get(),
+                                      cfg_.memory_plan);
 }
 
 }  // namespace seppia::models::nemochonk

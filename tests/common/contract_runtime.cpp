@@ -184,11 +184,11 @@ nn::BatchOut ContractRuntime::step_batch(const nn::BatchRequest& req) {
 }
 
 ContractEngine::ContractEngine(ContractConfig config, tier::Store* store,
-                               std::unique_ptr<engine::LoopDevice> device, engine::ClockFn clock)
+                               std::unique_ptr<engine::LoopDevice> device)
     : config_(std::move(config)),
       runtime_(std::make_unique<ContractRuntime>(config_)),
       loop_(std::make_unique<engine::Loop>(*runtime_, nullptr, store, make_loop_cfg(config_),
-                                           std::move(device), std::move(clock))),
+                                           std::move(device))),
       stats_(init_contract_stats(config_)), max_batch_limit_(std::max(1, config_.max_batch)) {
     device_index_ = config_.device_index;
     if (config_.chunk_tokens <= 0) config_.chunk_tokens = 1;
@@ -250,12 +250,9 @@ LiveStats ContractEngine::live_stats() const {
     return out;
 }
 
-GenerateStats ContractEngine::generate(
-    const Prompt& prompt, int max_new_tokens, const Sampling& sampling,
-    std::span<const int32_t> stop_ids, const std::function<bool(std::span<const int32_t>)>& on_tokens,
-    CancelToken cancel, const std::function<void(int, int)>& on_prefill,
-    const std::function<void(std::span<const TokenLogprob>)>& on_token_logprobs,
-    const std::function<void(int, int)>& on_prefill_progress) {
+GenerateStats ContractEngine::generate(const Prompt& prompt, int max_new_tokens,
+                                       const Sampling& sampling, std::span<const int32_t> stop_ids,
+                                       TokenStream& stream, CancelToken cancel) {
     int img_tokens = 0;
     for (const PromptImage& img : prompt.images) img_tokens += vision::tokens(img.height_px, img.width_px, config_.vision_grid);
     std::size_t call_idx = 0;
@@ -275,69 +272,58 @@ GenerateStats ContractEngine::generate(
     loop_sampling.forced = scripted;
     const int eff_max_new = scripted.empty() ? 0 : std::min(max_new_tokens, static_cast<int>(scripted.size()));
     ContractRuntime::CancelScope cancel_scope(*runtime_, cancel);
-    struct DecodeGuard { ContractRuntime& rt; ~DecodeGuard() noexcept { rt.set_in_decode(false); } } dg{*runtime_};
+    struct DecodeScope { ContractRuntime& rt; ~DecodeScope() noexcept { rt.set_in_decode(false); } } dg{*runtime_};
     std::vector<int32_t> chunk_buf;
     int yielded = 0;
-    struct StreamAdapter final : engine::TokenStream {
+    struct ContractTokenStream final : TokenStream {
         ContractEngine& self;
         std::size_t call_idx = 0;
         int max_new_tokens = 0;
         CancelToken cancel{};
-        std::function<bool(std::span<const int32_t>)> tok_cb;
-        std::function<void(int, int)> prefill_cb;
-        std::function<void(std::span<const TokenLogprob>)> lp_cb;
-        std::function<void(int, int)> progress_cb;
+        TokenStream& inner;
         std::vector<int32_t>& chunk_buf;
         int& yielded;
 
-        StreamAdapter(ContractEngine& s, std::size_t idx, int max_new, CancelToken c,
-                      const std::function<bool(std::span<const int32_t>)>& t_cb,
-                      const std::function<void(int, int)>& p_cb,
-                      const std::function<void(std::span<const TokenLogprob>)>& l_cb,
-                      const std::function<void(int, int)>& prog_cb,
-                      std::vector<int32_t>& buf, int& y)
+        ContractTokenStream(ContractEngine& s, std::size_t idx, int max_new, CancelToken c,
+                            TokenStream& out_stream, std::vector<int32_t>& buf, int& y)
             : self(s),
               call_idx(idx),
               max_new_tokens(max_new),
               cancel(c),
-              tok_cb(t_cb),
-              prefill_cb(p_cb),
-              lp_cb(l_cb),
-              progress_cb(prog_cb),
+              inner(out_stream),
               chunk_buf(buf),
               yielded(y) {}
 
         bool flush() {
             if (chunk_buf.empty()) return true;
-            const bool keep = tok_cb ? tok_cb(chunk_buf) : true;
+            const bool keep = inner.on_tokens(chunk_buf);
             chunk_buf.clear();
             return keep;
         }
         bool on_tokens(std::span<const int32_t> toks) override {
             yielded += static_cast<int>(toks.size());
             { std::lock_guard lk(self.mu_); self.calls_[call_idx].yielded_tokens = yielded; }
-            if (self.config_.chunk_tokens <= 1) return tok_cb ? tok_cb(toks) : true;
+            if (self.config_.chunk_tokens <= 1) return inner.on_tokens(toks);
             chunk_buf.insert(chunk_buf.end(), toks.begin(), toks.end());
             return static_cast<int>(chunk_buf.size()) >= self.config_.chunk_tokens ? flush() : true;
         }
         void on_prefill(int reused, int created) override {
-            if (prefill_cb) prefill_cb(reused, created);
+            inner.on_prefill(reused, created);
             if (max_new_tokens > 0 && !cancel.is_requested()) {
                 self.runtime_->set_in_decode(true);
                 if (self.config_.on_start) self.config_.on_start();
             }
         }
         void on_prefill_progress(int done, int total) override {
-            if (progress_cb) progress_cb(done, total);
+            inner.on_prefill_progress(done, total);
         }
         void on_token_logprobs(std::span<const TokenLogprob> lps) override {
-            if (lp_cb) lp_cb(lps);
+            inner.on_token_logprobs(lps);
         }
-    } stream_adapter(*this, call_idx, max_new_tokens, cancel, on_tokens,
-                     on_prefill, on_token_logprobs, on_prefill_progress, chunk_buf, yielded);
+    } contract_stream(*this, call_idx, max_new_tokens, cancel, stream, chunk_buf, yielded);
     GenerateStats st =
-        loop_->generate(prompt, eff_max_new, loop_sampling, stop_ids, stream_adapter, cancel);
-    (void)stream_adapter.flush();
+        loop_->generate(prompt, eff_max_new, loop_sampling, stop_ids, contract_stream, cancel);
+    (void)contract_stream.flush();
     const int room = std::max(0, config_.max_ctx_tokens - static_cast<int>(prompt.ids.size()));
     if (st.finish == FinishReason::length && st.generated_tokens < max_new_tokens && st.generated_tokens < room) {
         st.finish = FinishReason::stop;

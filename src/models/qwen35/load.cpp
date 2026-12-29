@@ -54,16 +54,16 @@ weights::QuantFormat resolve_dense_format(const RuntimeConfig& cfg) {
 bool try_init_hybrid_spill(Weights& w, const RuntimeConfig& cfg, const ModelConfig& model,
                            Stream stream) {
     if (w.moe_host_layers <= 0) return false;
-    std::vector<PinnedSpillLayerBinding> bindings;
+    std::vector<moe::PinnedSpillLayerBinding> bindings;
     bindings.reserve(w.layers.size());
     for (LayerWeights& lw : w.layers) {
-        bindings.push_back(PinnedSpillLayerBinding{
+        bindings.push_back(moe::PinnedSpillLayerBinding{
             .layer_id = lw.idx,
             .experts = &lw.moe.experts,
             .spill_index = &lw.moe.spill_index,
         });
     }
-    w.spill_moe = try_create_pinned_hybrid_spill(
+    w.spill_moe = moe::try_create_pinned_hybrid_spill(
         cfg.memory_plan, nn::moe_shape(model, false), w.moe_pinned, bindings, cfg.kv_grow,
         cfg.facts, stream, "qwen35");
     if (!w.spill_moe) return false;

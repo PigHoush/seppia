@@ -5,6 +5,7 @@
 #include "lora/lora.h"
 #include "mem/plan.h"
 #include "models/common/kv_slabs.h"
+#include "moe/cache_plan.h"
 #include "nn/batch.h"
 #include "seppia/edit.h"
 #include "seppia/engine.h"
@@ -37,9 +38,11 @@ struct RoundSink;
 class SpecGate;
 }  // namespace seppia::spec
 
-namespace seppia::models {
-
+namespace seppia::moe {
 struct MoeCache;
+}
+
+namespace seppia::models {
 
 enum class ArchFamily : uint8_t {
     unknown = 0,
@@ -227,20 +230,6 @@ struct StateBundle {
         return vram_segments.total_bytes + host_mirror_bytes;
     }
     bool empty() const noexcept { return total_bytes() == 0; }
-};
-
-struct ElasticCacheState {
-    int live_slots = 0;
-    int max_slots = 0;
-    std::size_t moe_vram_used_bytes = 0;
-    std::size_t spill_lent_bytes = 0;
-    bool partial = false;
-    std::vector<LayerResidency> layer_residency;
-    int direct_experts = 0;
-
-    bool is_degraded() const noexcept {
-        return partial || (max_slots > 0 && live_slots < max_slots) || spill_lent_bytes > 0;
-    }
 };
 
 inline void init_perf_gates(const gpu::Facts& facts, const gpu::Paths& paths, bool graphs_enabled,
@@ -447,11 +436,11 @@ class Model {
     virtual void invalidate_graphs() {}
     virtual KvMemoryStats kv_memory_stats() const noexcept = 0;
     virtual SpillStats spill_stats() const noexcept { return {}; }
-    virtual MoeCache* expert_cache() noexcept { return nullptr; }
+    virtual moe::MoeCache* expert_cache() noexcept { return nullptr; }
     virtual void bind_expert_dispatch(bool /*direct*/, bool /*trim_inactive*/ = false) {
         throw std::logic_error("no expert cache");
     }
-    virtual ElasticCacheState elastic_cache_state() const noexcept { return {}; }
+    virtual moe::CacheSummary cache_summary() const noexcept { return {}; }
     virtual int effective_prefill_chunk_tokens() const noexcept { return 0; }
 };
 

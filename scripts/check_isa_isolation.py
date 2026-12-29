@@ -30,11 +30,10 @@ INSN_RE = re.compile(r"^\s*([0-9a-f]+):\s+((?:[0-9a-f]{2}\s)+)\s*(.*)$")
 BRANCH_TARGET_RE = re.compile(r"\b(?:call|jmp|j[a-z]{1,3})\s+([0-9a-f]+)\s+<")
 RIP_REF_RE = re.compile(r"#\s*([0-9a-f]+)\s+<")
 
-SPILL_OBJ_REL = Path("CMakeFiles/seppia_models_common_host.dir/src/models/common/spill")
+SPILL_OBJ_REL = Path("CMakeFiles/seppia_kernels_cpu_moe.dir/src/kernels/cpu/moe")
 CANDIDATE_LINKED_BINS: tuple[str, ...] = ("test_models_spill_all_quants", "test_spill_moe_host", "seppia")
 
 SPILL_OBJ_POLICIES: dict[str, dict[str, object]] = {
-    "cpu.cpp.o": {"tier": "scalar", "ban_weak_text": False, "global_tag": None},
     "quant_scalar.cpp.o": {"tier": "scalar", "ban_weak_text": False, "global_tag": None},
     "avx2.cpp.o": {"tier": "avx2", "ban_weak_text": True, "global_tag": "avx2"},
     "quant_avx2.cpp.o": {"tier": "avx2", "ban_weak_text": True, "global_tag": "avx2"},
@@ -60,31 +59,31 @@ CLASS_SEVERITY: dict[str, int] = {
 
 LINKED_TIER_ROOTS: dict[str, tuple[str, ...]] = {
     "scalar": (
-        "seppia::models::detail::quant::matvec_scalar(",
-        "seppia::models::detail::quant::quantize_row_q8_0_scalar(",
-        "seppia::models::detail::quant::quantize_row_q8_k_scalar(",
-        "seppia::models::detail::quant::fwht128_row_scalar(",
-        "seppia::models::detail::mxfp4_matvec_scalar_f32(",
-        "seppia::models::detail::mxfp4_matvec_scalar_bf16(",
+        "seppia::kernels::cpu::moe::matvec_scalar(",
+        "seppia::kernels::cpu::moe::quantize_row_q8_0_scalar(",
+        "seppia::kernels::cpu::moe::quantize_row_q8_k_scalar(",
+        "seppia::kernels::cpu::moe::fwht128_row_scalar(",
+        "seppia::kernels::cpu::moe::mxfp4_matvec_scalar_f32(",
+        "seppia::kernels::cpu::moe::mxfp4_matvec_scalar_bf16(",
     ),
     "avx2": (
-        "seppia::models::detail::quant::matvec_avx2(",
-        "seppia::models::detail::quant::quantize_row_q8_0_avx2(",
-        "seppia::models::detail::quant::quantize_row_q8_k_avx2(",
-        "seppia::models::detail::quant::fwht128_row_avx2(",
-        "seppia::models::detail::mxfp4_matvec_avx2(",
-        "seppia::models::detail::eval_up_act_row_avx2(",
+        "seppia::kernels::cpu::moe::matvec_avx2(",
+        "seppia::kernels::cpu::moe::quantize_row_q8_0_avx2(",
+        "seppia::kernels::cpu::moe::quantize_row_q8_k_avx2(",
+        "seppia::kernels::cpu::moe::fwht128_row_avx2(",
+        "seppia::kernels::cpu::moe::mxfp4_matvec_avx2(",
+        "seppia::kernels::cpu::moe::eval_up_act_row_avx2(",
     ),
     "avx2_vnni": (
-        "seppia::models::detail::quant::matvec_vnni(",
+        "seppia::kernels::cpu::moe::matvec_vnni(",
     ),
     "avx512": (
-        "seppia::models::detail::quant::matvec_avx512(",
-        "seppia::models::detail::quant::quantize_row_q8_0_avx512(",
-        "seppia::models::detail::quant::quantize_row_q8_k_avx512(",
-        "seppia::models::detail::quant::fwht128_row_avx512(",
-        "seppia::models::detail::mxfp4_matvec_avx512_f32(",
-        "seppia::models::detail::fused_sqrelu_mxfp4_col_g32_avx512_f32(",
+        "seppia::kernels::cpu::moe::matvec_avx512(",
+        "seppia::kernels::cpu::moe::quantize_row_q8_0_avx512(",
+        "seppia::kernels::cpu::moe::quantize_row_q8_k_avx512(",
+        "seppia::kernels::cpu::moe::fwht128_row_avx512(",
+        "seppia::kernels::cpu::moe::mxfp4_matvec_avx512_f32(",
+        "seppia::kernels::cpu::moe::fused_sqrelu_mxfp4_col_g32_avx512_f32(",
     ),
 }
 
@@ -262,9 +261,7 @@ def _run_tool(cmd: list[str]) -> str:
 def check_build(build_dir: Path, explicit_bins: list[Path] | None = None) -> list[str]:
     """Run all ISA-isolation checks against a CMake build directory."""
     errors: list[str] = []
-    spill_obj_dir = (
-        build_dir / "CMakeFiles" / "seppia_models_common_host.dir" / "src" / "models" / "common" / "spill"
-    )
+    spill_obj_dir = build_dir / SPILL_OBJ_REL
     if not spill_obj_dir.is_dir():
         return [f"missing spill object directory: {spill_obj_dir}"]
 

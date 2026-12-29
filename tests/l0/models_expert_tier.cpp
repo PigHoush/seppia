@@ -5,7 +5,7 @@
 #include "cuda/buffer.h"
 #include "core/os.h"
 #include "core/perf.h"
-#include "models/common/expert_tier.h"
+#include "moe/cache.h"
 #include "nn/step_graph_cache.h"
 
 #include <cuda_runtime.h>
@@ -25,7 +25,7 @@ namespace {
 
 using namespace seppia;
 using namespace seppia::test::l0;
-using namespace seppia::models;
+using namespace seppia::moe;
 
 uint8_t expert_byte(int layer, int expert, std::size_t off) noexcept {
     return static_cast<uint8_t>(((layer + 1) * 53 + expert * 31 + static_cast<int>(off % 241)) &

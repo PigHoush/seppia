@@ -26,15 +26,15 @@ class TestCheckIsaIsolation(unittest.TestCase):
 
     def test_nm_bans_weak_comdat_and_untagged_globals(self) -> None:
         clean_nm = "\n".join([
-            "0000000000000000 t seppia::models::detail::quant::(anonymous namespace)::run_matvec_rows()",
-            "0000000000000100 T seppia::models::detail::quant::matvec_avx512(QuantMatvecArgs const&, bool)",
-            "0000000000000000 u seppia::models::detail::quant::k_e4m3_f32_lut",
+            "0000000000000000 t seppia::kernels::cpu::moe::(anonymous namespace)::run_matvec_rows()",
+            "0000000000000100 T seppia::kernels::cpu::moe::matvec_avx512(QuantMatvecArgs const&, bool)",
+            "0000000000000000 u seppia::kernels::cpu::moe::k_e4m3_f32_lut",
         ])
         self.assertEqual(isa.check_nm_symbols(clean_nm, "quant_avx512.cpp.o", True, "avx512"), [])
 
         poisoned_nm = "\n".join([
-            "0000000000000000 W void seppia::models::detail::quant::run_matvec_rows<8, int>()",
-            "0000000000000200 T seppia::models::detail::quant::helper_without_tag()",
+            "0000000000000000 W void seppia::kernels::cpu::moe::run_matvec_rows<8, int>()",
+            "0000000000000200 T seppia::kernels::cpu::moe::helper_without_tag()",
         ])
         errs = isa.check_nm_symbols(poisoned_nm, "quant_avx512.cpp.o", True, "avx512")
         self.assertEqual(len(errs), 2)
@@ -80,23 +80,23 @@ class TestCheckIsaIsolation(unittest.TestCase):
 
     def test_linked_disasm_catches_comdat_evex_leak_and_fnptr(self) -> None:
         poisoned_linked = "\n".join([
-            "0000000000001000 <seppia::models::detail::quant::matvec_scalar(seppia::models::detail::quant::QuantMatvecArgs const&)>:",
+            "0000000000001000 <seppia::kernels::cpu::moe::matvec_scalar(seppia::kernels::cpu::moe::QuantMatvecArgs const&)>:",
             "  1000:\t48 8d 05 f9 0f 00 00    lea    0xff9(%rip),%rax        # 2000 <dot_q4_0_blk>",
-            "  1007:\te8 f4 1f 00 00          call   3000 <void seppia::models::detail::quant::run_matvec_rows<8, int>()>",
+            "  1007:\te8 f4 1f 00 00          call   3000 <void seppia::kernels::cpu::moe::run_matvec_rows<8, int>()>",
             "0000000000002000 <dot_q4_0_blk>:",
             "  2000:\tf3 0f 58 c1             addss  %xmm1,%xmm0",
             "  2004:\tc3                      ret",
-            "0000000000003000 <void seppia::models::detail::quant::run_matvec_rows<8, int>()>:",
+            "0000000000003000 <void seppia::kernels::cpu::moe::run_matvec_rows<8, int>()>:",
             "  3000:\tc5 f9 ef c0             vpxor  %xmm0,%xmm0,%xmm0",
             "  3004:\t62 f1 7f 48 7f 7c 24 04 vmovdqu8 %zmm7,0x100(%rsp)",
             "  300c:\tc3                      ret",
-            "0000000000004000 <seppia::models::detail::quant::matvec_avx2(seppia::models::detail::quant::QuantMatvecArgs const&)>:",
+            "0000000000004000 <seppia::kernels::cpu::moe::matvec_avx2(seppia::kernels::cpu::moe::QuantMatvecArgs const&)>:",
             "  4000:\tc5 f8 57 c0             vxorps %xmm0,%xmm0,%xmm0",
             "  4004:\tc3                      ret",
-            "0000000000005000 <seppia::models::detail::quant::matvec_vnni(seppia::models::detail::quant::QuantMatvecArgs const&)>:",
+            "0000000000005000 <seppia::kernels::cpu::moe::matvec_vnni(seppia::kernels::cpu::moe::QuantMatvecArgs const&)>:",
             "  5000:\tc4 e2 7d 50 c1          {vex} vpdpbusd %ymm1,%ymm0,%ymm0",
             "  5005:\tc3                      ret",
-            "0000000000006000 <seppia::models::detail::quant::matvec_avx512(seppia::models::detail::quant::QuantMatvecArgs const&, bool)>:",
+            "0000000000006000 <seppia::kernels::cpu::moe::matvec_avx512(seppia::kernels::cpu::moe::QuantMatvecArgs const&, bool)>:",
             "  6000:\t62 f1 7f 48 7f 07       vmovdqu8 %zmm0,(%rdi)",
             "  6006:\tc3                      ret",
         ])
@@ -107,7 +107,7 @@ class TestCheckIsaIsolation(unittest.TestCase):
         self.assertIn("vmovdqu8", errs[0])
 
         clean_linked = "\n".join([
-            "0000000000001000 <seppia::models::detail::quant::matvec_scalar(seppia::models::detail::quant::QuantMatvecArgs const&)>:",
+            "0000000000001000 <seppia::kernels::cpu::moe::matvec_scalar(seppia::kernels::cpu::moe::QuantMatvecArgs const&)>:",
             "  1000:\t48 8d 05 f9 0f 00 00    lea    0xff9(%rip),%rax        # 2000 <dot_q4_0_blk>",
             "  1007:\te8 f4 1f 00 00          call   3000 <scalar_run_matvec_rows>",
             "0000000000002000 <dot_q4_0_blk>:",
@@ -116,13 +116,13 @@ class TestCheckIsaIsolation(unittest.TestCase):
             "0000000000003000 <scalar_run_matvec_rows>:",
             "  3000:\t0f 57 c0                xorps  %xmm0,%xmm0",
             "  3003:\tc3                      ret",
-            "0000000000003800 <seppia::models::detail::quant::matvec_avx2(seppia::models::detail::quant::QuantMatvecArgs const&)>:",
+            "0000000000003800 <seppia::kernels::cpu::moe::matvec_avx2(seppia::kernels::cpu::moe::QuantMatvecArgs const&)>:",
             "  3800:\tc5 f8 57 c0             vxorps %xmm0,%xmm0,%xmm0",
             "  3804:\tc3                      ret",
-            "0000000000003c00 <seppia::models::detail::quant::matvec_vnni(seppia::models::detail::quant::QuantMatvecArgs const&)>:",
+            "0000000000003c00 <seppia::kernels::cpu::moe::matvec_vnni(seppia::kernels::cpu::moe::QuantMatvecArgs const&)>:",
             "  3c00:\tc4 e2 7d 50 c1          {vex} vpdpbusd %ymm1,%ymm0,%ymm0",
             "  3c05:\tc3                      ret",
-            "0000000000004000 <seppia::models::detail::quant::matvec_avx512(seppia::models::detail::quant::QuantMatvecArgs const&, bool)>:",
+            "0000000000004000 <seppia::kernels::cpu::moe::matvec_avx512(seppia::kernels::cpu::moe::QuantMatvecArgs const&, bool)>:",
             "  4000:\te8 fb 0f 00 00          call   5000 <bf16_matvec_avx512_bf16_impl>",
             "  4005:\t62 f1 7f 48 7f 07       vmovdqu8 %zmm0,(%rdi)",
             "  400b:\tc3                      ret",
@@ -136,7 +136,7 @@ class TestCheckIsaIsolation(unittest.TestCase):
 
         # Missing any single tier (e.g. only scalar present) must fail closed for each missing tier.
         scalar_only = "\n".join([
-            "0000000000001000 <seppia::models::detail::quant::matvec_scalar(seppia::models::detail::quant::QuantMatvecArgs const&)>:",
+            "0000000000001000 <seppia::kernels::cpu::moe::matvec_scalar(seppia::kernels::cpu::moe::QuantMatvecArgs const&)>:",
             "  1000:\t0f 57 c0                xorps  %xmm0,%xmm0",
             "  1003:\tc3                      ret",
         ])

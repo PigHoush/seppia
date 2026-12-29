@@ -5,6 +5,7 @@
 #include "core/math.h"
 #include "core/os.h"
 #include "core/perf.h"
+#include "core/scope.h"
 #include "cuda/check.h"
 #include "cuda/probe.h"
 #include "kernels/control/spec.h"
@@ -28,6 +29,23 @@
 
 namespace seppia::spec {
 namespace {
+
+template <class Fn>
+void run_in_spill_window(moe::SpillMoe* spill_moe, Stream stream, Fn&& body) {
+    if (spill_moe == nullptr) {
+        body();
+        return;
+    }
+    const core::ScopeExit settle([spill_moe]() noexcept {
+        try {
+            spill_moe->settle_accepted(0);
+        } catch (...) {
+        }
+    });
+    moe::SpillWindow win(spill_moe, stream);
+    body();
+    win.commit(0);
+}
 
 constexpr std::size_t k_solo_align_bytes = 256;
 
@@ -209,7 +227,7 @@ void MtpDrafter::warm_slots(std::span<const int> slot_counts, int verify_row_cap
                 emit_batch_propose(ctx, exec_slots, steps, gp.draft_vocab, false, gp.flags);
             });
     };
-    backend_->run_in_spill_window(stream, warm_body);
+    run_in_spill_window(buf().spill_moe, stream, warm_body);
 }
 
 void MtpDrafter::reset(Stream stream) {
@@ -632,7 +650,7 @@ spec::BatchProposeHandle MtpDrafter::propose_slots_begin(spec::Source source,
             }
         }
     };
-    backend_->run_in_spill_window(stream, batch_body);
+    run_in_spill_window(buf().spill_moe, stream, batch_body);
     return batch_staging_.launch_d2h_and_build_handle(batch, stream);
 }
 
@@ -802,7 +820,7 @@ spec::Proposal MtpDrafter::run_chain(int32_t anchor_token, int abs_pos0,
             }
         }
     };
-    backend_->run_in_spill_window(stream, chain_body);
+    run_in_spill_window(buf().spill_moe, stream, chain_body);
     return make_proposal(steps, stochastic, gp.draft_vocab);
 }
 
@@ -900,7 +918,7 @@ spec::Proposal MtpDrafter::run_calibrated_chain(int32_t anchor_token, int abs_po
                 emit_one();
             }
         };
-        backend_->run_in_spill_window(stream, step_body);
+        run_in_spill_window(buf().spill_moe, stream, step_body);
         CUDA_CHECK(cudaMemcpyAsync(host_step_out_, dev_step_out_, sizeof(MtpStepOut),
                                    cudaMemcpyDeviceToHost, s));
         cuda::sync_download(stream);
@@ -992,7 +1010,7 @@ spec::Proposal MtpDrafter::propose(int32_t anchor_token, int token_pos, float te
                                                 stochastic, gp.flags);
                                  });
         };
-        backend_->run_in_spill_window(stream, propose_body);
+        run_in_spill_window(buf().spill_moe, stream, propose_body);
         return make_proposal(steps, stochastic, gp.draft_vocab);
     }
 
@@ -1059,7 +1077,7 @@ spec::Proposal MtpDrafter::advance(std::span<const int32_t> verified_tokens, con
                                      });
                         });
                 };
-                backend_->run_in_spill_window(stream, commit_body);
+                run_in_spill_window(buf().spill_moe, stream, commit_body);
             } else {
                 const int take = std::min(commit_acc, sv.window.remaining_from(abs_pos0));
                 if (take > 0) {
@@ -1120,7 +1138,7 @@ spec::Proposal MtpDrafter::advance(std::span<const int32_t> verified_tokens, con
                     emit_chain(ctx, 0, steps, anchor_h, gp.draft_vocab, stochastic, gp.flags);
                 });
         };
-        backend_->run_in_spill_window(stream, advance_body);
+        run_in_spill_window(buf().spill_moe, stream, advance_body);
         return make_proposal(steps, stochastic, gp.draft_vocab);
     }
 

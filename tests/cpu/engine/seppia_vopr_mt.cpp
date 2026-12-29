@@ -162,7 +162,7 @@ void test_vopr_mt_loop_tier_router_globals() {
                     const bool do_cancel = ((i + tid) % 7 == 0);
                     std::atomic<uint8_t> local_cancel{0};
                     int seen = 0;
-                    struct CancelStream final : engine::TokenStream {
+                    struct CancelStream final : TokenStream {
                         int& seen;
                         bool do_cancel;
                         std::atomic<uint8_t>& local_cancel;
@@ -204,8 +204,8 @@ void test_vopr_mt_loop_tier_router_globals() {
                         const std::array<int32_t, 4> rids{1, 2, 3, 4};
                         Prompt p{};
                         p.ids = rids;
-                        (void)acq.pin->engine->generate(
-                            p, 2, Sampling{}, {}, [](std::span<const int32_t>) { return true; });
+                        NullTokenStream sink{};
+                        (void)acq.pin->engine->generate(p, 2, Sampling{}, {}, sink);
                     }
                     if (i % 4 == 0) (void)router.sleep(id);
                     if (i % 4 == 1) (void)router.wake(id);
@@ -271,9 +271,9 @@ void test_contract_runtime_concurrent_cancel_no_uaf() {
                 const std::array<int32_t, 4> ids{10, 11, 12, round};
                 Prompt p{};
                 p.ids = ids;
-                const GenerateStats st = eng.generate(
-                    p, 10, Sampling{}, {}, [](std::span<const int32_t>) { return true; },
-                    CancelToken{cancel_long.get()});
+                NullTokenStream sink{};
+                const GenerateStats st =
+                    eng.generate(p, 10, Sampling{}, {}, sink, CancelToken{cancel_long.get()});
                 if (st.generated_tokens != 10) errs.fetch_add(1, std::memory_order_relaxed);
             } catch (...) {
                 errs.fetch_add(1, std::memory_order_relaxed);
@@ -286,9 +286,9 @@ void test_contract_runtime_concurrent_cancel_no_uaf() {
                 const std::array<int32_t, 4> ids{20, 21, 22, round};
                 Prompt p{};
                 p.ids = ids;
-                const GenerateStats st = eng.generate(
-                    p, 1, Sampling{}, {}, [](std::span<const int32_t>) { return true; },
-                    CancelToken{cancel_short.get()});
+                NullTokenStream sink{};
+                const GenerateStats st =
+                    eng.generate(p, 1, Sampling{}, {}, sink, CancelToken{cancel_short.get()});
                 cancel_short.reset();
                 if (st.generated_tokens != 1) errs.fetch_add(1, std::memory_order_relaxed);
             } catch (...) {

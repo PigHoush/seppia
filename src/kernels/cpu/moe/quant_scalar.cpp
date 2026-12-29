@@ -1,12 +1,14 @@
-#include "models/common/spill/quant.h"
+#include "kernels/cpu/moe/quant.h"
 
 #include <algorithm>
+#include <array>
+#include <bit>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 
-namespace seppia::models::detail::quant {
+namespace seppia::kernels::cpu::moe {
 namespace {
 
 using namespace seppia::weights::iq_tables;
@@ -838,4 +840,295 @@ void matvec_scalar(const QuantMatvecArgs& args) noexcept {
     }
 }
 
-}  // namespace seppia::models::detail::quant
+namespace {
+
+constexpr std::array<float, 16> k_e2m1_f32 = {
+    0.0f,  0.5f,  1.0f,  1.5f,  2.0f,  3.0f,  4.0f,  6.0f,
+    -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f,
+};
+
+float round_bf16_host(float x) noexcept { return bf16_to_f32(f32_to_bf16(x)); }
+
+template <class MatvecFn>
+void fused_sqrelu_mxfp4_col_g32_scalar_impl(const uint8_t* w2_e, int hidden, int g_begin,
+                                            int g_end, float act_clamp, int nt,
+                                            const FusedColG32Scratch& scratch, float* out_f32,
+                                            int out_stride, MatvecFn&& matvec_fn) noexcept {
+    const int half_d = hidden / 2;
+    const std::size_t group_bytes = static_cast<std::size_t>(hidden) * k_mxfp4_block_bytes;
+    float raw_g[k_spill_tile_nt][k_mxfp4_qk];
+    float act_g[k_spill_tile_nt][k_mxfp4_qk];
+    bool out_init[k_spill_tile_nt]{};
+
+    for (int g = g_begin; g < g_end; ++g) {
+        matvec_fn(g * k_mxfp4_qk, (g + 1) * k_mxfp4_qk, &raw_g[0][0]);
+
+        uint32_t nz_mask_t[k_spill_tile_nt]{};
+        uint32_t nz_mask_union = 0u;
+        for (int t = 0; t < nt; ++t) {
+            uint32_t m = 0u;
+            for (int k = 0; k < k_mxfp4_qk; ++k) {
+                const float a = round_bf16_host(eval_up_act_host(
+                    UpActMode::nongated_sqrelu_tanh, raw_g[t][k], 0.0f, 0.0f, act_clamp));
+                act_g[t][k] = a;
+                if (a != 0.0f || std::isnan(a)) m |= (uint32_t{1} << static_cast<unsigned>(k));
+            }
+            nz_mask_t[t] = m;
+            nz_mask_union |= m;
+        }
+        if (nz_mask_union == 0u) continue;
+
+        const uint8_t* const grp_base = w2_e + static_cast<std::size_t>(g) * group_bytes;
+        const uint8_t* const grp_scales = grp_base;
+        const uint8_t* const grp_cols = grp_base + hidden;
+
+        bool grp_init[k_spill_tile_nt]{};
+        uint32_t mask = nz_mask_union;
+        while (mask != 0u) {
+            const int k = std::countr_zero(mask);
+            mask &= (mask - 1u);
+            const uint8_t* const col_k = grp_cols + static_cast<std::size_t>(k) * half_d;
+            const uint32_t k_bit = uint32_t{1} << static_cast<unsigned>(k);
+            for (int t = 0; t < nt; ++t) {
+                if ((nz_mask_t[t] & k_bit) == 0u) continue;
+                const float a = act_g[t][k];
+                float* const ge = scratch.grp_even + static_cast<std::size_t>(t) * half_d;
+                float* const go = scratch.grp_odd + static_cast<std::size_t>(t) * half_d;
+                if (!grp_init[t]) {
+                    for (int j = 0; j < half_d; ++j) {
+                        const uint8_t byte = col_k[j];
+                        ge[j] = a * static_cast<float>(k_mxfp4_s8_lut[byte & 0x0Fu]);
+                        go[j] = a * static_cast<float>(k_mxfp4_s8_lut[byte >> 4]);
+                    }
+                    grp_init[t] = true;
+                } else {
+                    for (int j = 0; j < half_d; ++j) {
+                        const uint8_t byte = col_k[j];
+                        ge[j] += a * static_cast<float>(k_mxfp4_s8_lut[byte & 0x0Fu]);
+                        go[j] += a * static_cast<float>(k_mxfp4_s8_lut[byte >> 4]);
+                    }
+                }
+            }
+        }
+
+        for (int t = 0; t < nt; ++t) {
+            if (!grp_init[t]) continue;
+            const float* const ge = scratch.grp_even + static_cast<std::size_t>(t) * half_d;
+            const float* const go = scratch.grp_odd + static_cast<std::size_t>(t) * half_d;
+            float* const oe = scratch.out_even + static_cast<std::size_t>(t) * half_d;
+            float* const oo = scratch.out_odd + static_cast<std::size_t>(t) * half_d;
+            if (!out_init[t]) {
+                for (int j = 0; j < half_d; ++j) {
+                    oe[j] = ge[j] * k_e8m0_half_lut[grp_scales[2 * j]];
+                    oo[j] = go[j] * k_e8m0_half_lut[grp_scales[2 * j + 1]];
+                }
+                out_init[t] = true;
+            } else {
+                for (int j = 0; j < half_d; ++j) {
+                    oe[j] += ge[j] * k_e8m0_half_lut[grp_scales[2 * j]];
+                    oo[j] += go[j] * k_e8m0_half_lut[grp_scales[2 * j + 1]];
+                }
+            }
+        }
+    }
+
+    for (int t = 0; t < nt; ++t) {
+        float* const dst = out_f32 + static_cast<std::size_t>(t) * out_stride;
+        if (!out_init[t]) {
+            std::memset(dst, 0, static_cast<std::size_t>(hidden) * sizeof(float));
+            continue;
+        }
+        const float* const oe = scratch.out_even + static_cast<std::size_t>(t) * half_d;
+        const float* const oo = scratch.out_odd + static_cast<std::size_t>(t) * half_d;
+        for (int j = 0; j < half_d; ++j) {
+            dst[2 * j] = oe[j];
+            dst[2 * j + 1] = oo[j];
+        }
+    }
+}
+
+}  // namespace
+
+float eval_up_act_host(UpActMode mode, float gate, float up, float swiglu_limit, float act_clamp,
+                       bool is_exl3) noexcept {
+    if (mode == UpActMode::nongated_sqrelu_tanh) {
+        const float x = is_exl3 ? gate : round_bf16_host(gate);
+        if (x <= 0.0f) return 0.0f;
+        const float t = act_clamp > 0.0f ? (act_clamp * std::tanh(x / act_clamp)) : x;
+        const float r = t > 0.0f ? t : 0.0f;
+        return std::isnan(gate) ? gate : (r * r);
+    }
+    const float g_bf = is_exl3 ? gate : round_bf16_host(gate);
+    const float u_bf = is_exl3 ? up : round_bf16_host(up);
+    if (mode == UpActMode::gated_interleaved_softcap ||
+        mode == UpActMode::gated_split_softcap) {
+        const float sig = 1.0f / (1.0f + std::exp(-g_bf));
+        if (is_exl3) {
+            constexpr float k_exl3_cap = 30.0f;
+            return ((k_exl3_cap * std::tanh(g_bf / k_exl3_cap)) * sig) *
+                   (k_exl3_cap * std::tanh(u_bf / k_exl3_cap));
+        }
+        return ((std::tanh(g_bf * 0.25f) * 4.0f) * sig) * (std::tanh(u_bf * 0.04f) * 25.0f);
+    }
+    const float g = swiglu_limit > 0.0f ? std::min(g_bf, swiglu_limit) : g_bf;
+    const float u =
+        swiglu_limit > 0.0f ? std::max(-swiglu_limit, std::min(u_bf, swiglu_limit)) : u_bf;
+    const float sig = 1.0f / (1.0f + std::exp(-g));
+    return (g * sig) * u;
+}
+
+void eval_up_act_row_scalar(UpActMode mode, const float* gate, const float* up, int count,
+                            float swiglu_limit, float act_clamp, float* dst,
+                            bool is_exl3) noexcept {
+    if (mode == UpActMode::nongated_sqrelu_tanh) {
+        for (int c = 0; c < count; ++c) {
+            dst[c] = round_bf16_host(
+                eval_up_act_host(mode, gate[c], 0.0f, swiglu_limit, act_clamp, is_exl3));
+        }
+    } else if (mode == UpActMode::gated_interleaved ||
+               mode == UpActMode::gated_interleaved_softcap) {
+        for (int c = 0; c < count; ++c) {
+            dst[c] = round_bf16_host(eval_up_act_host(mode, gate[2 * c], gate[2 * c + 1],
+                                                      swiglu_limit, act_clamp, is_exl3));
+        }
+    } else {
+        for (int c = 0; c < count; ++c) {
+            dst[c] = round_bf16_host(
+                eval_up_act_host(mode, gate[c], up[c], swiglu_limit, act_clamp, is_exl3));
+        }
+    }
+}
+
+void mxfp4_matvec_scalar_bf16(const uint8_t* w_base, int row_begin, int row_end, int cols,
+                              const uint16_t* x_bf16, int nt, float* y_out,
+                              int y_stride) noexcept {
+    const int nblocks = cols / k_mxfp4_qk;
+    const std::size_t row_bytes = static_cast<std::size_t>(nblocks) * k_mxfp4_block_bytes;
+    for (int t0 = 0; t0 < nt; t0 += k_spill_tile_nt) {
+        const int sub_nt = std::min(k_spill_tile_nt, nt - t0);
+        for (int r = row_begin; r < row_end; ++r) {
+            const uint8_t* w_row = w_base + static_cast<std::size_t>(r) * row_bytes;
+            float acc[k_spill_tile_nt]{};
+            for (int b = 0; b < nblocks; ++b) {
+                const uint8_t* blk = w_row + static_cast<std::size_t>(b) * k_mxfp4_block_bytes;
+                const float sc = ue8m0_to_f32(blk[0]);
+                const uint8_t* qs = blk + 1;
+                const int x_off = b * k_mxfp4_qk;
+                for (int dt = 0; dt < sub_nt; ++dt) {
+                    const uint16_t* xt =
+                        x_bf16 + static_cast<std::size_t>(t0 + dt) * cols + x_off;
+                    float dot = 0.0f;
+                    for (int j = 0; j < 16; ++j) {
+                        const uint8_t byte = qs[j];
+                        dot += k_e2m1_f32[byte & 0x0Fu] * bf16_to_f32(xt[j]);
+                        dot += k_e2m1_f32[byte >> 4] * bf16_to_f32(xt[j + 16]);
+                    }
+                    acc[dt] += dot * sc;
+                }
+            }
+            const int local_r = r - row_begin;
+            for (int dt = 0; dt < sub_nt; ++dt) {
+                y_out[static_cast<std::size_t>(t0 + dt) * y_stride + local_r] = acc[dt];
+            }
+        }
+    }
+}
+
+void mxfp4_matvec_scalar_f32(const uint8_t* w_base, int row_begin, int row_end, int cols,
+                             const float* x_f32, int nt, float* y_out, int y_stride) noexcept {
+    const int nblocks = cols / k_mxfp4_qk;
+    const std::size_t row_bytes = static_cast<std::size_t>(nblocks) * k_mxfp4_block_bytes;
+    for (int t0 = 0; t0 < nt; t0 += k_spill_tile_nt) {
+        const int sub_nt = std::min(k_spill_tile_nt, nt - t0);
+        for (int r = row_begin; r < row_end; ++r) {
+            const uint8_t* w_row = w_base + static_cast<std::size_t>(r) * row_bytes;
+            float acc[k_spill_tile_nt]{};
+            for (int b = 0; b < nblocks; ++b) {
+                const uint8_t* blk = w_row + static_cast<std::size_t>(b) * k_mxfp4_block_bytes;
+                const float sc = k_e8m0_lut[blk[0]];
+                const uint8_t* qs = blk + 1;
+                const int x_off = b * k_mxfp4_qk;
+                for (int dt = 0; dt < sub_nt; ++dt) {
+                    const float* xt = x_f32 + static_cast<std::size_t>(t0 + dt) * cols + x_off;
+                    float dot = 0.0f;
+                    for (int j = 0; j < 16; ++j) {
+                        const uint8_t byte = qs[j];
+                        dot += k_e2m1_f32[byte & 0x0Fu] * xt[j];
+                        dot += k_e2m1_f32[byte >> 4] * xt[j + 16];
+                    }
+                    acc[dt] += dot * sc;
+                }
+            }
+            const int local_r = r - row_begin;
+            for (int dt = 0; dt < sub_nt; ++dt) {
+                y_out[static_cast<std::size_t>(t0 + dt) * y_stride + local_r] = acc[dt];
+            }
+        }
+    }
+}
+
+void fused_sqrelu_mxfp4_col_g32_scalar(const uint8_t* w1_e, const uint8_t* w2_e, int hidden,
+                                       int g_begin, int g_end, float act_clamp,
+                                       const uint16_t* x_bf16, int nt,
+                                       const FusedColG32Scratch& scratch, float* out_f32,
+                                       int out_stride) noexcept {
+    fused_sqrelu_mxfp4_col_g32_scalar_impl(
+        w2_e, hidden, g_begin, g_end, act_clamp, nt, scratch, out_f32, out_stride,
+        [&](int r0, int r1, float* dst) noexcept {
+            mxfp4_matvec_scalar_bf16(w1_e, r0, r1, hidden, x_bf16, nt, dst, k_mxfp4_qk);
+        });
+}
+
+#if !defined(__x86_64__) && !defined(_M_X64)
+void mxfp4_matvec_avx2(const uint8_t* w_base, int row_begin, int row_end, int cols,
+                       const float* x_f32, int nt, float* y_out, int y_stride) noexcept {
+    mxfp4_matvec_scalar_f32(w_base, row_begin, row_end, cols, x_f32, nt, y_out, y_stride);
+}
+
+void mxfp4_matvec_avx512_f32(const uint8_t* w_base, int row_begin, int row_end, int cols,
+                             const float* x_f32, int nt, float* y_out, int y_stride) noexcept {
+    mxfp4_matvec_scalar_f32(w_base, row_begin, row_end, cols, x_f32, nt, y_out, y_stride);
+}
+
+void mxfp4_matvec_avx512_bf16(const uint8_t* w_base, int row_begin, int row_end, int cols,
+                              const uint16_t* x_bf16, int nt, float* y_out,
+                              int y_stride) noexcept {
+    mxfp4_matvec_scalar_bf16(w_base, row_begin, row_end, cols, x_bf16, nt, y_out, y_stride);
+}
+
+void eval_up_act_row_avx2(UpActMode mode, const float* gate, const float* up, int count,
+                          float swiglu_limit, float act_clamp, float* dst) noexcept {
+    eval_up_act_row_scalar(mode, gate, up, count, swiglu_limit, act_clamp, dst);
+}
+
+void fused_sqrelu_mxfp4_col_g32_avx2(const uint8_t* w1_e, const uint8_t* w2_e, int hidden,
+                                     int g_begin, int g_end, float act_clamp, const float* x_f32,
+                                     int nt, const FusedColG32Scratch& scratch, float* out_f32,
+                                     int out_stride) noexcept {
+    fused_sqrelu_mxfp4_col_g32_scalar_impl(
+        w2_e, hidden, g_begin, g_end, act_clamp, nt, scratch, out_f32, out_stride,
+        [&](int r0, int r1, float* dst) noexcept {
+            mxfp4_matvec_scalar_f32(w1_e, r0, r1, hidden, x_f32, nt, dst, k_mxfp4_qk);
+        });
+}
+
+void fused_sqrelu_mxfp4_col_g32_avx512_f32(const uint8_t* w1_e, const uint8_t* w2_e, int hidden,
+                                           int g_begin, int g_end, float act_clamp,
+                                           const float* x_f32, int nt,
+                                           const FusedColG32Scratch& scratch, float* out_f32,
+                                           int out_stride) noexcept {
+    fused_sqrelu_mxfp4_col_g32_avx2(w1_e, w2_e, hidden, g_begin, g_end, act_clamp, x_f32, nt,
+                                    scratch, out_f32, out_stride);
+}
+
+void fused_sqrelu_mxfp4_col_g32_avx512_bf16(const uint8_t* w1_e, const uint8_t* w2_e, int hidden,
+                                            int g_begin, int g_end, float act_clamp,
+                                            const uint16_t* x_bf16, int nt,
+                                            const FusedColG32Scratch& scratch, float* out_f32,
+                                            int out_stride) noexcept {
+    fused_sqrelu_mxfp4_col_g32_scalar(w1_e, w2_e, hidden, g_begin, g_end, act_clamp, x_bf16, nt,
+                                      scratch, out_f32, out_stride);
+}
+#endif
+
+}  // namespace seppia::kernels::cpu::moe

@@ -1,5 +1,5 @@
 #include "core/os.h"
-#include "models/common/expert_tier_plan.h"
+#include "moe/cache_plan.h"
 #include "test_support.h"
 
 #include <array>
@@ -20,7 +20,7 @@
 namespace {
 
 using namespace seppia;
-using namespace seppia::models;
+using namespace seppia::moe;
 
 class StartGate {
   public:

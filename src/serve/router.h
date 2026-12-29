@@ -4,6 +4,7 @@
 #include "core/string_map.h"
 #include "engine/scheduler.h"
 #include "seppia/engine.h"
+#include "seppia/function_ref.h"
 #include "text/chat.h"
 #include "text/grammar.h"
 
@@ -14,6 +15,7 @@
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <filesystem>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -57,6 +59,12 @@ constexpr std::string_view name_of(ModelPhase phase) noexcept {
     return "unknown";
 }
 
+enum class DrainMode : uint8_t {
+    unload,
+    park,
+    reload,
+};
+
 enum class RouterError : uint8_t {
     none,
     unknown_model,
@@ -90,7 +98,7 @@ struct RouterOptions {
     std::size_t ram_park_budget_bytes = 0;
     std::size_t ram_floor_bytes = std::size_t{8} << 30;
     int park_monitor_interval_ms = 2000;
-    std::function<std::size_t()> mem_avail_fn;
+    std::shared_ptr<const std::atomic<std::size_t>> mem_avail_override;
 };
 
 struct LoadedModel {
@@ -169,7 +177,7 @@ class SlotPin {
   private:
     friend class ModelRouter;
     static SlotPin pin_locked(const std::shared_ptr<ModelSlot>& slot, bool ready_only,
-                                  bool router_closing) noexcept;
+                              bool router_closing) noexcept;
 
     std::shared_ptr<ModelSlot> slot_;
     std::shared_ptr<ModelHandle> handle_;
@@ -200,10 +208,11 @@ struct ModelSnapshot {
 void validate_router_options(std::vector<ModelSpec>& specs, const RouterOptions& opts,
                              bool supports_vmm_park = os::supports_vmm_ram_parking());
 
+// Lock-order race/deadlock fence: stop_mu -> drain_mu -> slot->lora_mu -> router_mu_ -> slot->mu -> loop_mu_ -> kv_pool_mu_ -> tier_mu_.
 class ModelRouter {
   public:
     ModelRouter(std::vector<ModelSpec> specs, RouterOptions options = {},
-                ModelLoaderFn factory = {});
+                ModelLoaderFn load_model = {});
     ~ModelRouter() noexcept;
 
     ModelRouter(const ModelRouter&) = delete;
@@ -237,10 +246,15 @@ class ModelRouter {
     RouterStatus reload_with_loras(std::string_view id, std::vector<LoraAdapterSpec> loras,
                                    CancelToken cancel = {},
                                    std::optional<double> timeout_s = std::nullopt);
-    RouterStatus mutate_loras(
-        std::string_view id,
-        const std::function<RouterStatus(std::vector<LoraAdapterSpec>&)>& mutator,
-        CancelToken cancel = {}, std::optional<double> timeout_s = std::nullopt);
+    RouterStatus add_lora(std::string_view id, LoraAdapterSpec adapter,
+                          std::size_t max_adapters = 4, bool* duplicate_out = nullptr,
+                          FunctionRef<bool(std::filesystem::path&, int&, std::string&)>
+                              revalidate_path = {},
+                          int* revalidate_status_out = nullptr, CancelToken cancel = {},
+                          std::optional<double> timeout_s = std::nullopt);
+    RouterStatus remove_lora(std::string_view id, std::string_view adapter_id,
+                             bool* missing_out = nullptr, CancelToken cancel = {},
+                             std::optional<double> timeout_s = std::nullopt);
     std::vector<LoraAdapterSpec> configured_loras(std::string_view id) const;
 
     bool cancel_request(std::string_view id, CancelReason reason = CancelReason::admin_cancel);
@@ -269,22 +283,33 @@ class ModelRouter {
 
     std::shared_ptr<ModelSlot> find_slot_locked(std::string_view id) const noexcept;
     std::vector<SlotPin> pin_all_slots(bool ready_only) const;
+    template <class Fn>
+    void for_each_pinned_slot(bool ready_only, Fn&& fn) const;
+    template <class Fn>
+    RouterStatus for_each_drained_ready_slot(std::string_view id, CancelToken cancel,
+                                             std::optional<double> timeout_s, Fn&& fn);
     bool try_reserve_ram_park_locked(std::size_t vram_bytes, std::size_t avail_bytes) noexcept;
     void unreserve_ram_park_locked(std::size_t bytes) noexcept;
+    void free_parked_bytes_locked(std::size_t bytes) noexcept;
+    void reset_unloaded_locked(ModelSlot& slot, std::size_t free_reserved_bytes = 0) noexcept;
     bool commit_parked_slot(const std::shared_ptr<ModelSlot>& slot,
                             std::shared_ptr<ModelHandle>& handle, std::size_t vram_bytes,
                             std::size_t reserved) noexcept;
-    void free_parked_bytes_locked(std::size_t bytes) noexcept;
     void complete_unload(const std::shared_ptr<ModelSlot>& slot,
                          std::shared_ptr<ModelHandle>& handle,
                          std::size_t reserved_bytes = 0) noexcept;
-    RouterStatus detach_drained_handle(const std::shared_ptr<ModelSlot>& slot, CancelToken cancel,
-                                       std::optional<double> timeout_s, bool abort_on_drain,
-                                       std::optional<ModelPhase> next_state,
-                                       std::shared_ptr<ModelHandle>& handle_out);
+    RouterStatus drain_and_detach_slot(const std::shared_ptr<ModelSlot>& slot, DrainMode mode,
+                                       CancelToken cancel, std::optional<double> timeout_s,
+                                       std::shared_ptr<ModelHandle>& handle_out,
+                                       bool restore_ready_on_fail = true);
     std::shared_ptr<ModelHandle> make_handle(const ModelSpec& spec, int64_t created,
                                              std::unique_ptr<Engine> engine,
                                              text::ChatFormat fmt) const;
+    std::shared_ptr<ModelHandle> open_spec_handle(const ModelSpec& spec, int64_t created) const;
+    RouterStatus open_and_commit_slot(const std::shared_ptr<ModelSlot>& slot,
+                                      const ModelSpec& spec,
+                                      std::optional<std::vector<LoraAdapterSpec>> commit_loras,
+                                      bool pin_busy, ModelPin* out_pin);
     bool has_conflicting_pending_swap_locked(const ModelSlot& slot) const;
     int active_resident_count_locked() const noexcept;
     bool cards_busy_locked(const std::vector<int>& devices, std::string_view self_id) const;
@@ -292,16 +317,13 @@ class ModelRouter {
                              std::vector<std::shared_ptr<ModelSlot>>& victims_out);
     RouterStatus wait_slot_drained(const std::shared_ptr<ModelSlot>& slot, CancelToken cancel = {},
                                    std::optional<double> timeout_s = std::nullopt);
-    RouterStatus evict_or_park_victim(const std::shared_ptr<ModelSlot>& victim, bool force_unload,
+    RouterStatus evict_or_park_victim(const std::shared_ptr<ModelSlot>& victim, DrainMode mode,
                                       CancelToken cancel = {},
-                                      std::optional<double> timeout_s = std::nullopt);
+                                      std::optional<double> timeout_s = std::nullopt,
+                                      bool restore_ready_on_fail = true);
     void wake_all_slot_drains_locked() noexcept;
     void watchdog_loop();
     std::size_t mem_avail_bytes() const noexcept;
-    RouterStatus for_each_ready_handle(std::string_view id,
-                                       const std::function<void(ModelHandle&)>& fn,
-                                       CancelToken cancel = {},
-                                       std::optional<double> timeout_s = std::nullopt);
     RouterStatus reload_with_loras_serialized(const std::shared_ptr<ModelSlot>& slot,
                                               std::vector<LoraAdapterSpec> loras,
                                               CancelToken cancel = {},
@@ -309,7 +331,7 @@ class ModelRouter {
     void apply_max_batch_override(Engine& engine) const noexcept;
 
     RouterOptions opts_;
-    ModelLoaderFn factory_;
+    ModelLoaderFn load_model_;
     bool supports_vmm_park_ = false;
     mutable std::mutex router_mu_;
     std::shared_ptr<std::condition_variable> router_cv_;

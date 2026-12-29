@@ -9,7 +9,7 @@
 #include "kernels/moe/cache.h"
 #include "kernels/moe/moe.h"
 #include "models/common/elastic.h"
-#include "models/common/spill_moe.h"
+#include "moe/spill.h"
 #include "models/common/reclaim.h"
 #include "nn/ctx.h"
 #include "nn/moe.h"
@@ -36,6 +36,7 @@ namespace {
 
 using namespace seppia;
 using namespace seppia::models;
+using namespace seppia::moe;
 
 struct GpuCtx {
     cuda::OwnedStream stream;
@@ -707,7 +708,7 @@ void test_protected_spill_fill(GpuCtx& ctx) {
     cfg.layers[1].vram_slots = syn.vram_slots - 1;
     cfg.layers[1].is_host_unpinned = true;
     auto spill = SpillMoe::create(cfg, ctx.facts, ctx.stream.get());
-    models::MoeCache bank;
+    moe::MoeCache bank;
     bank.bind_spill(*spill);
     std::array<mem::LayerExpertPlan, 2> placement{{{.layer = 1}, {.layer = 7}}};
     bank.report(placement);

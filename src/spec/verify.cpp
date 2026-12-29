@@ -846,7 +846,10 @@ Stats run_verify(VerifyModel& vm, const VerifyConfig& cfg, const float* first_lo
         const std::span<const int32_t> emit_span(committed.data(), static_cast<std::size_t>(kept));
         if (kept > 0) commit_slot0_modifiers(cfg, emit_span);
 
-        if (const float miss_ema = vm.settle_spill_accepted(raw_acc_rows); miss_ema >= 0.0f) {
+        if (cfg.spill_moe != nullptr) {
+            cfg.spill_moe->settle_accepted(raw_acc_rows);
+            if (cfg.pending_spill_settle_rows != nullptr) *cfg.pending_spill_settle_rows = 0;
+            const float miss_ema = cfg.spill_moe->stats().miss_frac_ema;
             if (cost_model != nullptr) cost_model->observe_spill_miss_rate(miss_ema);
             if (spec_gate != nullptr) spec_gate->observe_spill_miss_rate(miss_ema);
         }
