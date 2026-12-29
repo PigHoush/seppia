@@ -460,7 +460,7 @@ void run_nvme_staging_shrink_then_fallback(GpuContext& ctx) {
     const auto pin_now = ledger.probe(k_pin);
     const std::size_t tight_cap = pin_now ? pin_now->account.owned_bytes : std::size_t{0};
     {
-        const mem::Budget pin_block(
+        const mem::CeilingScope pin_block(
             ledger, {{k_pin, std::size_t{0}, tight_cap}});
         const std::array<int32_t, 4> batch_ids{1, 2, 3, 4};
         tier.seed_ram_from_nvme(1, batch_ids);

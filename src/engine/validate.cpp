@@ -55,10 +55,10 @@ LogitsSession::LogitsSession(const Options& options, bool enable_multi_shape)
 
     const nn::BatchSpec spec = runtime_->batch_spec();
     const int pt = spec.page_tokens > 0 ? spec.page_tokens : 16;
-    const int pages = std::max(16, (plan.fitted_ctx_tokens + pt - 1) / pt);
+    const int pages = std::max(16, (plan.pool.kv.ctx_tokens + pt - 1) / pt);
     const int init_pages =
-        (cfg.kv_grow && plan.kv_initial_mapped_pages > 0)
-            ? std::clamp(plan.kv_initial_mapped_pages, 1, pages)
+        (cfg.kv_grow && plan.pool.kv.initial_mapped_pages > 0)
+            ? std::clamp(plan.pool.kv.initial_mapped_pages, 1, pages)
             : pages;
     const int planned_slots = plan.pool.max_slots > 0 ? plan.pool.max_slots : 1;
     if (enable_multi_shape && planned_slots >= k_validate_batch_slots &&
@@ -66,8 +66,10 @@ LogitsSession::LogitsSession(const Options& options, bool enable_multi_shape)
         spec.max_spec_verify_rows >= k_validate_batch_verify_rows) {
         mem::PoolConfig pool_cfg{};
         pool_cfg.max_slots = k_validate_batch_slots;
-        pool_cfg.reserved_kv_pages = pages;
-        pool_cfg.initial_kv_pages = init_pages;
+        pool_cfg.kv.page_tokens = pt;
+        pool_cfg.kv.reserved_pages = pages;
+        pool_cfg.kv.initial_mapped_pages = init_pages;
+        pool_cfg.kv.floor_pages = init_pages;
         pool_cfg.checkpoint_slots = 0;
         pool_cfg.max_spec_verify_rows = k_validate_batch_verify_rows;
         runtime_->init_batch_pool(pool_cfg);
@@ -79,8 +81,10 @@ LogitsSession::LogitsSession(const Options& options, bool enable_multi_shape)
     } else {
         mem::PoolConfig pool_cfg{};
         pool_cfg.max_slots = 1;
-        pool_cfg.reserved_kv_pages = pages;
-        pool_cfg.initial_kv_pages = init_pages;
+        pool_cfg.kv.page_tokens = pt;
+        pool_cfg.kv.reserved_pages = pages;
+        pool_cfg.kv.initial_mapped_pages = init_pages;
+        pool_cfg.kv.floor_pages = init_pages;
         runtime_->init_batch_pool(pool_cfg);
         page_tokens_ = pt;
         reserved_kv_pages_ = pages;

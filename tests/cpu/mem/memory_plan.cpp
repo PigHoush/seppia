@@ -1,5 +1,4 @@
 #include "cli/args.h"
-#include "cli/plan_format.h"
 #include "core/os.h"
 #include "weights/io/safetensors.h"
 #include "engine/memory_map.h"
@@ -19,7 +18,6 @@
 #include "plan_fixtures.h"
 #include "seppia/gpu.h"
 #include "seppia/kv.h"
-#include "cli/plan_format.h"
 #include "mem/plan.h"
 #include "seppia/mem.h"
 #include "test_support.h"
@@ -517,8 +515,8 @@ void test_mutation_proof_and_conservation_invariants() {
         r_nogrow.ctx = mem::CtxLimit{mem::CtxMode::auto_fit, 65536};
         const auto p_ng = mem::plan(devs, host, fp, r_nogrow);
         assert_plan_conservation(p_ng, devs, fp);
-        SEPPIA_TEST_EQ(p_ng.kv_initial_mapped_pages, p_ng.kv_reserved_pages);
-        SEPPIA_TEST_CHECK(p_ng.fitted_ctx_tokens >= 16 && p_ng.fitted_ctx_tokens <= 65536);
+        SEPPIA_TEST_EQ(p_ng.pool.kv.initial_mapped_pages, p_ng.pool.kv.reserved_pages);
+        SEPPIA_TEST_CHECK(p_ng.pool.kv.ctx_tokens >= 16 && p_ng.pool.kv.ctx_tokens <= 65536);
 
         mem::ModelFootprint tied = fp;
         tied.embed_bytes = 0;
@@ -893,7 +891,7 @@ void test_dense_fp8_repack_planning() {
     SEPPIA_TEST_CHECK(!plan_tight.dense_fp8_repack);
     SEPPIA_TEST_CHECK(!plan_tight.has_spilled_experts);
 
-    const auto j = nlohmann::json::parse(cli::format_plan(plan_auto_32, true));
+    const auto j = nlohmann::json::parse(mem::format_plan(plan_auto_32, true));
     SEPPIA_TEST_CHECK(j.at("dense_fp8_repack").get<bool>());
     SEPPIA_TEST_EQ(j.at("dense_fp8_repack_bytes").get<std::size_t>(),
                    fp.dense_fp8_repack_delta_bytes);
@@ -1243,10 +1241,10 @@ void test_ple_io_modes_planning() {
         assert_plan_conservation(p_ok, devs, fp);
         SEPPIA_TEST_CHECK(p_ok.resolved_ple_io == PleIoPreference::ram);
         SEPPIA_TEST_EQ(p_ok.ple_host_ram_bytes, 6 * k_gib);
-        const auto j = nlohmann::json::parse(cli::format_plan(p_ok, true));
+        const auto j = nlohmann::json::parse(mem::format_plan(p_ok, true));
         SEPPIA_TEST_EQ(j.at("resolved_ple_io").get<std::string>(), std::string("ram"));
         SEPPIA_TEST_EQ(j.at("ple_host_ram_bytes").get<std::size_t>(), 6 * k_gib);
-        SEPPIA_TEST_CHECK(cli::format_plan(p_ok, false).find("ple=6.00 GiB (ram)") !=
+        SEPPIA_TEST_CHECK(mem::format_plan(p_ok, false).find("ple=6.00 GiB (ram)") !=
                           std::string::npos);
 
         const auto p_bad = mem::plan(devs, host_tight, fp, r);
@@ -1271,7 +1269,7 @@ void test_ple_io_modes_planning() {
         assert_plan_conservation(p_dir, devs, fp);
         SEPPIA_TEST_CHECK(p_dir.resolved_ple_io == PleIoPreference::direct);
         SEPPIA_TEST_EQ(p_dir.ple_host_ram_bytes, 256 * k_mib);
-        const auto j = nlohmann::json::parse(cli::format_plan(p_dir, true));
+        const auto j = nlohmann::json::parse(mem::format_plan(p_dir, true));
         SEPPIA_TEST_EQ(j.at("resolved_ple_io").get<std::string>(), std::string("direct"));
         SEPPIA_TEST_EQ(j.at("ple_host_ram_bytes").get<std::size_t>(), 256 * k_mib);
 
@@ -1369,7 +1367,7 @@ void test_drafter_layout_admission() {
                                     if (owner == 2) ++second;
                                     SEPPIA_TEST_CHECK(plan.drafter_placement.has_value());
                                     SEPPIA_TEST_EQ(plan.drafter_placement->source_id, owner);
-                                    SEPPIA_TEST_EQ(plan.fitted_ctx_tokens, max_tokens);
+                                    SEPPIA_TEST_EQ(plan.pool.kv.ctx_tokens, max_tokens);
                                     SEPPIA_TEST_EQ(plan.cards[0].static_weights_bytes,
                                                    4 * k_gib + options[owner - 1].device_bytes);
                                     SEPPIA_TEST_EQ(plan.cards[0].kv_reserved_bytes,
@@ -1575,7 +1573,7 @@ void test_hybrid_spill_mode_and_weighted_slots() {
         SEPPIA_TEST_CHECK(p_gpu_ng.is_feasible);
         SEPPIA_TEST_EQ(p_gpu_ng.resolved_spill_mode, SpillMode::gpu);
         SEPPIA_TEST_CHECK(p_gpu_ng.spill_mode_fallback_reason.empty());
-        SEPPIA_TEST_CHECK(p_hyb_ng.fitted_ctx_tokens > p_gpu_ng.fitted_ctx_tokens);
+        SEPPIA_TEST_CHECK(p_hyb_ng.pool.kv.ctx_tokens > p_gpu_ng.pool.kv.ctx_tokens);
 
         mem::PlanRequest req_lora = req;
         req_lora.has_dynamic_moe_lora = true;
@@ -1599,10 +1597,10 @@ void test_hybrid_spill_mode_and_weighted_slots() {
         req_hyb_explicit.spill_mode = SpillMode::hybrid;
         SEPPIA_TEST_CHECK(!mem::plan(disc_dev, no_avx2, fp, req_hyb_explicit).is_feasible);
 
-        const auto js = nlohmann::json::parse(cli::format_plan(p_hyb, true));
+        const auto js = nlohmann::json::parse(mem::format_plan(p_hyb, true));
         SEPPIA_TEST_EQ(js.at("resolved_spill_mode").get<std::string>(), std::string("hybrid"));
         SEPPIA_TEST_CHECK(js.at("has_spilled_experts").get<bool>());
-        SEPPIA_TEST_CHECK(cli::format_plan(p_hyb, false).find("spill_mode=hybrid") !=
+        SEPPIA_TEST_CHECK(mem::format_plan(p_hyb, false).find("spill_mode=hybrid") !=
                           std::string::npos);
     }
 
@@ -1730,11 +1728,11 @@ void test_hybrid_spill_mode_and_weighted_slots() {
         SEPPIA_TEST_CHECK(p38.expert_disjoint_host_bytes > 0 &&
                           p38.expert_disjoint_host_bytes < p38.expert_mmap_bytes);
         SEPPIA_TEST_CHECK(!p38.lm_head_q6);
-        const auto j38 = nlohmann::json::parse(cli::format_plan(p38, true));
+        const auto j38 = nlohmann::json::parse(mem::format_plan(p38, true));
         SEPPIA_TEST_EQ(j38.at("expert_backing").get<std::string>(), std::string("file_mmap"));
         SEPPIA_TEST_EQ(j38.at("expert_mmap_bytes").get<std::size_t>(), p38.expert_mmap_bytes);
         SEPPIA_TEST_CHECK(!j38.at("lm_head_q6").get<bool>());
-        SEPPIA_TEST_CHECK(cli::format_plan(p38, false).find("expert_backing=file_mmap") !=
+        SEPPIA_TEST_CHECK(mem::format_plan(p38, false).find("expert_backing=file_mmap") !=
                           std::string::npos);
 
         const auto p32 = mem::plan(rtx4090, host32, nc_fp, req);
@@ -1758,7 +1756,7 @@ void test_hybrid_spill_mode_and_weighted_slots() {
         SEPPIA_TEST_CHECK(p38_q6.cards[0].expert_slots_total >=
                           p38.cards[0].expert_slots_total + 250);
         SEPPIA_TEST_CHECK(p38_q6.expert_disjoint_host_bytes < p38.expert_disjoint_host_bytes);
-        SEPPIA_TEST_CHECK(cli::format_plan(p38_q6, false).find("lm_head_q6=on") !=
+        SEPPIA_TEST_CHECK(mem::format_plan(p38_q6, false).find("lm_head_q6=on") !=
                           std::string::npos);
     }
 }
@@ -1958,7 +1956,7 @@ void test_elastic_full_24g_1m_and_resident_vs_spill_cliff() {
             const mem::MemoryPlan plan = mem::plan(dev24, host64, fp, req);
             assert_plan_conservation(plan, dev24, fp);
             SEPPIA_TEST_CHECK(plan.is_feasible);
-            SEPPIA_TEST_EQ(plan.fitted_ctx_tokens, 1048576);
+            SEPPIA_TEST_EQ(plan.pool.kv.ctx_tokens, 1048576);
             SEPPIA_TEST_CHECK(plan.kv_elastic_reclaimable_bytes > 0);
             SEPPIA_TEST_CHECK(!plan.has_spilled_experts);
             SEPPIA_TEST_EQ(plan.expert_backing, mem::ExpertBacking::pinned_ram);
@@ -1971,7 +1969,7 @@ void test_elastic_full_24g_1m_and_resident_vs_spill_cliff() {
             SEPPIA_TEST_EQ(elastic_layers, 40);
             SEPPIA_TEST_EQ(plan.expert_layers.front().ram_slots, 256);
             SEPPIA_TEST_EQ(plan.expert_layers.back().ram_slots, 256);
-            const auto pj = nlohmann::json::parse(cli::format_plan(plan, true));
+            const auto pj = nlohmann::json::parse(mem::format_plan(plan, true));
             SEPPIA_TEST_EQ(pj.at("elastic_layers").get<int>(), 40);
         }
     }
@@ -1995,7 +1993,7 @@ void test_elastic_full_24g_1m_and_resident_vs_spill_cliff() {
             const mem::MemoryPlan plan = mem::plan(dev20_win, win32, fp_iq4xs, req);
             assert_plan_conservation(plan, dev20_win, fp_iq4xs);
             SEPPIA_TEST_CHECK(plan.is_feasible);
-            SEPPIA_TEST_EQ(plan.fitted_ctx_tokens, ctx);
+            SEPPIA_TEST_EQ(plan.pool.kv.ctx_tokens, ctx);
         }
 
         const std::array<mem::DeviceSnapshot, 1> dev24{make_dev(0, 24, 23, false, false, true)};
@@ -2010,7 +2008,7 @@ void test_elastic_full_24g_1m_and_resident_vs_spill_cliff() {
         const mem::MemoryPlan p_seal4 = mem::plan(dev24, host64, fp_iq4xs, req_1m_seal4);
         assert_plan_conservation(p_seal4, dev24, fp_iq4xs);
         SEPPIA_TEST_CHECK(p_seal4.is_feasible);
-        SEPPIA_TEST_EQ(p_seal4.fitted_ctx_tokens, 1048576);
+        SEPPIA_TEST_EQ(p_seal4.pool.kv.ctx_tokens, 1048576);
     }
 
     {
@@ -2028,8 +2026,8 @@ void test_elastic_full_24g_1m_and_resident_vs_spill_cliff() {
         assert_plan_conservation(p32, dev24, fp_iq4xs);
         SEPPIA_TEST_CHECK(p32.is_feasible);
         SEPPIA_TEST_CHECK(!p32.has_spilled_experts);
-        SEPPIA_TEST_CHECK(p32.kv_initial_mapped_pages > p32.kv_floor_pages);
-        SEPPIA_TEST_CHECK(p32.kv_initial_mapped_pages <= p32.kv_reserved_pages);
+        SEPPIA_TEST_CHECK(p32.pool.kv.initial_mapped_pages > p32.pool.kv.floor_pages);
+        SEPPIA_TEST_CHECK(p32.pool.kv.initial_mapped_pages <= p32.pool.kv.reserved_pages);
     }
 }
 
@@ -2172,9 +2170,9 @@ void test_kv_pool_tokens_and_floor_override() {
         const mem::MemoryPlan p = mem::plan(dev, host, fp, req);
         assert_plan_conservation(p, dev, fp);
         SEPPIA_TEST_CHECK(p.is_feasible);
-        SEPPIA_TEST_EQ(p.fitted_ctx_tokens, 4096);
-        SEPPIA_TEST_EQ(p.kv_reserved_pages, 256);
-        SEPPIA_TEST_EQ(p.kv_initial_mapped_pages, 256);
+        SEPPIA_TEST_EQ(p.pool.kv.ctx_tokens, 4096);
+        SEPPIA_TEST_EQ(p.pool.kv.reserved_pages, 256);
+        SEPPIA_TEST_EQ(p.pool.kv.initial_mapped_pages, 256);
     }
 
     {
@@ -2189,8 +2187,8 @@ void test_kv_pool_tokens_and_floor_override() {
         const mem::MemoryPlan p = mem::plan(dev, host, fp, req);
         assert_plan_conservation(p, dev, fp);
         SEPPIA_TEST_CHECK(p.is_feasible);
-        SEPPIA_TEST_EQ(p.kv_floor_pages, 2048);
-        SEPPIA_TEST_CHECK(p.kv_initial_mapped_pages >= 2048);
+        SEPPIA_TEST_EQ(p.pool.kv.floor_pages, 2048);
+        SEPPIA_TEST_CHECK(p.pool.kv.initial_mapped_pages >= 2048);
     }
 }
 
@@ -2354,25 +2352,25 @@ void test_probe_vs_finalize_reserve_vs_pool_ssot() {
                             p_in.spec.page_tokens = kvf.page_tokens;
                             p_in.spec.max_slots = 32;
                             p_in.spec.recommended_max_slots = mp.recommended_max_slots;
-                            p_in.spec.max_kv_pages = mp.kv_reserved_pages;
+                            p_in.spec.max_kv_pages = mp.pool.kv.reserved_pages;
                             p_in.spec.kv_page_bytes = kvf.bytes_per_page();
                             p_in.spec.slot_state_bytes = fp.bytes_per_slot_state;
                             p_in.spec.checkpoint_slots = 8;
                             p_in.spec.checkpoint_bytes = fp.bytes_per_checkpoint;
                             p_in.spec.max_spec_verify_rows = 32;
                             p_in.spec.spec_verify_row_bytes = 3 * k_mib;
-                            p_in.target_ctx_tokens = mp.fitted_ctx_tokens;
+                            p_in.target_ctx_tokens = mp.pool.kv.ctx_tokens;
                             p_in.free_vram_bytes = free_before_pool;
                             p_in.vram_reserve_bytes =
                                 mem::sat_add(mp.cards[0].vram_floor_bytes, scratch_reserve);
                             p_in.host_ram_available_bytes = host64.mem.available_bytes;
                             p_in.kv_grow = true;
-                            p_in.kv_initial_mapped_pages = mp.kv_initial_mapped_pages;
+                            p_in.kv_initial_mapped_pages = mp.pool.kv.initial_mapped_pages;
                             p_in.returned_at_growth = mp.kv_elastic_reclaimable_bytes;
                             p_in.kv_layout = mp.kv_layout;
                             const auto pres = testing::resolve(p_in);
                             SEPPIA_TEST_CHECK(pres.max_slots >= 1);
-                            SEPPIA_TEST_CHECK(pres.initial_kv_pages >= 1);
+                            SEPPIA_TEST_CHECK(pres.kv.initial_mapped_pages >= 1);
                         }
                     }
                 }
@@ -2661,13 +2659,13 @@ void test_concurrent_planner_and_probe_tsan() {
                         p_in.spec.recommended_max_slots = mp.recommended_max_slots;
                         p_in.spec.kv_page_bytes = 160 * k_kib;
                         p_in.spec.slot_state_bytes = base_fp.bytes_per_slot_state;
-                        p_in.target_ctx_tokens = mp.fitted_ctx_tokens;
+                        p_in.target_ctx_tokens = mp.pool.kv.ctx_tokens;
                         p_in.free_vram_bytes = mp.cards[0].estimated_free_vram_bytes +
                                                mp.cards[0].kv_initial_mapped_bytes;
                         p_in.vram_reserve_bytes = mp.cards[0].vram_floor_bytes;
                         p_in.host_ram_available_bytes = host.mem.available_bytes;
                         p_in.kv_grow = true;
-                        p_in.kv_initial_mapped_pages = mp.kv_initial_mapped_pages;
+                        p_in.kv_initial_mapped_pages = mp.pool.kv.initial_mapped_pages;
                         const auto pres = testing::resolve(p_in);
                         SEPPIA_TEST_CHECK(pres.max_slots >= 1);
                     }
@@ -2737,9 +2735,9 @@ void test_qwen35_finalize_reserve_vmm_graph_and_resident_pool_parity() {
 
     const auto res_default = testing::resolve(p_res);
     SEPPIA_TEST_CHECK(res_default.max_slots > 0);
-    SEPPIA_TEST_EQ(res_default.initial_kv_pages, p_res.kv_initial_mapped_pages);
+    SEPPIA_TEST_EQ(res_default.kv.initial_mapped_pages, p_res.kv_initial_mapped_pages);
     const std::size_t spent_default =
-        kvf.mapped_bytes(res_default.initial_kv_pages) +
+        kvf.mapped_bytes(res_default.kv.initial_mapped_pages) +
         static_cast<std::size_t>(std::max(0, res_default.neural_slots - 1)) *
             p_res.draft_caps.neural_slot_bytes +
         static_cast<std::size_t>(res_default.max_slots - 1) * p_res.spec.slot_state_bytes +
@@ -2753,9 +2751,9 @@ void test_qwen35_finalize_reserve_vmm_graph_and_resident_pool_parity() {
     p_budget.vram_reserve_bytes = 697 * k_mib + scratch_reserve;
     const auto res_budget = testing::resolve(p_budget);
     SEPPIA_TEST_CHECK(res_budget.max_slots > 0);
-    SEPPIA_TEST_EQ(res_budget.initial_kv_pages, p_res.kv_initial_mapped_pages);
+    SEPPIA_TEST_EQ(res_budget.kv.initial_mapped_pages, p_res.kv_initial_mapped_pages);
     const std::size_t spent_budget =
-        kvf.mapped_bytes(res_budget.initial_kv_pages) +
+        kvf.mapped_bytes(res_budget.kv.initial_mapped_pages) +
         static_cast<std::size_t>(std::max(0, res_budget.neural_slots - 1)) *
             p_res.draft_caps.neural_slot_bytes +
         static_cast<std::size_t>(res_budget.max_slots - 1) * p_budget.spec.slot_state_bytes +
@@ -2888,10 +2886,10 @@ void test_combined_host_pin_and_kv_ctx_drafter_matrix() {
                 req.is_kv_format_explicit = false;
                 const mem::MemoryPlan plan = mem::plan(devs96, host128, fp, req);
                 SEPPIA_TEST_CHECK(plan.is_feasible);
-                SEPPIA_TEST_CHECK(plan.fitted_ctx_tokens >= 16);
-                SEPPIA_TEST_CHECK(plan.fitted_ctx_tokens <= ctx_tok);
-                SEPPIA_TEST_CHECK(plan.fitted_ctx_tokens >= prev_fitted);
-                prev_fitted = plan.fitted_ctx_tokens;
+                SEPPIA_TEST_CHECK(plan.pool.kv.ctx_tokens >= 16);
+                SEPPIA_TEST_CHECK(plan.pool.kv.ctx_tokens <= ctx_tok);
+                SEPPIA_TEST_CHECK(plan.pool.kv.ctx_tokens >= prev_fitted);
+                prev_fitted = plan.pool.kv.ctx_tokens;
 
                 const engine::DrafterResolution dres = engine::resolve_drafter(
                     resolved, det, resolved.options.drafter, false, det.config.has_mtp, true,
@@ -2944,7 +2942,7 @@ void test_v083_auto_vision_dynamic_explicit_batch_and_hybrid_floor() {
         const mem::MemoryPlan plan = mem::plan(dev24, host, fp, req);
         assert_plan_conservation(plan, dev24, fp);
         SEPPIA_TEST_EQ(plan.vision_mode, gpu::VisionMode::dynamic);
-        SEPPIA_TEST_CHECK(plan.fitted_ctx_tokens >= 16384);
+        SEPPIA_TEST_CHECK(plan.pool.kv.ctx_tokens >= 16384);
 
         fp.vision_dynamic_peak_bytes = 6 * k_gib;
         const mem::MemoryPlan plan_off = mem::plan(dev24, host, fp, req);
@@ -3229,7 +3227,7 @@ void test_wave_r2_pin_budget_conservation_uma_and_seal2_probe() {
                 embed_pin + plan.expert_ram_bytes + plan.ple_host_ram_bytes +
                 plan.host_kv_budget_bytes + plan.runtime_pin_overhead_bytes;
             SEPPIA_TEST_CHECK(total_pinned <= pin_cap);
-            const auto j = nlohmann::json::parse(cli::format_plan(plan, true));
+            const auto j = nlohmann::json::parse(mem::format_plan(plan, true));
             SEPPIA_TEST_EQ(j.at("runtime_pin_overhead_bytes").get<std::size_t>(),
                            plan.runtime_pin_overhead_bytes);
         }
@@ -3495,7 +3493,7 @@ void test_wave_r2_pin_budget_conservation_uma_and_seal2_probe() {
         const mem::MemoryPlan plan12 = mem::plan(dev24, host, fp, req);
         SEPPIA_TEST_CHECK(plan12.is_feasible);
         SEPPIA_TEST_CHECK(plan12.has_spilled_experts);
-        SEPPIA_TEST_EQ(plan12.kv_initial_mapped_pages, 512);
+        SEPPIA_TEST_EQ(plan12.pool.kv.initial_mapped_pages, 512);
         const auto& card = plan12.cards.front();
         const auto used = card.static_weights_bytes + card.expert_vram_bytes +
                           card.scratch_and_graph_bytes + card.kv_initial_mapped_bytes;
@@ -3539,8 +3537,8 @@ void test_qwen4_40x256_ple_10_7g_pin_cap_22g() {
     assert_plan_conservation(mp, dev24, fp);
     SEPPIA_TEST_CHECK(mp.cards[0].expert_slots_total > 0);
     SEPPIA_TEST_CHECK(mp.cards[0].expert_vram_bytes > 0);
-    SEPPIA_TEST_CHECK(mp.fitted_ctx_tokens >= 65536);
-    SEPPIA_TEST_CHECK(mp.kv_initial_mapped_pages > 0);
+    SEPPIA_TEST_CHECK(mp.pool.kv.ctx_tokens >= 65536);
+    SEPPIA_TEST_CHECK(mp.pool.kv.initial_mapped_pages > 0);
     SEPPIA_TEST_CHECK(mp.cards[0].estimated_free_vram_bytes >= mp.cards[0].vram_floor_bytes);
     const std::size_t embed_pin_1 = mp.is_embed_host ? fp.embed_host_bytes(host.page_bytes) : 0;
     const std::size_t total_pinned_1 = mp.ple_host_ram_bytes + mp.expert_ram_bytes + embed_pin_1 +
@@ -3859,7 +3857,7 @@ void test_kv_resident_planner_matrix() {
             mem::plan(std::span(&dev16, 1), host64, *fp, req1m);
         SEPPIA_TEST_CHECK(plan1m.is_feasible);
         SEPPIA_TEST_CHECK(plan1m.uses_kv_resident());
-        SEPPIA_TEST_EQ(plan1m.fitted_ctx_tokens, 1048576);
+        SEPPIA_TEST_EQ(plan1m.pool.kv.ctx_tokens, 1048576);
         SEPPIA_TEST_EQ(plan1m.kv_elastic_reclaimable_bytes, std::size_t{0});
         SEPPIA_TEST_EQ(plan1m.host_kv_budget_bytes, std::size_t{0});
         SEPPIA_TEST_EQ(plan1m.host_kv_disable_reason, mem::KvDisableReason::kv_resident_active);
@@ -3936,7 +3934,7 @@ void test_kv_resident_planner_matrix() {
         SEPPIA_TEST_CHECK(!plan_tight.has_spilled_experts);
         SEPPIA_TEST_CHECK(plan_tight.uses_kv_resident());
         SEPPIA_TEST_CHECK(plan_tight.resident_pages >= 1024);
-        SEPPIA_TEST_CHECK(plan_tight.resident_pages < plan_tight.kv_reserved_pages);
+        SEPPIA_TEST_CHECK(plan_tight.resident_pages < plan_tight.pool.kv.reserved_pages);
     }
 
     const mem::ModelFootprint nvme_fp = make_sparse_moe_footprint(
@@ -4120,9 +4118,9 @@ void test_kv_resident_planner_matrix() {
         const std::size_t vmm_kv = lay.kv_planes_extent(1024, 2 * k_mib).value();
         const std::size_t raw_kv = lay.kv_planes_extent(1024, 0).value();
         const std::size_t vmm_idx =
-            lay.index_plane_extent(plan_vmm.kv_initial_mapped_pages, 2 * k_mib).value();
+            lay.index_plane_extent(plan_vmm.pool.kv.initial_mapped_pages, 2 * k_mib).value();
         const std::size_t raw_idx =
-            lay.index_plane_extent(plan_novmm.kv_initial_mapped_pages, 0).value();
+            lay.index_plane_extent(plan_novmm.pool.kv.initial_mapped_pages, 0).value();
         SEPPIA_TEST_CHECK(vmm_kv > raw_kv);
         SEPPIA_TEST_EQ(plan_vmm.cards[0].kv_initial_mapped_bytes -
                            plan_novmm.cards[0].kv_initial_mapped_bytes,
@@ -4169,31 +4167,31 @@ void test_auto_fit_uncapped_1m_and_vram_bound() {
     req.kv_grow = true;
     const mem::MemoryPlan plan_1m = mem::plan(dev96, host, fp, req);
     SEPPIA_TEST_CHECK(plan_1m.is_feasible);
-    SEPPIA_TEST_EQ(plan_1m.fitted_ctx_tokens, 1048576);
+    SEPPIA_TEST_EQ(plan_1m.pool.kv.ctx_tokens, 1048576);
 
     const std::array<mem::DeviceSnapshot, 1> dev_tight{make_dev(0, 12, 9, false, false, true)};
     const mem::MemoryPlan plan_tight = mem::plan(dev_tight, host, fp, req);
     SEPPIA_TEST_CHECK(plan_tight.is_feasible);
-    SEPPIA_TEST_CHECK(plan_tight.fitted_ctx_tokens >= 16);
-    SEPPIA_TEST_CHECK(plan_tight.fitted_ctx_tokens < 1048576);
+    SEPPIA_TEST_CHECK(plan_tight.pool.kv.ctx_tokens >= 16);
+    SEPPIA_TEST_CHECK(plan_tight.pool.kv.ctx_tokens < 1048576);
 
     mem::ModelFootprint fp_no_max = fp;
     fp_no_max.max_position_embeddings = 0;
     const mem::MemoryPlan plan_no_max = mem::plan(dev_tight, host, fp_no_max, req);
     SEPPIA_TEST_CHECK(plan_no_max.is_feasible);
-    SEPPIA_TEST_CHECK(plan_no_max.fitted_ctx_tokens >= 16);
+    SEPPIA_TEST_CHECK(plan_no_max.pool.kv.ctx_tokens >= 16);
 
     mem::PlanRequest req_cap = req;
     req_cap.ctx = mem::CtxLimit{mem::CtxMode::auto_fit, 131072};
     const mem::MemoryPlan plan_cap = mem::plan(dev96, host, fp, req_cap);
     SEPPIA_TEST_CHECK(plan_cap.is_feasible);
-    SEPPIA_TEST_EQ(plan_cap.fitted_ctx_tokens, 131072);
+    SEPPIA_TEST_EQ(plan_cap.pool.kv.ctx_tokens, 131072);
 
     mem::ModelFootprint fp_small_max = fp;
     fp_small_max.max_position_embeddings = 32768;
     const mem::MemoryPlan plan_small_max = mem::plan(dev96, host, fp_small_max, req_cap);
     SEPPIA_TEST_CHECK(plan_small_max.is_feasible);
-    SEPPIA_TEST_EQ(plan_small_max.fitted_ctx_tokens, 32768);
+    SEPPIA_TEST_EQ(plan_small_max.pool.kv.ctx_tokens, 32768);
 
     mem::PlanRequest req_bad_fixed = req;
     req_bad_fixed.ctx = mem::CtxLimit{mem::CtxMode::fixed, 0};
@@ -4206,9 +4204,9 @@ void test_auto_fit_uncapped_1m_and_vram_bound() {
 
 void test_prepare_only_auto_expand_caps_verify_rows_for_moe_residency() {
     mem::MemoryPlan dummy_plan{};
-    dummy_plan.fitted_ctx_tokens = 65536;
-    dummy_plan.kv_reserved_pages = 4096;
-    dummy_plan.kv_initial_mapped_pages = 1024;
+    dummy_plan.pool.kv.ctx_tokens = 65536;
+    dummy_plan.pool.kv.reserved_pages = 4096;
+    dummy_plan.pool.kv.initial_mapped_pages = 1024;
     const auto accept_all = [](const mem::PoolConfig&) { return true; };
 
     mem::PoolLimits auto_lim{};
@@ -4589,9 +4587,9 @@ void test_issue557_24g_qwen4_minimal_elastic_and_ple_ram() {
 
 void test_auto_expand_pairs_neural_slots_with_max_slots() {
     mem::MemoryPlan dummy_plan{};
-    dummy_plan.fitted_ctx_tokens = 32768;
-    dummy_plan.kv_reserved_pages = 2048;
-    dummy_plan.kv_initial_mapped_pages = 64;
+    dummy_plan.pool.kv.ctx_tokens = 32768;
+    dummy_plan.pool.kv.reserved_pages = 2048;
+    dummy_plan.pool.kv.initial_mapped_pages = 64;
 
     const auto make_limits = [](int max_neural) {
         return mem::PoolLimits{
@@ -4755,7 +4753,7 @@ void test_format_plan_json_emits_wddm_parking_and_pin_limit() {
     SEPPIA_TEST_CHECK(!p_linux.is_wddm);
     SEPPIA_TEST_CHECK(p_linux.vmm_ram_parking);
     SEPPIA_TEST_EQ(p_linux.host_pin_limit_bytes, host_linux.pin_limit_bytes);
-    const auto j_linux = nlohmann::json::parse(cli::format_plan(p_linux, true));
+    const auto j_linux = nlohmann::json::parse(mem::format_plan(p_linux, true));
     const bool linux_wddm = j_linux.at("is_wddm").get<bool>();
     const bool linux_park = j_linux.at("vmm_ram_parking").get<bool>();
     const std::size_t linux_pin = j_linux.at("host_pin_limit_bytes").get<std::size_t>();
@@ -4773,7 +4771,7 @@ void test_format_plan_json_emits_wddm_parking_and_pin_limit() {
     SEPPIA_TEST_CHECK(p_wddm.is_wddm);
     SEPPIA_TEST_CHECK(!p_wddm.vmm_ram_parking);
     SEPPIA_TEST_EQ(p_wddm.host_pin_limit_bytes, host_wddm.pin_limit_bytes);
-    const auto j_wddm = nlohmann::json::parse(cli::format_plan(p_wddm, true));
+    const auto j_wddm = nlohmann::json::parse(mem::format_plan(p_wddm, true));
     const bool wddm_wddm = j_wddm.at("is_wddm").get<bool>();
     const bool wddm_park = j_wddm.at("vmm_ram_parking").get<bool>();
     const std::size_t wddm_pin = j_wddm.at("host_pin_limit_bytes").get<std::size_t>();
@@ -4974,7 +4972,7 @@ void test_issue640_infeasible_plan_diagnostic_format_and_cards() {
     SEPPIA_TEST_CHECK(plan.cards[0].vram_floor_bytes > 0);
     SEPPIA_TEST_EQ(plan.cards[0].estimated_free_vram_bytes, 7 * k_gib);
 
-    const std::string text = cli::format_plan(plan, false);
+    const std::string text = mem::format_plan(plan, false);
     SEPPIA_TEST_CHECK(text.find("GPU Memory Plan: INFEASIBLE") != std::string::npos);
     SEPPIA_TEST_CHECK(text.find("requested_kv_format=seal3") != std::string::npos);
     SEPPIA_TEST_CHECK(text.find("  kv_format=") == std::string::npos);
@@ -4985,7 +4983,7 @@ void test_issue640_infeasible_plan_diagnostic_format_and_cards() {
     SEPPIA_TEST_CHECK(text.find("residency:") == std::string::npos);
     SEPPIA_TEST_CHECK(text.find("spec:") == std::string::npos);
 
-    const auto j = nlohmann::json::parse(cli::format_plan(plan, true));
+    const auto j = nlohmann::json::parse(mem::format_plan(plan, true));
     SEPPIA_TEST_CHECK(!j.at("is_feasible").get<bool>());
     SEPPIA_TEST_EQ(j.at("resolved_kv_format").get<std::string>(), std::string("seal3"));
     SEPPIA_TEST_EQ(j.at("resident_layers").get<int>(), 0);
@@ -5693,7 +5691,7 @@ void test_issue648a_dflash2_compact_tier_after_protected_work_and_residency() {
             }
         }
         SEPPIA_TEST_CHECK(brute_best.has_value());
-        SEPPIA_TEST_EQ(full_plan.fitted_ctx_tokens, brute_best->fitted_ctx_tokens);
+        SEPPIA_TEST_EQ(full_plan.pool.kv.ctx_tokens, brute_best->pool.kv.ctx_tokens);
         SEPPIA_TEST_EQ(full_plan.vision_mode, brute_best->vision_mode);
         SEPPIA_TEST_EQ(full_plan.has_spilled_experts, brute_best->has_spilled_experts);
         SEPPIA_TEST_EQ(full_plan.drafter_placement->compact_tier,
@@ -5819,12 +5817,12 @@ void test_issue_690_sealkv_checkpoint_tail_pages() {
         });
         const mem::MemoryPlan plan = mem::plan(devs, host, fp, req);
         SEPPIA_TEST_CHECK(plan.is_feasible);
-        SEPPIA_TEST_EQ(plan.fitted_ctx_tokens, requested_ctx);
+        SEPPIA_TEST_EQ(plan.pool.kv.ctx_tokens, requested_ctx);
         const int expected_pages = (requested_ctx + 15) / 16 + tail_pages;
-        SEPPIA_TEST_EQ(plan.kv_reserved_pages, expected_pages);
-        SEPPIA_TEST_EQ(plan.pool.reserved_kv_pages, expected_pages);
+        SEPPIA_TEST_EQ(plan.pool.kv.reserved_pages, expected_pages);
+        SEPPIA_TEST_EQ(plan.pool.kv.reserved_pages, expected_pages);
         SEPPIA_TEST_EQ(
-            engine::max_prompt_tokens(plan.fitted_ctx_tokens, plan.pool.reserved_kv_pages, 16,
+            engine::max_prompt_tokens(plan.pool.kv.ctx_tokens, plan.pool.kv.reserved_pages, 16,
                                       kv::Format::seal2, plan.pool.checkpoint_slots > 0),
             requested_ctx - 1);
     }
@@ -5846,11 +5844,11 @@ void test_issue_690_sealkv_checkpoint_tail_pages() {
     });
     const mem::MemoryPlan tight_plan = mem::plan(tight_devs, host, fp, tight_req);
     SEPPIA_TEST_CHECK(tight_plan.is_feasible);
-    SEPPIA_TEST_CHECK(tight_plan.fitted_ctx_tokens < 1048576);
+    SEPPIA_TEST_CHECK(tight_plan.pool.kv.ctx_tokens < 1048576);
     const int expected_tight_tail = tight_plan.pool.checkpoint_slots > 0 ? tail_pages : 0;
-    SEPPIA_TEST_EQ(tight_plan.pool.checkpoint_tail_pages, expected_tight_tail);
-    SEPPIA_TEST_EQ(tight_plan.kv_reserved_pages,
-                   (tight_plan.fitted_ctx_tokens + 15) / 16 + expected_tight_tail);
+    SEPPIA_TEST_EQ(tight_plan.pool.kv.tail_pages, expected_tight_tail);
+    SEPPIA_TEST_EQ(tight_plan.pool.kv.reserved_pages,
+                   (tight_plan.pool.kv.ctx_tokens + 15) / 16 + expected_tight_tail);
 }
 
 void test_issue_695_wddm_1m_int8_qwen4_dflash2_and_solo_spec() {
@@ -6061,10 +6059,10 @@ void test_butcher_sealkv_ckpt0_post_capture_clamp_and_bounds() {
         const mem::MemoryPlan plan = mem::plan(devs, host, fp, req);
         SEPPIA_TEST_CHECK(plan.is_feasible);
         SEPPIA_TEST_EQ(plan.pool.checkpoint_slots, 0);
-        SEPPIA_TEST_EQ(plan.pool.checkpoint_tail_pages, 0);
-        const int base_pages = (plan.fitted_ctx_tokens + 15) / 16;
-        SEPPIA_TEST_EQ(plan.kv_reserved_pages, base_pages);
-        SEPPIA_TEST_EQ(plan.pool.reserved_kv_pages, base_pages);
+        SEPPIA_TEST_EQ(plan.pool.kv.tail_pages, 0);
+        const int base_pages = (plan.pool.kv.ctx_tokens + 15) / 16;
+        SEPPIA_TEST_EQ(plan.pool.kv.reserved_pages, base_pages);
+        SEPPIA_TEST_EQ(plan.pool.kv.reserved_pages, base_pages);
 
         SealKvStub stub(4, 1, 16);
         engine::bind_pool(stub, nullptr, plan.pool);
@@ -6078,63 +6076,91 @@ void test_butcher_sealkv_ckpt0_post_capture_clamp_and_bounds() {
         mem::PoolConfig pool{};
         pool.max_slots = 1;
         pool.checkpoint_slots = 1;
-        pool.ctx_tokens = 16384;
+        pool.kv.ctx_tokens = 16384;
         pool.prefill_chunk_tokens = 2048;
-        pool.checkpoint_tail_pages = 15;
-        pool.reserved_kv_pages = (16384 / 16) + 15;
-        pool.initial_kv_pages = 256;
+        pool.kv.tail_pages = 15;
+        pool.kv.reserved_pages = (16384 / 16) + 15;
+        pool.kv.initial_mapped_pages = 256;
         engine::bind_pool(stub, nullptr, pool);
 
         const bool clamped = engine::clamp_pool_to_pages(pool, kv::Format::seal4, 16, 515);
         SEPPIA_TEST_CHECK(clamped);
-        SEPPIA_TEST_EQ(pool.reserved_kv_pages, 515);
-        SEPPIA_TEST_EQ(pool.checkpoint_tail_pages, 15);
-        SEPPIA_TEST_EQ(pool.ctx_tokens, 500 * 16);
-        stub.clamp_max_ctx_tokens(pool.ctx_tokens, pool.checkpoint_tail_pages);
+        SEPPIA_TEST_EQ(pool.kv.reserved_pages, 515);
+        SEPPIA_TEST_EQ(pool.kv.tail_pages, 15);
+        SEPPIA_TEST_EQ(pool.kv.ctx_tokens, 500 * 16);
+        stub.clamp_max_ctx_tokens(pool.kv.ctx_tokens, pool.kv.tail_pages);
         SEPPIA_TEST_EQ(stub.batch_spec().max_kv_pages, 515);
         engine::validate_bound_pool(stub, nullptr, pool);
     }
 
-    // Finding 4a: resolve_elastic_ctx_bounds with ctx_tokens == 0 never inflates reserved_kv_pages
-    // and rejects checkpoint_tail_pages >= reserved_kv_pages.
     {
         mem::PoolConfig cfg{};
-        cfg.ctx_tokens = 0;
-        cfg.reserved_kv_pages = 100;
-        cfg.initial_kv_pages = 32;
-        cfg.checkpoint_tail_pages = 15;
+        cfg.kv.ctx_tokens = 0;
+        cfg.kv.reserved_pages = 100;
+        cfg.kv.initial_mapped_pages = 32;
+        cfg.kv.tail_pages = 15;
         const auto b = nn::resolve_elastic_ctx_bounds(cfg, 16);
         SEPPIA_TEST_EQ(b.reserved_kv_pages, 100);
         SEPPIA_TEST_EQ(b.reserved_ctx_tokens, 85 * 16);
         SEPPIA_TEST_EQ(b.initial_kv_pages, 32);
 
-        cfg.reserved_kv_pages = 15;
-        cfg.initial_kv_pages = 15;
+        cfg.kv.reserved_pages = 15;
+        cfg.kv.initial_mapped_pages = 15;
         SEPPIA_TEST_THROWS((void)nn::resolve_elastic_ctx_bounds(cfg, 16), std::invalid_argument);
     }
 
-    // Finding 4b: Tight post-capture clamp when provable_max_pages <= tail_pages stays >= 1 + tail
-    // so max_prompt_tokens > 0 and agrees with usable_max_ctx_tokens.
     {
         mem::PoolConfig pool{};
         pool.max_slots = 1;
         pool.checkpoint_slots = 1;
-        pool.ctx_tokens = 2048;
+        pool.kv.ctx_tokens = 2048;
         pool.prefill_chunk_tokens = 128;
-        pool.checkpoint_tail_pages = 15;
-        pool.reserved_kv_pages = 128 + 15;
-        pool.initial_kv_pages = 8;
+        pool.kv.tail_pages = 15;
+        pool.kv.reserved_pages = 128 + 15;
+        pool.kv.initial_mapped_pages = 8;
 
         const bool clamped = engine::clamp_pool_to_pages(pool, kv::Format::seal4, 16, 10);
         SEPPIA_TEST_CHECK(clamped);
-        SEPPIA_TEST_EQ(pool.reserved_kv_pages, 16);
-        SEPPIA_TEST_EQ(pool.checkpoint_tail_pages, 15);
-        SEPPIA_TEST_EQ(pool.ctx_tokens, 16);
+        SEPPIA_TEST_EQ(pool.kv.reserved_pages, 16);
+        SEPPIA_TEST_EQ(pool.kv.tail_pages, 15);
+        SEPPIA_TEST_EQ(pool.kv.ctx_tokens, 16);
         const int max_prompt =
-            engine::max_prompt_tokens(pool.ctx_tokens, pool.reserved_kv_pages, 16,
+            engine::max_prompt_tokens(pool.kv.ctx_tokens, pool.kv.reserved_pages, 16,
                                       kv::Format::seal4, true);
         SEPPIA_TEST_EQ(max_prompt, 15);
-        SEPPIA_TEST_EQ(max_prompt + 1, pool.ctx_tokens);
+        SEPPIA_TEST_EQ(max_prompt + 1, pool.kv.ctx_tokens);
+    }
+
+    {
+        const mem::PoolGeometry tiny = mem::make_pool_geometry(mem::PoolGeometryInput{
+            .ctx_tokens = 1,
+            .page_tokens = 64,
+            .floor_tokens = 1,
+            .steady_tokens = 8192,
+            .tail_pages = 15,
+            .is_growing = true,
+        });
+        SEPPIA_TEST_CHECK(tiny.is_valid());
+        SEPPIA_TEST_EQ(tiny.reserved_pages, 16);
+        SEPPIA_TEST_EQ(tiny.usable_pages(), 1);
+        SEPPIA_TEST_EQ(tiny.initial_mapped_pages, 1);
+        SEPPIA_TEST_EQ(tiny.initial_mapped_tokens(), 1);
+
+        mem::ChoiceRank hybrid_winner{};
+        hybrid_winner.ctx_tokens = 65536;
+        hybrid_winner.profile_order = 0;
+        hybrid_winner.is_fully_resident = false;
+        hybrid_winner.tier_order = 2;
+        mem::ChoiceUpperBound elastic_gpu_ub{};
+        elastic_gpu_ub.max_ctx_tokens = 65536;
+        elastic_gpu_ub.min_profile_order = 0;
+        elastic_gpu_ub.can_beat_protected_work = false;
+        elastic_gpu_ub.can_be_fully_resident = false;
+        elastic_gpu_ub.min_tier_order = 3;
+        elastic_gpu_ub.can_promote_direct_elastic_gpu = true;
+        SEPPIA_TEST_CHECK(mem::can_outrank(elastic_gpu_ub, hybrid_winner));
+        elastic_gpu_ub.can_promote_direct_elastic_gpu = false;
+        SEPPIA_TEST_CHECK(!mem::can_outrank(elastic_gpu_ub, hybrid_winner));
     }
 }
 

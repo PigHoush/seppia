@@ -1,14 +1,14 @@
 #pragma once
 
+#include "mem/graph_cost.h"
 #include "mem/pool.h"
 #include "mem/solver.h"
 #include "seppia/function_ref.h"
-#include "seppia/spec.h"
 #include "seppia/gpu.h"
 #include "seppia/gpu_facts.h"
 #include "seppia/kv.h"
 #include "seppia/mem.h"
-#include "seppia/memory_plan.h"
+#include "seppia/spec.h"
 #include "seppia/tier.h"
 #include "seppia/types.h"
 
@@ -188,7 +188,12 @@ struct KvFormatFootprint {
 
     constexpr KvExtentInput extent_input(int pages, std::size_t granularity,
                                          bool uses_kv_resident,
-                                         std::size_t host_page_bytes = 4096) const noexcept {
+                                         std::size_t host_page_bytes = 4096,
+                                         int resident_pages = 0,
+                                         int max_selected_blocks_per_row = 0,
+                                         int sparse_block_tokens = 1,
+                                         int max_step_rows = 1,
+                                         int prefill_chunk_tokens = 1) const noexcept {
         KvExtentInput in{};
         in.pages = pages > 0 ? static_cast<std::size_t>(pages) : 0;
         in.fixed_bytes = fixed_bytes;
@@ -205,6 +210,15 @@ struct KvFormatFootprint {
         in.resident_slab_pages = static_cast<std::size_t>(k_kv_resident_slab_pages);
         in.resident_plane_align_bytes = k_kv_resident_plane_align_bytes;
         in.host_page_bytes = host_page_bytes;
+        in.resident_pages = resident_pages > 0 ? static_cast<std::size_t>(resident_pages) : 0;
+        in.page_tokens = static_cast<std::size_t>(page_tokens > 0 ? page_tokens : 16);
+        in.max_selected_blocks_per_row =
+            max_selected_blocks_per_row > 0 ? static_cast<std::size_t>(max_selected_blocks_per_row) : 0;
+        in.sparse_block_tokens =
+            static_cast<std::size_t>(sparse_block_tokens > 0 ? sparse_block_tokens : 1);
+        in.max_step_rows = static_cast<std::size_t>(max_step_rows > 0 ? max_step_rows : 1);
+        in.prefill_chunk_tokens =
+            static_cast<std::size_t>(prefill_chunk_tokens > 0 ? prefill_chunk_tokens : 1);
         return in;
     }
 };
@@ -480,7 +494,6 @@ struct MemoryPlan {
     bool dense_fp8_repack = false;
     std::size_t dense_fp8_repack_bytes = 0;
     gpu::VisionMode vision_mode = gpu::VisionMode::off;
-    int fitted_ctx_tokens = 0;
     std::size_t mem_bw_gbps = 0;
     int resident_layers = 0;
     int total_layers = 0;
@@ -494,9 +507,6 @@ struct MemoryPlan {
     bool lm_head_q6 = false;
     PleIoPreference resolved_ple_io = PleIoPreference::auto_pick;
     std::size_t ple_host_ram_bytes = 0;
-    int kv_reserved_pages = 0;
-    int kv_initial_mapped_pages = 0;
-    int kv_floor_pages = 0;
     int resident_pages = 0;
     KvDisableReason kv_resident_disable_reason = KvDisableReason::none;
     std::size_t kv_elastic_reclaimable_bytes = 0;
@@ -579,6 +589,10 @@ struct ReconcileInput {
     std::size_t elastic_reclaimable_bytes = 0;
     KvFormatFootprint kv_layout{};
     bool uses_kv_resident = false;
+    int resident_pages = 0;
+    KvResidentCapability kv_resident{};
+    int max_step_rows = 1;
+    int prefill_chunk_tokens = 1;
     std::size_t host_pin_headroom_bytes = 0;
     std::size_t host_ram_headroom_bytes = k_size_max;
     std::size_t host_page_bytes = 4096;
@@ -597,23 +611,12 @@ PoolConfig pick_pool(const PoolLimits& limits, const MemoryPlan& plan, int prefi
                      FunctionRef<bool(const PoolConfig&)> accepts,
                      bool prepare_only = false);
 
-inline constexpr std::size_t k_dual_cap_safety_bytes = k_min_safety_bytes / 2u;
-
-std::size_t prepare_graph_bytes(int num_layers, bool use_cuda_graphs, bool has_drafter,
-                                const PoolConfig& pool, int expected_warm_graph_count = 0,
-                                bool dual_dispatch_graphs = false);
-std::size_t estimate_second_graph_set_bytes(int num_layers, bool use_cuda_graphs, bool has_drafter,
-                                            const PoolConfig& pool, int expected_warm_graph_count,
-                                            std::size_t measured_first_set_bytes,
-                                            int extra_resident_verify_pairs = 0);
-std::size_t elastic_fill_headroom_bytes(
-    std::size_t planned_graph_bytes, std::size_t graph_pool_reserved_bytes, bool use_cuda_graphs,
-    bool graphs_captured = false, std::size_t pending_second_graph_set_bytes = 0) noexcept;
-
 MemoryPlan plan(std::span<const DeviceSnapshot> devices, const HostSnapshot& host,
                 const ModelFootprint& footprint, const PlanRequest& request);
 
 std::string format_layout(const MemoryPlan& plan, std::string_view stage, uint64_t generation,
                           std::span<const Backing> arenas, const Account& account);
+
+std::string format_plan(const MemoryPlan& plan, bool as_json = false);
 
 }  // namespace seppia::mem

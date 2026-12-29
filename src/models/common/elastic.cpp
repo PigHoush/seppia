@@ -88,7 +88,7 @@ struct ElasticDriverRefs {
     Model* model = nullptr;
     spec::Drafter* drafter = nullptr;
     std::uint32_t* kv_generation = nullptr;
-    std::unique_ptr<mem::Budget>* budget = nullptr;
+    std::unique_ptr<mem::CeilingScope>* budget = nullptr;
     std::size_t* floor_bytes = nullptr;
     Stream stream = nullptr;
     bool invalidate_before_remap = false;
@@ -199,7 +199,7 @@ ElasticOutcome apply_elastic(ElasticRequest req, const MoeCacheView& cache,
                     driver.floor_bytes != nullptr && *cmd.retry_floor_bytes < *driver.floor_bytes) {
                     *driver.floor_bytes = *cmd.retry_floor_bytes;
                     driver.budget->reset();
-                    *driver.budget = std::make_unique<mem::Budget>(
+                    *driver.budget = std::make_unique<mem::CeilingScope>(
                         ledger,
                         std::vector<mem::Ceiling>{{dev_res, *driver.floor_bytes, {}}});
                 }
@@ -342,6 +342,25 @@ std::size_t MoeCache::mapped_bytes() const noexcept {
     std::size_t total = 0;
     for (const auto& plane : planes) total += plane.heap.mapped_bytes();
     return total;
+}
+
+std::size_t MoeCache::live_reclaimable_bytes() const noexcept {
+    if (spill != nullptr) return spill->live_reclaimable_bytes();
+    std::size_t reclaimable = 0;
+    for (const auto& plane : planes) {
+        if (plane.heap.is_fallback() || plane.layer_index >= layers.size()) continue;
+        const std::size_t mapped = plane.heap.mapped_bytes();
+        const std::size_t gran = plane.heap.granularity_bytes();
+        const std::size_t floor_slots =
+            static_cast<std::size_t>(std::max(0, layers[plane.layer_index].floor_slots)) +
+            static_cast<std::size_t>(std::max(0, plane.fetch_scratch_slots));
+        const std::size_t floor_raw = std::max(
+            mem::sat_mul(floor_slots, plane.stride_bytes), plane.heap.used_bytes());
+        const std::size_t floor_bytes =
+            gran > 1 ? mem::align_up_sat(floor_raw, gran) : floor_raw;
+        reclaimable = mem::sat_add(reclaimable, mem::sat_sub(mapped, floor_bytes));
+    }
+    return reclaimable;
 }
 
 void MoeCache::sync_slot_summary() noexcept {
@@ -773,7 +792,7 @@ ElasticVmmOutcome resize_kv(const ElasticVmmContext& ctx, int target_pages, bool
             floor_bytes = std::min(floor_bytes, *ctx.retry_vram_floor_bytes);
         }
     }
-    auto budget = std::make_unique<mem::Budget>(
+    auto budget = std::make_unique<mem::CeilingScope>(
         ledger, std::vector<mem::Ceiling>{{resource, floor_bytes, {}}});
 
     const auto kv = snapshot_kv_specs(ctx.kv_planes);

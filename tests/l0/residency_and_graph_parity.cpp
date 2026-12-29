@@ -43,7 +43,7 @@ struct GraphKey {
 };
 
 void verify_graph_admission(const GpuContext& ctx) {
-    using mem::Budget;
+    using mem::CeilingScope;
     using mem::Ceiling;
     using mem::Exhausted;
     using mem::Ledger;
@@ -78,7 +78,7 @@ void verify_graph_admission(const GpuContext& ctx) {
         emit(11);
     };
     {
-        const Budget pressure(ledger, blocked);
+        const CeilingScope pressure(ledger, blocked);
         SEPPIA_TEST_THROWS(graph.capture(stream, record), Exhausted);
         SEPPIA_TEST_EQ(captures, 0);
     }
@@ -88,7 +88,7 @@ void verify_graph_admission(const GpuContext& ctx) {
                        std::logic_error);
     SEPPIA_TEST_CHECK(!graph.is_ready());
     {
-        const Budget pressure(ledger, blocked);
+        const CeilingScope pressure(ledger, blocked);
         SEPPIA_TEST_THROWS(graph.instantiate(stream), Exhausted);
         SEPPIA_TEST_CHECK(!graph.is_ready());
     }
@@ -99,7 +99,7 @@ void verify_graph_admission(const GpuContext& ctx) {
     SEPPIA_TEST_CHECK(graph.is_ready() && !graph.has_replayed());
     SEPPIA_TEST_EQ(account().owned_bytes, owned);
     {
-        const Budget pressure(ledger, blocked);
+        const CeilingScope pressure(ledger, blocked);
         SEPPIA_TEST_THROWS(graph.launch(stream), Exhausted);
         check_marker(0);
     }
@@ -127,7 +127,7 @@ void verify_graph_admission(const GpuContext& ctx) {
     SEPPIA_TEST_EQ(result.status, GraphReplay::captured);
     check_marker(22);
     {
-        std::optional<Budget> pressure;
+        std::optional<CeilingScope> pressure;
         SEPPIA_TEST_THROWS(cuda::prepare_graph(cache, 3, stream, [&] {
             emit(23);
             pressure.emplace(ledger, blocked);
@@ -169,7 +169,7 @@ void verify_graph_admission(const GpuContext& ctx) {
         SEPPIA_TEST_EQ(account().charged_bytes, before.charged_bytes);
     }
     {
-        const Budget pressure(ledger, blocked);
+        const CeilingScope pressure(ledger, blocked);
         cache.clear(stream);
     }
     ledger.verify();

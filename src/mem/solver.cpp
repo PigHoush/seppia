@@ -280,29 +280,37 @@ Fit evaluate(const Snapshot& snapshot, const Choice& choice) {
 
 }  // namespace
 
+ChoiceRank choice_rank(const Choice& choice) noexcept {
+    ChoiceRank rank{};
+    const auto& pref = choice.preference;
+    const auto& cap = choice.capacity;
+    rank.ctx_tokens = pref.ctx_tokens;
+    rank.profile_order = pref.profile_order;
+    for (int i = 0; i < 7; ++i) {
+        rank.protected_work[i] = pref.protected_work[static_cast<std::size_t>(i)];
+    }
+    rank.is_fully_resident = cap.is_fully_resident;
+    rank.tier_order = pref.tier_order;
+    rank.has_pinned_host_table = pref.has_pinned_host_table;
+    rank.uses_kv_resident = pref.uses_kv_resident;
+    rank.working_set_order = pref.working_set_order;
+    rank.resident_experts = cap.resident_experts;
+    rank.min_cached_slots = cap.min_cached_slots;
+    rank.vision_order = pref.vision_order;
+    rank.active_slots = cap.active_slots;
+    rank.upgrade_order = pref.upgrade_order;
+    rank.checkpoint_slots = cap.checkpoint_slots;
+    return rank;
+}
+
 bool outranks(const Choice& left, const Choice& right) noexcept {
-    const auto priority = [](const Choice& choice) {
-        const auto& pref = choice.preference;
-        const auto& cap = choice.capacity;
-        return std::tuple{pref.ctx_tokens,
-                          ~pref.profile_order,
-                          pref.protected_work,
-                          cap.is_fully_resident,
-                          ~pref.tier_order,
-                          pref.has_pinned_host_table,
-                          !pref.uses_kv_resident,
-                          ~pref.working_set_order,
-                          cap.resident_experts,
-                          cap.min_cached_slots,
-                          ~pref.vision_order,
-                          cap.active_slots,
-                          ~pref.upgrade_order,
-                          cap.checkpoint_slots};
-    };
-    const auto left_rank = priority(left);
-    const auto right_rank = priority(right);
-    if (left_rank != right_rank) return left_rank > right_rank;
+    const int cmp = compare_choice_rank(choice_rank(left), choice_rank(right));
+    if (cmp != 0) return cmp > 0;
     return left.id < right.id;
+}
+
+bool can_outrank(const ChoiceUpperBound& bound, const Choice& winner) noexcept {
+    return can_outrank(bound, choice_rank(winner));
 }
 
 Frontier::Frontier(Snapshot snapshot, std::span<const Pressure> history)

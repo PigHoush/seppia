@@ -202,10 +202,13 @@ def check_crossed_sdk(root: Path, previous_build: Path, current: Path) -> None:
     for headers in (previous, current):
         source = root / f"abi-{headers.name}"
         source.mkdir(exist_ok=True)
-        call = ("plan_memory({}, {}, {}, {}).is_feasible" if headers == previous
-                else "bool(plan_memory(Snapshot{}, {}))")
+        is_prev = headers == previous
+        include_hdr = "seppia/memory_plan.h" if is_prev else "seppia/mem.h"
+        ns = "seppia::gpu" if is_prev else "seppia::mem"
+        call = ("plan_memory({}, {}, {}, {}).is_feasible" if is_prev
+                else "bool(simulate(Snapshot{}, {}))")
         (source / "main.cpp").write_text(
-            '#include "seppia/memory_plan.h"\nusing namespace seppia::gpu;\n'
+            f'#include "{include_hdr}"\nusing namespace {ns};\n'
             f"int main() {{ return {call}; }}\n", encoding="utf-8")
         (source / "CMakeLists.txt").write_text(
             consumer_cmake(read_project_version(), include_nominmax_tu=False).replace(
@@ -224,12 +227,13 @@ def check_crossed_sdk(root: Path, previous_build: Path, current: Path) -> None:
                     raise RuntimeError(result.stdout + result.stderr)
             else:
                 log = result.stdout + result.stderr
+                expected_sym = "plan_memory" if is_prev else "simulate"
                 if not result.returncode or not any(
-                    "plan_memory" in line and any(marker in line for marker in
+                    expected_sym in line and any(marker in line for marker in
                         ("undefined reference", "LNK2019", "LNK2001", "undefined symbol"))
                     for line in log.splitlines()
                 ):
-                    raise RuntimeError(f"expected a plan_memory link failure, got {log}")
+                    raise RuntimeError(f"expected a {expected_sym} link failure, got {log}")
             print(f"SDK ABI headers={headers} libraries={libraries} passed")
 
 

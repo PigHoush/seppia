@@ -89,7 +89,7 @@ struct GraphCache {
         const int device = detail::current_graph_device();
         auto& ledger = memory_ledger();
         const mem::Resource target{mem::ResourceKind::device, device};
-        const mem::Budget budget(ledger, {{target, floor_bytes, {}}});
+        const mem::CeilingScope budget(ledger, {{target, floor_bytes, {}}});
         ledger.refresh(observe_memory, false, {&target, 1});
         ledger.verify({&target, 1});
         core::ScopedRestore restore_preparing(preparing, true);

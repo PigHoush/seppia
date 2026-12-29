@@ -4,7 +4,7 @@
 #include "models/common/spill/cpu.h"
 #include "seppia/engine.h"
 #include "seppia/gpu_facts.h"
-#include "seppia/memory_plan.h"
+#include "seppia/mem.h"
 #include "seppia/types.h"
 
 #include <algorithm>
@@ -318,6 +318,7 @@ class SpillMoe {
     double measured_pcie_gbps() const noexcept;
     std::size_t lent_bytes() const noexcept;
     std::size_t live_vram_bytes() const noexcept;
+    std::size_t live_reclaimable_bytes() const noexcept;
     bool is_fallback_vmm() const noexcept;
 
   private:

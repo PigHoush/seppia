@@ -5,6 +5,7 @@
 #include "text/grammar.h"
 
 #include <cstdint>
+#include <iostream>
 #include <memory>
 #include <optional>
 #include <span>
@@ -14,6 +15,10 @@
 #include <utility>
 #include <variant>
 #include <vector>
+
+namespace seppia::engine {
+struct PlanHardware;
+}
 
 namespace seppia::cli {
 
@@ -436,7 +441,13 @@ void check_flags(const PplFlags& flags, const Options& opt, bool gpu_plan);
 void add_flags(ArgParser& ap, SuffixBuildFlags& flags);
 void check_flags(const SuffixBuildFlags& flags);
 
-void add_flags(ArgParser& ap, PlanFlags& flags);
+void add_flags(ArgParser& ap, PlanFlags& f);
+
+int run_plan_options(const Options& options, bool as_json, const engine::PlanHardware& hw,
+                     std::ostream& out = std::cout, std::ostream& err = std::cerr);
+
+int run_plan(int argc, char** argv, const engine::PlanHardware& hw, std::ostream& out = std::cout,
+             std::ostream& err = std::cerr);
 
 std::vector<CommandSchema> all_command_schemas();
 

@@ -1,4 +1,5 @@
-#include "cli/plan_format.h"
+#include "cli/args.h"
+#include "engine/options.h"
 #include "weights/io/checkpoint.h"
 #include "weights/io/safetensors.h"
 #include "gguf_writer.h"

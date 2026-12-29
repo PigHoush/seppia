@@ -210,7 +210,7 @@ std::optional<Reading> observe_host(const Limit& limit, const os::HostCapacity& 
         in.is_windows = os::k_is_windows;
         in.is_wddm_host = os::is_wddm_host() || os::k_is_windows;
         in.is_unified_memory = false;
-        const mem::HostPinBudget budget = mem::plan_pin_budget(in);
+        const mem::HostPinBudget budget = mem::compute_pin_budget(in);
         return Reading{.free_bytes = std::min(budget.usable_bytes, remaining),
                        .cap_bytes = budget.effective_cap_bytes};
     }

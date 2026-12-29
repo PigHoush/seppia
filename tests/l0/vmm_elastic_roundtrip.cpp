@@ -79,7 +79,7 @@ void test_remapped_recovery(const GpuContext& ctx) {
         const auto base_used = std::max(acc.owned_bytes, acc.observed_used_bytes);
         const auto after_owned = owned + unit * (target - 1);
         const auto after_cap = base_used + unit * (target - 1);
-        std::optional<mem::Budget> budget;
+        std::optional<mem::CeilingScope> budget;
         int attempts = 0;
         int rollbacks = 0;
         bank.fill(device, ctx.stream.get(), [&](bool direct, bool trim_inactive) {
@@ -221,13 +221,13 @@ void test_elastic_vmm_roundtrip_and_oom_rollback(const GpuContext& ctx, bool ski
     const auto cap = base_used + growth - lendable;
     gctx.vram_floor_bytes = free_baseline - growth;
     {
-        mem::Budget below(ledger, {{device, 0, cap - 1}});
+        mem::CeilingScope below(ledger, {{device, 0, cap - 1}});
         const auto short_by_one = models::elastic_vmm_grow(gctx, k_grow_pages);
         SEPPIA_TEST_CHECK(short_by_one.oom_clamped);
         SEPPIA_TEST_EQ(short_by_one.mapped_pages, k_init_pages);
         SEPPIA_TEST_EQ(ledger.probe(device).value().account.owned_bytes, owned);
     }
-    mem::Budget exact(ledger, {{device, 0, cap}});
+    mem::CeilingScope exact(ledger, {{device, 0, cap}});
     const models::ElasticVmmOutcome gres = models::elastic_vmm_grow(gctx, k_grow_pages);
     SEPPIA_TEST_EQ(ledger.probe(device).value().account.owned_bytes, expected_owned);
     for (const auto& table : tables) SEPPIA_TEST_EQ(table.live_slots, bank.floor_slots);
@@ -372,7 +372,7 @@ void test_vmm_transfer_rollback(const GpuContext& ctx) {
     verify();
     const auto xfer_acc = ledger.probe(device).value().account;
     const auto xfer_cap = std::max(xfer_acc.owned_bytes, xfer_acc.observed_used_bytes) + g;
-    mem::Budget cap(ledger, {{device, 0, xfer_cap}});
+    mem::CeilingScope cap(ledger, {{device, 0, xfer_cap}});
     targets[1] = {.bytes = g, .cold = g};
     targets[2] = {.bytes = g, .cold = g};
     SEPPIA_TEST_THROWS(cuda::transfer_vmm(heaps, targets, pool), mem::Exhausted);
@@ -400,7 +400,7 @@ void test_vmm_transfer_zero_cold_succeeds_below_floor(const GpuContext& ctx) {
     const auto inspected = ledger.probe(device).value().account;
     const std::size_t owned_before = inspected.owned_bytes;
     const std::size_t impossible_floor = inspected.free_bytes + g;
-    mem::Budget below_floor(ledger, {{device, impossible_floor, {}}});
+    mem::CeilingScope below_floor(ledger, {{device, impossible_floor, {}}});
 
     std::array<cuda::Heap*, 2> heaps{&donor, &recipient};
     std::vector<cuda::VmmChunk> pool;
@@ -1396,7 +1396,7 @@ void test_transition_faults_bind_experts_and_warm_reservoir(GpuContext& ctx) {
         const std::size_t zero_new_cap =
             std::max(gpu_snap->account.owned_bytes, gpu_snap->account.observed_used_bytes);
         {
-            const mem::Budget zero_new_vram(
+            const mem::CeilingScope zero_new_vram(
                 ledger, {{k_gpu, gpu_snap->account.free_bytes, zero_new_cap}});
             std::uint32_t grow_remap_calls = 0;
             models::ElasticVmmContext gctx{

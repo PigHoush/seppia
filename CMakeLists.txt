@@ -278,28 +278,27 @@ seppia_static_library(seppia_weights_io
 seppia_link(seppia_weights_io PUBLIC seppia_core)
 seppia_link(seppia_weights_io PRIVATE $<BUILD_INTERFACE:nlohmann_json::nlohmann_json>)
 
-seppia_static_library(seppia_mem_core
+seppia_static_library(seppia_mem
   src/mem/admission.cpp
+  src/mem/experts.cpp
+  src/mem/graph_cost.cpp
+  src/mem/plan.cpp
   src/mem/profile.cpp
+  src/mem/solver.cpp
 )
-seppia_link(seppia_mem_core PUBLIC seppia_core seppia_weights_io)
+seppia_link(seppia_mem PUBLIC seppia_core seppia_weights_io)
+seppia_link(seppia_mem PRIVATE $<BUILD_INTERFACE:nlohmann_json::nlohmann_json>)
 if(SEPPIA_HAS_SM120A_ENABLED)
-  target_compile_definitions(seppia_mem_core PRIVATE ${_seppia_120_defs})
+  target_compile_definitions(seppia_mem PRIVATE ${_seppia_120_defs})
 endif()
 
 seppia_static_library(seppia_nn_dispatch
   src/nn/dispatch.cpp
 )
-seppia_link(seppia_nn_dispatch PUBLIC seppia_weights_io seppia_mem_core)
+seppia_link(seppia_nn_dispatch PUBLIC seppia_weights_io seppia_mem)
 if(SEPPIA_HAS_SM120A_ENABLED)
   target_compile_definitions(seppia_nn_dispatch PUBLIC ${_seppia_120_defs})
 endif()
-
-seppia_static_library(seppia_mem_plan
-  src/mem/plan.cpp
-  src/mem/solver.cpp
-)
-seppia_link(seppia_mem_plan PUBLIC seppia_mem_core)
 
 seppia_static_library(seppia_tier_host
   src/tier/chunked_slab.cpp
@@ -375,7 +374,7 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$")
   set_source_files_properties(src/models/common/spill/quant_avx2.cpp   PROPERTIES COMPILE_OPTIONS "${_sep_avx2_flags}")
   set_source_files_properties(src/models/common/spill/avx2_vnni.cpp    PROPERTIES COMPILE_OPTIONS "${_sep_avx2_vnni_flags}")
 endif()
-target_link_libraries(seppia_models_common_host PUBLIC seppia_core seppia_mem_plan seppia_lora_host seppia_weights_io seppia_text seppia_vision_cpu)
+target_link_libraries(seppia_models_common_host PUBLIC seppia_core seppia_mem seppia_lora_host seppia_weights_io seppia_text seppia_vision_cpu)
 target_link_libraries(seppia_models_common_host PRIVATE nlohmann_json::nlohmann_json)
 
 set(_seppia_spec_cpu_sources
@@ -386,7 +385,7 @@ set(_seppia_spec_cpu_sources
   src/spec/suffix_hybrid.cpp
 )
 seppia_static_library(seppia_spec_cpu ${_seppia_spec_cpu_sources})
-target_link_libraries(seppia_spec_cpu PUBLIC seppia_core seppia_mem_plan seppia_weights_io seppia_nn_dispatch)
+target_link_libraries(seppia_spec_cpu PUBLIC seppia_core seppia_mem seppia_weights_io seppia_nn_dispatch)
 target_link_libraries(seppia_spec_cpu PRIVATE nlohmann_json::nlohmann_json)
 
 seppia_static_library(seppia_model_inkling2_host
@@ -394,7 +393,7 @@ seppia_static_library(seppia_model_inkling2_host
   src/models/inkling2/probe.cpp
   src/models/inkling2/prompt.cpp
 )
-target_link_libraries(seppia_model_inkling2_host PUBLIC seppia_core seppia_mem_plan seppia_weights_io seppia_text seppia_lora_host)
+target_link_libraries(seppia_model_inkling2_host PUBLIC seppia_core seppia_mem seppia_weights_io seppia_text seppia_lora_host)
 target_link_libraries(seppia_model_inkling2_host PRIVATE seppia_models_common_host seppia_spec_cpu nlohmann_json::nlohmann_json)
 
 seppia_static_library(seppia_model_qwen35_host
@@ -402,7 +401,7 @@ seppia_static_library(seppia_model_qwen35_host
   src/models/qwen35/probe.cpp
   src/models/qwen35/prompt.cpp
 )
-target_link_libraries(seppia_model_qwen35_host PUBLIC seppia_core seppia_mem_plan seppia_weights_io seppia_text)
+target_link_libraries(seppia_model_qwen35_host PUBLIC seppia_core seppia_mem seppia_weights_io seppia_text)
 target_link_libraries(seppia_model_qwen35_host PRIVATE seppia_models_common_host seppia_spec_cpu nlohmann_json::nlohmann_json)
 
 seppia_static_library(seppia_model_qwen4_host
@@ -411,7 +410,7 @@ seppia_static_library(seppia_model_qwen4_host
   src/models/qwen4/probe.cpp
   src/models/qwen4/prompt.cpp
 )
-target_link_libraries(seppia_model_qwen4_host PUBLIC seppia_core seppia_mem_plan seppia_weights_io seppia_text)
+target_link_libraries(seppia_model_qwen4_host PUBLIC seppia_core seppia_mem seppia_weights_io seppia_text)
 target_link_libraries(seppia_model_qwen4_host PRIVATE seppia_models_common_host seppia_spec_cpu nlohmann_json::nlohmann_json)
 
 seppia_static_library(seppia_model_deepseek_host
@@ -428,7 +427,7 @@ seppia_static_library(seppia_model_nemochonk_host
   src/models/nemochonk/probe.cpp
   src/models/nemochonk/prompt.cpp
 )
-target_link_libraries(seppia_model_nemochonk_host PUBLIC seppia_core seppia_mem_plan seppia_weights_io seppia_text)
+target_link_libraries(seppia_model_nemochonk_host PUBLIC seppia_core seppia_mem seppia_weights_io seppia_text)
 target_link_libraries(seppia_model_nemochonk_host PRIVATE seppia_models_common_host seppia_spec_cpu nlohmann_json::nlohmann_json)
 
 seppia_static_library(seppia_model_muse_glimmer_host
@@ -436,7 +435,7 @@ seppia_static_library(seppia_model_muse_glimmer_host
   src/models/muse_glimmer/probe.cpp
   src/models/muse_glimmer/prompt.cpp
 )
-target_link_libraries(seppia_model_muse_glimmer_host PUBLIC seppia_core seppia_mem_plan seppia_weights_io seppia_text)
+target_link_libraries(seppia_model_muse_glimmer_host PUBLIC seppia_core seppia_mem seppia_weights_io seppia_text)
 target_link_libraries(seppia_model_muse_glimmer_host PRIVATE seppia_models_common_host seppia_spec_cpu nlohmann_json::nlohmann_json)
 
 set(SEPPIA_RUNTIME_FAMILIES inkling2 qwen4 qwen35 deepseek nemochonk muse_glimmer)
@@ -487,7 +486,7 @@ seppia_static_library(seppia_engine_host
 )
 seppia_link(seppia_engine_host PUBLIC
   seppia_core
-  seppia_mem_plan
+  seppia_mem
   seppia_tier_host
   seppia_models_common_host
   seppia_spec_cpu
@@ -581,7 +580,6 @@ seppia_static_library(seppia_cli_cpu
   src/cli/logits_eval.cpp
   src/cli/models_preset.cpp
   src/cli/opencode.cpp
-  src/cli/plan_format.cpp
   src/cli/ppl_eval.cpp
   src/cli/sampling_defaults.cpp
   src/cli/serve_args.cpp
@@ -617,7 +615,7 @@ if(SEPPIA_ENABLE_CUDA)
     src/cuda/uploader.cpp
     src/cuda/vmm.cpp
   )
-  seppia_link(seppia_cuda PUBLIC seppia_core seppia_mem_core seppia_nvml ${_seppia_cudart_target})
+  seppia_link(seppia_cuda PUBLIC seppia_core seppia_mem seppia_nvml ${_seppia_cudart_target})
   target_compile_definitions(seppia_cuda PUBLIC SEPPIA_HAS_CUDA=1)
   if(SEPPIA_HAS_SM120A_ENABLED)
     get_target_property(_cuda_type seppia_cuda TYPE)
@@ -1133,8 +1131,7 @@ target_link_libraries(seppia_sdk INTERFACE
   seppia_headers
   seppia_core
   seppia_weights_io
-  seppia_mem_core
-  seppia_mem_plan
+  seppia_mem
   seppia_tier_host
 )
 add_library(seppia::sdk ALIAS seppia_sdk)
@@ -1146,8 +1143,7 @@ if(NOT SEPPIA_STATIC_CRT)
     seppia_sdk
     seppia_core
     seppia_weights_io
-    seppia_mem_core
-    seppia_mem_plan
+    seppia_mem
     seppia_tier_host
     seppia_third_party_spdlog
     EXPORT SeppiaTargets
@@ -1199,7 +1195,7 @@ if(SEPPIA_BUILD_TESTS)
       COMMAND "${SEPPIA_PYTHON_EXECUTABLE}" scripts/prove_memory_layout.py
               --cbmc "${SEPPIA_CBMC_EXECUTABLE}"
       WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
-      SOURCES tests/formal/memory_cost.cpp include/seppia/mem.h
+      SOURCES tests/formal/memory_cost.cpp include/seppia/memory_cost.h
       VERBATIM)
   endif()
   if(SEPPIA_ENABLE_CUDA)
@@ -1220,7 +1216,7 @@ if(SEPPIA_BUILD_TESTS)
 
   include("${CMAKE_CURRENT_LIST_DIR}/cmake/SeppiaTargets.cmake")
 
-  seppia_add_test(cpu mem_admission tests/cpu/mem/admission.cpp seppia_mem_core MT)
+  seppia_add_test(cpu mem_admission tests/cpu/mem/admission.cpp seppia_mem MT)
   seppia_add_test(cpu sdk_headers_abi tests/cpu/core/sdk_headers_abi.cpp seppia::sdk)
   seppia_add_test(cpu core_dma_batch_alias tests/cpu/core/dma_batch_alias.cpp seppia_core MT)
   seppia_add_test(cpu cuda_nvml_fault tests/cpu/cuda/nvml_fault.cpp seppia_nvml MT)
@@ -1238,32 +1234,32 @@ if(SEPPIA_BUILD_TESTS)
   seppia_add_test(cpu core_os_net tests/cpu/core/os_net.cpp seppia_core MT)
   seppia_add_test(cpu core_url tests/cpu/core/url.cpp seppia_contract_runtime seppia_serve seppia_models_common_host httplib::httplib nlohmann_json::nlohmann_json MT)
   seppia_add_test(cpu weights_policy tests/cpu/weights/policy.cpp seppia_weights_io)
-  seppia_add_test(cpu mem_fit tests/cpu/mem/fit.cpp seppia_mem_plan)
-  seppia_add_test(cpu mem_placement tests/cpu/mem/placement.cpp seppia_mem_plan)
-  seppia_add_test(cpu ledger_origins tests/cpu/mem/frontier.cpp seppia_mem_plan)
+  seppia_add_test(cpu mem_fit tests/cpu/mem/fit.cpp seppia_mem)
+  seppia_add_test(cpu mem_placement tests/cpu/mem/placement.cpp seppia_mem)
+  seppia_add_test(cpu ledger_origins tests/cpu/mem/frontier.cpp seppia_mem)
   seppia_add_test(cpu placement_frontier
     COMMAND "${SEPPIA_PYTHON_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tests/cpu/mem/frontier.py"
             "$<TARGET_FILE:test_ledger_origins>"
     TIMEOUT 360)
-  seppia_add_test(cpu mem_profile tests/cpu/mem/profile.cpp seppia_mem_plan)
-  seppia_add_test(cpu mem_kv_mapping tests/cpu/mem/kv_mapping.cpp seppia_mem_plan seppia_engine_host)
-  seppia_add_test(cpu mem_host_kv_budget_matrix tests/cpu/mem/host_kv_budget_matrix.cpp seppia_cli_cpu seppia_mem_plan nlohmann_json::nlohmann_json MT)
-  seppia_add_test(cpu mem_wsl2_wddm_matrix tests/cpu/mem/wsl2_wddm_matrix.cpp seppia_engine_host seppia_mem_plan)
-  seppia_add_test(cpu mem_ple_pin_priority tests/cpu/mem/ple_pin_priority.cpp seppia_mem_plan seppia_engine_host seppia_models_common_host seppia_models_registry_host seppia_model_qwen4_host)
-  seppia_add_test(cpu mem_memory_plan tests/cpu/mem/memory_plan.cpp seppia_cli_cpu seppia_mem_plan seppia_engine_host seppia_models_common_host seppia_models_registry_host ${seppia_family_hosts} seppia_text nlohmann_json::nlohmann_json MT)
-  seppia_add_test(cpu mem_mla_paged_plan tests/cpu/mem/mla_paged_plan.cpp seppia_mem_plan seppia_models_common_host seppia_models_registry_host ${seppia_family_hosts} seppia_text nlohmann_json::nlohmann_json)
+  seppia_add_test(cpu mem_profile tests/cpu/mem/profile.cpp seppia_mem)
+  seppia_add_test(cpu mem_kv_mapping tests/cpu/mem/kv_mapping.cpp seppia_mem seppia_engine_host)
+  seppia_add_test(cpu mem_host_kv_budget_matrix tests/cpu/mem/host_kv_budget_matrix.cpp seppia_cli_cpu seppia_mem nlohmann_json::nlohmann_json MT)
+  seppia_add_test(cpu mem_wsl2_wddm_matrix tests/cpu/mem/wsl2_wddm_matrix.cpp seppia_engine_host seppia_mem)
+  seppia_add_test(cpu mem_ple_pin_priority tests/cpu/mem/ple_pin_priority.cpp seppia_mem seppia_engine_host seppia_models_common_host seppia_models_registry_host seppia_model_qwen4_host)
+  seppia_add_test(cpu mem_memory_plan tests/cpu/mem/memory_plan.cpp seppia_cli_cpu seppia_mem seppia_engine_host seppia_models_common_host seppia_models_registry_host ${seppia_family_hosts} seppia_text nlohmann_json::nlohmann_json MT)
+  seppia_add_test(cpu mem_mla_paged_plan tests/cpu/mem/mla_paged_plan.cpp seppia_mem seppia_models_common_host seppia_models_registry_host ${seppia_family_hosts} seppia_text nlohmann_json::nlohmann_json)
   seppia_add_test(cpu mem_admission_regressions tests/cpu/mem/admission_regressions.cpp
-                  seppia_cli_cpu seppia_mem_plan seppia_engine_host seppia_models_common_host seppia_models_registry_host
+                  seppia_cli_cpu seppia_mem seppia_engine_host seppia_models_common_host seppia_models_registry_host
                   ${seppia_family_hosts} seppia_text nlohmann_json::nlohmann_json)
   seppia_add_test(cpu models_vision_request tests/cpu/models/vision_request.cpp
-                  seppia_models_common_host seppia_models_registry_host seppia_mem_plan)
+                  seppia_models_common_host seppia_models_registry_host seppia_mem)
   if(SEPPIA_ENABLE_CUDA)
     set(_seppia_rm_models_common seppia_models_common seppia_spec_gpu)
   else()
     set(_seppia_rm_models_common seppia_models_common_host seppia_spec_cpu)
   endif()
   seppia_add_test(cpu release_matrix tests/cpu/mem/release_matrix.cpp
-    seppia_mem_plan seppia_engine_host ${_seppia_rm_models_common}
+    seppia_mem seppia_engine_host ${_seppia_rm_models_common}
     seppia_models_registry_host ${seppia_family_hosts}
     seppia_text nlohmann_json::nlohmann_json TIMEOUT 600)
   seppia_add_test(cpu expert_tier_policy tests/cpu/models/expert_tier_policy.cpp seppia_models_common_host seppia_core MT)
@@ -1314,7 +1310,7 @@ if(SEPPIA_BUILD_TESTS)
   )
 
   seppia_add_test(cpu models_registry tests/cpu/models/registry.cpp seppia_models_registry_host seppia_models_common_host seppia_model_deepseek_host)
-  seppia_add_test(cpu models_common_contracts tests/cpu/models/common_contracts.cpp seppia_models_common_host seppia_mem_plan seppia_lora_host seppia_core)
+  seppia_add_test(cpu models_common_contracts tests/cpu/models/common_contracts.cpp seppia_models_common_host seppia_mem seppia_lora_host seppia_core)
   if(SEPPIA_ENABLE_CUDA)
     seppia_add_test(cpu spec_draft_contracts tests/cpu/spec/draft_contracts.cpp seppia_spec_gpu seppia_models_common_host seppia_core)
   else()
@@ -1324,28 +1320,28 @@ if(SEPPIA_BUILD_TESTS)
                   seppia_test_family_laws_cpu seppia_test_synthetic seppia_serve
                   seppia_models_registry_host ${seppia_family_hosts}
                   httplib::httplib nlohmann_json::nlohmann_json)
-  seppia_add_test(cpu models_footprint_conservation tests/cpu/models/footprint_conservation.cpp seppia_models_registry_host seppia_models_common_host seppia_mem_plan nlohmann_json::nlohmann_json TIMEOUT 360)
-  seppia_add_test(cpu models_real_repo_layouts tests/cpu/models/real_repo_layouts.cpp seppia_cli_cpu seppia_mem_plan seppia_engine_host seppia_models_registry_host seppia_models_common_host seppia_text nlohmann_json::nlohmann_json MT)
-  seppia_add_test(cpu models_plan_live_sidecar_parity tests/cpu/models/plan_live_sidecar_parity.cpp seppia_cli_cpu seppia_mem_plan seppia_engine_host seppia_models_registry_host seppia_models_common_host seppia_model_deepseek_host seppia_text nlohmann_json::nlohmann_json)
+  seppia_add_test(cpu models_footprint_conservation tests/cpu/models/footprint_conservation.cpp seppia_models_registry_host seppia_models_common_host seppia_mem nlohmann_json::nlohmann_json TIMEOUT 360)
+  seppia_add_test(cpu models_real_repo_layouts tests/cpu/models/real_repo_layouts.cpp seppia_cli_cpu seppia_mem seppia_engine_host seppia_models_registry_host seppia_models_common_host seppia_text nlohmann_json::nlohmann_json MT)
+  seppia_add_test(cpu models_plan_live_sidecar_parity tests/cpu/models/plan_live_sidecar_parity.cpp seppia_cli_cpu seppia_mem seppia_engine_host seppia_models_registry_host seppia_models_common_host seppia_model_deepseek_host seppia_text nlohmann_json::nlohmann_json)
   seppia_add_test(cpu lora_adapters tests/cpu/lora/lora.cpp seppia_lora_host)
-  seppia_add_test(cpu models_qwen35 tests/cpu/models/qwen35.cpp seppia_model_qwen35_host seppia_models_registry_host seppia_models_common_host seppia_mem_plan)
-  seppia_add_test(cpu models_qwen4 tests/cpu/models/qwen4.cpp seppia_model_qwen4_host seppia_models_registry_host seppia_models_common_host seppia_mem_plan MT)
+  seppia_add_test(cpu models_qwen35 tests/cpu/models/qwen35.cpp seppia_model_qwen35_host seppia_models_registry_host seppia_models_common_host seppia_mem)
+  seppia_add_test(cpu models_qwen4 tests/cpu/models/qwen4.cpp seppia_model_qwen4_host seppia_models_registry_host seppia_models_common_host seppia_mem MT)
   seppia_add_test(cpu models_qwen4_ple tests/cpu/models/qwen4_ple.cpp seppia_model_qwen4_host seppia_models_common_host MT)
-  seppia_add_test(cpu models_nemochonk tests/cpu/models/nemochonk.cpp seppia_model_nemochonk_host seppia_models_registry_host seppia_models_common_host seppia_mem_plan seppia_text seppia_vision_cpu nlohmann_json::nlohmann_json MT)
-  seppia_add_test(cpu models_muse_glimmer tests/cpu/models/muse_glimmer.cpp seppia_model_muse_glimmer_host seppia_models_registry_host seppia_models_common_host seppia_mem_plan seppia_text nlohmann_json::nlohmann_json MT)
-  seppia_add_test(cpu models_deepseek_probe tests/cpu/models/deepseek_probe.cpp seppia_model_deepseek_host seppia_models_registry_host seppia_models_common_host seppia_mem_plan seppia_text seppia_vision_cpu nlohmann_json::nlohmann_json)
+  seppia_add_test(cpu models_nemochonk tests/cpu/models/nemochonk.cpp seppia_model_nemochonk_host seppia_models_registry_host seppia_models_common_host seppia_mem seppia_text seppia_vision_cpu nlohmann_json::nlohmann_json MT)
+  seppia_add_test(cpu models_muse_glimmer tests/cpu/models/muse_glimmer.cpp seppia_model_muse_glimmer_host seppia_models_registry_host seppia_models_common_host seppia_mem seppia_text nlohmann_json::nlohmann_json MT)
+  seppia_add_test(cpu models_deepseek_probe tests/cpu/models/deepseek_probe.cpp seppia_model_deepseek_host seppia_models_registry_host seppia_models_common_host seppia_mem seppia_text seppia_vision_cpu nlohmann_json::nlohmann_json)
   seppia_add_test(cpu models_deepseek_engram tests/cpu/models/deepseek_engram.cpp seppia_model_deepseek_host seppia_models_common_host seppia_text MT)
   seppia_add_test(cpu models_logprob_capture tests/cpu/models/logprob_capture.cpp seppia_models_common_host)
   if(SEPPIA_ENABLE_CUDA)
     seppia_add_test(l0 models_logprob_capture_l0 tests/l0/models_logprob_capture.cpp seppia_models_common seppia_cuda SANITIZER_KERNEL)
   endif()
   if(SEPPIA_ENABLE_CUDA)
-    seppia_add_test(cpu dispatch_matrix tests/cpu/nn/dispatch_matrix.cpp seppia_nn seppia_mem_plan)
+    seppia_add_test(cpu dispatch_matrix tests/cpu/nn/dispatch_matrix.cpp seppia_nn seppia_mem)
     seppia_add_test(cpu spec_dflash2 tests/cpu/spec/dflash2.cpp seppia_spec_gpu seppia_models_common MT)
     seppia_add_test(cpu nn_ctx tests/cpu/nn/ctx.cpp seppia_nn)
     seppia_add_test(cpu nn_ctx_exactness_invariants tests/cpu/nn/ctx_exactness_invariants.cpp seppia_nn)
   else()
-    seppia_add_test(cpu dispatch_matrix tests/cpu/nn/dispatch_matrix.cpp seppia_nn_dispatch seppia_mem_plan)
+    seppia_add_test(cpu dispatch_matrix tests/cpu/nn/dispatch_matrix.cpp seppia_nn_dispatch seppia_mem)
     seppia_add_test(cpu spec_dflash2 tests/cpu/spec/dflash2.cpp seppia_spec_cpu seppia_models_common_host MT)
     seppia_add_test(cpu nn_ctx tests/cpu/nn/ctx.cpp seppia_nn_dispatch)
     seppia_add_test(cpu nn_ctx_exactness_invariants tests/cpu/nn/ctx_exactness_invariants.cpp seppia_nn_dispatch)
@@ -1353,7 +1349,7 @@ if(SEPPIA_BUILD_TESTS)
   seppia_add_test(cpu text_pyjson tests/cpu/text/pyjson.cpp seppia_text)
   seppia_add_test(cpu text_tokenizer tests/cpu/text/tokenizer.cpp seppia_text seppia_model_inkling2_host seppia_model_deepseek_host MT)
   seppia_add_test(cpu text_jinja_tokenizer_dos tests/cpu/text/jinja_tokenizer_dos.cpp
-                  seppia_cli_cpu seppia_mem_plan seppia_engine_host seppia_models_registry_host seppia_models_common_host
+                  seppia_cli_cpu seppia_mem seppia_engine_host seppia_models_registry_host seppia_models_common_host
                   seppia_model_qwen4_host seppia_model_inkling2_host seppia_serve seppia_text seppia_core
                   nlohmann_json::nlohmann_json)
   seppia_add_test(cpu text_tekken tests/cpu/text/tekken.cpp seppia_text nlohmann_json::nlohmann_json)
@@ -1370,7 +1366,7 @@ if(SEPPIA_BUILD_TESTS)
   seppia_add_test(cpu engine_grammar_async tests/cpu/engine/grammar_async.cpp
                   seppia_engine_host seppia_text seppia_model_qwen4_host nlohmann_json::nlohmann_json MT)
   seppia_add_test(cpu seppia_vopr tests/cpu/engine/seppia_vopr.cpp
-                  seppia_contract_runtime seppia_engine_host seppia_tier_host seppia_mem_plan
+                  seppia_contract_runtime seppia_engine_host seppia_tier_host seppia_mem
                   seppia_lora_host seppia_models_common_host MT)
   target_compile_definitions(test_seppia_vopr PRIVATE SEPPIA_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
   seppia_add_test(cpu seppia_vopr_mt tests/cpu/engine/seppia_vopr_mt.cpp
@@ -1380,13 +1376,13 @@ if(SEPPIA_BUILD_TESTS)
                   seppia_contract_runtime seppia_serve seppia_engine_host seppia_tier_host
                   seppia_model_qwen4_host seppia_models_common_host MT)
   seppia_add_test(cpu elastic_vmm_invariants tests/cpu/models/elastic_vmm_invariants.cpp
-                  seppia_mem_plan seppia_engine_host seppia_models_common_host seppia_tier_host MT TIMEOUT 180)
+                  seppia_mem seppia_engine_host seppia_models_common_host seppia_tier_host MT TIMEOUT 180)
   seppia_add_test(cpu planner_properties tests/cpu/mem/planner_properties.cpp
-                  seppia_cli_cpu seppia_mem_plan seppia_engine_host seppia_models_common_host
+                  seppia_cli_cpu seppia_mem seppia_engine_host seppia_models_common_host
                   seppia_models_registry_host ${seppia_family_hosts}
                   seppia_text nlohmann_json::nlohmann_json MT TIMEOUT 360 PROCESSORS 4)
   seppia_add_test(cpu mem_headroom_invariants tests/cpu/mem/headroom_invariants.cpp
-                  seppia_mem_plan seppia_engine_host seppia_models_common_host
+                  seppia_mem seppia_engine_host seppia_models_common_host
                   seppia_models_registry_host ${seppia_family_hosts}
                   seppia_text nlohmann_json::nlohmann_json)
   seppia_add_test(cpu planner_exhaustive
@@ -1412,24 +1408,24 @@ if(SEPPIA_BUILD_TESTS)
   target_include_directories(test_serve_i18n PRIVATE "${CMAKE_BINARY_DIR}/generated")
   seppia_add_test(cpu concurrency tests/cpu/engine/concurrency.cpp seppia_contract_runtime seppia_serve seppia_tier_host seppia_models_common_host seppia_model_inkling2_host seppia_model_qwen4_host seppia_model_deepseek_host httplib::httplib nlohmann_json::nlohmann_json MT TIMEOUT 180)
   seppia_add_test(cpu quant_concurrency tests/cpu/weights/quant_concurrency.cpp seppia_models_common_host MT)
-  seppia_add_test(cpu weights_quant_contract tests/cpu/weights/quant_contract.cpp seppia_mem_plan seppia_weights_io seppia_core)
+  seppia_add_test(cpu weights_quant_contract tests/cpu/weights/quant_contract.cpp seppia_mem seppia_weights_io seppia_core)
   seppia_add_test(cpu stack_headroom tests/cpu/core/stack_headroom.cpp seppia_cli_cpu seppia_serve seppia_engine_host seppia_model_inkling2_host seppia_model_qwen4_host seppia_model_deepseek_host seppia_models_common_host seppia_text nlohmann_json::nlohmann_json MT)
   seppia_add_test(cpu fuzz_corpus_replay tests/fuzz/fuzz_corpus_replay.cpp seppia_contract_runtime seppia_serve seppia_vision_cpu seppia_tier_host seppia_text seppia_core httplib::httplib nlohmann_json::nlohmann_json MT)
   target_compile_definitions(test_fuzz_corpus_replay PRIVATE SEPPIA_FUZZ_CORPUS_DIR="${PROJECT_SOURCE_DIR}/tests/fuzz/corpus")
   seppia_add_test(cpu cli_bench_suite tests/cpu/cli/bench_suite.cpp seppia_cli_cpu seppia_contract_runtime seppia_engine_host seppia_text nlohmann_json::nlohmann_json)
   seppia_add_test(cpu cli_ppl tests/cpu/cli/ppl.cpp seppia_cli_cpu seppia_core nlohmann_json::nlohmann_json)
-  seppia_add_test(cpu cli_banner tests/cpu/cli/banner.cpp seppia_cli_cpu seppia_mem_plan seppia_engine_host seppia_models_common_host seppia_model_qwen4_host seppia_model_inkling2_host seppia_text nlohmann_json::nlohmann_json)
+  seppia_add_test(cpu cli_banner tests/cpu/cli/banner.cpp seppia_cli_cpu seppia_mem seppia_engine_host seppia_models_common_host seppia_model_qwen4_host seppia_model_inkling2_host seppia_text nlohmann_json::nlohmann_json)
   seppia_add_test(cpu cli_hud tests/cpu/cli/hud.cpp seppia_cli_cpu seppia_core seppia_serve)
   seppia_add_test(cpu cli_flag_contract tests/cpu/cli/flag_contract.cpp seppia_cli_cpu seppia_engine_host seppia_serve seppia_core nlohmann_json::nlohmann_json)
   seppia_add_test(cpu cli_subcommands_contract tests/cpu/cli/subcommands_contract.cpp
-                  seppia_cli_cpu seppia_mem_plan seppia_engine_host seppia_serve seppia_models_registry_host
+                  seppia_cli_cpu seppia_mem seppia_engine_host seppia_serve seppia_models_registry_host
                   seppia_models_common_host ${seppia_family_hosts} seppia_text
                   nlohmann_json::nlohmann_json)
   target_compile_definitions(test_cli_subcommands_contract PRIVATE
     SEPPIA_SOURCE_DIR="${PROJECT_SOURCE_DIR}"
   )
   seppia_add_test(cpu cli_logits_eval tests/cpu/cli/logits_eval.cpp seppia_cli_cpu seppia_core
-                  seppia_mem_plan seppia_engine_host seppia_text nlohmann_json::nlohmann_json MT)
+                  seppia_mem seppia_engine_host seppia_text nlohmann_json::nlohmann_json MT)
 
   add_executable(bench_tokenizer tools/bench_tokenizer.cpp)
   target_include_directories(bench_tokenizer PRIVATE

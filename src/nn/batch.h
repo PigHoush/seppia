@@ -143,25 +143,29 @@ static_assert(std::is_trivially_copyable_v<ElasticCtxBounds>);
 
 constexpr ElasticCtxBounds resolve_elastic_ctx_bounds(const PoolConfig& cfg, int page_tokens,
                                                       int cap_ctx_tokens = 0) {
-    if (page_tokens <= 0 || !math::is_pow2(page_tokens) || cfg.reserved_kv_pages <= 0 ||
-        cfg.initial_kv_pages < 0 || cfg.initial_kv_pages > cfg.reserved_kv_pages ||
-        cfg.checkpoint_tail_pages < 0 || cfg.checkpoint_tail_pages >= cfg.reserved_kv_pages ||
-        cap_ctx_tokens < 0 || cfg.ctx_tokens < 0) {
+    const mem::PoolGeometry& g = cfg.kv;
+    if (page_tokens <= 0 || !math::is_pow2(page_tokens) || g.reserved_pages <= 0 ||
+        g.initial_mapped_pages < 0 || g.initial_mapped_pages > g.reserved_pages ||
+        g.tail_pages < 0 || g.tail_pages >= g.reserved_pages ||
+        cap_ctx_tokens < 0 || g.ctx_tokens < 0) {
         throw std::invalid_argument("invalid KV page geometry");
     }
-    const int total_physical = checked::narrow<int>(checked::mul(cfg.reserved_kv_pages, page_tokens));
-    const int usable_pages = cfg.reserved_kv_pages - cfg.checkpoint_tail_pages;
+    const int total_physical = checked::narrow<int>(checked::mul(g.reserved_pages, page_tokens));
+    const int usable_pages = g.reserved_pages - g.tail_pages;
     const int usable_physical = checked::narrow<int>(checked::mul(usable_pages, page_tokens));
     const int limit = cap_ctx_tokens ? std::min({cap_ctx_tokens, total_physical, usable_physical})
                                      : usable_physical;
-    const int ctx = cfg.ctx_tokens ? cfg.ctx_tokens : limit;
-    const int pages = checked::narrow<int>(
-        checked::add(math::ceil_div(ctx, page_tokens), cfg.checkpoint_tail_pages));
-    if (ctx > limit || (cfg.ctx_tokens && cfg.reserved_kv_pages != pages)) {
+    const int ctx = g.ctx_tokens ? g.ctx_tokens : limit;
+    const int pages =
+        checked::narrow<int>(checked::add(math::ceil_div(ctx, page_tokens), g.tail_pages));
+    if (ctx > limit || (g.ctx_tokens && g.reserved_pages != pages)) {
         throw std::invalid_argument("logical context disagrees with KV reservation");
     }
-    const int initial = cfg.initial_kv_pages ? std::min(pages, cfg.initial_kv_pages) : pages;
-    return {ctx, std::min(ctx, initial * page_tokens), pages, initial};
+    const int initial = g.initial_mapped_pages ? std::min(pages, g.initial_mapped_pages) : pages;
+    const int64_t initial_phys =
+        static_cast<int64_t>(initial) * static_cast<int64_t>(page_tokens);
+    const int initial_ctx = static_cast<int>(std::min<int64_t>(ctx, initial_phys));
+    return {ctx, initial_ctx, pages, initial};
 }
 
 struct SlotSample {

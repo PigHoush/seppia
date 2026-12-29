@@ -60,7 +60,7 @@ void test_elastic_partial_grow_and_reclaim_under_ledger_budget(const GpuContext&
         const std::size_t tight_cap = cur_used + 4 * k_mib;
 
         {
-            mem::Budget cap_budget(
+            mem::CeilingScope cap_budget(
                 ledger, std::vector<mem::Ceiling>{
                             {{mem::ResourceKind::device, 0}, std::size_t{0}, tight_cap}});
             std::uint32_t remap_calls = 0;
@@ -153,7 +153,7 @@ void test_vision_scratch_guard_and_arena_resize_oom_unwind(const GpuContext& ctx
         const std::size_t cur_used =
             std::max(dev_now->account.owned_bytes, dev_now->account.observed_used_bytes);
         {
-            mem::Budget tight(
+            mem::CeilingScope tight(
                 ledger, std::vector<mem::Ceiling>{
                             {{mem::ResourceKind::device, 0}, std::size_t{0},
                              cur_used + (std::size_t{2} << 20)}});

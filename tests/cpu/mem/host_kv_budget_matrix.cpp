@@ -1,7 +1,7 @@
 #include "core/perf.h"
 #include "nn/pruned_head.h"
 #include "seppia/kv.h"
-#include "cli/plan_format.h"
+#include "mem/plan.h"
 #include "mem/plan.h"
 #include "seppia/mem.h"
 #include "test_support.h"
@@ -174,7 +174,7 @@ void verify_matrix_pass(const mem::ModelFootprint& moe_fp, const mem::ModelFootp
         SEPPIA_TEST_CHECK(plan.is_feasible);
 
         if (check_json) {
-            const nlohmann::json j = nlohmann::json::parse(cli::format_plan(plan, true));
+            const nlohmann::json j = nlohmann::json::parse(mem::format_plan(plan, true));
             SEPPIA_TEST_EQ(j.at("host_kv_budget_bytes").get<std::size_t>(),
                            plan.host_kv_budget_bytes);
             SEPPIA_TEST_EQ(j.at("host_kv_disable_reason").get<std::string>(),
@@ -311,7 +311,7 @@ void test_host_kv_budget_matrix() {
         SEPPIA_TEST_EQ(win_plan.host_kv_budget_bytes, std::size_t{0});
         SEPPIA_TEST_EQ(win_plan.host_kv_disable_reason,
                        mem::KvDisableReason::insufficient_free_ram);
-        SEPPIA_TEST_CHECK(cli::format_plan(win_plan, false).find("kv_budget=0.00 GiB (insufficient_free_ram)") !=
+        SEPPIA_TEST_CHECK(mem::format_plan(win_plan, false).find("kv_budget=0.00 GiB (insufficient_free_ram)") !=
                           std::string::npos);
     }
 }

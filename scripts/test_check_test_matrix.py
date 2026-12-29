@@ -55,7 +55,7 @@ def _make_minimal_valid_repo(root: Path) -> None:
         "seppia_add_test(cpu seppia_vopr_mt tests/cpu/engine/seppia_vopr_mt.cpp seppia_core MT)\n"
         "seppia_add_test(cpu soak_7day_virtual_clock tests/cpu/engine/soak_7day_virtual_clock.cpp seppia_core MT)\n"
         "seppia_add_test(cpu fuzz_corpus_replay tests/fuzz/fuzz_corpus_replay.cpp seppia_core MT)\n"
-        "seppia_add_test(cpu weights_quant_contract tests/cpu/weights/quant_contract.cpp seppia_mem_plan MT)\n"
+        "seppia_add_test(cpu weights_quant_contract tests/cpu/weights/quant_contract.cpp seppia_mem MT)\n"
         "seppia_add_test(l0 quant_kernel_contract tests/l0/quant_kernel_contract.cpp seppia_nn SANITIZER_KERNEL)\n"
         "seppia_add_test(cpu family_cpu_contract tests/cpu/models/family_contract.cpp seppia_test_family_laws_cpu)\n"
         "seppia_add_test(l0 family_contract tests/l0/family_contract.cpp seppia_test_family_laws SANITIZER_LIFECYCLE)\n"

@@ -53,7 +53,7 @@ struct LedgerState {
     bool retired_ = false;
     Ledger::ProbeDeviceFn probe_device_ = nullptr;
     std::vector<Ceiling> defaults_;
-    std::vector<Budget*> budgets_;
+    std::vector<CeilingScope*> ceiling_scopes_;
     std::vector<ResourceGate> gates_;
     std::thread::id all_exclusive_owner_{};
     std::size_t all_exclusive_depth_ = 0;
@@ -343,8 +343,8 @@ void LedgerState::sync_ceilings() noexcept {
         auto& account = current.account;
         account.floor_bytes = defaults_[i].floor_bytes;
         account.cap_bytes = defaults_[i].cap_bytes;
-        for (const Budget* budget : budgets_) {
-            for (const auto& ceiling : budget->ceilings_) {
+        for (const CeilingScope* scope : ceiling_scopes_) {
+            for (const auto& ceiling : scope->ceilings_) {
                 if (ceiling.resource != current.resource) continue;
                 account.floor_bytes = std::max(account.floor_bytes, ceiling.floor_bytes);
                 if (ceiling.cap_bytes &&
@@ -356,18 +356,18 @@ void LedgerState::sync_ceilings() noexcept {
     }
 }
 
-Budget::Budget(Ledger& ledger, std::vector<Ceiling> ceilings)
+CeilingScope::CeilingScope(Ledger& ledger, std::vector<Ceiling> ceilings)
     : ledger_(ledger.shared_), ceilings_(std::move(ceilings)) {
     for (const auto& limit : ceilings_) ledger.include(limit.resource);
     std::lock_guard lock(ledger_->mu_);
     ledger_->check_healthy();
-    ledger_->budgets_.push_back(this);
+    ledger_->ceiling_scopes_.push_back(this);
     ledger_->sync_ceilings();
 }
 
-Budget::~Budget() noexcept {
+CeilingScope::~CeilingScope() noexcept {
     std::lock_guard lock(ledger_->mu_);
-    std::erase(ledger_->budgets_, this);
+    std::erase(ledger_->ceiling_scopes_, this);
     ledger_->sync_ceilings();
 }
 

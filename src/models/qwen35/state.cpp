@@ -372,8 +372,8 @@ void Model::reset_gdn_slot(int32_t slot_id, Stream stream) {
 void Model::init_batch_pool(const mem::PoolConfig& cfg) {
     SEPPIA_CHECK(cfg.max_slots >= 1 && cfg.max_slots <= nn::k_max_active_slots,
                  "qwen35::init_batch_pool: max_slots out of range");
-    SEPPIA_CHECK(cfg.reserved_kv_pages >= 1,
-                 "qwen35::init_batch_pool: reserved_kv_pages must be >= 1");
+    SEPPIA_CHECK(cfg.kv.reserved_pages >= 1,
+                 "qwen35::init_batch_pool: reserved_pages must be >= 1");
 
     clear_all_graphs();
     Stream stream = stream_.get();

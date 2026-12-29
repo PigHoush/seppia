@@ -57,8 +57,8 @@ void validate_bound_pool(const models::Model& runtime, const spec::Drafter* draf
     const auto bound = runtime.batch_spec();
     const auto draft = drafter ? drafter->slot_caps() : spec::SlotCaps{};
     const int chunk = runtime.effective_prefill_chunk_tokens();
-    if (bound.max_slots != pool.max_slots || bound.max_kv_pages != pool.reserved_kv_pages ||
-        bound.mapped_kv_pages != pool.initial_kv_pages ||
+    if (bound.max_slots != pool.max_slots || bound.max_kv_pages != pool.kv.reserved_pages ||
+        bound.mapped_kv_pages != pool.kv.initial_mapped_pages ||
         bound.checkpoint_slots != pool.checkpoint_slots ||
         bound.max_spec_verify_rows < pool.max_spec_verify_rows ||
         draft.max_neural_slots < pool.neural_slots || draft.max_suffix_slots < pool.suffix_slots ||
@@ -67,9 +67,9 @@ void validate_bound_pool(const models::Model& runtime, const spec::Drafter* draf
             "bound capacity differs from selected pool: slots=" + std::to_string(bound.max_slots) +
             "/" + std::to_string(pool.max_slots) +
             " reserved_kv=" + std::to_string(bound.max_kv_pages) + "/" +
-            std::to_string(pool.reserved_kv_pages) +
+            std::to_string(pool.kv.reserved_pages) +
             " mapped_kv=" + std::to_string(bound.mapped_kv_pages) + "/" +
-            std::to_string(pool.initial_kv_pages) +
+            std::to_string(pool.kv.initial_mapped_pages) +
             " ckpt=" + std::to_string(bound.checkpoint_slots) + "/" +
             std::to_string(pool.checkpoint_slots) +
             " verify_rows=" + std::to_string(bound.max_spec_verify_rows) + "/" +
@@ -88,20 +88,17 @@ void bind_pool(models::Model& runtime, spec::Drafter* drafter, const mem::PoolCo
         throw std::invalid_argument(reason);
     }
     const auto draft = drafter ? drafter->slot_caps() : spec::SlotCaps{};
-    const int base_pages = math::ceil_div(pool.ctx_tokens, limits.page_tokens);
+    mem::PoolGeometry geom = pool.kv;
+    geom.page_tokens = limits.page_tokens;
     const int tail_pages =
         kv::checkpoint_tail_pages(runtime.kv_format(), pool.checkpoint_slots > 0, limits.page_tokens);
-    const bool valid_reserved =
-        (pool.checkpoint_tail_pages == tail_pages && pool.reserved_kv_pages == base_pages + tail_pages) ||
-        (pool.checkpoint_tail_pages == 0 && pool.reserved_kv_pages == base_pages);
+    const bool tail_allowed = (geom.tail_pages == tail_pages || geom.tail_pages == 0);
     if (pool.max_slots < 1 || pool.max_slots > limits.max_slots ||
         pool.checkpoint_slots < 0 || pool.checkpoint_slots > limits.checkpoint_slots ||
         pool.max_spec_verify_rows < 0 || pool.max_spec_verify_rows > limits.max_spec_verify_rows ||
         pool.neural_slots < 0 || pool.neural_slots > std::min(pool.max_slots, draft.max_neural_slots) ||
         pool.suffix_slots < 0 || pool.suffix_slots > std::min(pool.max_slots, draft.max_suffix_slots) ||
-        pool.ctx_tokens < 1 || pool.prefill_chunk_tokens < 1 ||
-        pool.initial_kv_pages < 1 || pool.initial_kv_pages > pool.reserved_kv_pages ||
-        !valid_reserved) {
+        pool.prefill_chunk_tokens < 1 || !tail_allowed || !geom.is_valid()) {
         throw std::logic_error("selected pool exceeds owner capacity");
     }
     runtime.init_batch_pool(pool);

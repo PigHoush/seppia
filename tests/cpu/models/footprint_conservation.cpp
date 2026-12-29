@@ -647,7 +647,7 @@ void check_resident(const mem::ModelFootprint& fp, const mem::DeviceSnapshot& de
                     const mem::MemoryPlan& plan, PageCost kv_cost) {
     require_feasible(plan);
     SEPPIA_TEST_EQ(plan.cards.size(), 1u);
-    SEPPIA_TEST_EQ(plan.fitted_ctx_tokens, req.ctx.tokens);
+    SEPPIA_TEST_EQ(plan.pool.kv.ctx_tokens, req.ctx.tokens);
     SEPPIA_TEST_EQ(plan.resolved_kv_format, req.kv_format);
     SEPPIA_TEST_EQ(plan.is_embed_host, req.is_embed_host.value());
     SEPPIA_TEST_EQ(plan.ple_host_ram_bytes, fp.aux_mmap_bytes);
@@ -665,8 +665,8 @@ void check_resident(const mem::ModelFootprint& fp, const mem::DeviceSnapshot& de
     const int tail_pages = kv::checkpoint_tail_pages(
         req.kv_format, fp.format_has_slot_checkpoints(req.kv_format), kv_cost.tokens);
     const int pages = (req.ctx.tokens - 1) / kv_cost.tokens + 1 + tail_pages;
-    SEPPIA_TEST_EQ(plan.kv_reserved_pages, pages);
-    SEPPIA_TEST_EQ(plan.kv_initial_mapped_pages, pages);
+    SEPPIA_TEST_EQ(plan.pool.kv.reserved_pages, pages);
+    SEPPIA_TEST_EQ(plan.pool.kv.initial_mapped_pages, pages);
     SEPPIA_TEST_EQ(alloc.kv_reserved_bytes,
                    static_cast<std::size_t>(pages) * kv_cost.bytes + kv_cost.fixed);
     SEPPIA_TEST_EQ(alloc.kv_initial_mapped_bytes, alloc.kv_reserved_bytes);
@@ -727,7 +727,7 @@ void check_budgets(const mem::ModelFootprint& fp, const mem::DeviceSnapshot& dev
             tight.cuda_free_bytes = bytes;
             const auto planned = mem::plan(std::span{&tight, 1u}, host, fp, fit);
             require_feasible(planned);
-            SEPPIA_TEST_EQ(planned.fitted_ctx_tokens, bytes < exact ? 2048 : 2049);
+            SEPPIA_TEST_EQ(planned.pool.kv.ctx_tokens, bytes < exact ? 2048 : 2049);
             SEPPIA_TEST_EQ(planned.cards.front().kv_reserved_bytes,
                            alloc.kv_reserved_bytes - (bytes < exact ? kv_cost.bytes : 0u));
             SEPPIA_TEST_EQ(planned.cards.front().estimated_free_vram_bytes,

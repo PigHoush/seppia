@@ -3,6 +3,8 @@
 #include "core/os.h"
 #include "core/parse.h"
 #include "engine/options.h"
+#include "mem/plan.h"
+#include "models/common/registry.h"
 #include "weights/qcache.h"
 #include "text/grammar.h"
 
@@ -1253,6 +1255,68 @@ void add_flags(ArgParser& ap, PlanFlags& f) {
     add_engine_flags(ap, f.engine);
     ap.section("plan options");
     ap.flag("--json", "emit machine-readable JSON memory plan", &f.as_json);
+}
+
+int run_plan_options(const Options& options, bool as_json, const engine::PlanHardware& hw,
+                     std::ostream& out, std::ostream& err) {
+    try {
+        engine::validate_options(options);
+        if (options.model_path.empty()) {
+            err << "seppia plan: error: MODEL path is required\n";
+            return 2;
+        }
+        if (hw.devices.empty()) {
+            err << "seppia plan: error: no GPU devices detected\n";
+            return 2;
+        }
+        models::DetectedModel detected = models::detect_model(options.model_path);
+        if (!models::has_runtime(detected.family)) {
+            const std::string label = detected.arch_name.empty()
+                                          ? std::string(models::name_of(detected.family))
+                                          : detected.arch_name;
+            err << "seppia plan: error: unsupported model architecture '" << label << "'\n";
+            return 2;
+        }
+        const engine::PlannedMemory selection =
+            engine::plan_model_memory(options, std::move(detected), hw);
+        if (selection.drafter_measurement_deferred) {
+            err << "seppia plan: DFlash2 placement deferred until runtime measurement\n";
+        }
+        const mem::MemoryPlan& plan = selection.plan;
+        out << mem::format_plan(plan, as_json) << "\n";
+        if (!plan.is_feasible) {
+            if (!as_json) err << "seppia plan: infeasible: " << plan.reject_reason << "\n";
+            return 2;
+        }
+        return 0;
+    } catch (const std::exception& e) {
+        err << "seppia plan: error: " << e.what() << "\n";
+        return 2;
+    }
+}
+
+int run_plan(int argc, char** argv, const engine::PlanHardware& hw, std::ostream& out,  // dead-wiring-ok: test-hook
+             std::ostream& err) {
+    PlanFlags flags;
+    ArgParser ap("seppia plan",
+                 "Dry-run GPU/RAM/NVMe memory planner (reads checkpoint headers only).");
+    add_flags(ap, flags);
+    try {
+        ap.parse_or_throw(argc, argv);
+    } catch (const HelpRequested& h) {
+        out << ap.help(h.all);
+        return 0;
+    } catch (const ArgError& e) {
+        err << ap.usage() << "seppia plan: error: " << e.what() << "\n";
+        return 2;
+    }
+    try {
+        const Options opt = build_engine_options(ap, flags.engine);
+        return run_plan_options(opt, flags.as_json, hw, out, err);
+    } catch (const std::exception& e) {
+        err << "seppia plan: error: " << e.what() << "\n";
+        return 2;
+    }
 }
 
 namespace {

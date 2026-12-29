@@ -9,7 +9,7 @@
 #include "spec/gate.h"
 #include "plan_fixtures.h"
 #include "seppia/gpu.h"
-#include "cli/plan_format.h"
+#include "mem/plan.h"
 #include "mem/plan.h"
 #include "seppia/mem.h"
 #include "test_support.h"
@@ -132,9 +132,9 @@ void check_conservation(AuditReport& r, const mem::MemoryPlan& plan,
         b_cons.record(false, std::string(tag) + ": device count mismatch");
         return;
     }
-    bool ok = (plan.fitted_ctx_tokens >= 16) &&
-              (plan.kv_initial_mapped_pages <= plan.kv_reserved_pages) &&
-              (plan.kv_initial_mapped_pages >= 1);
+    bool ok = (plan.pool.kv.ctx_tokens >= 16) &&
+              (plan.pool.kv.initial_mapped_pages <= plan.pool.kv.reserved_pages) &&
+              (plan.pool.kv.initial_mapped_pages >= 1);
 
     const std::size_t pin_cap = mem::probe_host_budget(
         host.mem, host.pinned_bytes, host.pin_limit_bytes, host.pin_headroom_bytes,
@@ -192,20 +192,20 @@ void audit_vram_monotonicity_and_pareto(AuditReport& r) {
                     bool ok = mp.is_feasible;
                     if (ok) {
                         if (mode == mem::CtxMode::fixed || std::abs(cur_res - prev_res) < 1e-6) {
-                            ok = (mp.fitted_ctx_tokens >= prev_ctx) && (cur_res + 1e-9 >= prev_res);
+                            ok = (mp.pool.kv.ctx_tokens >= prev_ctx) && (cur_res + 1e-9 >= prev_res);
                         } else {
-                            ok = !(mp.fitted_ctx_tokens < prev_ctx && cur_res < prev_res);
+                            ok = !(mp.pool.kv.ctx_tokens < prev_ctx && cur_res < prev_res);
                         }
                     }
                     std::ostringstream os;
                     os << fx.name << " mode=" << static_cast<int>(mode) << " vram=" << vram_gib
-                       << "G feas=" << mp.is_feasible << " ctx=" << mp.fitted_ctx_tokens
+                       << "G feas=" << mp.is_feasible << " ctx=" << mp.pool.kv.ctx_tokens
                        << "(prev " << prev_ctx << ") res=" << cur_res << "(prev " << prev_res << ")";
                     b_mono.record(ok, os.str());
                 }
                 if (mp.is_feasible) {
                     prev_feasible = true;
-                    prev_ctx = mp.fitted_ctx_tokens;
+                    prev_ctx = mp.pool.kv.ctx_tokens;
                     prev_res =
                         mem::summarize_residency(mp, fx.cfg.num_layers, fx.cfg.experts).resident_ratio;
                 }
@@ -244,7 +244,7 @@ void audit_elastic_full_spread_and_post_1m_residency(AuditReport& r) {
             if (mp.is_feasible && !mp.has_spilled_experts) {
                 const int el = count_elastic_layers(mp, q4.fp);
                 if (el > 0) {
-                    const auto pj = nlohmann::json::parse(cli::format_plan(mp, true));
+                    const auto pj = nlohmann::json::parse(mem::format_plan(mp, true));
                     const bool json_match = pj.at("elastic_layers").get<int>() == el &&
                                             pj.at("expert_layers").size() == mp.expert_layers.size();
                     std::ostringstream os;
@@ -396,7 +396,7 @@ void audit_elastic_full_spread_and_post_1m_residency(AuditReport& r) {
             bspec.recommended_max_slots = std::min(8, mp.recommended_max_slots);
             bspec.page_tokens = kvf.page_tokens;
             bspec.kv_page_bytes = kvf.bytes_per_page();
-            bspec.max_kv_pages = mp.kv_reserved_pages;
+            bspec.max_kv_pages = mp.pool.kv.reserved_pages;
             bspec.slot_state_bytes = q4.fp.bytes_per_slot_state;
             bspec.checkpoint_slots = 4;
             bspec.checkpoint_bytes = q4.fp.bytes_per_checkpoint;
@@ -406,7 +406,7 @@ void audit_elastic_full_spread_and_post_1m_residency(AuditReport& r) {
             testing::PoolCase pin{};
             pin.spec = bspec;
             pin.requested_max_batch_slots = 3;
-            pin.target_ctx_tokens = mp.fitted_ctx_tokens;
+            pin.target_ctx_tokens = mp.pool.kv.ctx_tokens;
             const auto& card = mp.cards.front();
             pin.free_vram_bytes = dev22.cuda_free_bytes - card.static_weights_bytes -
                                   card.expert_vram_bytes;
@@ -414,7 +414,7 @@ void audit_elastic_full_spread_and_post_1m_residency(AuditReport& r) {
                                      q4.fp.prefill.minimum_bytes + q4.fp.bytes_per_slot_state;
             pin.host_ram_available_bytes = host64.mem.available_bytes;
             pin.kv_grow = true;
-            pin.kv_initial_mapped_pages = mp.kv_initial_mapped_pages;
+            pin.kv_initial_mapped_pages = mp.pool.kv.initial_mapped_pages;
             pin.returned_at_growth = mp.kv_elastic_reclaimable_bytes;
             pin.kv_layout = mp.kv_layout;
             const auto pres = testing::resolve(pin);
@@ -746,7 +746,7 @@ void audit_arch_wddm_multigpu_and_ckpt_ladder(AuditReport& r) {
         const mem::MemoryPlan mp_off =
             mem::plan(std::span(&d_novmm, 1), host64, fp_novmm, req_off);
         check_conservation(r, mp_off, std::span(&d_novmm, 1), host64, fp_novmm, "novmm_grow_off");
-        b_wddm4.record(mp_off.is_feasible && mp_off.kv_initial_mapped_pages == mp_off.kv_reserved_pages,
+        b_wddm4.record(mp_off.is_feasible && mp_off.pool.kv.initial_mapped_pages == mp_off.pool.kv.reserved_pages,
                        "vmm_supported=false kv_grow=off should map full reserved KV");
     }
 
@@ -823,7 +823,7 @@ void audit_arch_wddm_multigpu_and_ckpt_ladder(AuditReport& r) {
         pin.free_vram_bytes = std::size_t{4} << 30;
         pin.host_ram_available_bytes = std::size_t{32} << 30;
         pin.kv_grow = true;
-        pin.kv_initial_mapped_pages = mp.kv_initial_mapped_pages;
+        pin.kv_initial_mapped_pages = mp.pool.kv.initial_mapped_pages;
         const auto pres = testing::resolve(pin);
         std::ostringstream os;
         os << fx->name << " max_batch=1 pool.max_slots=" << pres.max_slots
@@ -857,11 +857,11 @@ void audit_arch_wddm_multigpu_and_ckpt_ladder(AuditReport& r) {
         pin.spec.max_spec_verify_rows = 64;
         pin.spec.spec_verify_row_bytes = 2 * k_mib;
         pin.requested_max_batch_slots = 0;
-        pin.target_ctx_tokens = mp.fitted_ctx_tokens;
+        pin.target_ctx_tokens = mp.pool.kv.ctx_tokens;
         pin.free_vram_bytes = std::size_t{1850} << 20;
         pin.host_ram_available_bytes = std::size_t{32} << 30;
         pin.kv_grow = true;
-        pin.kv_initial_mapped_pages = mp.kv_initial_mapped_pages;
+        pin.kv_initial_mapped_pages = mp.pool.kv.initial_mapped_pages;
         pin.returned_at_growth = mp.kv_elastic_reclaimable_bytes;
         const auto pres = testing::resolve(pin);
         std::ostringstream os;
@@ -1237,7 +1237,7 @@ void audit_dense_boundaries(AuditReport& r) {
                                   mp.cards[0].scratch_and_graph_bytes == scratch &&
                                   mp.cards[0].kv_initial_mapped_bytes == kv_bytes &&
                                   mp.cards[0].estimated_free_vram_bytes == free - live &&
-                                  mp.kv_reserved_pages == pages && mp.fitted_ctx_tokens == ctx;
+                                  mp.pool.kv.reserved_pages == pages && mp.pool.kv.ctx_tokens == ctx;
                             exact.record(ok, ok ? "" : "ctx=" + std::to_string(ctx) +
                                 " path=" + std::to_string(path) + " source=" + std::to_string(source) +
                                 " delta=" + std::to_string(delta) + " " + mp.reject_reason);
@@ -1425,7 +1425,7 @@ void audit_all_families_kv_ctx_feature_matrix(AuditReport& r, bool exhaustive) {
                                 ? !raw.is_feasible &&
                                       raw.reject_reason.find("unified-memory") != std::string::npos
                                 : raw.is_feasible && raw.resolved_kv_format == fmt &&
-                                      raw.fitted_ctx_tokens == 2048,
+                                      raw.pool.kv.ctx_tokens == 2048,
                             tag + " " + raw.reject_reason);
                         std::size_t hits = 0;
                         constexpr std::array<std::size_t, 5> caps{0, 1, 12, 16, 20};
@@ -1474,15 +1474,15 @@ void audit_all_families_kv_ctx_feature_matrix(AuditReport& r, bool exhaustive) {
                                 const int tail_pages = kv::checkpoint_tail_pages(
                                     fmt, p.fp.format_has_slot_checkpoints(fmt), kv.page_tokens);
                                 const int pages =
-                                    (mp.fitted_ctx_tokens + kv.page_tokens - 1) / kv.page_tokens +
+                                    (mp.pool.kv.ctx_tokens + kv.page_tokens - 1) / kv.page_tokens +
                                     tail_pages;
                                 const bool ok =
                                     mp.cards.size() == 1 && mp.resolved_kv_format == fmt &&
                                     mp.vision_mode == expected_vision &&
                                     (req.ctx.mode == mem::CtxMode::fixed
-                                         ? mp.fitted_ctx_tokens == ctx
-                                         : mp.fitted_ctx_tokens <= ctx) &&
-                                    mp.kv_reserved_pages == pages &&
+                                         ? mp.pool.kv.ctx_tokens == ctx
+                                         : mp.pool.kv.ctx_tokens <= ctx) &&
+                                    mp.pool.kv.reserved_pages == pages &&
                                     mp.cards[0].kv_reserved_bytes ==
                                         kv.fixed_bytes +
                                             static_cast<std::size_t>(pages) *
@@ -1562,7 +1562,7 @@ void audit_all_families_kv_ctx_feature_matrix(AuditReport& r, bool exhaustive) {
             prev_slots = mp.cards[0].expert_slots_total;
 
             if (cap_gib == 24) {
-                const auto j = nlohmann::json::parse(cli::format_plan(mp, true));
+                const auto j = nlohmann::json::parse(mem::format_plan(mp, true));
                 const bool schema_ok =
                     j.at("is_feasible").get<bool>() && j.at("cards").size() == 2 &&
                     j.at("cards").at(0).at("vram_floor_bytes").get<std::size_t>() ==

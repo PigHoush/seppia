@@ -181,8 +181,8 @@ void test_bounded_score_scratch_and_1m_elastic_and_kv_resident_plan() {
         });
         const mem::MemoryPlan mp = mem::plan(devs_96g, host_big, plan_fp, req);
         SEPPIA_TEST_CHECK(mp.is_feasible);
-        SEPPIA_TEST_EQ(mp.fitted_ctx_tokens, 1048576);
-        SEPPIA_TEST_CHECK(mp.kv_initial_mapped_pages < mp.kv_reserved_pages);
+        SEPPIA_TEST_EQ(mp.pool.kv.ctx_tokens, 1048576);
+        SEPPIA_TEST_CHECK(mp.pool.kv.initial_mapped_pages < mp.pool.kv.reserved_pages);
         SEPPIA_TEST_CHECK(mp.pool.max_slots >= 4);
     }
 

@@ -14,7 +14,8 @@
 #include "seppia/weights_policy.h"
 
 #include "cli/args.h"
-#include "cli/plan_format.h"
+#include "cli/args.h"
+#include "engine/options.h"
 #include "weights/io/gguf.h"
 #include "core/log.h"
 #include "core/os.h"

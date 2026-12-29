@@ -141,7 +141,7 @@ void verify_plan_and_pool_conservation(const FamilyFixture& fx, std::size_t vram
     bspec.recommended_max_slots = std::min(bspec.max_slots, mp.recommended_max_slots);
     bspec.page_tokens = kvf.page_tokens;
     bspec.kv_page_bytes = kvf.bytes_per_page();
-    bspec.max_kv_pages = mp.kv_reserved_pages;
+    bspec.max_kv_pages = mp.pool.kv.reserved_pages;
     bspec.slot_state_bytes = fx.fp.bytes_per_slot_state;
     bspec.checkpoint_slots = fx.fp.has_slot_checkpoints ? fx.max_checkpoint_slots : 0;
     bspec.checkpoint_bytes = fx.fp.bytes_per_checkpoint;
@@ -156,13 +156,13 @@ void verify_plan_and_pool_conservation(const FamilyFixture& fx, std::size_t vram
     pin.draft_caps.max_suffix_slots = fx.max_suffix_spec_slots;
     pin.draft_caps.neural_slot_bytes = fx.neural_slot_bytes;
     pin.requested_max_batch_slots = max_batch;
-    pin.target_ctx_tokens = mp.fitted_ctx_tokens;
+    pin.target_ctx_tokens = mp.pool.kv.ctx_tokens;
     pin.free_vram_bytes = free_after_weights;
     pin.vram_reserve_bytes = vram_floor;
     pin.host_ram_available_bytes = host.mem.available_bytes;
     pin.kv_grow = kv_grow;
     pin.use_multi_slot_spec = true;
-    pin.kv_initial_mapped_pages = mp.kv_initial_mapped_pages;
+    pin.kv_initial_mapped_pages = mp.pool.kv.initial_mapped_pages;
     pin.returned_at_growth = mp.kv_elastic_reclaimable_bytes;
     pin.kv_layout = mp.kv_layout;
 
@@ -170,9 +170,9 @@ void verify_plan_and_pool_conservation(const FamilyFixture& fx, std::size_t vram
     ++checked_count;
 
     const std::size_t kv_initial_bytes =
-        static_cast<std::size_t>(pres.initial_kv_pages) * kvf.bytes_per_page();
+        static_cast<std::size_t>(pres.kv.initial_mapped_pages) * kvf.bytes_per_page();
     const std::size_t target_kv_bytes =
-        static_cast<std::size_t>(pres.reserved_kv_pages) * kvf.bytes_per_page();
+        static_cast<std::size_t>(pres.kv.reserved_pages) * kvf.bytes_per_page();
     const std::size_t pool_overhead_bytes =
         mem::sat_add(
             mem::sat_add(
@@ -201,7 +201,7 @@ void verify_plan_and_pool_conservation(const FamilyFixture& fx, std::size_t vram
         if (failure_count < 12) {
             std::cerr << "[FAIL #435-conservation] " << fx.name << " " << vram_gib << "GiB fmt="
                       << kv::name_of(mp.resolved_kv_format) << " kv_grow=" << kv_grow
-                      << " batch=" << max_batch << " fitted_ctx=" << mp.fitted_ctx_tokens
+                      << " batch=" << max_batch << " fitted_ctx=" << mp.pool.kv.ctx_tokens
                       << " avail=" << (avail_vram / k_mib) << "MiB"
                       << " kv_init=" << (kv_initial_bytes / k_mib) << "MiB"
                       << " target_kv=" << (target_kv_bytes / k_mib) << "MiB"
@@ -307,9 +307,9 @@ class StrictVmmMockRuntime final : public models::Model {
     void init_batch_pool(const mem::PoolConfig& cfg) override {
         std::lock_guard lk(mu_);
         spec_.max_slots = cfg.max_slots;
-        spec_.max_kv_pages = cfg.reserved_kv_pages;
-        spec_.mapped_kv_pages = cfg.initial_kv_pages;
-        init_pages_ = cfg.initial_kv_pages;
+        spec_.max_kv_pages = cfg.kv.reserved_pages;
+        spec_.mapped_kv_pages = cfg.kv.initial_mapped_pages;
+        init_pages_ = cfg.kv.initial_mapped_pages;
         spec_.checkpoint_slots = cfg.checkpoint_slots;
         slot_state_.assign(static_cast<std::size_t>(cfg.max_slots + cfg.checkpoint_slots), {});
     }
@@ -988,28 +988,28 @@ void test_kv_grow_admits_reserved_ctx_above_initial_floor() {
 
     for (int tokens = 16; tokens <= 8193; ++tokens) {
         mem::PoolConfig cfg{};
-        cfg.reserved_kv_pages = (tokens + 15) / 16;
-        cfg.ctx_tokens = tokens;
-        for (int initial : {1, cfg.reserved_kv_pages}) {
-            cfg.initial_kv_pages = initial;
+        cfg.kv.reserved_pages = (tokens + 15) / 16;
+        cfg.kv.ctx_tokens = tokens;
+        for (int initial : {1, cfg.kv.reserved_pages}) {
+            cfg.kv.initial_mapped_pages = initial;
             const auto b = nn::resolve_elastic_ctx_bounds(cfg, 16);
             SEPPIA_TEST_EQ(b.reserved_ctx_tokens, tokens);
             SEPPIA_TEST_EQ(b.initial_mapped_ctx_tokens, std::min(tokens, initial * 16));
             SEPPIA_TEST_EQ(b.initial_kv_pages, initial);
-            SEPPIA_TEST_EQ(b.reserved_kv_pages, cfg.reserved_kv_pages);
+            SEPPIA_TEST_EQ(b.reserved_kv_pages, cfg.kv.reserved_pages);
         }
-        ++cfg.reserved_kv_pages;
+        ++cfg.kv.reserved_pages;
         SEPPIA_TEST_THROWS((void)nn::resolve_elastic_ctx_bounds(cfg, 16), std::invalid_argument);
     }
     mem::PoolConfig overflow{};
-    overflow.reserved_kv_pages = std::numeric_limits<int>::max();
+    overflow.kv.reserved_pages = std::numeric_limits<int>::max();
     SEPPIA_TEST_THROWS((void)nn::resolve_elastic_ctx_bounds(overflow, 16), std::overflow_error);
 
     for (int cap_ctx : {0, 8193, 131072, 262144, 512000, 1048576}) {
         mem::PoolConfig pcfg{};
         pcfg.max_slots = 1;
-        pcfg.reserved_kv_pages = k_reserved_pages;
-        pcfg.initial_kv_pages = k_floor_pages;
+        pcfg.kv.reserved_pages = k_reserved_pages;
+        pcfg.kv.initial_mapped_pages = k_floor_pages;
         const nn::ElasticCtxBounds b =
             nn::resolve_elastic_ctx_bounds(pcfg, k_page_tokens, cap_ctx);
         const int expected_res =
@@ -1054,7 +1054,7 @@ void test_kv_grow_admits_reserved_ctx_above_initial_floor() {
         bspec.recommended_max_slots = std::min(4, mp.recommended_max_slots);
         bspec.page_tokens = kvf.page_tokens;
         bspec.kv_page_bytes = kvf.bytes_per_page();
-        bspec.max_kv_pages = mp.kv_reserved_pages;
+        bspec.max_kv_pages = mp.pool.kv.reserved_pages;
         bspec.slot_state_bytes = fx.fp.bytes_per_slot_state;
         bspec.checkpoint_slots = fx.fp.has_slot_checkpoints ? fx.max_checkpoint_slots : 0;
         bspec.checkpoint_bytes = fx.fp.bytes_per_checkpoint;
@@ -1064,17 +1064,17 @@ void test_kv_grow_admits_reserved_ctx_above_initial_floor() {
         testing::PoolCase pin{};
         pin.spec = bspec;
         pin.requested_max_batch_slots = 1;
-        pin.target_ctx_tokens = mp.fitted_ctx_tokens;
+        pin.target_ctx_tokens = mp.pool.kv.ctx_tokens;
         pin.free_vram_bytes = free_after;
         pin.vram_reserve_bytes = mp.cards[0].vram_floor_bytes;
         pin.host_ram_available_bytes = host.mem.available_bytes;
         pin.kv_grow = true;
-        pin.kv_initial_mapped_pages = mp.kv_initial_mapped_pages;
+        pin.kv_initial_mapped_pages = mp.pool.kv.initial_mapped_pages;
         pin.returned_at_growth = mp.kv_elastic_reclaimable_bytes;
         pin.kv_layout = mp.kv_layout;
         const auto pres = testing::resolve(pin);
         const nn::ElasticCtxBounds b = nn::resolve_elastic_ctx_bounds(
-            pres, bspec.page_tokens, mp.fitted_ctx_tokens);
+            pres, bspec.page_tokens, mp.pool.kv.ctx_tokens);
         SEPPIA_TEST_CHECK(b.initial_mapped_ctx_tokens <= mem::k_kv_grow_steady_tokens);
         SEPPIA_TEST_CHECK(b.initial_mapped_ctx_tokens < b.reserved_ctx_tokens);
         SEPPIA_TEST_CHECK(b.reserved_ctx_tokens >= 65536);

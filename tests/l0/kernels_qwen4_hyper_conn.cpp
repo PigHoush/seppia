@@ -699,8 +699,8 @@ bool test_exl3_drafter_none_prefill_and_hc_head_parity(const GpuContext& ctx, bo
         const int pages = math::ceil_div(prefill_len + 64, kernels::attn::k_kv_page_tokens);
         mem::PoolConfig pool{};
         pool.max_slots = 1;
-        pool.reserved_kv_pages = pages;
-        pool.initial_kv_pages = pages;
+        pool.kv.reserved_pages = pages;
+        pool.kv.initial_mapped_pages = pages;
         pool.max_spec_verify_rows = 16;
         std::vector<int32_t> page_ids(static_cast<std::size_t>(pages));
         for (int p = 0; p < pages; ++p) page_ids[static_cast<std::size_t>(p)] = p;

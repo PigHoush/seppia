@@ -59,7 +59,7 @@ void check_last_pin_page(std::size_t page) {
     constexpr int k_workers = 8;
     constexpr Resource k_pin{ResourceKind::pin};
     auto& ledger = cuda::memory_ledger();
-    const Budget budget(ledger, {{k_pin, 0, page}});
+    const CeilingScope budget(ledger, {{k_pin, 0, page}});
     std::barrier start(k_workers);
     std::array<std::optional<cuda::MappedHost>, k_workers> mapped;
     std::array<std::optional<cuda::PinnedHost>, k_workers> pinned;
@@ -117,7 +117,7 @@ void check_pin_lifetime() {
     check_last_pin_page(page);
     check(0, 0);
     {
-        const Budget budget(ledger, {{k_ram, 0, 3 * page}, {k_commit, 0, 3 * page},
+        const CeilingScope budget(ledger, {{k_ram, 0, 3 * page}, {k_commit, 0, 3 * page},
                                              {k_pin, 0, 2 * page}});
         auto source = cuda::PinnedHost::unpinned(2 * page + 1);
         check(3, 0);

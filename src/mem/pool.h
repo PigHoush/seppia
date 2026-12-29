@@ -1,5 +1,7 @@
 #pragma once
 
+#include "seppia/memory_cost.h"
+
 #include <array>
 #include <cstddef>
 #include <type_traits>
@@ -56,15 +58,12 @@ constexpr int pick_verify_bucket_rows(int total_rows) noexcept {
 
 struct PoolConfig {
     int max_slots = 1;
-    int reserved_kv_pages = 0;
-    int initial_kv_pages = 0;
+    PoolGeometry kv{};
     int checkpoint_slots = 0;
     int max_spec_verify_rows = 0;
-    int ctx_tokens = 0;
     int neural_slots = 0;
     int suffix_slots = 0;
     int prefill_chunk_tokens = 0;
-    int checkpoint_tail_pages = 0;
 
     constexpr bool operator==(const PoolConfig&) const noexcept = default;
 };

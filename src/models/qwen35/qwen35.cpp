@@ -261,8 +261,10 @@ void Model::ensure_pool_initialized() {
     const int pages = math::ceil_div(std::max(16, cfg_.max_ctx_tokens), pt);
     mem::PoolConfig pool{};
     pool.max_slots = 1;
-    pool.reserved_kv_pages = pages;
-    pool.initial_kv_pages = pages;
+    pool.kv.page_tokens = pt;
+    pool.kv.reserved_pages = pages;
+    pool.kv.initial_mapped_pages = pages;
+    pool.kv.floor_pages = pages;
     init_batch_pool(pool);
 }
 

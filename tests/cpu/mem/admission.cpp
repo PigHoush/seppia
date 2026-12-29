@@ -142,12 +142,12 @@ void test_overlap() {
         ++discovered;
         return Limit{id, Account{.free_bytes = 32}, true, true};
     });
-    const Budget first(ledger, {{k_gpu, 4, 20}});
+    const CeilingScope first(ledger, {{k_gpu, 4, 20}});
     const auto twenty = std::array{Amount{k_gpu, 20}};
     auto retained = ledger.reserve(twenty);
     retained.commit([] {});
     {
-        const Budget second(ledger, {{k_gpu, 0, 19}});
+        const CeilingScope second(ledger, {{k_gpu, 0, 19}});
         SEPPIA_TEST_THROWS(ledger.verify(), Exhausted);
         SEPPIA_TEST_EQ(ledger.snapshot().limits[1].account.floor_bytes, 4u);
         retained.release([] {});
@@ -155,7 +155,7 @@ void test_overlap() {
     }
     auto pending = ledger.reserve(twenty);
     {
-        const Budget second(ledger, {{k_gpu, 13, 30}});
+        const CeilingScope second(ledger, {{k_gpu, 13, 30}});
         ledger.refresh([](const Limit&) { return Reading{.free_bytes = 32}; });
         SEPPIA_TEST_EQ(ledger.snapshot().limits[1].account.floor_bytes, 13u);
         SEPPIA_TEST_THROWS(pending.commit([] {}), Exhausted);
@@ -176,7 +176,7 @@ void test_scoped_refresh() {
     active.commit([] {});
     auto pending = ledger.reserve(std::array{Amount{k_ram, 5}});
     {
-        const Budget budget(ledger, {{k_gpu, 4, 28}, {k_ram, 7, 36}, {k_pin, 0, 4}});
+        const CeilingScope budget(ledger, {{k_gpu, 4, 28}, {k_ram, 7, 36}, {k_pin, 0, 4}});
         int samples = 0;
         const auto probe = [&](const Limit& limit) {
             ++samples;
@@ -275,7 +275,7 @@ void test_transactions() {
     SEPPIA_TEST_EQ(charged.limits[1].account.charged_bytes, 30u);
     SEPPIA_TEST_EQ(charged.limits[1].account.pending_owned_bytes, 0u);
     {
-        const Budget floor_budget(ledger, {{k_gpu, 1, {}}});
+        const CeilingScope floor_budget(ledger, {{k_gpu, 1, {}}});
         ledger.refresh([](const Limit&) { return Reading{.free_bytes = 0}; });
         SEPPIA_TEST_THROWS((void)ledger.reserve(empty), Exhausted);
         grant.release([] {});
@@ -526,7 +526,7 @@ void test_scoped_verify_and_opaque_isolation() {
 void test_sample_preserves_budget_cap() {
     constexpr Resource k_gpu0{ResourceKind::device, 0};
     Ledger ledger({{k_gpu0, Account{.free_bytes = 256, .cap_bytes = 256}}});
-    const Budget budget(ledger, {{k_gpu0, 0, 64}});
+    const CeilingScope budget(ledger, {{k_gpu0, 0, 64}});
     std::optional<std::size_t> seen_cap;
     ledger.refresh([&](const Limit& copy) {
         seen_cap = copy.account.cap_bytes;
@@ -542,7 +542,7 @@ void test_per_op_floor_no_cross_thread_contamination() {
     Ledger ledger({{k_ram_res, Account{.free_bytes = 1024, .floor_bytes = 64}}});
 
     {
-        const Budget budget(ledger, {{k_ram_res, 256, {}}});
+        const CeilingScope budget(ledger, {{k_ram_res, 256, {}}});
         SEPPIA_TEST_THROWS((void)ledger.reserve(std::array{Amount{k_ram_res, 800, 128}}),
                            Exhausted);
         auto ok = ledger.reserve(std::array{Amount{k_ram_res, 700, 128}});

@@ -31,17 +31,19 @@ inline mem::PoolConfig resolve(const PoolCase& in) {
     const auto& spec = in.spec;
     if (in.target_ctx_tokens <= 0) return {.max_slots = 0};
     mem::MemoryPlan plan{};
-    plan.fitted_ctx_tokens = in.target_ctx_tokens;
-    plan.kv_reserved_pages = checked::narrow<int>(
+    plan.pool.kv.ctx_tokens = in.target_ctx_tokens;
+    plan.pool.kv.page_tokens = spec.page_tokens;
+    plan.pool.kv.reserved_pages = checked::narrow<int>(
         checked::ceil_div(in.target_ctx_tokens, spec.page_tokens));
     if (spec.max_kv_pages > 0) {
-        plan.kv_reserved_pages = std::min(plan.kv_reserved_pages, spec.max_kv_pages);
+        plan.pool.kv.reserved_pages = std::min(plan.pool.kv.reserved_pages, spec.max_kv_pages);
     }
     const int first = in.kv_initial_mapped_pages > 0 ? in.kv_initial_mapped_pages :
         (in.returned_at_growth > 0 ? mem::k_kv_grow_steady_tokens / spec.page_tokens
-                                   : plan.kv_reserved_pages);
-    plan.kv_initial_mapped_pages = in.kv_grow ? std::min(first, plan.kv_reserved_pages)
-                                              : plan.kv_reserved_pages;
+                                   : plan.pool.kv.reserved_pages);
+    plan.pool.kv.initial_mapped_pages = in.kv_grow ? std::min(first, plan.pool.kv.reserved_pages)
+                                                   : plan.pool.kv.reserved_pages;
+    plan.pool.kv.floor_pages = plan.pool.kv.initial_mapped_pages;
     Options options{};
     options.max_batch_slots = in.requested_max_batch_slots;
     options.checkpoint_slots = in.requested_checkpoint_slots.value_or(spec.checkpoint_slots);
@@ -55,8 +57,8 @@ inline mem::PoolConfig resolve(const PoolCase& in) {
                                   {ram, {in.host_ram_available_bytes, in.host_ram_headroom_bytes}}}};
     const auto kv = in.kv_layout.page_tokens ? in.kv_layout :
         mem::KvFormatFootprint{spec.page_tokens, spec.kv_page_bytes};
-    const auto initial = kv.mapped_bytes(plan.kv_initial_mapped_pages);
-    const auto reserved = kv.mapped_bytes(plan.kv_reserved_pages);
+    const auto initial = kv.mapped_bytes(plan.pool.kv.initial_mapped_pages);
+    const auto reserved = kv.mapped_bytes(plan.pool.kv.reserved_pages);
     const auto accepts = [&](const mem::PoolConfig& c) {
         const bool extra = c.checkpoint_slots > 1 || (!options.max_batch_slots && c.max_slots > 2);
         const auto returns = extra ? 0 : std::min(reserved - initial, in.returned_at_growth);

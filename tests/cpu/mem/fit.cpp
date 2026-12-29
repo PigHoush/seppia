@@ -1,4 +1,4 @@
-#include "seppia/memory_plan.h"
+#include "seppia/mem.h"
 #include "test_support.h"
 
 #include <algorithm>

@@ -184,7 +184,7 @@ void test_kv_only_shrink_bisect_releases_leftover_donated_chunks(const GpuContex
 
         ledger.refresh(cuda::observe_memory);
         const std::size_t owned_before = ledger.probe(dev_res)->account.owned_bytes;
-        std::optional<mem::Budget> tight_budget;
+        std::optional<mem::CeilingScope> tight_budget;
         tight_budget.emplace(ledger,
                              std::vector<mem::Ceiling>{{dev_res, 0, owned_before}});
 

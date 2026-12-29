@@ -768,7 +768,7 @@ void test_ampere_seal3_host_ple(CheckLog& log, const std::vector<BuiltFixture>& 
     req.is_embed_host = true;
     req.vision_preference = gpu::VisionPreference::dynamic;
     const auto plain = mem::plan(devs, host, fp, req);
-    log.check(plain.is_feasible && plain.fitted_ctx_tokens == req.ctx.tokens,
+    log.check(plain.is_feasible && plain.pool.kv.ctx_tokens == req.ctx.tokens,
               k_case, "unmodified probe failed: " + plain.reject_reason);
     const auto& weights = find_fixture(fixtures, "q4_q4km").footprint;
     fp.static_dense_bytes = weights.static_dense_bytes;
@@ -786,9 +786,9 @@ void test_ampere_seal3_host_ple(CheckLog& log, const std::vector<BuiltFixture>& 
                       plan.vision_mode == gpu::VisionMode::dynamic &&
                       plan.resolved_ple_io == PleIoPreference::ram &&
                       plan.ple_host_ram_bytes == fp.aux_mmap_bytes &&
-                      plan.fitted_ctx_tokens == req.ctx.tokens,
+                      plan.pool.kv.ctx_tokens == req.ctx.tokens,
                   k_case, "host PLE / dynamic vision / DFlash2 lost at " +
-                              std::to_string(plan.fitted_ctx_tokens) + " tokens: " + plan.reject_reason);
+                              std::to_string(plan.pool.kv.ctx_tokens) + " tokens: " + plan.reject_reason);
         check_memory_conservation(log, k_case, plan, devs, fp, req);
     }
 }
@@ -1508,7 +1508,7 @@ void test_invariant5_plan_pool_slots_and_checkpoints(CheckLog& log) {
                                                       ? (in.free_vram_bytes - in.vram_reserve_bytes)
                                                       : 0;
                         const std::size_t init_kv =
-                            static_cast<std::size_t>(res.initial_kv_pages) *
+                            static_cast<std::size_t>(res.kv.initial_mapped_pages) *
                             q4_spec.kv_page_bytes;
                         const std::size_t growth_need =
                             kv_grow && target_kv > init_kv

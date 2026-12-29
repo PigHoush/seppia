@@ -1,7 +1,7 @@
 #pragma once
 
 #include "core/os.h"
-#include "seppia/admission.h"
+#include "seppia/mem.h"
 
 #include <cstdio>
 #include <exception>
@@ -212,12 +212,12 @@ class Reservation {
     bool committed_ = false;
 };
 
-class Budget {
+class CeilingScope {
   public:
-    Budget(Ledger& ledger, std::vector<Ceiling> ceilings);
-    ~Budget() noexcept;
-    Budget(const Budget&) = delete;
-    Budget& operator=(const Budget&) = delete;
+    CeilingScope(Ledger& ledger, std::vector<Ceiling> ceilings);
+    ~CeilingScope() noexcept;
+    CeilingScope(const CeilingScope&) = delete;
+    CeilingScope& operator=(const CeilingScope&) = delete;
 
   private:
     friend class Ledger;
@@ -258,7 +258,7 @@ class Ledger {
     static void fail_cleanup(const std::shared_ptr<State>& state, const char* operation) noexcept;
 
   private:
-    friend class Budget;
+    friend class CeilingScope;
 
     void include(Resource resource);
     ScopeLock lock_resources(std::span<const Resource> resources);

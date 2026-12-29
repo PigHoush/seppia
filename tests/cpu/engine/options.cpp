@@ -9,7 +9,8 @@
 #include "core/os.h"
 #include "core/perf.h"
 #include "weights/io/safetensors.h"
-#include "cli/plan_format.h"
+#include "cli/args.h"
+#include "mem/plan.h"
 #include "engine/options.h"
 #include "gguf_writer.h"
 #include "inkling2_chat_fixture.h"
@@ -2695,7 +2696,7 @@ void test_planned_drafter_runtime_contract() {
             SEPPIA_TEST_CHECK(planned.plan.is_feasible);
             if (planned.footprint.max_position_embeddings == 877) {
                 ++limited_families;
-                SEPPIA_TEST_EQ(planned.plan.fitted_ctx_tokens, 877);
+                SEPPIA_TEST_EQ(planned.plan.pool.kv.ctx_tokens, 877);
                 SEPPIA_TEST_EQ(planned.plan.drafter_placement.value().neural_slot_bytes, 877u * 1024u);
             }
             if (planned.footprint.lm_head_q6_bytes > 0) {
@@ -2718,7 +2719,7 @@ void test_planned_drafter_runtime_contract() {
             automatic.kv_pool_tokens = 333;
             const auto explicit_pool = plan_model_memory(automatic, capped, hw);
             SEPPIA_TEST_CHECK(explicit_pool.plan.is_feasible);
-            SEPPIA_TEST_EQ(explicit_pool.plan.fitted_ctx_tokens, 333);
+            SEPPIA_TEST_EQ(explicit_pool.plan.pool.kv.ctx_tokens, 333);
             SEPPIA_TEST_EQ(explicit_pool.plan.drafter_placement.value().neural_slot_bytes,
                            333u * 1024u);
         }
@@ -2785,21 +2786,21 @@ void test_planned_drafter_runtime_contract() {
                     SEPPIA_TEST_EQ(cfg.model.hidden, detected.config.hidden);
                     SEPPIA_TEST_EQ(cfg.kv_grow, vmm && selected.footprint.supports_kv_grow());
                     if (!cfg.kv_grow) {
-                        SEPPIA_TEST_EQ(cfg.memory_plan.kv_initial_mapped_pages,
-                                       cfg.memory_plan.kv_reserved_pages);
+                        SEPPIA_TEST_EQ(cfg.memory_plan.pool.kv.initial_mapped_pages,
+                                       cfg.memory_plan.pool.kv.reserved_pages);
                     }
                     SEPPIA_TEST_EQ(cfg.profile.precision.kv, selected.plan.resolved_kv_format);
                     SEPPIA_TEST_EQ(cfg.profile.is_embed_host, selected.plan.is_embed_host);
                     SEPPIA_TEST_EQ(cfg.profile.vision_mode, selected.plan.vision_mode);
-                    SEPPIA_TEST_EQ(cfg.max_ctx_tokens, selected.plan.fitted_ctx_tokens);
-                    const auto json = nlohmann::json::parse(cli::format_plan(selected.plan, true));
+                    SEPPIA_TEST_EQ(cfg.max_ctx_tokens, selected.plan.pool.kv.ctx_tokens);
+                    const auto json = nlohmann::json::parse(mem::format_plan(selected.plan, true));
                     const auto& preview = json.at("layout_v1");
                     SEPPIA_TEST_EQ(preview.at("stage"), "preview");
                     SEPPIA_TEST_EQ(preview.at("generation"), 0);
                     SEPPIA_TEST_EQ(preview.at("snapshot_id"), hw.snapshot_id());
                     SEPPIA_TEST_EQ(preview.at("shape").at("ctx_tokens"), cfg.max_ctx_tokens);
                     SEPPIA_TEST_EQ(preview.at("shape").at("mapped_pages"),
-                                   cfg.memory_plan.kv_initial_mapped_pages);
+                                   cfg.memory_plan.pool.kv.initial_mapped_pages);
                     SEPPIA_TEST_EQ(preview.at("shape").at("prefill_chunk_tokens"),
                                    cfg.profile.prefill_chunk_tokens);
                     const auto& printed = json.at("spec");
@@ -2870,7 +2871,7 @@ void test_embedded_drafter_discovery() {
         } else {
             SEPPIA_TEST_EQ(automatic.plan.cards.front().scratch_and_graph_bytes,
                            disabled.plan.cards.front().scratch_and_graph_bytes);
-            SEPPIA_TEST_EQ(automatic.plan.fitted_ctx_tokens, disabled.plan.fitted_ctx_tokens);
+            SEPPIA_TEST_EQ(automatic.plan.pool.kv.ctx_tokens, disabled.plan.pool.kv.ctx_tokens);
             opts.overrides.draft = weights::QuantFormat::int8;
             SEPPIA_TEST_THROWS((void)plan_model_memory(opts, detected, hw), std::invalid_argument);
         }
@@ -2925,26 +2926,26 @@ void test_drafter_candidate_boundaries() {
                     auto_ctx.overrides.ctx = parse_ctx_limit("auto:4096");
                     const auto fitted = plan(auto_ctx);
                     SEPPIA_TEST_CHECK(fitted.plan.is_feasible);
-                    SEPPIA_TEST_EQ(fitted.plan.fitted_ctx_tokens, 1024);
+                    SEPPIA_TEST_EQ(fitted.plan.pool.kv.ctx_tokens, 1024);
                     SEPPIA_TEST_EQ(fitted.plan.drafter_placement, forced.plan.drafter_placement);
                     auto_ctx.kv_pool_floor_tokens = 16;
                     PlanHardware tiered = hw;
                     tiered.measure_drafter = measure_compact_drafter;
                     const auto shorter = plan_model_memory(auto_ctx, detected, tiered);
                     SEPPIA_TEST_CHECK(shorter.plan.is_feasible);
-                    SEPPIA_TEST_CHECK(shorter.plan.fitted_ctx_tokens < 1024);
+                    SEPPIA_TEST_CHECK(shorter.plan.pool.kv.ctx_tokens < 1024);
                     tiered.measure_drafter = [](const spec::dflash2::PlacementInput& in) {
                         auto choices = measure_compact_drafter(in);
                         choices.push_back(measure_fixture_drafter(in).front());
                         return choices;
                     };
                     const auto best = plan_model_memory(auto_ctx, detected, tiered);
-                    SEPPIA_TEST_EQ(best.plan.fitted_ctx_tokens, 1024);
+                    SEPPIA_TEST_EQ(best.plan.pool.kv.ctx_tokens, 1024);
                     SEPPIA_TEST_EQ(best.plan.drafter_placement, forced.plan.drafter_placement);
                     auto_ctx.vram_budget_bytes += test_fixtures::k_mib;
                     auto_ctx.overrides.ctx = parse_ctx_limit("auto:1024");
                     const auto tie = plan_model_memory(auto_ctx, detected, tiered);
-                    SEPPIA_TEST_EQ(tie.plan.fitted_ctx_tokens, 1024);
+                    SEPPIA_TEST_EQ(tie.plan.pool.kv.ctx_tokens, 1024);
                     SEPPIA_TEST_EQ(tie.plan.drafter_placement.value().compact_tier, 1);
                 }
                 Options automatic = opts;
@@ -2984,7 +2985,7 @@ void test_drafter_candidate_boundaries() {
             SEPPIA_TEST_CHECK(fitted.plan.is_feasible);
             const bool same_page = tokens % 16 != 0;
             const int expected = tokens + static_cast<int>(tokens >= 4096 && same_page);
-            SEPPIA_TEST_EQ(fitted.plan.fitted_ctx_tokens, expected);
+            SEPPIA_TEST_EQ(fitted.plan.pool.kv.ctx_tokens, expected);
             SEPPIA_TEST_EQ(fitted.plan.drafter_placement.value(), placement);
         }
     }

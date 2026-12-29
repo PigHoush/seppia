@@ -249,7 +249,7 @@ void Model::allocate_batch_state() {
 void Model::init_batch_pool(const mem::PoolConfig& cfg) {
     SEPPIA_CHECK(cfg.max_slots >= 1 && cfg.max_slots <= nn::k_max_active_slots,
                  "inkling2::init_batch_pool: max_slots out of range");
-    SEPPIA_CHECK(cfg.reserved_kv_pages >= 1, "inkling2::init_batch_pool: reserved_kv_pages < 1");
+    SEPPIA_CHECK(cfg.kv.reserved_pages >= 1, "inkling2::init_batch_pool: reserved_pages < 1");
 
     const nn::ElasticCtxBounds bounds =
         nn::resolve_elastic_ctx_bounds(cfg, k_page_tokens, cfg_.cap_ctx_tokens);

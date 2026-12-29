@@ -716,7 +716,7 @@ void test_try_pin_sliced_atomic_partial_rollback() {
         std::max(pin_lim->account.owned_bytes, pin_lim->account.observed_used_bytes);
 
     {
-        mem::Budget tight_pin(
+        mem::CeilingScope tight_pin(
             cuda::memory_ledger(),
             {mem::Ceiling{mem::Resource{mem::ResourceKind::pin}, 0u,
                                         base_owned + 2u * k_slice_bytes}});

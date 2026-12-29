@@ -1,4 +1,5 @@
-#include "cli/plan_format.h"
+#include "cli/args.h"
+#include "engine/options.h"
 #include "weights/io/safetensors.h"
 #include "models/common/registry.h"
 #include "plan_fixtures.h"
@@ -117,8 +118,8 @@ void check_auto_boundary(const engine::PlanHardware& hw) {
                     const auto p = mem::plan(hw.devices, hw.host, fp, req);
                     SEPPIA_TEST_CHECK(p.is_feasible);
                     const int expected = pages - (edge < 0);
-                    SEPPIA_TEST_EQ(p.fitted_ctx_tokens, expected * width);
-                    SEPPIA_TEST_EQ(p.kv_reserved_pages, expected);
+                    SEPPIA_TEST_EQ(p.pool.kv.ctx_tokens, expected * width);
+                    SEPPIA_TEST_EQ(p.pool.kv.reserved_pages, expected);
                 }
             }
         }

@@ -1101,7 +1101,7 @@ def test_raw_mem_get_info_guardrail() -> None:
             "src/cuda/heap.cpp",
             "src/cuda/check.h",
             "src/cuda/device.cpp",
-            "include/seppia/memory_plan.h",
+            "include/seppia/mem.h",
         ):
             p = write_case(
                 root,

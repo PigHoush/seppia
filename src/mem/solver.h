@@ -2,7 +2,7 @@
 
 #include "mem/admission.h"
 #include "seppia/function_ref.h"
-#include "seppia/memory_plan.h"
+#include "seppia/mem.h"
 
 #include <array>
 #include <compare>
@@ -121,7 +121,9 @@ std::optional<Pressure> record_pressure(const Snapshot& snapshot, const Choice& 
                                         bool is_ownership = false,
                                         std::size_t observed_demand_bytes = 0);
 
+ChoiceRank choice_rank(const Choice& choice) noexcept;
 bool outranks(const Choice& a, const Choice& b) noexcept;
+bool can_outrank(const ChoiceUpperBound& bound, const Choice& winner) noexcept;
 
 class Frontier {
   public:

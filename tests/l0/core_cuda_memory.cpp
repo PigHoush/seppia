@@ -57,7 +57,7 @@ void test_host_grants() {
     destination.unpin();
     check(2 * page);
     for (const auto kind : {ResourceKind::ram, ResourceKind::commit}) {
-        const Budget budget(ledger, {{{kind}, 0, 3 * page - 1}});
+        const CeilingScope budget(ledger, {{{kind}, 0, 3 * page - 1}});
         SEPPIA_TEST_THROWS((void)cuda::PinnedHost::unpinned(1), Exhausted);
         check(2 * page);
     }
@@ -192,7 +192,7 @@ void test_host_refresh() {
     const auto original = ledger.probe(k_pin)->account.cap_bytes;
     const auto page = os::page_size_bytes();
     {
-        const Budget budget(ledger, {{k_ram, page, {}}, {k_commit, 2 * page, {}}});
+        const CeilingScope budget(ledger, {{k_ram, page, {}}, {k_commit, 2 * page, {}}});
         ledger.refresh(cuda::observe_memory);
         SEPPIA_TEST_EQ(ledger.probe(k_ram)->account.floor_bytes, page);
         SEPPIA_TEST_EQ(ledger.probe(k_commit)->account.floor_bytes, 2 * page);
@@ -218,7 +218,7 @@ void test_host_refresh() {
     const auto initial = ledger.snapshot();
     SEPPIA_TEST_EQ(initial.limits.size(), has_cgroup ? 4u : 3u);
     for (const auto& scope : initial.limits) {
-        const Budget budget(ledger, {{scope.resource, 0, page - 1}});
+        const CeilingScope budget(ledger, {{scope.resource, 0, page - 1}});
         try {
             (void)cuda::MappedHost(1);
             SEPPIA_TEST_CHECK(false);
@@ -551,7 +551,7 @@ void test_vmm_grow_rollback_and_transfer_batched_sync() {
         auto& ledger = cuda::memory_ledger();
         ledger.refresh(cuda::observe_memory, false, std::span(&dev, 1));
         const std::size_t cur_owned = ledger.probe(dev)->account.owned_bytes;
-        const mem::Budget tight(ledger, {{dev, 0, cur_owned + gran}});
+        const mem::CeilingScope tight(ledger, {{dev, 0, cur_owned + gran}});
         SEPPIA_TEST_THROWS(heap.grow(gran * 3, gran), mem::Exhausted);
         SEPPIA_TEST_EQ(heap.mapped_bytes(), gran);
         heap.release();

@@ -2351,6 +2351,29 @@ std::size_t SpillMoe::live_vram_bytes() const noexcept {
     return impl_ != nullptr ? impl_->current_mapped_bytes() : 0;
 }
 
+std::size_t SpillMoe::live_reclaimable_bytes() const noexcept {
+    if (impl_ == nullptr || impl_->is_fallback_vmm) return 0;
+    std::size_t reclaimable = 0;
+    for (const auto& layer : impl_->layers) {
+        for (std::size_t p = 0; p < k_spill_planes; ++p) {
+            if (!layer.plane_is_vmm[p] || layer.plane_heaps[p].is_fallback() ||
+                layer.desc.plane_strides[p] == 0) {
+                continue;
+            }
+            const std::size_t mapped = layer.plane_heaps[p].mapped_bytes();
+            const std::size_t gran = layer.plane_heaps[p].granularity_bytes();
+            const std::size_t floor_raw = std::max(
+                mem::sat_mul(static_cast<std::size_t>(std::max(0, layer.floor_slots)),
+                             layer.desc.plane_strides[p]),
+                layer.plane_heaps[p].used_bytes());
+            const std::size_t floor_bytes =
+                gran > 1 ? mem::align_up_sat(floor_raw, gran) : floor_raw;
+            reclaimable = mem::sat_add(reclaimable, mem::sat_sub(mapped, floor_bytes));
+        }
+    }
+    return reclaimable;
+}
+
 bool SpillMoe::is_fallback_vmm() const noexcept {
     return impl_ != nullptr ? impl_->is_fallback_vmm : true;
 }

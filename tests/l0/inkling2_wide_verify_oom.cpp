@@ -29,7 +29,7 @@ void test_wide_verify_oom_atomic_and_unpoisoned(GpuContext& ctx) {
     CUDA_CHECK(cudaGetDevice(&device));
     auto& ledger = cuda::memory_ledger();
     const mem::Resource k_gpu{mem::ResourceKind::device, device};
-    const mem::Budget base_budget(ledger, {{k_gpu, std::size_t{0}, {}}});
+    const mem::CeilingScope base_budget(ledger, {{k_gpu, std::size_t{0}, {}}});
     ledger.refresh(cuda::observe_memory, false, {&k_gpu, 1});
     const auto snap = ledger.probe(k_gpu);
     SEPPIA_TEST_CHECK(snap.has_value());
@@ -38,7 +38,7 @@ void test_wide_verify_oom_atomic_and_unpoisoned(GpuContext& ctx) {
 
     {
         perf::state().reset();
-        const mem::Budget tight(
+        const mem::CeilingScope tight(
             ledger, {{k_gpu, snap->account.free_bytes, base_used}});
         WideVerifyRuntime wide{};
         const bool ok1 = init_wide_verify_runtime(wide, 128, false, 0, ctx.stream.get(),
@@ -94,7 +94,7 @@ void test_wide_verify_oom_atomic_and_unpoisoned(GpuContext& ctx) {
         const std::size_t cap_16 = base_used + probe_need(16) + (std::size_t{80} << 20);
         const std::size_t cap_128 = base_used + probe_need(128);
         if (cap_16 < cap_128) {
-            const mem::Budget step_down_budget(
+            const mem::CeilingScope step_down_budget(
                 ledger, {{k_gpu, std::size_t{0}, cap_16}});
             const bool ok = init_wide_verify_runtime(
                 wide, 128, false, 0, ctx.stream.get(), synthetic_scratch_bytes, noop_bind_tables);

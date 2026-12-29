@@ -2,6 +2,7 @@
 
 #include "core/checked.h"
 #include "mem/admission.h"
+#include "mem/graph_cost.h"
 #include "seppia/mem.h"
 
 #include <algorithm>

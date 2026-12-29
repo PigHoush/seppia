@@ -137,6 +137,44 @@ void test_bug3_reconcile_pages_aligned_slabs_ram_and_no_wddm_cushion() {
     slab_edge.host_ram_headroom_bytes = one_slab - 1;
     const int edge_clamped = mem::reconcile_pages(slab_edge);
     SEPPIA_TEST_EQ(edge_clamped, 512);
+
+    mem::ReconcileInput meta_tight = base;
+    meta_tight.resident_pages = 1024;
+    meta_tight.kv_resident.supported = true;
+    meta_tight.kv_resident.max_selected_blocks_per_row = 32;
+    meta_tight.kv_resident.sparse_block_tokens = 16;
+    meta_tight.max_step_rows = 4;
+    meta_tight.prefill_chunk_tokens = 2048;
+    const mem::KvExtentInput meta_ext_lo = layout.extent_input(
+        512, 2 * k_mib, true, 4096, 1024, 32, 16, 4, 2048);
+    const mem::KvExtentInput meta_ext_hi = layout.extent_input(
+        2048, 2 * k_mib, true, 4096, 1024, 32, 16, 4, 2048);
+    const mem::KvExtent ext_lo = mem::kv_extent(meta_ext_lo);
+    const mem::KvExtent ext_hi = mem::kv_extent(meta_ext_hi);
+    SEPPIA_TEST_CHECK(ext_lo.valid && ext_hi.valid);
+    SEPPIA_TEST_CHECK(ext_hi.vram_bytes > ext_lo.vram_bytes);
+    const mem::KvBytes phase_b = mem::kv_phase_bytes(meta_ext_hi, 2048, 512);
+    SEPPIA_TEST_CHECK(phase_b.valid);
+    SEPPIA_TEST_EQ(phase_b.initial_vram_bytes + phase_b.grow_vram_bytes,
+                   phase_b.reserved_vram_bytes);
+    const std::size_t meta_only = mem::kv_resident_metadata_vram_bytes(meta_ext_hi, 2048);
+    SEPPIA_TEST_CHECK(meta_only > 0);
+    SEPPIA_TEST_CHECK(phase_b.initial_vram_bytes >= meta_only);
+    SEPPIA_TEST_EQ(mem::reconcile_pages(meta_tight), 2048);
+
+    mem::PinBudgetInput wddm_in{};
+    wddm_in.total_ram_bytes = std::size_t{64} << 30;
+    wddm_in.available_ram_bytes = std::size_t{48} << 30;
+    wddm_in.effective_available_ram_bytes = std::size_t{48} << 30;
+    wddm_in.commit_available_bytes = std::size_t{8} << 30;
+    wddm_in.pinned_bytes = 0;
+    wddm_in.pin_limit_bytes = std::size_t{32} << 30;
+    wddm_in.pin_headroom_bytes = mem::k_min_host_headroom_bytes;
+    wddm_in.is_windows = true;
+    wddm_in.is_wddm_host = true;
+    const mem::HostPinBudget wddm_b = mem::compute_pin_budget(wddm_in);
+    SEPPIA_TEST_EQ(wddm_b.commit_headroom_bytes, mem::k_win_commit_cap_bytes);
+    SEPPIA_TEST_EQ(wddm_b.usable_bytes, (std::size_t{8} << 30) - mem::k_win_commit_cap_bytes);
 }
 
 void test_bug4_and_bug6_reclaim_modes_and_order() {
@@ -216,7 +254,7 @@ void test_bug5_explicit_reserve_ssot() {
 }
 
 void test_bug7_pin_budget_ssot() {
-    const mem::HostPinBudget win_b = mem::plan_pin_budget(mem::PinBudgetInput{
+    const mem::HostPinBudget win_b = mem::compute_pin_budget(mem::PinBudgetInput{
         .total_ram_bytes = 64 * k_gib,
         .available_ram_bytes = 32 * k_gib,
         .effective_available_ram_bytes = 32 * k_gib,
@@ -234,7 +272,7 @@ void test_bug7_pin_budget_ssot() {
     SEPPIA_TEST_EQ(win_b.usable_bytes, 16 * k_gib);
     SEPPIA_TEST_EQ(win_b.effective_cap_bytes, 18 * k_gib);
 
-    const mem::HostPinBudget uma_b = mem::plan_pin_budget(mem::PinBudgetInput{
+    const mem::HostPinBudget uma_b = mem::compute_pin_budget(mem::PinBudgetInput{
         .total_ram_bytes = 64 * k_gib,
         .available_ram_bytes = 32 * k_gib,
         .effective_available_ram_bytes = 32 * k_gib,

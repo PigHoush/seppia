@@ -154,11 +154,11 @@ void test_growth_and_pool_boundaries() {
                                         continue;
                                     }
                                     ++admitted;
-                                    SEPPIA_TEST_EQ(mp.fitted_ctx_tokens, expected * 16);
-                                    SEPPIA_TEST_EQ(mp.kv_reserved_pages, expected);
+                                    SEPPIA_TEST_EQ(mp.pool.kv.ctx_tokens, expected * 16);
+                                    SEPPIA_TEST_EQ(mp.pool.kv.reserved_pages, expected);
                                     SEPPIA_TEST_EQ(mp.kv_layout.granularity_bytes, physical);
                                     SEPPIA_TEST_EQ(mp.cards[0].kv_reserved_bytes, sizes[expected]);
-                                    const int init = mp.kv_initial_mapped_pages;
+                                    const int init = mp.pool.kv.initial_mapped_pages;
                                     SEPPIA_TEST_CHECK(init > 0 && init <= expected);
                                     SEPPIA_TEST_EQ(mp.cards[0].kv_initial_mapped_bytes, sizes[init]);
                                     testing::PoolCase in{};
@@ -181,8 +181,8 @@ void test_growth_and_pool_boundaries() {
                                         for (const auto avail : {exact - 1, exact, exact + 1}) {
                                             in.free_vram_bytes = avail;
                                             const auto pool = testing::resolve(in);
-                                            SEPPIA_TEST_EQ(pool.initial_kv_pages, init);
-                                            SEPPIA_TEST_EQ(pool.reserved_kv_pages, expected);
+                                            SEPPIA_TEST_EQ(pool.kv.initial_mapped_pages, init);
+                                            SEPPIA_TEST_EQ(pool.kv.reserved_pages, expected);
                                             SEPPIA_TEST_EQ(pool.checkpoint_slots, avail < exact ? 0 : 1);
                                             ++pools;
                                         }

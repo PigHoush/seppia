@@ -527,7 +527,7 @@ void Model::allocate_batch_state(const mem::PoolConfig& cfg) {
 void Model::init_batch_pool(const mem::PoolConfig& cfg) {
     SEPPIA_CHECK(cfg.max_slots >= 1 && cfg.max_slots <= nn::k_max_active_slots,
                  "qwen4::init_batch_pool: max_slots out of range");
-    SEPPIA_CHECK(cfg.reserved_kv_pages >= 1, "qwen4::init_batch_pool: reserved_kv_pages < 1");
+    SEPPIA_CHECK(cfg.kv.reserved_pages >= 1, "qwen4::init_batch_pool: reserved_pages < 1");
     flush_pending_gdn_if_needed(stream_.get());
     clear_all_graphs();
     if (cfg.prefill_chunk_tokens > 0) {
@@ -543,7 +543,7 @@ void Model::init_batch_pool(const mem::PoolConfig& cfg) {
         std::clamp(cfg.max_spec_verify_rows, 0, nn::k_max_spec_verify_rows);
 
     const int total_ctx = bounds.reserved_ctx_tokens;
-    const int init_ctx = cfg.initial_kv_pages > 0 ? bounds.initial_mapped_ctx_tokens : 0;
+    const int init_ctx = cfg.kv.initial_mapped_pages > 0 ? bounds.initial_mapped_ctx_tokens : 0;
     init_pruned_unembed();
     allocate_state(total_ctx, init_ctx, bounds.reserved_kv_pages, bounds.initial_kv_pages);
     allocate_batch_state(cfg);

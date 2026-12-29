@@ -109,6 +109,7 @@ struct MoeCache {
 
     std::size_t lent_bytes() const noexcept { return lent_bytes_; }
     std::size_t live_vram_bytes() const noexcept { return mapped_bytes(); }
+    std::size_t live_reclaimable_bytes() const noexcept;
     std::size_t lend_vram(std::size_t target_lent_bytes, Stream stream,
                           cuda::VmmReservoir* reservoir = nullptr);
     void restore_vram(std::size_t target_lent_bytes, Stream stream);

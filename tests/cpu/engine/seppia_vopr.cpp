@@ -911,13 +911,13 @@ void test_real_hardware_vram_tier_planner_matrix() {
 
                     const mem::MemoryPlan mp = mem::plan(std::span(&dev, 1), host, fx.fp, req);
                     if (mp.is_feasible) {
-                        SEPPIA_TEST_CHECK(mp.fitted_ctx_tokens > 0);
-                        SEPPIA_TEST_CHECK(mp.kv_initial_mapped_pages <= mp.kv_reserved_pages);
+                        SEPPIA_TEST_CHECK(mp.pool.kv.ctx_tokens > 0);
+                        SEPPIA_TEST_CHECK(mp.pool.kv.initial_mapped_pages <= mp.pool.kv.reserved_pages);
                         SEPPIA_TEST_CHECK(!mp.cards.empty());
                         const mem::CardAllocation& card = mp.cards.front();
                         const std::size_t initial_kv_bytes = card.kv_initial_mapped_bytes;
                         const std::size_t floor_bytes =
-                            mp.kv_layout.extent(mp.kv_floor_pages, dev.vmm_granularity_bytes)
+                            mp.kv_layout.extent(mp.pool.kv.floor_pages, dev.vmm_granularity_bytes)
                                 .value_or(std::size_t{0});
                         const std::size_t non_kv_bytes =
                             card.static_weights_bytes + card.expert_vram_bytes +

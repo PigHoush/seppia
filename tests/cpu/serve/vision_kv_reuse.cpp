@@ -207,8 +207,8 @@ class SnapFakeRuntime final : public models::Model {
     models::KvMemoryStats kv_memory_stats() const noexcept override { return {}; }
     void init_batch_pool(const mem::PoolConfig& cfg) override {
         spec_.max_slots = cfg.max_slots;
-        spec_.max_kv_pages = cfg.reserved_kv_pages;
-        spec_.mapped_kv_pages = cfg.initial_kv_pages;
+        spec_.max_kv_pages = cfg.kv.reserved_pages;
+        spec_.mapped_kv_pages = cfg.kv.initial_mapped_pages;
         spec_.checkpoint_slots = cfg.checkpoint_slots;
         slot_pos_.assign(static_cast<std::size_t>(cfg.max_slots + cfg.checkpoint_slots), 0);
     }
@@ -645,7 +645,11 @@ void test_plan_prefill_split_snapping_matrix() {
 
         SnapFakeRuntime rt(spec, grid, 16384);
         rt.allow_sliced_vision = allow_sliced;
-        rt.init_batch_pool({2, 1024, 1024, 4, 0});
+        rt.init_batch_pool(mem::PoolConfig{
+            .max_slots = 2,
+            .kv = {.reserved_pages = 1024, .initial_mapped_pages = 1024},
+            .checkpoint_slots = 4,
+        });
 
         engine::LoopConfig cfg{};
         cfg.prefill_chunk_tokens = prefill_chunk;
@@ -735,7 +739,11 @@ void test_plan_prefill_split_snapping_matrix() {
 
         SnapFakeRuntime rt(spec, grid, 4096);
         rt.allow_sliced_vision = false;
-        rt.init_batch_pool({2, 256, 256, 4, 0});
+        rt.init_batch_pool(mem::PoolConfig{
+            .max_slots = 2,
+            .kv = {.reserved_pages = 256, .initial_mapped_pages = 256},
+            .checkpoint_slots = 4,
+        });
         engine::Loop loop(rt, nullptr, nullptr, engine::LoopConfig{.prefill_chunk_tokens = 1024});
 
         const std::array<PromptImage, 1> img1{

@@ -189,11 +189,15 @@ class LiveEngine final : public Engine {
             std::size_t budget_cap = 0;
             std::optional<std::size_t> explicit_reserve_bytes{};
             bool is_wddm = false;
+            bool is_unified_memory = false;
             std::size_t primary_vram_bytes = 0;
             int expected_warm_graph_count = 0;
             bool is_auto_ctx = false;
             std::size_t vmm_granularity_bytes = 0;
             std::size_t park_chunk_bytes = 0;
+            mem::KvResidentCapability kv_resident{};
+            std::optional<std::size_t> platform_pin_budget_bytes{};
+            int max_decode_m = 1;
         };
 
         CudaLoopDevice(LiveEngine& owner, StartupParams params) noexcept
@@ -330,7 +334,7 @@ class LiveEngine final : public Engine {
             ceilings.push_back({{mem::ResourceKind::device, card.device_id},
                                 card.vram_floor_bytes, cap});
         }
-        budget_ = std::make_unique<mem::Budget>(ledger, std::move(ceilings));
+        budget_ = std::make_unique<mem::CeilingScope>(ledger, std::move(ceilings));
         ledger.refresh(cuda::observe_memory);
         ledger.verify();
         if (selection.drafter_dropped_for_vram) {
@@ -363,7 +367,7 @@ class LiveEngine final : public Engine {
             selection, runtime_->has_native_mtp(), shared_weights.embed.data != nullptr);
         const spec::Kind drafter_kind = drafter_res.kind;
         spec::Settings draft_settings = resolved.options.drafter;
-        const int draft_ctx = plan.fitted_ctx_tokens;
+        const int draft_ctx = plan.pool.kv.ctx_tokens;
         if (drafter_kind != spec::Kind::none && !draft_settings.placement) {
             auto& reserve = draft_settings.vram_reserve_bytes;
             reserve = cfg.vram_floor_bytes;
@@ -427,8 +431,8 @@ class LiveEngine final : public Engine {
                   " verify_rows=" + std::to_string(pool.max_spec_verify_rows) +
                   " neural=" + std::to_string(pool.neural_slots) +
                   " suffix=" + std::to_string(pool.suffix_slots) +
-                  " kv_pages=" + std::to_string(pool.initial_kv_pages) + "/" +
-                  std::to_string(pool.reserved_kv_pages) +
+                  " kv_pages=" + std::to_string(pool.kv.initial_mapped_pages) + "/" +
+                  std::to_string(pool.kv.reserved_pages) +
                   " prefill_chunk_tokens=" + std::to_string(pool.prefill_chunk_tokens));
         if (resolved.options.checkpoint_slots.value_or(0) > pool.checkpoint_slots) {
             perf::state().note_engine("checkpoint_slots_clamped",
@@ -531,11 +535,15 @@ class LiveEngine final : public Engine {
                        .budget_cap = resolved.options.vram_budget_bytes,
                        .explicit_reserve_bytes = resolved.options.vram_reserve_bytes,
                        .is_wddm = selection.facts.is_wddm,
+                       .is_unified_memory = selection.facts.is_unified_memory,
                        .primary_vram_bytes = selection.facts.vram_bytes,
                        .expected_warm_graph_count = selection.footprint.expected_warm_graph_count,
                        .is_auto_ctx = is_auto_ctx,
                        .vmm_granularity_bytes = vmm_granularity_bytes,
                        .park_chunk_bytes = park_chunk_bytes,
+                       .kv_resident = selection.footprint.kv_resident,
+                       .platform_pin_budget_bytes = tier_settings.platform_pin_budget_bytes,
+                       .max_decode_m = std::max(1, resolved.options.drafter.max_tokens),
                    });
     }
 
@@ -597,7 +605,7 @@ class LiveEngine final : public Engine {
                     {{mem::ResourceKind::device, card.device_id}, eff_floor, cap});
             }
             if (!steady_ceilings.empty()) {
-                budget_ = std::make_unique<mem::Budget>(charges, std::move(steady_ceilings));
+                budget_ = std::make_unique<mem::CeilingScope>(charges, std::move(steady_ceilings));
             }
         }
         if (cache) {
@@ -658,7 +666,7 @@ class LiveEngine final : public Engine {
                 const bool was_offloaded_before_fill =
                     runtime_->batch_spec().has_offloaded_experts;
                 bool prepared_after_fill = false;
-                auto fill_budget = std::make_unique<mem::Budget>(
+                auto fill_budget = std::make_unique<mem::CeilingScope>(
                     charges,
                     std::vector<mem::Ceiling>{
                         {{mem::ResourceKind::device, device_index_},
@@ -687,7 +695,7 @@ class LiveEngine final : public Engine {
                                 models::compute_elastic_fill_ceilings(
                                     steady_primary_floor, params.budget_cap, retry_free,
                                     retry_owned, mem::k_min_safety_bytes);
-                            fill_budget = std::make_unique<mem::Budget>(
+                            fill_budget = std::make_unique<mem::CeilingScope>(
                                 charges,
                                 std::vector<mem::Ceiling>{
                                     {{mem::ResourceKind::device, device_index_},
@@ -710,6 +718,8 @@ class LiveEngine final : public Engine {
             charges.refresh(cuda::observe_memory);
             if (params.is_auto_ctx) {
                 const auto dev_after = charges.probe({mem::ResourceKind::device, device_index_});
+                const auto ram_after = charges.probe({mem::ResourceKind::ram, 0});
+                const auto commit_after = charges.probe({mem::ResourceKind::commit, 0});
                 const auto pin_after = charges.probe({mem::ResourceKind::pin, 0});
                 const std::size_t free_vram =
                     dev_after ? dev_after->account.free_bytes : std::size_t{0};
@@ -717,24 +727,65 @@ class LiveEngine final : public Engine {
                     dev_after ? std::max(dev_after->account.owned_bytes,
                                          dev_after->account.observed_used_bytes)
                               : std::size_t{0};
+                const std::size_t total_ram =
+                    (ram_after && ram_after->account.cap_bytes) ? *ram_after->account.cap_bytes
+                                                                : os::ram_total_bytes();
+                const std::size_t avail_ram =
+                    ram_after ? ram_after->account.free_bytes : std::size_t{0};
+                const std::size_t avail_commit =
+                    commit_after ? commit_after->account.free_bytes : avail_ram;
+                const std::size_t pinned_now =
+                    pin_after ? pin_after->account.owned_bytes : std::size_t{0};
+                const std::size_t pin_limit_now =
+                    committed_plan_.host_pin_limit_bytes > 0
+                        ? committed_plan_.host_pin_limit_bytes
+                        : default_host_pin_limit_bytes(total_ram, os::k_is_windows);
+                mem::PinBudgetInput pin_in{};
+                pin_in.total_ram_bytes = total_ram;
+                pin_in.available_ram_bytes = avail_ram;
+                pin_in.effective_available_ram_bytes = std::min(avail_ram, avail_commit);
+                pin_in.commit_available_bytes = avail_commit;
+                pin_in.pinned_bytes = pinned_now;
+                pin_in.pin_limit_bytes = pin_limit_now;
+                pin_in.pin_headroom_bytes = mem::k_min_host_headroom_bytes;
+                pin_in.has_pin_limit_override = os::has_host_pin_limit_override();
+                pin_in.is_windows = os::k_is_windows;
+                pin_in.is_wddm_host = params.is_wddm || os::k_is_windows || os::is_wddm_host();
+                pin_in.is_unified_memory = params.is_unified_memory;
+                pin_in.has_platform_pin_budget = params.platform_pin_budget_bytes.has_value();
+                pin_in.platform_pin_budget_bytes = params.platform_pin_budget_bytes.value_or(0);
+                const mem::HostPinBudget pin_budget = mem::compute_pin_budget(pin_in);
                 const std::size_t ram_headroom =
-                    cuda::available_ram_above_floor(mem::k_min_host_headroom_bytes);
-                const std::size_t pin_headroom =
+                    cuda::available_ram_above_floor(pin_budget.avail_headroom_bytes);
+                const std::size_t ledger_pin_headroom =
                     (pin_after && pin_after->account.cap_bytes)
                         ? mem::sat_sub(*pin_after->account.cap_bytes,
                                        pin_after->account.owned_bytes)
-                        : ram_headroom;
+                        : pin_budget.usable_bytes;
+                const std::size_t pin_headroom =
+                    std::min(pin_budget.usable_bytes, ledger_pin_headroom);
+                const std::size_t live_reclaimable =
+                    committed_plan_.uses_kv_resident()
+                        ? std::size_t{0}
+                        : (cache ? cache->live_reclaimable_bytes() : std::size_t{0});
+                const int step_rows = mem::kv_resident_max_step_rows(
+                    committed_plan_.pool.max_spec_verify_rows, params.max_decode_m,
+                    committed_plan_.pool.max_slots);
                 const int provable_max_pages = mem::reconcile_pages(mem::ReconcileInput{
-                    .planned_reserved_pages = committed_plan_.pool.reserved_kv_pages,
-                    .initial_mapped_pages = committed_plan_.pool.initial_kv_pages,
+                    .planned_reserved_pages = committed_plan_.pool.kv.reserved_pages,
+                    .initial_mapped_pages = committed_plan_.pool.kv.initial_mapped_pages,
                     .free_vram_bytes = free_vram,
                     .steady_floor_bytes = steady_primary_floor,
                     .cap_bytes = cap,
                     .observed_used_bytes = obs_used,
                     .vmm_granularity_bytes = params.vmm_granularity_bytes,
-                    .elastic_reclaimable_bytes = committed_plan_.kv_elastic_reclaimable_bytes,
+                    .elastic_reclaimable_bytes = live_reclaimable,
                     .kv_layout = committed_plan_.kv_layout,
                     .uses_kv_resident = committed_plan_.uses_kv_resident(),
+                    .resident_pages = committed_plan_.resident_pages,
+                    .kv_resident = params.kv_resident,
+                    .max_step_rows = step_rows,
+                    .prefill_chunk_tokens = std::max(1, committed_plan_.pool.prefill_chunk_tokens),
                     .host_pin_headroom_bytes = pin_headroom,
                     .host_ram_headroom_bytes = ram_headroom,
                     .host_page_bytes = os::page_size_bytes(),
@@ -743,10 +794,8 @@ class LiveEngine final : public Engine {
                 const int pt = std::max(1, runtime_->batch_spec().page_tokens);
                 if (clamp_pool_to_pages(committed_plan_.pool, runtime_->kv_format(), pt,
                                         provable_max_pages)) {
-                    runtime_->clamp_max_ctx_tokens(committed_plan_.pool.ctx_tokens,
-                                                   committed_plan_.pool.checkpoint_tail_pages);
-                    committed_plan_.kv_reserved_pages = committed_plan_.pool.reserved_kv_pages;
-                    committed_plan_.fitted_ctx_tokens = committed_plan_.pool.ctx_tokens;
+                    runtime_->clamp_max_ctx_tokens(committed_plan_.pool.kv.ctx_tokens,
+                                                   committed_plan_.pool.kv.tail_pages);
                     perf::state().note_engine(
                         "ctx_reconciled_post_capture",
                         "clamped auto max_ctx to post-capture provable VRAM headroom",
@@ -1595,7 +1644,7 @@ class LiveEngine final : public Engine {
     tier::Fingerprint fingerprint_{};
     perf::Metrics engine_perf_{};
     std::unique_ptr<perf::RequestScope> worker_perf_scope_;
-    std::unique_ptr<mem::Budget> budget_;
+    std::unique_ptr<mem::CeilingScope> budget_;
     std::unique_ptr<models::Model> runtime_;
     std::unique_ptr<spec::Drafter> drafter_;
     std::unique_ptr<tier::Store> store_;

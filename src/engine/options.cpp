@@ -1256,18 +1256,16 @@ models::RuntimeConfig plan_runtime_config(const PlannedMemory& selection,
         cfg.vram_floor_bytes > 0 ? std::min(cfg.vram_floor_bytes, raw_steady_floor)
                                  : raw_steady_floor;
     const int ctx_tokens =
-        memory_plan.fitted_ctx_tokens > 0
-            ? memory_plan.fitted_ctx_tokens
+        memory_plan.pool.kv.ctx_tokens > 0
+            ? memory_plan.pool.kv.ctx_tokens
             : (resolved.profile.ctx.is_uncapped_auto()
                    ? (cfg.model.max_position_embeddings > 0 ? cfg.model.max_position_embeddings
                                                             : 65536)
                    : resolved.profile.ctx.tokens);
     cfg.max_ctx_tokens = ctx_tokens;
+    const int64_t kv_cap_tokens64 = memory_plan.pool.kv.reserved_capacity_tokens();
     const int kv_cap_tokens =
-        memory_plan.kv_reserved_pages > 0 && memory_plan.kv_layout.page_tokens > 0
-            ? checked::narrow<int>(
-                  checked::mul(memory_plan.kv_reserved_pages, memory_plan.kv_layout.page_tokens))
-            : ctx_tokens;
+        kv_cap_tokens64 > 0 ? checked::narrow<int>(kv_cap_tokens64) : ctx_tokens;
     cfg.cap_ctx_tokens = std::max(ctx_tokens, kv_cap_tokens);
     cfg.use_cuda_graphs = resolved.options.use_cuda_graphs;
     cfg.use_pruned_unembed = allow_pruned_unembed;
@@ -1320,7 +1318,7 @@ mem::MemoryPlan place_dflash2(const PlanHardware& hw, mem::ModelFootprint& fp,
         fp.drafter.choices = std::move(choices);
         auto plan = mem::plan(hw.devices, hw.host, fp, req);
         if (limit.is_auto() && config.has_full_attention_layer() &&
-            (!plan.is_feasible || plan.fitted_ctx_tokens < cap)) {
+            (!plan.is_feasible || plan.pool.kv.ctx_tokens < cap)) {
             auto trial = req;
             mem::MemoryPlan resized_best{};
             const mem::Interval span{k_min_ctx_tokens, cap, true};
@@ -1330,7 +1328,7 @@ mem::MemoryPlan place_dflash2(const PlanHardware& hw, mem::ModelFootprint& fp,
                     choice = spec::dflash2::resize_placement(config, choice, tokens);
                 }
                 auto resized = mem::plan(hw.devices, hw.host, fp, trial);
-                if (resized.is_feasible && resized.fitted_ctx_tokens == tokens) {
+                if (resized.is_feasible && resized.pool.kv.ctx_tokens == tokens) {
                     resized_best = std::move(resized);
                     return true;
                 }

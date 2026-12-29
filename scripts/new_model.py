@@ -981,7 +981,7 @@ def format_registration_snippets(spec: ScaffoldSpec) -> str:
         f"   seppia_static_library(seppia_model_{f}_host",
         *host_srcs,
         "   )",
-        f"   target_link_libraries(seppia_model_{f}_host PUBLIC seppia_core seppia_mem_plan seppia_weights seppia_text)",
+        f"   target_link_libraries(seppia_model_{f}_host PUBLIC seppia_core seppia_mem seppia_weights seppia_text)",
         f"   target_link_libraries(seppia_model_{f}_host PRIVATE seppia_models_common_host nlohmann_json::nlohmann_json)",
         "",
         f"   seppia_static_library(seppia_model_{f}",

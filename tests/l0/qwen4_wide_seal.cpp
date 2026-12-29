@@ -364,7 +364,7 @@ void runtime(const GpuContext& gpu, const std::filesystem::path& path,
              const std::filesystem::path& corpus, kv::Format fmt, bool graph) {
     q4::Model rt(config(gpu, path, fmt, graph), weights::edit::Plan{});
     rt.init_batch_pool(mem::PoolConfig{
-        .max_slots = 2, .reserved_kv_pages = 64, .initial_kv_pages = 64,
+        .max_slots = 2, .kv = {.reserved_pages = 64, .initial_mapped_pages = 64},
         .checkpoint_slots = 1, .max_spec_verify_rows = 64});
     SEPPIA_TEST_CHECK(rt.pruned_unembed_active());
     spec::Settings settings{};

@@ -32,7 +32,6 @@
 #define max(a, b) (((a) > (b)) ? (a) : (b))
 #endif
 
-#include "seppia/admission.h"
 #include "seppia/edit.h"
 #include "seppia/edit_visit.h"
 #include "seppia/engine.h"
@@ -41,7 +40,7 @@
 #include "seppia/gpu_facts.h"
 #include "seppia/kv.h"
 #include "seppia/mem.h"
-#include "seppia/memory_plan.h"
+#include "seppia/memory_cost.h"
 #include "seppia/model_config.h"
 #include "seppia/sampling.h"
 #include "seppia/spec.h"

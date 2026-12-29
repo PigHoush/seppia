@@ -205,7 +205,7 @@ void run_mtp_batch_tests(const GpuContext& ctx, const std::filesystem::path& ggu
 
     models::RuntimeConfig cfg = make_runtime_cfg(gguf_path, ctx, m, false);
     q4::Model rt(cfg, weights::edit::Plan{});
-    rt.init_batch_pool(mem::PoolConfig{.max_slots = 8, .reserved_kv_pages = 8, .initial_kv_pages = 8});
+    rt.init_batch_pool(mem::PoolConfig{.max_slots = 8, .kv = {.reserved_pages = 8, .initial_mapped_pages = 8}});
     const Stream stream = rt.stream();
     SEPPIA_TEST_CHECK(rt.has_native_mtp());
 
@@ -562,7 +562,7 @@ void run_mtp_batch_tests(const GpuContext& ctx, const std::filesystem::path& ggu
 #else
         unsetenv("SEPPIA_HOST_PIN_LIMIT_MB");
 #endif
-        rt_host.init_batch_pool(mem::PoolConfig{.max_slots = 2, .reserved_kv_pages = 4, .initial_kv_pages = 4});
+        rt_host.init_batch_pool(mem::PoolConfig{.max_slots = 2, .kv = {.reserved_pages = 4, .initial_mapped_pages = 4}});
         auto d_host = rt_host.make_native_drafter(spec::Kind::mtp, st, 64);
         d_host->init_slots(2, 0, rt_host.stream());
         d_host->observe_slot(0, 0, prompts[0], taps[0].get(), rt_host.stream());
@@ -615,7 +615,7 @@ void run_observe_width_sweep(const GpuContext& ctx, const std::filesystem::path&
     constexpr int k_max_rows = spec::k_mtp_max_batch_observe_rows;
     q4::Model rt(make_runtime_cfg(gguf_path, ctx, m, false), weights::edit::Plan{});
     rt.init_batch_pool(
-        mem::PoolConfig{.max_slots = k_slots, .reserved_kv_pages = 8, .initial_kv_pages = 8});
+        mem::PoolConfig{.max_slots = k_slots, .kv = {.reserved_pages = 8, .initial_mapped_pages = 8}});
     const Stream stream = rt.stream();
     spec::Settings settings{};
     settings.max_tokens = 4;
@@ -653,8 +653,7 @@ void run_vision_rope_delta_tests(const GpuContext& ctx, const std::filesystem::p
     q4::Model rt(cfg, weights::edit::Plan{});
     rt.init_batch_pool(mem::PoolConfig{
         .max_slots = 4,
-        .reserved_kv_pages = 64,
-        .initial_kv_pages = 64,
+        .kv = {.reserved_pages = 64, .initial_mapped_pages = 64},
         .checkpoint_slots = 4,
     });
 
@@ -901,8 +900,8 @@ void run_r6b_qwen4_parity_contracts(const GpuContext& ctx, const std::filesystem
 
         mem::PoolConfig pcfg{};
         pcfg.max_slots = 2;
-        pcfg.reserved_kv_pages = 16;
-        pcfg.initial_kv_pages = 16;
+        pcfg.kv.reserved_pages = 16;
+        pcfg.kv.initial_mapped_pages = 16;
         pcfg.checkpoint_slots = 2;
         pcfg.max_spec_verify_rows = 16;
         rt.init_batch_pool(pcfg);
@@ -940,8 +939,8 @@ void run_r6b_qwen4_parity_contracts(const GpuContext& ctx, const std::filesystem
 
         mem::PoolConfig pcfg{};
         pcfg.max_slots = 4;
-        pcfg.reserved_kv_pages = 32;
-        pcfg.initial_kv_pages = 32;
+        pcfg.kv.reserved_pages = 32;
+        pcfg.kv.initial_mapped_pages = 32;
         pcfg.checkpoint_slots = 4;
         pcfg.max_spec_verify_rows = 32;
         rt.init_batch_pool(pcfg);

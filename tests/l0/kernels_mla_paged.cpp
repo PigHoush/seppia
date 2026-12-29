@@ -937,8 +937,8 @@ void test_deepseek_runtime_paged_batch_park_rollback_and_i9_r02(GpuContext& ctx)
     mem::PoolConfig pool{};
     pool.max_slots = 4;
     pool.checkpoint_slots = 2;
-    pool.reserved_kv_pages = 32;
-    pool.initial_kv_pages = 8;
+    pool.kv.reserved_pages = 32;
+    pool.kv.initial_mapped_pages = 8;
     rt.init_batch_pool(pool);
 
     const models::KvMemoryStats kv_init = rt.kv_memory_stats();
