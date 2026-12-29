@@ -65,18 +65,6 @@ void advance_batch_slot_positions(models::KvSlots& slots, int& cur_pos, const nn
     }
 }
 
-void attach_batch_taps(nn::BatchOut& res, const nn::BatchRequest& req, bool record_dflash_taps,
-                       const __nv_bfloat16* dev_taps, const __nv_bfloat16* dev_y_final,
-                       int num_taps, int hidden) noexcept {
-    if (record_dflash_taps) {
-        res.verified_taps_bf16_dev = reinterpret_cast<const uint16_t*>(dev_taps);
-        res.tap_row_stride_elems = num_taps * hidden;
-    } else if (req.record_taps && dev_y_final != nullptr) {
-        res.verified_taps_bf16_dev = reinterpret_cast<const uint16_t*>(dev_y_final);
-        res.tap_row_stride_elems = hidden;
-    }
-}
-
 constexpr uint8_t make_batch_step_flags(bool has_edit, bool defer_swa, bool record_taps,
                                         bool use_batch_tree) noexcept {
     return static_cast<uint8_t>(k_step_paged_kv) |
@@ -88,27 +76,26 @@ constexpr uint8_t make_batch_step_flags(bool has_edit, bool defer_swa, bool reco
 
 }  // namespace
 
-nn::SlotSample Model::sample_slot_logits(int32_t slot_id, const nn::SlotSampling& sampling,
-                                           const uint32_t* bitmask_host,
-                                           int bitmask_stride_words) {
+nn::SlotSample Model::sample_logits(const SampleRequest& req) {
     SEPPIA_CHECK(batch_pool_initialized_,
-                 "muse_glimmer::sample_slot_logits: init_batch_pool not called");
-    return models::sample_slot_logits(sampler_, slot_id, slots_.max_slots, dev_batch_logits_,
-                                     batch_logits_rows_, dev_logits_, model_.vocab_size, sampling,
-                                     bitmask_host, bitmask_stride_words, stream_.get());
-}
-
-nn::SlotSample Model::sample_logits_row(int32_t slot_id, const float* logits_dev,
-                                          int64_t logits_stride_elems, int row_idx,
-                                          const nn::SlotSampling& sampling,
-                                          const uint32_t* bitmask_host, int bitmask_stride_words) {
-    SEPPIA_CHECK(batch_pool_initialized_,
-                 "muse_glimmer::sample_logits_row: init_batch_pool not called");
-    flush_pending_swa_if_needed(stream_.get());
-    return models::sample_logits_row(sampler_, slot_id, slots_.max_slots, logits_dev,
-                                    dev_batch_logits_, logits_stride_elems, model_.vocab_size,
-                                    row_idx, sampling, bitmask_host, bitmask_stride_words,
-                                    stream_.get());
+                 "muse_glimmer::sample_logits: init_batch_pool not called");
+    if (req.row_idx >= 0) {
+        flush_pending_swa_if_needed(stream_.get());
+    }
+    return sampler_.sample_row({
+        .slot_id = req.slot_id,
+        .max_slots = slots_.max_slots,
+        .logits_dev = req.row_idx >= 0 ? req.logits_dev : dev_batch_logits_,
+        .fallback_logits_dev = req.row_idx >= 0 ? dev_batch_logits_ : dev_logits_,
+        .logits_stride_elems =
+            req.logits_stride_elems > 0 ? req.logits_stride_elems : model_.vocab_size,
+        .row_idx = req.row_idx,
+        .batch_rows = batch_logits_rows_,
+        .sampling = req.sampling,
+        .bitmask_host = req.bitmask_host,
+        .bitmask_stride_words = req.bitmask_stride_words,
+        .stream = stream_.get(),
+    });
 }
 
 nn::BatchOut Model::step_batch(const nn::BatchRequest& req) {
@@ -210,8 +197,8 @@ nn::BatchOut Model::step_batch(const nn::BatchRequest& req) {
                                plan.use_batch_tree, slots_.dev_block_tables,
                                slots_.max_pages_per_slot, stream);
     }
-    attach_batch_taps(res, req, record_dflash_taps, dev_taps_, dev_y_final_, num_taps_,
-                      model_.hidden);
+    models::attach_batch_taps(res, req.record_taps, record_dflash_taps ? dev_taps_ : nullptr,
+                              record_dflash_taps ? num_taps_ : 0, dev_y_final_, model_.hidden);
     if (defer_swa) {
         pending_swa_.arm_batch(
             0, plan.capture_slots, req.active_slots,

@@ -550,7 +550,7 @@ void Model::ensure_mapped_ctx(int needed_tokens, Stream) {
     (void)grow_kv_pages(target_pages);
 }
 
-nn::BatchSpec Model::batch_spec() const noexcept {
+nn::BatchSpec Model::build_batch_spec() const noexcept {
     const State& st = *state_;
     const ArchConfig& arch = weights_->arch;
     const int pt = kv_.page_tokens;
@@ -618,6 +618,7 @@ void Model::init_batch_pool(const mem::PoolConfig& cfg) {
         ensure_prefill_scratch(chunk);
         ensure_prefill_taps_cap(chunk);
     }
+    sync_model_info();
 }
 
 void Model::ensure_taps_buffers() {
@@ -672,28 +673,37 @@ models::ElasticKvArgs Model::make_elastic_kv_args() {
     };
 }
 
-int Model::grow_kv_pages(int target_pages, int min_target_pages) {
-    const std::array<Stream, 2> aux_streams{state_->prefetch_stream_.get(),
-                                            state_->shared_stream_.get()};
-    models::ElasticKvArgs args = make_elastic_kv_args();
-    args.aux_sync_streams = aux_streams;
-    return kv_.grow_pages(target_pages, min_target_pages, args).mapped_pages;
+int Model::resize_kv(const KvResizeRequest& req) {
+    switch (req.mode) {
+        case KvResizeMode::grow: {
+            const std::array<Stream, 2> aux_streams{state_->prefetch_stream_.get(),
+                                                    state_->shared_stream_.get()};
+            models::ElasticKvArgs args = make_elastic_kv_args();
+            args.aux_sync_streams = aux_streams;
+            const int mapped = kv_.grow_pages(req.target, req.min_or_tail, args).mapped_pages;
+            sync_model_info();
+            return mapped;
+        }
+        case KvResizeMode::shrink: {
+            flush_pending_gdp_if_needed(stream_.get());
+            const std::array<Stream, 2> aux_streams{state_->prefetch_stream_.get(),
+                                                    state_->shared_stream_.get()};
+            models::ElasticKvArgs args = make_elastic_kv_args();
+            args.aux_sync_streams = aux_streams;
+            const int mapped =
+                kv_.shrink_pages(req.target, req.release_to_driver, args).mapped_pages;
+            sync_model_info();
+            return mapped;
+        }
+        case KvResizeMode::clamp_ctx:
+            kv_.clamp_max_ctx(req.target, req.min_or_tail);
+            sync_model_info();
+            return kv_.mapped_pages;
+    }
+    return kv_.mapped_pages;
 }
 
-int Model::shrink_kv_pages(int target_pages, bool release_to_driver) {
-    flush_pending_gdp_if_needed(stream_.get());
-    const std::array<Stream, 2> aux_streams{state_->prefetch_stream_.get(),
-                                            state_->shared_stream_.get()};
-    models::ElasticKvArgs args = make_elastic_kv_args();
-    args.aux_sync_streams = aux_streams;
-    return kv_.shrink_pages(target_pages, release_to_driver, args).mapped_pages;
-}
-
-void Model::clamp_max_ctx_tokens(int new_max_ctx_tokens, int checkpoint_tail_pages) {
-    kv_.clamp_max_ctx(new_max_ctx_tokens, checkpoint_tail_pages);
-}
-
-void Model::reset_state() {
+void Model::reset_all_state() {
     if (weights_ != nullptr && weights_->spill_moe != nullptr) {
         if (state_->pending_spill_settle_rows > 0) {
             weights_->spill_moe->settle_accepted(state_->pending_spill_settle_rows);
@@ -709,6 +719,10 @@ void Model::reset_state() {
 }
 
 void Model::reset_slot(int32_t slot_id) {
+    if (slot_id == k_all_slots) {
+        reset_all_state();
+        return;
+    }
     const Stream s = stream_.get();
     flush_pending_gdp_if_needed(s);
     if (slot_id < 0 || slot_id >= slots_.max_slots) return;
@@ -719,13 +733,13 @@ void Model::reset_slot(int32_t slot_id) {
     if (sampler_.is_initialized()) sampler_.reset_slot(slot_id, s);
 }
 
-void Model::set_slot_pages(int32_t slot_id, std::span<const int32_t> page_ids) {
-    slots_.set_slot_pages(slot_id, page_ids, stream_.get());
+void Model::update_kv_pages(const KvPageOp& op) {
+    models::apply_paged_kv_op(kv_, slots_, stream_.get(), op);
 }
 
 void Model::set_slot_modifiers(int32_t slot_id, const Sampling& sampling,
                                std::span<const int32_t> history_tokens) {
-    models::set_slot_modifiers(sampler_, slot_id, sampling, history_tokens, stream_.get());
+    sampler_.set_slot_modifiers(slot_id, sampling, history_tokens, stream_.get());
 }
 
 void Model::recover() {
@@ -751,32 +765,6 @@ void Model::copy_slot(nn::SlotRef dst, nn::SlotRef src) {
     }
 }
 
-void Model::copy_kv_pages(std::span<const int32_t> dst_pages, std::span<const int32_t> src_pages) {
-    kv_.copy_kv_pages(dst_pages, src_pages, stream_.get());
-}
-
-void Model::invalidate_kv_pages(std::span<const int32_t> page_ids) {
-    kv_.invalidate_kv_pages(page_ids, stream_.get());
-}
-
-std::size_t Model::host_kv_pages_bytes(std::span<const int32_t> page_ids) const {
-    return kv_.host_kv_pages_bytes(page_ids);
-}
-
-void Model::pack_host_kv_pages(std::span<const int32_t> page_ids, std::size_t offset_bytes,
-                               std::size_t len_bytes, std::byte* dst) const {
-    kv_.pack_host_kv_pages(page_ids, offset_bytes, len_bytes, dst);
-}
-
-void Model::unpack_host_kv_pages(std::span<const int32_t> page_ids, std::size_t offset_bytes,
-                                 std::size_t len_bytes, const std::byte* src) {
-    kv_.unpack_host_kv_pages(page_ids, offset_bytes, len_bytes, src, stream_.get());
-}
-
-KvResidentStats Model::kv_resident_stats() const noexcept {
-    return kv_.kv_resident_stats();
-}
-
 namespace {
 
 constexpr uint32_t k_state_bundle_magic = 0x4E4D434Bu;
@@ -791,19 +779,16 @@ bool slot_ref_in_bounds(const models::KvSlots& slots, nn::SlotRef slot) noexcept
 
 }  // namespace
 
-void Model::prepare_transfer(Stream stream, std::optional<nn::SlotRef> state_slot) {
-    if (state_slot.has_value()) {
-        flush_pending_gdp_if_needed(stream);
-    }
-    if (kv_.resident.is_active()) {
-        kv_.resident.drain_d2h_host();
-        cuda::sync_download(stream);
-    }
-}
-
 bool Model::describe_state_bundle(std::span<const int32_t> page_ids,
-                                  std::optional<nn::SlotRef> state_slot,
-                                  StateBundle& out_bundle) const {
+                                  std::optional<nn::SlotRef> state_slot, StateBundle& out_bundle,
+                                  Stream prepare_stream) {
+    if (prepare_stream != nullptr) {
+        if (state_slot.has_value()) flush_pending_gdp_if_needed(prepare_stream);
+        if (kv_.resident.is_active()) {
+            kv_.resident.drain_d2h_host();
+            cuda::sync_download(prepare_stream);
+        }
+    }
     out_bundle = StateBundle{};
     if (!state_ || !weights_) return false;
     const State& st = *state_;
@@ -812,7 +797,7 @@ bool Model::describe_state_bundle(std::span<const int32_t> page_ids,
     const std::optional<int> phys_slot =
         state_slot.has_value() ? std::optional<int>{slots_.resolve_phys_slot(*state_slot)}
                                : std::nullopt;
-    cuda::PackPlan& plan = out_bundle.vram_segments;
+    core::PackPlan& plan = out_bundle.vram_segments;
     plan.segments.reserve(static_cast<std::size_t>(st.num_dsa) * 4u +
                           (phys_slot.has_value() ? static_cast<std::size_t>(st.num_gdp) * 2u : 0u));
     kv_.describe_kv_segments(page_ids, phys_slot, plan);
@@ -850,15 +835,16 @@ bool Model::describe_state_bundle(std::span<const int32_t> page_ids,
     return !out_bundle.empty();
 }
 
-void Model::finalize_unpack(Stream, std::optional<nn::SlotRef> state_slot) {
-    State& st = *state_;
-    if (state_slot.has_value() && state_slot->kind != nn::SlotKind::checkpoint &&
-        state_slot->id >= 0 && state_slot->id < slots_.max_slots) {
-        st.prev_chunk_last_pos[static_cast<std::size_t>(state_slot->id)] = -1;
+bool Model::restore_slot_state(nn::SlotRef state_slot, std::span<const int32_t> metadata,
+                               Stream unpack_stream) {
+    if (unpack_stream != nullptr) {
+        State& st = *state_;
+        if (state_slot.kind != nn::SlotKind::checkpoint && state_slot.id >= 0 &&
+            state_slot.id < slots_.max_slots) {
+            st.prev_chunk_last_pos[static_cast<std::size_t>(state_slot.id)] = -1;
+        }
+        return true;
     }
-}
-
-bool Model::apply_slot_metadata(nn::SlotRef state_slot, std::span<const int32_t> metadata) {
     if (!state_ || !slot_ref_in_bounds(slots_, state_slot)) return false;
     const bool has_slot_state = state_->num_gdp > 0 || kv::is_sealed(kv_.format);
     if (metadata.empty()) return !has_slot_state;
@@ -867,23 +853,14 @@ bool Model::apply_slot_metadata(nn::SlotRef state_slot, std::span<const int32_t>
            metadata[1] == static_cast<int32_t>(k_state_bundle_schema_version);
 }
 
-bool Model::sleep_to_ram(std::size_t ram_floor_bytes) {
-    if (!weights_->heap.can_park_to_host()) return false;
-    flush_pending_gdp_if_needed(stream_.get());
-    invalidate_step_graphs();
-    return weights_->heap.park_to_host(stream_.get(), ram_floor_bytes);
-}
-
 std::size_t Model::vision_encode_scratch_bytes(std::span<const PromptImage> images) const {
     return vision::measure_vision_request(images, vision_.get());
 }
 
-bool Model::wake_from_ram() {
-    return weights_->heap.restore_from_host(stream_.get());
-}
-
-void Model::clear_caches() {
+void Model::clear_caches(bool graphs_only) {
     invalidate_step_graphs();
+    if (graphs_only) return;
+    flush_pending_gdp_if_needed(stream_.get());
     if (vision_) vision_->release_scratch();
     if (drafter_) drafter_->clear_caches();
     if (state_) {
@@ -895,7 +872,5 @@ void Model::clear_caches() {
         state_->wide_verify_rows = 0;
     }
 }
-
-KvMemoryStats Model::kv_memory_stats() const noexcept { return kv_.kv_memory_stats(); }
 
 }  // namespace seppia::models::nemochonk

@@ -380,7 +380,7 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
         const void* w13_host = nullptr;
         const void* w2_host = nullptr;
         if (is_gguf) {
-            lw.moe.router_w = reinterpret_cast<const __nv_bfloat16*>(
+            lw.moe.router_w = reinterpret_cast<const Bf16*>(
                 ld.load_bf16_matrix(gp + "ffn_gate_inp.weight", experts, hidden));
             lw.moe.experts = ld.load_moe_experts(models::MoeLoadSpec{
                 .layer = il,
@@ -399,7 +399,7 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
         } else {
             const bool repack_shared_nvfp4 = !cfg.facts.has_block_scaled_mma && cfg.facts.has_fp8;
             const std::string mp = hp + "mlp.";
-            lw.moe.router_w = reinterpret_cast<const __nv_bfloat16*>(
+            lw.moe.router_w = reinterpret_cast<const Bf16*>(
                 ld.load_bf16_matrix(mp + "gate.weight", experts, hidden));
             lw.moe.experts = ld.load_moe_experts(models::MoeLoadSpec{
                 .layer = il,
@@ -539,7 +539,7 @@ std::unique_ptr<MtpWeights> load_mtp_weights(const RuntimeConfig& cfg, const Mod
         lw.attn.k_norm =
             ld.load_norm_f32(gp + "attn_k_norm.weight", static_cast<std::size_t>(head_dim), false);
 
-        lw.moe.router_w = reinterpret_cast<const __nv_bfloat16*>(
+        lw.moe.router_w = reinterpret_cast<const Bf16*>(
             ld.load_bf16_matrix(gp + "ffn_gate_inp.weight", experts, hidden));
         lw.moe.experts = ld.load_moe_experts(models::MoeLoadSpec{
             .layer = mtp_idx,
@@ -586,7 +586,7 @@ std::unique_ptr<MtpWeights> load_mtp_weights(const RuntimeConfig& cfg, const Mod
             ld.load_norm_f32(ap + "k_norm.weight", static_cast<std::size_t>(head_dim), true);
 
         const std::string mp = lp + "mlp.";
-        lw.moe.router_w = reinterpret_cast<const __nv_bfloat16*>(
+        lw.moe.router_w = reinterpret_cast<const Bf16*>(
             ld.load_bf16_matrix(mp + "gate.weight", experts, hidden));
         lw.moe.experts = ld.load_moe_experts(models::MoeLoadSpec{
             .layer = 0,

@@ -1,14 +1,18 @@
 #include "nn/moe.h"
 
 #include "cuda/check.h"
+#include "cuda/stream.h"
 #include "core/math.h"
 #include "core/perf.h"
+#include "kernels/control/spec.h"
 #include "kernels/dense/dense.h"
 #include "kernels/moe/nvfp4_decode.h"
 #include "kernels/norm/norm.h"
 #include "nn/internal.h"
+#include "nn/linear.h"
 
 #include <algorithm>
+#include <optional>
 #include <stdexcept>
 
 namespace seppia::nn {
@@ -909,6 +913,351 @@ void MoE::prefill(Ctx& c, const MoePrefillArgs& args) const {
     auto down_buf = c.alloc<Bf16>(tokens * shape.top_k, shape.hidden);
     run_prefill_routed_impl(*this, c, x, router_logits, down_buf, wts, out, ws, cache, score,
                             alt_bias_mask, prefill_miss_stage, top_idx_out);
+}
+
+void run_moe_layer(Ctx& c, const MoeLayerWeights& mw, const MoeLayerArgs& args) {
+    auto sc = c.scope();
+    const gpu::Facts& f = detail::resolve_facts(args.facts);
+    const gpu::Paths& p = detail::resolve_paths(args.paths);
+    const int tokens = args.x.rows;
+    const int hidden = args.shape.hidden;
+    const int sh_inter = args.shared_inter;
+    const kernels::moe::Shape shape = args.shape;
+    const auto mpol = moe_launch_config(f, p);
+    const kernels::moe::cache::Table& cache = mw.cache;
+
+    const bool has_shared = (mw.shared_down.data != nullptr && sh_inter > 0);
+    const bool has_shared_gate = (has_shared && mw.shared_gate_inp.data != nullptr);
+    auto shared_gate_logit = has_shared_gate ? c.alloc<Bf16>(tokens, 1) : Tensor<Bf16>{};
+    auto shared_out = has_shared ? c.alloc<Bf16>(tokens, hidden) : Tensor<Bf16>{};
+    auto sh_g = has_shared ? c.alloc<Bf16>(tokens, sh_inter) : Tensor<Bf16>{};
+    auto sh_u = has_shared ? c.alloc<Bf16>(tokens, sh_inter) : Tensor<Bf16>{};
+
+    auto run_shared = [&](Ctx& sh_c, bool skip_gate_logit) {
+        if (!has_shared) return;
+        if (has_shared_gate && !skip_gate_logit) {
+            run_dense_proj(sh_c, args.x, mw.shared_gate_inp, shared_gate_logit, f, p, false);
+        }
+        const bool fused_mx_swiglu =
+            kernels::dense::supports_mx_mma_pair(mw.shared_gate, mw.shared_up, tokens, f, p);
+        const bool fused_fp8_swiglu =
+            !fused_mx_swiglu && kernels::dense::supports_fp8_a16(mw.shared_gate, tokens) &&
+            kernels::dense::supports_fp8_a16(mw.shared_up, tokens);
+        if (fused_mx_swiglu) {
+            auto sw_sc = sh_c.scope();
+            const std::size_t ws_b = kernels::dense::mx_mma_scratch_bytes(
+                mw.shared_gate.rows, mw.shared_gate.cols, tokens, f, true);
+            auto ws = ws_b > 0 ? sh_c.alloc_ws(ws_b) : Workspace{};
+            if (!sh_c.is_measuring()) {
+                const kernels::dense::MxMmaWorkspace mws{ws.data, ws.bytes};
+                kernels::dense::mx_mma_gate_up_bf16(detail::as_bf16(args.x.data), tokens,
+                                                    mw.shared_gate, mw.shared_up,
+                                                    detail::as_bf16(sh_g.data), f, p, sh_c.stream,
+                                                    mws);
+            }
+        } else if (fused_fp8_swiglu) {
+            auto sw_sc = sh_c.scope();
+            const std::size_t ws_b = kernels::dense::fp8_a16_scratch_bytes(
+                mw.shared_gate.rows, mw.shared_gate.cols, tokens, f, true);
+            auto ws = ws_b > 0 ? sh_c.alloc_ws(ws_b) : Workspace{};
+            if (!sh_c.is_measuring()) {
+                const kernels::dense::Fp8A16Workspace fws{ws.data, ws.bytes};
+                kernels::dense::fp8_a16_swiglu_bf16(detail::as_bf16(args.x.data), tokens,
+                                                    mw.shared_gate, mw.shared_up,
+                                                    detail::as_bf16(sh_g.data), sh_inter, fws, f,
+                                                    p, sh_c.stream);
+            }
+        } else {
+            run_dense_proj(sh_c, args.x, mw.shared_gate, sh_g, f, p, false);
+            run_dense_proj(sh_c, args.x, mw.shared_up, sh_u, f, p, false);
+            if (!sh_c.is_measuring()) {
+                kernels::norm::swiglu_split(detail::as_bf16(sh_g.data), detail::as_bf16(sh_u.data),
+                                            detail::as_bf16(sh_g.data),
+                                            static_cast<std::size_t>(tokens) * sh_inter,
+                                            sh_c.stream);
+            }
+        }
+        run_dense_proj(sh_c, sh_g, mw.shared_down, shared_out, f, p, false);
+    };
+
+    const bool use_spill_moe = (args.spill_moe != nullptr && mw.spill_index >= 0);
+    const bool spill_staged_prefill =
+        use_spill_moe && args.active_spill_prefill != nullptr &&
+        args.active_spill_prefill->is_staged();
+    const bool has_expert_lora = !mw.expert_lora.empty();
+    const int decode_limit = kernels::moe::decode_chunk_limit(mw.experts, shape);
+    const bool can_s8tc =
+        !use_spill_moe && !has_expert_lora &&
+        kernels::moe::supports_fused_s8tc_decode(mw.experts, tokens, shape);
+    const bool can_nvfp4 =
+        !use_spill_moe && !has_expert_lora &&
+        kernels::moe::supports_nvfp4_bf16tc_decode(mw.experts, tokens, shape);
+    const bool allow_chunked_decode = (mw.experts.w13_format == weights::QuantFormat::nvfp4 ||
+                                       mw.experts.w13_format == weights::QuantFormat::mxfp4);
+    const bool use_prefill_path =
+        use_spill_moe
+            ? (args.is_prefill && (spill_staged_prefill || c.is_measuring() ||
+                                   tokens > moe::k_spill_max_decode_rows))
+            : use_prefill_moe_path({.is_prefill = args.is_prefill,
+                                    .tokens = tokens,
+                                    .decode_limit = decode_limit,
+                                    .cache_active = cache.active(),
+                                    .live_slots = cache.min_occupied_slots,
+                                    .fetch_scratch_slots = cache.fetch_scratch_slots,
+                                    .experts = shape.experts,
+                                    .top_k = shape.top_k,
+                                    .allow_chunked_decode = allow_chunked_decode});
+
+    if (!use_prefill_path) {
+        auto top_idx = c.alloc<std::int32_t>(tokens, shape.top_k);
+        auto top_wts = c.alloc<float>(tokens, shape.top_k);
+        auto slot_idx = (cache.is_backed() || use_spill_moe)
+                            ? c.alloc<std::int32_t>(tokens, shape.top_k)
+                            : Tensor<std::int32_t>{};
+        auto moe_acc = c.alloc<float>(tokens, hidden);
+        MoE moe{mw.experts, mw.router_w, nullptr, &f, &p, shape};
+        moe.lora = has_expert_lora ? &mw.expert_lora : nullptr;
+
+        const bool piggyback_gate =
+            (has_shared_gate && mw.shared_gate_inp.format == weights::QuantFormat::bf16);
+        const bool aux_ready =
+            args.aux_stream != nullptr && args.fork_event != nullptr && args.join_event != nullptr;
+        const bool fork_shared = has_shared && aux_ready;
+        Workspace shared_ws{};
+        if (fork_shared) {
+            Ctx sh_m = Ctx::measure();
+            run_shared(sh_m, piggyback_gate);
+            shared_ws = c.alloc_ws(std::max<std::size_t>(sh_m.peak_bytes, 256));
+        }
+
+        if (c.is_measuring()) {
+            if (!fork_shared) run_shared(c, piggyback_gate);
+            if (!can_s8tc && !can_nvfp4) {
+                auto dec_sc = c.scope();
+                moe.decode_chunked(c, {.x = args.x, .ws = args.moe_ws});
+            }
+            if (cache.is_backed() && args.moe_cache != nullptr &&
+                args.moe_cache->floor_slots < shape.experts &&
+                !fits_moe_decode_cache(true, args.moe_cache->floor_slots,
+                                       cache.fetch_scratch_slots, shape.experts, tokens,
+                                       shape.top_k)) {
+                auto pf_sc = c.scope();
+                auto moe_bf16 = c.alloc<Bf16>(tokens, hidden);
+                moe.prefill(c, {.x = args.x,
+                                .out = moe_bf16,
+                                .cache = &cache,
+                                .score = args.router_score});
+            }
+            return;
+        }
+
+        Stream main_stream = c.stream;
+        const bool use_pdl = mpol.pdl;
+        const bool split_moe_fill =
+            !use_spill_moe &&
+            can_split_moe_fill(tokens, cache, mw.experts,
+                               {.fused_s8tc = can_s8tc,
+                                .aux_ready = aux_ready && *args.fork_event && *args.join_event,
+                                .pdl = use_pdl});
+
+        std::optional<cuda::StreamFork> shared_fork;
+        auto launch_forked_shared = [&]() {
+            shared_fork.emplace(main_stream, args.aux_stream, *args.fork_event, *args.join_event);
+            Ctx aux_ctx = Ctx::over(shared_ws.data, shared_ws.bytes, shared_fork->stream(), {},
+                                    c.q8_ws);
+            run_shared(aux_ctx, piggyback_gate);
+            if (!split_moe_fill) {
+                shared_fork->mark_done();
+            }
+        };
+        if (fork_shared && !use_spill_moe) {
+            launch_forked_shared();
+        }
+
+        constexpr int k_router_strip = kernels::dense::k_max_batch_decode_m;
+        for (int off = 0; off < tokens; off += k_router_strip) {
+            const int n = std::min(k_router_strip, tokens - off);
+            kernels::dense::router(
+                {.x_bf16 = detail::as_bf16(args.x.data) +
+                           static_cast<std::size_t>(off) * static_cast<std::size_t>(shape.hidden),
+                 .m = n,
+                 .w_bf16 = detail::as_bf16(mw.router_w),
+                 .idx = top_idx.data +
+                        static_cast<std::size_t>(off) * static_cast<std::size_t>(shape.top_k),
+                 .wts = top_wts.data +
+                        static_cast<std::size_t>(off) * static_cast<std::size_t>(shape.top_k),
+                 .hidden = shape.hidden,
+                 .experts = shape.experts,
+                 .top_k = shape.top_k,
+                 .workspace = args.router_ws,
+                 .score = args.router_score,
+                 .extra_row_w_bf16 = piggyback_gate ? mw.shared_gate_inp.data : nullptr,
+                 .extra_row_out_bf16 =
+                     piggyback_gate
+                         ? (detail::as_bf16(shared_gate_logit.data) + static_cast<std::size_t>(off))
+                         : nullptr},
+                f, p, c.stream);
+        }
+        if (args.active_rows_dev != nullptr && tokens > 1) {
+            kernels::control::mask_inactive_router_rows(
+                top_idx.data, top_wts.data, tokens, shape.top_k, args.active_rows_dev, c.stream);
+        }
+        const bool spill_wave_decode = use_spill_moe && tokens > moe::k_spill_max_decode_rows;
+        cudaEvent_t down_ready = nullptr;
+        if (use_spill_moe && !spill_wave_decode) {
+            args.spill_moe->record_layer_ring(
+                mw.spill_index, tokens, top_idx.data, slot_idx.data,
+                reinterpret_cast<const std::uint16_t*>(args.x.data), c.stream, use_pdl);
+            if (fork_shared) {
+                launch_forked_shared();
+            }
+        } else if (cache.active()) {
+            kernels::moe::cache::remap(cache, top_idx.data, tokens * shape.top_k, slot_idx.data,
+                                       c.stream, use_pdl);
+            if (split_moe_fill) {
+                kernels::moe::cache::fill_split(cache, f.sms, c.stream, args.aux_stream,
+                                                args.fork_event->get(), args.join_event->get());
+                down_ready = args.join_event->get();
+            } else {
+                kernels::moe::cache::fill(cache, f.sms, c.stream, use_pdl);
+            }
+        }
+
+        const std::int32_t* exec_idx =
+            (use_spill_moe || cache.active()) ? slot_idx.data : top_idx.data;
+        const auto* x_u16 = reinterpret_cast<const std::uint16_t*>(args.x.data);
+        const float* moe_slots_f32 = nullptr;
+        bool shared_ran = false;
+
+        if (spill_wave_decode) {
+            for (int row0 = 0; row0 < tokens; row0 += moe::k_spill_max_decode_rows) {
+                const int wave = moe::spill_decode_wave_rows(tokens, row0);
+                const std::size_t x_off =
+                    static_cast<std::size_t>(row0) * static_cast<std::size_t>(hidden);
+                const std::size_t k_off =
+                    static_cast<std::size_t>(row0) * static_cast<std::size_t>(shape.top_k);
+                args.spill_moe->record_layer_ring(mw.spill_index, wave, top_idx.data + k_off,
+                                                  slot_idx.data + k_off, x_u16 + x_off, c.stream,
+                                                  use_pdl, row0 == 0);
+                if (row0 == 0 && fork_shared) {
+                    launch_forked_shared();
+                }
+                const Tensor<const Bf16> x_wave{args.x.data + x_off, wave, hidden};
+                moe.decode_chunked(c, {.x = x_wave,
+                                       .idx = slot_idx.data + k_off,
+                                       .wts = top_wts.data + k_off,
+                                       .out_f32 = moe_acc.data + x_off,
+                                       .ws = args.moe_ws,
+                                       .lora_idx = top_idx.data + k_off});
+                if (row0 == 0 && !fork_shared) {
+                    run_shared(c, piggyback_gate);
+                    shared_ran = true;
+                }
+                const bool is_last_wave = (row0 + wave >= tokens);
+                args.spill_moe->record_layer_merge(
+                    mw.spill_index, wave, top_idx.data + k_off, top_wts.data + k_off,
+                    moe_acc.data + x_off, false, is_last_wave ? args.next_prefetch_ptr : nullptr,
+                    is_last_wave ? args.next_prefetch_bytes : 0, c.stream, use_pdl, is_last_wave);
+            }
+        } else if (can_s8tc) {
+            moe_slots_f32 = kernels::moe::up_down_s8tc_slots(
+                x_u16, tokens, exec_idx, top_wts.data, mw.experts, args.moe_ws, mpol, c.stream,
+                shape, nullptr, nullptr, nullptr, nullptr, down_ready);
+            if (split_moe_fill && shared_fork) {
+                shared_fork->release_join();
+            }
+        } else if (can_nvfp4) {
+            moe_slots_f32 = kernels::moe::up_down_nvfp4_slots(
+                x_u16, tokens, exec_idx, top_wts.data, mw.experts, args.moe_ws, mpol, c.stream,
+                shape);
+        } else {
+            moe.decode_chunked(c, {.x = args.x,
+                                   .idx = exec_idx,
+                                   .wts = top_wts.data,
+                                   .out_f32 = moe_acc.data,
+                                   .ws = args.moe_ws,
+                                   .lora_idx = top_idx.data});
+            if (use_spill_moe) {
+                if (!fork_shared) {
+                    run_shared(c, piggyback_gate);
+                    shared_ran = true;
+                }
+                args.spill_moe->record_layer_merge(
+                    mw.spill_index, tokens, top_idx.data, top_wts.data, moe_acc.data, false,
+                    args.next_prefetch_ptr, args.next_prefetch_bytes, c.stream, use_pdl);
+            }
+        }
+
+        if (!split_moe_fill) {
+            if (shared_fork) {
+                shared_fork->join();
+                shared_fork.reset();
+            } else if (!shared_ran) {
+                run_shared(c, piggyback_gate);
+            }
+        }
+
+        const auto next_q8 = q8_scratch_if(c, args.want_next_q8 && args.next_norm_w != nullptr &&
+                                                  args.next_norm_out.has_data() &&
+                                                  tokens <= kernels::dense::k_max_batch_decode_m);
+        const __nv_bfloat16* const sh_out_ptr =
+            has_shared ? detail::as_bf16(shared_out.data) : nullptr;
+        const __nv_bfloat16* const sh_gate_ptr =
+            has_shared_gate ? detail::as_bf16(shared_gate_logit.data) : nullptr;
+        const bool next_ready =
+            moe_slots_f32 != nullptr
+                ? kernels::norm::hc_post_combine_moe_slots(
+                      detail::as_bf16(args.h.data), moe_slots_f32, exec_idx, shape.top_k,
+                      shape.experts, sh_out_ptr, sh_gate_ptr, nullptr, args.next_norm_w,
+                      detail::as_bf16(args.next_norm_out.data), tokens, hidden, 1,
+                      args.rms_norm_eps, c.stream, next_q8.qs, next_q8.ds, args.cvec_dir)
+                : kernels::norm::hc_post_combine(
+                      detail::as_bf16(args.h.data), moe_acc.data, nullptr, sh_out_ptr, sh_gate_ptr,
+                      nullptr, args.next_norm_w, detail::as_bf16(args.next_norm_out.data), tokens,
+                      hidden, 1, args.rms_norm_eps, c.stream, next_q8.qs, next_q8.ds,
+                      args.cvec_dir);
+        if (args.next_q8_ready_out != nullptr) *args.next_q8_ready_out = next_ready;
+        return;
+    }
+
+    run_shared(c, false);
+    auto moe_bf16 = c.alloc<Bf16>(tokens, hidden);
+    MoE moe{mw.experts, mw.router_w, nullptr, &f, &p, shape};
+    moe.lora = has_expert_lora ? &mw.expert_lora : nullptr;
+    const kernels::moe::cache::Table* cache_ptr =
+        (!use_spill_moe && cache.is_backed()) ? &cache : nullptr;
+    weights::PrefillMissStage spill_stage{};
+    const weights::PrefillMissStage* spill_stage_ptr = nullptr;
+    Tensor<std::int32_t> spill_top_idx{};
+    if (use_spill_moe) {
+        if (!c.is_measuring() && spill_staged_prefill) {
+            spill_stage = args.active_spill_prefill->stage_layer(mw.spill_index, c.stream);
+        }
+        spill_stage_ptr = &spill_stage;
+        spill_top_idx = c.alloc<std::int32_t>(tokens, shape.top_k);
+    }
+    moe.prefill(c, {.x = args.x,
+                    .out = moe_bf16,
+                    .cache = cache_ptr,
+                    .score = args.router_score,
+                    .prefill_miss_stage = spill_stage_ptr,
+                    .top_idx_out = use_spill_moe ? spill_top_idx.data : nullptr});
+    if (!c.is_measuring() && spill_staged_prefill) {
+        args.active_spill_prefill->record_pe128(mw.spill_index, tokens, spill_top_idx.data,
+                                                c.stream);
+    }
+    if (!c.is_measuring()) {
+        const __nv_bfloat16* const sh_out_ptr =
+            has_shared ? detail::as_bf16(shared_out.data) : nullptr;
+        const __nv_bfloat16* const sh_gate_ptr =
+            has_shared_gate ? detail::as_bf16(shared_gate_logit.data) : nullptr;
+        const bool next_ready = kernels::norm::hc_post_combine(
+            detail::as_bf16(args.h.data), nullptr, detail::as_bf16(moe_bf16.data), sh_out_ptr,
+            sh_gate_ptr, nullptr,
+            args.next_norm_w, detail::as_bf16(args.next_norm_out.data), tokens, hidden, 1,
+            args.rms_norm_eps, c.stream, nullptr, nullptr, args.cvec_dir);
+        if (args.next_q8_ready_out != nullptr) *args.next_q8_ready_out = next_ready;
+    }
 }
 
 }  // namespace seppia::nn

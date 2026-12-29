@@ -156,7 +156,7 @@ BatchWindowPlan plan_batch_window_online(std::span<const SlotDraftCandidate> slo
     }
 
     const int max_needed_bucket =
-        std::min(row_cap, nn::pick_verify_bucket_rows(active_slots + max_draft_rows));
+        std::min(row_cap, mem::pick_verify_bucket_rows(active_slots + max_draft_rows));
     const double avg_exp_drafts =
         prefix_exp[static_cast<std::size_t>(max_draft_rows)] / static_cast<double>(active_slots);
     const int floor_bucket =
@@ -164,15 +164,15 @@ BatchWindowPlan plan_batch_window_online(std::span<const SlotDraftCandidate> slo
             ? min_bucket_rows
             : ((active_slots >= 5)
                    ? std::min(max_needed_bucket,
-                              nn::pick_verify_bucket_rows(
+                              mem::pick_verify_bucket_rows(
                                   std::min(row_cap, active_slots * (1 + floor_steps))))
                    : ((active_slots == 4 && row_cap >= 20 && avg_exp_drafts >= 0.8)
                           ? std::min(max_needed_bucket, 20)
                           : min_bucket_rows));
     const int min_eval_bucket = std::max(min_bucket_rows, floor_bucket);
-    std::array<int, nn::k_verify_bucket_rows.size()> eval_buckets{};
+    std::array<int, mem::k_verify_bucket_rows.size()> eval_buckets{};
     int eval_count = 0;
-    for (int bucket_rows : nn::k_verify_bucket_rows) {
+    for (int bucket_rows : mem::k_verify_bucket_rows) {
         if (bucket_rows < min_eval_bucket || bucket_rows > max_needed_bucket) continue;
         eval_buckets[static_cast<std::size_t>(eval_count++)] = bucket_rows;
     }
@@ -234,7 +234,7 @@ BatchWindowPlan plan_batch_window_online(std::span<const SlotDraftCandidate> slo
 
     out.total_rows = active_slots + selected_rows;
     out.verify_bucket_rows =
-        nn::pick_verify_bucket_rows(std::max(out.total_rows, min_bucket_rows));
+        mem::pick_verify_bucket_rows(std::max(out.total_rows, min_bucket_rows));
     out.use_spec = true;
     return out;
 }
@@ -699,7 +699,7 @@ BatchWindowPlan plan_batch_window(std::span<const SlotDraftCandidate> slots, int
 
     const int row_cap =
         effective_verify_row_cap(active_slots, max_verify_rows, has_offloaded_experts);
-    const int min_bucket_rows = nn::pick_slot_bucket(active_slots, max_slots);
+    const int min_bucket_rows = mem::pick_slot_bucket(active_slots, max_slots);
     if (row_cap <= active_slots || min_bucket_rows > row_cap) return out;
 
     if (policy != nullptr) {
@@ -773,7 +773,7 @@ BatchWindowPlan plan_batch_window(std::span<const SlotDraftCandidate> slots, int
 
     out.total_rows = active_slots + selected_draft_rows;
     out.verify_bucket_rows =
-        nn::pick_verify_bucket_rows(std::max(out.total_rows, min_bucket_rows));
+        mem::pick_verify_bucket_rows(std::max(out.total_rows, min_bucket_rows));
     out.use_spec = true;
     return out;
 }

@@ -238,4 +238,31 @@ constexpr bool supports_graphed_tree_verify(const HeadSampleQuery& q,
     return pick_head_path(q) != HeadSamplePath::dense_logits;
 }
 
+struct MoePrefillQuery {
+    bool is_prefill = false;
+    int tokens = 0;
+    int decode_limit = 0;
+    bool cache_active = false;
+    int live_slots = 0;
+    int fetch_scratch_slots = 0;
+    int experts = 0;
+    int top_k = 0;
+    bool allow_chunked_decode = false;
+};
+
+constexpr bool fits_moe_decode_cache(bool cache_active, int live_slots, int fetch_scratch_slots,
+                                     int experts, int tokens, int top_k) noexcept {
+    if (!cache_active || live_slots >= experts) return true;
+    return static_cast<std::int64_t>(tokens) * top_k <=
+           static_cast<std::int64_t>(live_slots) + fetch_scratch_slots;
+}
+
+constexpr bool use_prefill_moe_path(const MoePrefillQuery& q) noexcept {
+    const bool fits = fits_moe_decode_cache(q.cache_active, q.live_slots, q.fetch_scratch_slots,
+                                            q.experts, q.tokens, q.top_k);
+    if (q.is_prefill || !fits) return true;
+    if (q.allow_chunked_decode && q.tokens <= 64) return false;
+    return q.tokens > q.decode_limit;
+}
+
 }  // namespace seppia::nn

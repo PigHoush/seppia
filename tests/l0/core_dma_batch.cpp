@@ -464,20 +464,20 @@ void test_pack_plan_coalesced_and_segment_cursor() {
         ctx.sync();
 
         {
-            cuda::PackPlan oob_plan;
+            core::PackPlan oob_plan;
             const std::array<int32_t, 2> neg_pid{0, -1};
             const std::array<int32_t, 2> hi_pid{0, k_mapped_pages};
             const std::array<int32_t, 2> way_hi{1, k_mapped_pages + 50};
             SEPPIA_TEST_THROWS(
-                cuda::append_coalesced_plane_segments(oob_plan, src_planes[0].data(), k_page_bytes,
+                core::append_coalesced_plane_segments(oob_plan, src_planes[0].data(), k_page_bytes,
                                                       neg_pid, k_mapped_pages),
                 std::out_of_range);
             SEPPIA_TEST_THROWS(
-                cuda::append_coalesced_plane_segments(oob_plan, src_planes[0].data(), k_page_bytes,
+                core::append_coalesced_plane_segments(oob_plan, src_planes[0].data(), k_page_bytes,
                                                       hi_pid, k_mapped_pages),
                 std::out_of_range);
             SEPPIA_TEST_THROWS(
-                cuda::append_coalesced_plane_segments(oob_plan, src_planes[0].data(), k_page_bytes,
+                core::append_coalesced_plane_segments(oob_plan, src_planes[0].data(), k_page_bytes,
                                                       way_hi, k_mapped_pages),
                 std::out_of_range);
         }
@@ -485,9 +485,9 @@ void test_pack_plan_coalesced_and_segment_cursor() {
         {
             std::vector<int32_t> contig(k_mapped_pages);
             for (int i = 0; i < k_mapped_pages; ++i) contig[static_cast<std::size_t>(i)] = i;
-            cuda::PackPlan plan;
+            core::PackPlan plan;
             for (int p = 0; p < k_planes; ++p) {
-                cuda::append_coalesced_plane_segments(plan, src_planes[static_cast<std::size_t>(p)].data(),
+                core::append_coalesced_plane_segments(plan, src_planes[static_cast<std::size_t>(p)].data(),
                                                       k_page_bytes, contig, k_mapped_pages);
             }
             SEPPIA_TEST_EQ(plan.segments.size(), static_cast<std::size_t>(k_planes));
@@ -516,14 +516,14 @@ void test_pack_plan_coalesced_and_segment_cursor() {
 
         cuda::DmaBatch batch;
         for (const std::vector<int32_t>& pids : cases) {
-            cuda::PackPlan src_plan;
-            cuda::PackPlan dst_plan;
+            core::PackPlan src_plan;
+            core::PackPlan dst_plan;
             for (int p = 0; p < k_planes; ++p) {
                 const auto pi = static_cast<std::size_t>(p);
                 dst_planes[pi].zero_async(ctx.stream.get());
-                cuda::append_coalesced_plane_segments(src_plan, src_planes[pi].data(), k_page_bytes,
+                core::append_coalesced_plane_segments(src_plan, src_planes[pi].data(), k_page_bytes,
                                                       pids, k_mapped_pages);
-                cuda::append_coalesced_plane_segments(dst_plan, dst_planes[pi].data(), k_page_bytes,
+                core::append_coalesced_plane_segments(dst_plan, dst_planes[pi].data(), k_page_bytes,
                                                       pids, k_mapped_pages);
             }
             SEPPIA_TEST_EQ(src_plan.total_bytes, dst_plan.total_bytes);

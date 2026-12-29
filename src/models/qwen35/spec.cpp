@@ -18,7 +18,6 @@ namespace seppia::models::qwen35 {
 spec::VerifyStepOutcome Model::spec_verify_step(const spec::VerifyStepRequest& req,
                                                 spec::Drafter&) {
     Stream stream = stream_.get();
-    spec_last_step_committed_modifiers_ = false;
     spec_last_used_deferred_ = false;
     spec_last_ctx_preproj_rows_ = 0;
     spec_last_taps_dev_ = nullptr;
@@ -278,7 +277,6 @@ spec::VerifyStepOutcome Model::spec_verify_step(const spec::VerifyStepRequest& r
         .allow_graph = graphs_enabled_,
     };
     const nn::BatchOut br = step_batch(breq);
-    spec_last_step_committed_modifiers_ = true;
     spec_last_batch_armed_rows_ =
         !br.slot_accepted_tokens.empty() ? std::clamp(br.slot_accepted_tokens[0], 1, req.m) : 1;
 
@@ -374,7 +372,6 @@ spec::VerifyCaps Model::spec_verify_caps(const Sampling& s, bool has_modifiers) 
 
 void Model::reset_spec_session_state(spec::Drafter* d) noexcept {
     active_spec_drafter_ = d;
-    spec_last_step_committed_modifiers_ = false;
     spec_last_used_deferred_ = false;
     spec_last_next_gdn_bank_ = 0;
     spec_last_batch_armed_rows_ = 0;
@@ -383,14 +380,12 @@ void Model::reset_spec_session_state(spec::Drafter* d) noexcept {
     if (d == nullptr) spec_has_before_round_sink_ = false;
 }
 
-spec::Stats Model::run_spec_decode(const float* first_logits_dev, int start_pos, int max_new_tokens,
-                                 const Sampling& sampling, std::span<const int32_t> stop_ids,
-                                 spec::Drafter& drafter,
-                                 FunctionRef<bool(std::span<const int32_t>)> on_tokens,
-                                 CancelToken cancel, std::span<const int32_t> prompt_ids,
-                                 spec::RoundSink* sink) {
+spec::Stats Model::run_spec_decode(const SpecRequest& req,
+                                   FunctionRef<bool(std::span<const int32_t>)> on_tokens) {
+    SEPPIA_CHECK(req.drafter != nullptr, "qwen35::run_spec_decode: null drafter");
+    spec::Drafter& drafter = *req.drafter;
     ensure_pool_initialized();
-    spec_has_before_round_sink_ = (sink != nullptr);
+    spec_has_before_round_sink_ = (req.sink != nullptr);
 
     class Qwen35Verify final : public models::ModelVerify {
       public:
@@ -467,9 +462,11 @@ spec::Stats Model::run_spec_decode(const float* first_logits_dev, int start_pos,
     };
 
     Qwen35Verify vm(*this, slot0_pages);
-    return spec::run_verify(vm, cfg, first_logits_dev, start_pos, max_new_tokens, sampling,
-                            stop_ids, drafter, on_tokens, cancel, prompt_ids, sink,
-                            &draft_host_io_);
+    const spec::Stats stats = spec::run_verify(
+        vm, cfg, req.first_logits_dev, req.start_pos, req.max_new_tokens, req.sampling,
+        req.stop_ids, drafter, on_tokens, req.cancel, req.prompt_ids, req.sink, &draft_host_io_);
+    moe_tier_.refresh_stats();
+    return stats;
 }
 
 }  // namespace seppia::models::qwen35

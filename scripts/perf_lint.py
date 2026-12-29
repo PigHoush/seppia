@@ -3272,9 +3272,10 @@ C1A_CACHE_PREPARE_RE = re.compile(
 )
 C1A_PREPARE_ALLOWED_FILES: frozenset[str] = frozenset({
     "src/cuda/graph_cache.h",
-    "src/nn/step_graph_cache.h",
-    "src/models/common/step_graph.h",
-    "src/models/common/step_graph.cpp",
+    "src/models/common/step.h",
+    "src/models/common/step.cpp",
+    "src/models/common/warm.h",
+    "src/models/common/warm.cpp",
     "src/spec/dflash2/slots.cpp",
     "src/spec/mtp_pool.h",
 })
@@ -3324,11 +3325,11 @@ def find_c1a_family_collapse_hazards(
                             rel,
                             ln,
                             "step-key-incomplete",
-                            f"GraphCache key '{key_ty}' bypasses canonical nn::StepKey / nn::StepGraphCache",
+                            f"GraphCache key '{key_ty}' bypasses canonical nn::StepKey",
                         )
                     )
 
-    if not rel.startswith(("src/models/common/step_graph.", "src/moe/")):
+    if not rel.startswith(("src/models/common/step.", "src/moe/")):
         for m in C1A_SPILL_WINDOW_RAW_RE.finditer(masked):
             ln = masked.count("\n", 0, m.start()) + 1
             if not is_allowed(raw_lines, ln - 1):
@@ -3337,7 +3338,7 @@ def find_c1a_family_collapse_hazards(
                         rel,
                         ln,
                         "spill-window-unguarded",
-                        f"raw {m.group(0).strip()} outside spill::Window / src/models/common/step_graph.*",
+                        f"raw {m.group(0).strip()} outside spill::Window / src/models/common/step.*",
                     )
                 )
 

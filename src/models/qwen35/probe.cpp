@@ -32,15 +32,15 @@ spec::Kind native_drafter(const weights::checkpoint::Bundle& bundle, const Model
 namespace {
 
 bool matches_arch(std::string_view lower_arch) noexcept {
-    return lower_arch == "qwen35" ||
-           lower_arch.find("qwen3_5_moe") != std::string_view::npos ||
-           lower_arch.find("qwen3_5moe") != std::string_view::npos ||
-           lower_arch.find("qwen35moe") != std::string_view::npos ||
-           lower_arch.find("qwen35_moe") != std::string_view::npos ||
-           lower_arch.find("qwen3.5_moe") != std::string_view::npos ||
-           lower_arch.find("qwen3_6_moe") != std::string_view::npos ||
-           lower_arch.find("qwen3_6moe") != std::string_view::npos ||
-           lower_arch.find("qwen36moe") != std::string_view::npos;
+    constexpr std::array<std::string_view, 8> k_needles = {
+        "qwen3_5_moe", "qwen3_5moe", "qwen35moe",  "qwen35_moe",
+        "qwen3.5_moe", "qwen3_6_moe", "qwen3_6moe", "qwen36moe",
+    };
+    if (lower_arch == "qwen35") return true;
+    for (const std::string_view needle : k_needles) {
+        if (lower_arch.find(needle) != std::string_view::npos) return true;
+    }
+    return false;
 }
 
 ModelConfig default_config() noexcept { return ModelConfig::qwen35_35b_a3b(); }
@@ -64,13 +64,7 @@ void parse_json(const JsonProbeView& view, ModelConfig& cfg) {
     cfg.indexer_budget = 0;
     cfg.indexer_compress_ratio = 0;
 
-    if (auto it = text.find("eos_token_id"); it != text.end()) {
-        if (it->is_number_integer()) {
-            cfg.ple_eos_token_id = it->get<int>();
-        } else if (it->is_array() && !it->empty() && (*it)[0].is_number_integer()) {
-            cfg.ple_eos_token_id = (*it)[0].get<int>();
-        }
-    }
+    cfg.ple_eos_token_id = json_int_or_first(text, "eos_token_id", cfg.ple_eos_token_id);
     cfg.ple_image_token_id =
         json_int(root, "image_token_id", json_int(text, "image_token_id", cfg.ple_image_token_id));
 

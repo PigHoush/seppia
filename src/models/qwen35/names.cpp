@@ -3,11 +3,12 @@
 #include "core/checked.h"
 #include "models/common/adapter_stage.h"
 #include "models/common/footprint.h"
-#include "weights/layout.h"
+#include "models/common/schema.h"
 #include "models/qwen35/arch.h"
+#include "weights/layout.h"
 
+#include <array>
 #include <cstdint>
-#include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -18,6 +19,18 @@ namespace {
 
 constexpr std::uint32_t k_layer_bit_full = 1u << 0;
 constexpr std::uint32_t k_layer_bit_gdn = 1u << 1;
+
+constexpr std::array<ExpertAliasSpec, 9> k_expert_aliases{{
+    {"ffn_gate_exps", "ffn_gate_exps.weight"},
+    {"mlp.experts.gate_proj", "ffn_gate_exps.weight"},
+    {"mlp.experts.w1", "ffn_gate_exps.weight"},
+    {"ffn_up_exps", "ffn_up_exps.weight"},
+    {"mlp.experts.up_proj", "ffn_up_exps.weight"},
+    {"mlp.experts.w3", "ffn_up_exps.weight"},
+    {"ffn_down_exps", "ffn_down_exps.weight"},
+    {"mlp.experts.down_proj", "ffn_down_exps.weight"},
+    {"mlp.experts.w2", "ffn_down_exps.weight"},
+}};
 
 lora::AliasTable build_alias_table(const weights::checkpoint::Bundle& bundle, bool gguf,
                                    const std::string& hf_prefix, const std::string& embed_name,
@@ -39,76 +52,34 @@ lora::AliasTable build_alias_table(const weights::checkpoint::Bundle& bundle, bo
         {"embed_tokens", embed_name, 0, false},
         {"token_embd", embed_name, 0, false},
     };
-    auto add_pair = [&](std::string_view g_alias, std::string_view h_alias,
-                        std::string_view g_leaf, std::string_view h_leaf,
-                        std::string_view fused = {}, int fused_off = 0,
-                        std::uint32_t mask = 0u) {
-        t.layer_rules.push_back(lora::LayerAliasRule{
-            .alias = std::string(g_alias),
-            .gguf_name = std::string(g_leaf),
-            .hf_name = std::string(h_leaf),
-            .fused_name = std::string(fused),
-            .fused_row_offset = fused_off,
-            .fuse_on_gguf = !fused.empty(),
-            .fuse_on_hf = false,
-            .layer_mask_bit = mask,
-        });
-        t.layer_rules.push_back(lora::LayerAliasRule{
-            .alias = std::string(h_alias),
-            .gguf_name = std::string(g_leaf),
-            .hf_name = std::string(h_leaf),
-            .fused_name = std::string(fused),
-            .fused_row_offset = fused_off,
-            .fuse_on_gguf = !fused.empty(),
-            .fuse_on_hf = false,
-            .layer_mask_bit = mask,
-        });
-    };
-
-    add_pair("attn_q", "self_attn.q_proj", "attn_q.weight", "self_attn.q_proj.weight",
-             "attn_qkv.weight", 0, k_layer_bit_full);
-    add_pair("attn_k", "self_attn.k_proj", "attn_k.weight", "self_attn.k_proj.weight",
-             "attn_qkv.weight", q_rows, k_layer_bit_full);
-    add_pair("attn_v", "self_attn.v_proj", "attn_v.weight", "self_attn.v_proj.weight",
-             "attn_qkv.weight", q_rows + kv_rows, k_layer_bit_full);
-    add_pair("attn_output", "self_attn.o_proj", "attn_output.weight", "self_attn.o_proj.weight", {},
-             0, k_layer_bit_full);
-
-    add_pair("attn_qkv", "linear_attn.in_proj_qkv", "attn_qkv.weight",
-             "linear_attn.in_proj_qkv.weight", "attn_qkv_gate.weight", 0, k_layer_bit_gdn);
-    add_pair("attn_gate", "linear_attn.in_proj_z", "attn_gate.weight",
-             "linear_attn.in_proj_z.weight", "attn_qkv_gate.weight", gdn_qkv_dim, k_layer_bit_gdn);
-    add_pair("ssm_beta", "linear_attn.in_proj_b", "ssm_beta.weight", "linear_attn.in_proj_b.weight",
-             "ssm_beta_alpha.weight", 0, k_layer_bit_gdn);
-    add_pair("ssm_alpha", "linear_attn.in_proj_a", "ssm_alpha.weight",
-             "linear_attn.in_proj_a.weight", "ssm_beta_alpha.weight", gdn_v_heads, k_layer_bit_gdn);
-    add_pair("ssm_out", "linear_attn.out_proj", "ssm_out.weight", "linear_attn.out_proj.weight", {},
-             0, k_layer_bit_gdn);
-
-    add_pair("ffn_gate_shexp", "mlp.shared_expert.gate_proj", "ffn_gate_shexp.weight",
-             "mlp.shared_expert.gate_proj.weight");
-    add_pair("ffn_up_shexp", "mlp.shared_expert.up_proj", "ffn_up_shexp.weight",
-             "mlp.shared_expert.up_proj.weight");
-    add_pair("ffn_down_shexp", "mlp.shared_expert.down_proj", "ffn_down_shexp.weight",
-             "mlp.shared_expert.down_proj.weight");
-
-    auto add_expert = [&](std::string_view alias, std::string_view leaf) {
-        t.layer_rules.push_back(lora::LayerAliasRule{
-            .alias = std::string(alias),
-            .gguf_name = std::string(leaf),
-            .hf_name = std::string(leaf),
-            .force_gguf_prefix = true,
-        });
-    };
-    add_expert("ffn_gate_exps", "ffn_gate_exps.weight");
-    add_expert("mlp.experts.gate_proj", "ffn_gate_exps.weight");
-    add_expert("mlp.experts.w1", "ffn_gate_exps.weight");
-    add_expert("ffn_up_exps", "ffn_up_exps.weight");
-    add_expert("mlp.experts.up_proj", "ffn_up_exps.weight");
-    add_expert("mlp.experts.w3", "ffn_up_exps.weight");
-    add_expert("ffn_down_exps", "ffn_down_exps.weight");
-    add_expert("mlp.experts.down_proj", "ffn_down_exps.weight");
-    add_expert("mlp.experts.w2", "ffn_down_exps.weight");
+    const std::array<AliasPairSpec, 12> pairs{{
+        {"attn_q", "self_attn.q_proj", "attn_q.weight", "self_attn.q_proj.weight", "attn_qkv.weight",
+         0, k_layer_bit_full},
+        {"attn_k", "self_attn.k_proj", "attn_k.weight", "self_attn.k_proj.weight", "attn_qkv.weight",
+         q_rows, k_layer_bit_full},
+        {"attn_v", "self_attn.v_proj", "attn_v.weight", "self_attn.v_proj.weight", "attn_qkv.weight",
+         q_rows + kv_rows, k_layer_bit_full},
+        {"attn_output", "self_attn.o_proj", "attn_output.weight", "self_attn.o_proj.weight", {}, 0,
+         k_layer_bit_full},
+        {"attn_qkv", "linear_attn.in_proj_qkv", "attn_qkv.weight", "linear_attn.in_proj_qkv.weight",
+         "attn_qkv_gate.weight", 0, k_layer_bit_gdn},
+        {"attn_gate", "linear_attn.in_proj_z", "attn_gate.weight", "linear_attn.in_proj_z.weight",
+         "attn_qkv_gate.weight", gdn_qkv_dim, k_layer_bit_gdn},
+        {"ssm_beta", "linear_attn.in_proj_b", "ssm_beta.weight", "linear_attn.in_proj_b.weight",
+         "ssm_beta_alpha.weight", 0, k_layer_bit_gdn},
+        {"ssm_alpha", "linear_attn.in_proj_a", "ssm_alpha.weight", "linear_attn.in_proj_a.weight",
+         "ssm_beta_alpha.weight", gdn_v_heads, k_layer_bit_gdn},
+        {"ssm_out", "linear_attn.out_proj", "ssm_out.weight", "linear_attn.out_proj.weight", {}, 0,
+         k_layer_bit_gdn},
+        {"ffn_gate_shexp", "mlp.shared_expert.gate_proj", "ffn_gate_shexp.weight",
+         "mlp.shared_expert.gate_proj.weight"},
+        {"ffn_up_shexp", "mlp.shared_expert.up_proj", "ffn_up_shexp.weight",
+         "mlp.shared_expert.up_proj.weight"},
+        {"ffn_down_shexp", "mlp.shared_expert.down_proj", "ffn_down_shexp.weight",
+         "mlp.shared_expert.down_proj.weight"},
+    }};
+    append_lora_alias_pairs(t, pairs);
+    append_lora_expert_aliases(t, k_expert_aliases);
     return t;
 }
 
@@ -125,10 +96,7 @@ std::vector<lora::Linear> collect_dense_linears(const weights::checkpoint::Bundl
     const int gdn_val_dim =
         gdn_v_heads * (model.gdn_head_dim > 0 ? model.gdn_head_dim : k_gdn_head_dim);
     auto add = [&](std::string name, int rows, int cols) {
-        if (bundle.contains(name) ||
-            (!gguf && weights::probe_ct_nvfp4(bundle, lora::strip_weight_suffix(name)).has_value())) {
-            out.push_back(lora::Linear{std::move(name), rows, cols});
-        }
+        append_present_linear(out, bundle, gguf, std::move(name), rows, cols);
     };
     if (!embed_on_host) add(embed_name, model.vocab_size, hidden);
     if (head_name != embed_name) add(head_name, model.vocab_size, hidden);

@@ -342,10 +342,15 @@ ElasticVmmOutcome resize_kv(const ElasticVmmContext& ctx, int target_pages, bool
                 spill->commit_slots(counts, ctx.stream);
             } else if (cache_ptr) {
                 const auto bind_dispatch = [m = ctx.model](bool direct, bool trim_inactive) {
-                    if (m != nullptr) m->bind_expert_dispatch(direct, trim_inactive);
+                    if (m != nullptr && m->moe() != nullptr) {
+                        m->moe()->bind_expert_dispatch(direct, trim_inactive);
+                    }
                 };
                 cache_ptr->commit_slots(counts, ctx.stream, bind_dispatch);
             }
+        }
+        if (ctx.model != nullptr && ctx.model->moe() != nullptr) {
+            ctx.model->moe()->refresh_stats();
         }
         result.next_moe_slots = cache_ptr ? cache_ptr->live_slots : 0;
         if (cache_ptr && result.next_moe_slots != prior) {

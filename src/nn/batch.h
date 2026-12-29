@@ -35,13 +35,35 @@ constexpr bool wants_logprobs(const Sampling& s) noexcept {
 inline constexpr int k_max_active_slots = kernels::k_max_active_slots;
 inline constexpr int k_max_checkpoint_slots = k_max_active_slots;
 inline constexpr int k_max_spec_verify_rows = kernels::k_max_spec_verify_rows;
+inline constexpr std::size_t k_max_step_graph_entries = 4;
 
-using mem::floor_verify_bucket_rows;
-using mem::k_slot_buckets;
-using mem::k_verify_bucket_rows;
-using mem::pick_slot_bucket;
-using mem::pick_verify_bucket_rows;
-using mem::slot_bucket_index;
+enum class StepHeadKind : std::uint8_t { dense_logits = 0, pruned_argmax = 1, pruned_topk = 2 };
+
+enum class StepKind : std::uint8_t {
+    linear_decode = 0,
+    wide_verify = 1,
+    batch_verify = 2,
+    solo_verify_only = 3,
+    solo_drafter_mega = 4,
+};
+
+struct StepKey {
+    std::uint16_t bucket_rows = 0;
+    std::uint16_t bucket_slots = 0;
+    std::uint8_t head_kind = 0;
+    std::uint8_t step_kind = 0;
+    std::uint8_t kv_format = 0;
+    std::uint8_t flags = 0;
+    std::uint32_t kv_generation = 0;
+    std::int32_t device_index = 0;
+    std::uint64_t active_lora_hash = 0;
+    std::uint64_t edit_plan_hash = 0;
+    std::uint64_t family_bits = 0;
+    bool direct_experts = false;
+
+    bool operator==(const StepKey&) const noexcept = default;
+};
+static_assert(std::is_trivially_copyable_v<StepKey>);
 
 enum class BranchMode : uint8_t {
     any_page = 0,
@@ -60,6 +82,15 @@ struct SlotRef {
     constexpr bool operator==(const SlotRef&) const noexcept = default;
 };
 static_assert(std::is_trivially_copyable_v<SlotRef>);
+
+struct PrefillSlotSlice {
+    int32_t slot_id = 0;
+    int offset = 0;
+    int tokens = 0;
+    int start_pos = 0;
+    const int32_t* block_table = nullptr;
+};
+static_assert(std::is_trivially_copyable_v<PrefillSlotSlice>);
 
 struct BatchSpec {
     BranchMode branch_mode = BranchMode::any_page;
@@ -123,8 +154,6 @@ constexpr const char* validate_batch_spec(const BatchSpec& s) noexcept {
     return nullptr;
 }
 
-using mem::PoolConfig;
-
 constexpr int resolve_sampler_max_rows(int max_slots, int fitted_spec_verify_rows,
                                        int solo_spec_rows, bool has_drafter) noexcept {
     int rows = std::max(1, max_slots);
@@ -141,7 +170,7 @@ struct ElasticCtxBounds {
 };
 static_assert(std::is_trivially_copyable_v<ElasticCtxBounds>);
 
-constexpr ElasticCtxBounds resolve_elastic_ctx_bounds(const PoolConfig& cfg, int page_tokens,
+constexpr ElasticCtxBounds resolve_elastic_ctx_bounds(const mem::PoolConfig& cfg, int page_tokens,
                                                       int cap_ctx_tokens = 0) {
     const mem::PoolGeometry& g = cfg.kv;
     if (page_tokens <= 0 || !math::is_pow2(page_tokens) || g.reserved_pages <= 0 ||

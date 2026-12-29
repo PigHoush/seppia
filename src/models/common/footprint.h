@@ -40,10 +40,6 @@
 
 namespace seppia::models {
 
-using weights::probe_hf_prefix;
-using nn::sampler_per_slot_state_bytes;
-using nn::sampler_per_verify_row_bytes;
-
 constexpr int step_down_prefill_chunk(int chunk, int min_chunk) noexcept {
     const int floor_chunk = std::max(1, min_chunk);
     if (chunk <= floor_chunk) return floor_chunk;
@@ -90,9 +86,9 @@ inline void fill_gqa_kv_footprints(const ModelConfig& cfg, mem::ModelFootprint& 
     }
     const std::size_t layers = static_cast<std::size_t>(
         full_layers_override >= 0 ? full_layers_override : cfg.effective_full_visits());
-    const std::size_t sampler_slot = sampler_per_slot_state_bytes(cfg.vocab_size);
+    const std::size_t sampler_slot = nn::sampler_per_slot_state_bytes(cfg.vocab_size);
     const std::size_t base_verify_row =
-        sampler_per_verify_row_bytes(cfg.vocab_size) +
+        nn::sampler_per_verify_row_bytes(cfg.vocab_size) +
         static_cast<std::size_t>(std::max(0, cfg.vocab_size)) * sizeof(float);
     for (std::size_t i = 0; i < kv::k_format_count; ++i) {
         const auto fmt = static_cast<kv::Format>(i);
@@ -149,9 +145,9 @@ inline void fill_mla_kv_footprints(const ModelConfig& cfg, mem::ModelFootprint& 
     }
     const std::size_t layers = static_cast<std::size_t>(
         full_layers_override >= 0 ? full_layers_override : cfg.effective_full_visits());
-    const std::size_t sampler_slot = sampler_per_slot_state_bytes(cfg.vocab_size);
+    const std::size_t sampler_slot = nn::sampler_per_slot_state_bytes(cfg.vocab_size);
     const std::size_t base_verify_row =
-        sampler_per_verify_row_bytes(cfg.vocab_size) +
+        nn::sampler_per_verify_row_bytes(cfg.vocab_size) +
         static_cast<std::size_t>(std::max(0, cfg.vocab_size)) * sizeof(float);
     for (std::size_t i = 0; i < kv::k_format_count; ++i) {
         const auto fmt = static_cast<kv::Format>(i);

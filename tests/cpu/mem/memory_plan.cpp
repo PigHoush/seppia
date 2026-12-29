@@ -5957,36 +5957,35 @@ void test_butcher_sealkv_ckpt0_post_capture_clamp_and_bounds() {
             spec.page_tokens = page_tokens;
             spec.kv_page_bytes = 64 * k_kib;
             spec.checkpoint_slots = ckpts;
+            info_.config = &cfg;
+            info_.facts = dev_facts;
+            info_.paths = dev_paths;
+            info_.edit_plan = &edit;
+            info_.resolved_policy = &policy;
+            info_.model_hash = 0x690B07C4ULL;
+            info_.family_name = "sealkv_stub";
+            info_.default_model_id = "sealkv-stub";
+            info_.vocab_size = cfg.vocab_size;
+            info_.logits_row_stride = cfg.vocab_size;
+            info_.max_ctx_tokens = max_ctx;
+            info_.kv_format = kv::Format::seal4;
+            info_.verify_widths = widths;
+            info_.batch_spec = spec;
         }
 
-        const ModelConfig& config() const noexcept override { return cfg; }
-        const gpu::Facts& facts() const noexcept override { return dev_facts; }
-        const gpu::Paths& paths() const noexcept override { return dev_paths; }
-        Stream stream() const noexcept override { return nullptr; }
-        const weights::edit::Plan& edit_plan() const noexcept override { return edit; }
-        const weights::Policy& resolved_policy() const noexcept override { return policy; }
-        uint64_t model_hash() const noexcept override { return 0x690B07C4ULL; }
-        std::string_view family_name() const noexcept override { return "sealkv_stub"; }
-        std::string_view default_model_id() const noexcept override { return "sealkv-stub"; }
-        int vocab_size() const noexcept override { return cfg.vocab_size; }
-        int max_ctx_tokens() const noexcept override { return max_ctx; }
-        void clamp_max_ctx_tokens(int new_max_ctx_tokens, int tail_pages = 0) override {
-            if (new_max_ctx_tokens <= 0) return;
-            const int pt = std::max(1, spec.page_tokens);
-            const int new_max_pages =
-                (new_max_ctx_tokens + pt - 1) / pt + std::max(0, tail_pages);
-            max_ctx = std::min(max_ctx, new_max_ctx_tokens);
-            spec.max_kv_pages = std::min(spec.max_kv_pages, new_max_pages);
-            spec.mapped_kv_pages = std::min(spec.mapped_kv_pages, spec.max_kv_pages);
+        int resize_kv(const models::KvResizeRequest& req) override {
+            if (req.mode == models::KvResizeMode::clamp_ctx && req.target > 0) {
+                const int pt = std::max(1, spec.page_tokens);
+                const int new_max_pages =
+                    (req.target + pt - 1) / pt + std::max(0, req.min_or_tail);
+                max_ctx = std::min(max_ctx, req.target);
+                spec.max_kv_pages = std::min(spec.max_kv_pages, new_max_pages);
+                spec.mapped_kv_pages = std::min(spec.mapped_kv_pages, spec.max_kv_pages);
+                info_.max_ctx_tokens = max_ctx;
+                info_.batch_spec = spec;
+            }
+            return spec.mapped_kv_pages;
         }
-        kv::Format kv_format() const noexcept override { return kv::Format::seal4; }
-        bool has_vision() const noexcept override { return false; }
-        bool has_drafter() const noexcept override { return false; }
-        bool has_width(int m) const noexcept override { return m == 1; }
-        std::span<const int> verify_widths() const noexcept override { return widths; }
-        spec::SharedWeights shared_drafter_weights() const noexcept override { return {}; }
-        void bind_drafter(spec::Drafter*) override {}
-        nn::BatchSpec batch_spec() const noexcept override { return spec; }
         void init_batch_pool(const mem::PoolConfig& pool) override {
             const auto b = nn::resolve_elastic_ctx_bounds(pool, spec.page_tokens);
             max_ctx = b.reserved_ctx_tokens;
@@ -5994,35 +5993,22 @@ void test_butcher_sealkv_ckpt0_post_capture_clamp_and_bounds() {
             spec.max_kv_pages = b.reserved_kv_pages;
             spec.mapped_kv_pages = b.initial_kv_pages;
             spec.checkpoint_slots = pool.checkpoint_slots;
+            info_.max_ctx_tokens = max_ctx;
+            info_.batch_spec = spec;
         }
-        void warm_batch_graphs(std::span<const int>, std::span<const int>, std::size_t = 0) override {}
+        void warm_graphs(std::span<const int>, std::span<const int>, std::size_t = 0) override {}
         void reset_slot(int32_t) override {}
         void copy_slot(nn::SlotRef, nn::SlotRef) override {}
-        nn::SlotSample sample_slot_logits(int32_t, const nn::SlotSampling&,
-                                                    const uint32_t*, int) override {
-            return {};
-        }
+        nn::SlotSample sample_logits(const models::SampleRequest&) override { return {}; }
         nn::BatchOut step_batch(const nn::BatchRequest&) override { return {}; }
-        void reset_state() override {}
-        void set_inputs(std::span<const int32_t>, int) override {}
-        const float* run_step(int) override { return nullptr; }
-        const float* run_step_eager(int) override { return nullptr; }
-        void run_greedy_step1() override {}
-        const float* decode_logits(int32_t, int) override { return nullptr; }
-        models::PrefillOut prefill(const models::PrefillRequest&, spec::Drafter*) override {
+        const float* step_logits(std::span<const int32_t>, int) override { return nullptr; }
+        void prefill(std::span<const models::PrefillRequest>, std::span<models::PrefillOut>,
+                     spec::Drafter*) override {}
+        spec::Stats run_spec_decode(const models::SpecRequest&,
+                                    FunctionRef<bool(std::span<const int32_t>)>) override {
             return {};
         }
-        spec::Stats run_spec_decode(const float*, int, int, const Sampling&,
-                                          std::span<const int32_t>, spec::Drafter&,
-                                          FunctionRef<bool(std::span<const int32_t>)>,
-                                          CancelToken, std::span<const int32_t>,
-                                          spec::RoundSink*) override {
-            return {};
-        }
-        void copy_logits_to_host(const float*, std::span<float>) const override {}
-        void set_slot_modifiers(int32_t, const Sampling&, std::span<const int32_t>) override {}
-        void clear_caches() override {}
-        models::KvMemoryStats kv_memory_stats() const noexcept override { return {}; }
+        void clear_caches(bool = false) override {}
     };
 
     // Finding 1: Tight-VRAM SealKV model where fit_pool_config drops checkpoint_slots to 0 must

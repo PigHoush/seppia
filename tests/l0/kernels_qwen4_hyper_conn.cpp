@@ -6,7 +6,8 @@
 #include "kernels/blas/blas.h"
 #include "kernels/dense/dense.h"
 #include "kernels/moe/moe.h"
-#include "nn/step_graph_cache.h"
+#include "cuda/graph_cache.h"
+#include "nn/batch.h"
 #include "models/qwen4/internal.h"
 #include "models/qwen4/kernels.h"
 #include "nn/ctx.h"
@@ -718,8 +719,8 @@ bool test_exl3_drafter_none_prefill_and_hc_head_parity(const GpuContext& ctx, bo
             models::PrefillRequest{.tokens = prompt, .start_pos = 0, .slot_id = 0, .page_ids = page_ids},
             &tap_drafter);
         std::vector<float> logits_pre_none(k_vocab), logits_pre_taps(k_vocab);
-        rt_none.copy_logits_to_host(pre_none.last_logits_dev, logits_pre_none);
-        rt_taps.copy_logits_to_host(pre_taps.last_logits_dev, logits_pre_taps);
+        rt_none.download_logits(pre_none.last_logits_dev, logits_pre_none);
+        rt_taps.download_logits(pre_taps.last_logits_dev, logits_pre_taps);
         for (float v : logits_pre_none) SEPPIA_TEST_CHECK(std::isfinite(v));
         SEPPIA_TEST_CHECK(std::memcmp(logits_pre_none.data(), logits_pre_taps.data(),
                                       logits_pre_none.size() * sizeof(float)) == 0);
@@ -731,8 +732,8 @@ bool test_exl3_drafter_none_prefill_and_hc_head_parity(const GpuContext& ctx, bo
                 .tokens = step_toks, .start_pos = prefill_len, .slot_id = 0, .page_ids = page_ids},
             &tap_drafter);
         std::vector<float> logits_cont_none(k_vocab), logits_cont_taps(k_vocab);
-        rt_none.copy_logits_to_host(cont_none.last_logits_dev, logits_cont_none);
-        rt_taps.copy_logits_to_host(cont_taps.last_logits_dev, logits_cont_taps);
+        rt_none.download_logits(cont_none.last_logits_dev, logits_cont_none);
+        rt_taps.download_logits(cont_taps.last_logits_dev, logits_cont_taps);
         for (float v : logits_cont_none) SEPPIA_TEST_CHECK(std::isfinite(v));
         SEPPIA_TEST_CHECK(std::memcmp(logits_cont_none.data(), logits_cont_taps.data(),
                                       logits_cont_none.size() * sizeof(float)) == 0);

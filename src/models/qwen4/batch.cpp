@@ -85,9 +85,8 @@ void stage_batch_tokens_and_trees(const spec::BatchStepPlan& plan, State& st,
 
 }  // namespace
 
-void Model::warm_batch_graphs(std::span<const int> slot_buckets,
-                              std::span<const int> verify_row_buckets,
-                              std::size_t vram_floor_bytes) {
+void Model::warm_graphs(std::span<const int> slot_buckets, std::span<const int> verify_row_buckets,
+                        std::size_t vram_floor_bytes) {
     if (!graphs_enabled_ || !state_->batch_pool_initialized) return;
     const bool fast = state_->pruned_head.ready ||
                       seppia::kernels::dense::supports_s8tc_q6k_topk(weights_->lm_head, 1, 1);
@@ -96,39 +95,41 @@ void Model::warm_batch_graphs(std::span<const int> slot_buckets,
     const bool trees =
         fast && spec.supports_batch_trees && drafter_ && drafter_->supports_tree_mode();
     const Stream stream = stream_.get();
+    models::WarmFlags warm_flags = models::k_warm_second_slot | models::k_warm_topk_verify |
+                                   models::k_warm_dense_decode | models::k_warm_seal_after;
+    if (graphs_enabled_) warm_flags |= models::k_warm_graphs_enabled;
+    if (state_->batch_pool_initialized) warm_flags |= models::k_warm_pool_ready;
+    if (fast) warm_flags |= models::k_warm_fast_head;
+    if (taps) warm_flags |= models::k_warm_record_taps;
+    if (trees) warm_flags |= models::k_warm_trees;
     const models::WarmGraphPlan plan{
-        .graphs_enabled = graphs_enabled_,
-        .pool_initialized = state_->batch_pool_initialized,
-        .fast_head = fast,
-        .record_taps = taps,
-        .supports_batch_trees = trees,
-        .warm_second_slot_decode = true,
-        .warm_topk_verify = true,
-        .use_extended_decode_flags = true,
+        .flags = warm_flags,
         .max_slots = state_->slots.max_slots,
         .max_verify_rows = state_->batch_logits_rows,
         .max_decode_m = k_max_decode_m,
         .vram_floor_bytes = vram_floor_bytes,
-        .seal_after_warm = true,
     };
 
-    models::warm_runtime_graphs(
-        *this, step_graphs_, plan, slot_buckets, verify_row_buckets, [&] {
-            const bool warm_sparse_qsa = wants_sparse_qsa(state_->kv.max_ctx);
+    const auto extra_warm = [&] {
+        const bool warm_sparse_qsa = wants_sparse_qsa(state_->kv.max_ctx);
             const bool has_slot1 = std::ranges::find(slot_buckets, 1) != slot_buckets.end();
             if (has_slot1 && warm_sparse_qsa) {
                 core::ScopedRestore<bool> sparse_scope(force_sparse_qsa_warmup_, true);
+                const models::WarmFlags sparse_flags =
+                    models::k_warm_dense_decode |
+                    (fast ? models::k_warm_fast_head : models::k_warm_none) |
+                    (taps ? models::k_warm_record_taps : models::k_warm_none);
                 if (state_->kv.resident.is_active()) {
-                    prepare_decode(*this, 1, fast, taps, 0, true);
+                    prepare_decode(*this, {.slots = 1, .first_slot = 0, .flags = sparse_flags});
                 } else if (state_->slots.max_slots > 1) {
-                    prepare_decode(*this, 1, fast, taps, 1, true);
+                    prepare_decode(*this, {.slots = 1, .first_slot = 1, .flags = sparse_flags});
                 }
                 for (int rows : verify_row_buckets) {
                     if (rows <= 1 || rows > k_max_decode_m ||
                         pick_step_row_bucket(rows) > state_->batch_logits_rows) {
                         continue;
                     }
-                    prepare_verify(*this, 1, rows, fast, taps, false, true);
+                    prepare_verify(*this, {.slots = 1, .rows = rows, .flags = sparse_flags});
                 }
             }
             if (!state_->has_ple || weights_->ple_uva.active()) {
@@ -279,7 +280,9 @@ void Model::warm_batch_graphs(std::span<const int> slot_buckets,
                               nn::StepHeadKind::dense_logits);
                 }
             }
-        });
+    };
+    models::warm_runtime_graphs(*this, step_graphs_, plan, slot_buckets, verify_row_buckets,
+                                extra_warm);
 }
 
 nn::BatchOut Model::step_solo_linear_t1(const nn::BatchRequest& req, bool use_uva_ple) {
@@ -592,6 +595,7 @@ nn::BatchOut Model::step_batch(const nn::BatchRequest& req) {
     }
     advance_batch_slots(req, result);
     if (state_->kv.resident.is_active()) state_->kv.resident.poll_stats(stream_.get());
+    moe_tier_.refresh_stats();
     return result;
 }
 

@@ -49,7 +49,7 @@ _PERF_NOTE_FORWARDERS: frozenset[tuple[str, str]] = frozenset(
     {
         ("src/cuda/buffer.cpp", "perf_key"),
         ("src/cuda/graph_cache.h", "fallback_note_tag"),
-        ("src/models/common/step_graph.h", "cfg.fallback_note_tag"),
+        ("src/models/common/step.cpp", "telemetry.fallback_note_tag"),
         ("src/weights/host_table.cpp", "clamp_note_key"),
         ("src/weights/host_table.cpp", "alloc_fail_note"),
         ("src/models/inkling2/forward.cpp", "fallback_note"),
@@ -1072,12 +1072,12 @@ def check_m1_static(repo_root: Path) -> list[str]:
                 f"M1: runtime family '{fam}' must override describe_state_bundle(...) in src/models/{fam}/"
             )
         has_meta_override = bool(
-            re.search(r"\bapply_slot_metadata\s*\([^;{]*\)\s*override\b", fam_hdr_text + fam_cpp_text)
-            or re.search(r"::apply_slot_metadata\s*\(", fam_cpp_text)
+            re.search(r"\brestore_slot_state\s*\([^;{]*\)\s*override\b", fam_hdr_text + fam_cpp_text)
+            or re.search(r"::restore_slot_state\s*\(", fam_cpp_text)
         )
         if not has_meta_override:
             errors.append(
-                f"M1: runtime family '{fam}' must override apply_slot_metadata(...) in src/models/{fam}/"
+                f"M1: runtime family '{fam}' must override restore_slot_state(...) in src/models/{fam}/"
             )
 
     for req_test, req_label in (

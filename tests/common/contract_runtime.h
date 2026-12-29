@@ -61,67 +61,32 @@ class ContractRuntime : public models::Model {
     };
 
     void stop_waits() noexcept;
-    void set_supports_logprobs(bool v) noexcept { supports_logprobs_.store(v, std::memory_order_release); }
+    void set_supports_logprobs(bool v) noexcept {
+        supports_logprobs_.store(v, std::memory_order_release);
+    }
+    bool supports_logprobs() const noexcept {
+        return supports_logprobs_.load(std::memory_order_acquire);
+    }
     bool in_prefill() const noexcept { return in_prefill_.load(std::memory_order_acquire); }
     bool in_decode() const noexcept { return in_decode_.load(std::memory_order_acquire); }
     void set_in_decode(bool v) noexcept { in_decode_.store(v, std::memory_order_release); }
 
-    const ModelConfig& config() const noexcept override { return cfg_; }
-    const gpu::Facts& facts() const noexcept override { return facts_; }
-    const gpu::Paths& paths() const noexcept override { return paths_; }
-    Stream stream() const noexcept override { return nullptr; }
-    const weights::edit::Plan& edit_plan() const noexcept override { return edit_; }
-    const weights::Policy& resolved_policy() const noexcept override { return policy_; }
-    uint64_t model_hash() const noexcept override { return 0xC0472AC7ULL; }
-    std::string_view family_name() const noexcept override { return "contract"; }
-    std::string_view default_model_id() const noexcept override { return opt_.model_id; }
-    int vocab_size() const noexcept override { return cfg_.vocab_size; }
-    int max_ctx_tokens() const noexcept override { return opt_.max_ctx_tokens; }
-    void clamp_max_ctx_tokens(int new_max_ctx_tokens, int checkpoint_tail_pages = 0) override {
-        opt_.max_ctx_tokens = std::max(1, std::min(opt_.max_ctx_tokens, new_max_ctx_tokens));
-        const int pt = std::max(1, spec_.page_tokens);
-        const int new_max_pages =
-            std::max(1, (opt_.max_ctx_tokens + pt - 1) / pt + std::max(0, checkpoint_tail_pages));
-        if (spec_.max_kv_pages > new_max_pages) spec_.max_kv_pages = new_max_pages;
-        if (spec_.mapped_kv_pages > spec_.max_kv_pages) spec_.mapped_kv_pages = spec_.max_kv_pages;
-    }
-    kv::Format kv_format() const noexcept override { return kv::Format::k8v4; }
-    bool has_vision() const noexcept override { return opt_.has_vision; }
-    vision::GridSpec vision_grid() const noexcept override { return opt_.vision_grid; }
-    bool supports_sliced_vision() const noexcept override { return opt_.supports_sliced_vision; }
     std::size_t vision_encode_scratch_bytes(std::span<const PromptImage>) const noexcept override { return 0; }
-    bool has_drafter() const noexcept override { return false; }
-    bool has_width(int m) const noexcept override { return m == 1; }
-    std::span<const int> verify_widths() const noexcept override { return widths_; }
-    spec::SharedWeights shared_drafter_weights() const noexcept override { return {}; }
-    void bind_drafter(spec::Drafter*) override {}
-    nn::BatchSpec batch_spec() const noexcept override { return spec_; }
     void init_batch_pool(const mem::PoolConfig&) override {}
-    void warm_batch_graphs(std::span<const int>, std::span<const int>, std::size_t = 0) override {}
-    int grow_kv_pages(int target, int min_target_pages = 0) override;
-    int shrink_kv_pages(int target, bool release_to_driver = false) override;
-    void reset_state() override {}
+    void warm_graphs(std::span<const int>, std::span<const int>, std::size_t = 0) override {}
+    int resize_kv(const models::KvResizeRequest& req) override;
     void reset_slot(int32_t) override {}
-    void set_slot_modifiers(int32_t, const Sampling&, std::span<const int32_t>) override {}
     void copy_slot(nn::SlotRef, nn::SlotRef) override {}
-    nn::SlotSample sample_slot_logits(int32_t, const nn::SlotSampling& s, const uint32_t* = nullptr, int = 0) override;
+    nn::SlotSample sample_logits(const models::SampleRequest& req) override;
     nn::BatchOut step_batch(const nn::BatchRequest& req) override;
-    void set_inputs(std::span<const int32_t>, int) override {}
-    const float* run_step(int) override { return &dummy_logit_; }
-    const float* run_step_eager(int) override { return &dummy_logit_; }
-    void run_greedy_step1() override {}
-    const float* decode_logits(int32_t, int) override { return &dummy_logit_; }
-    models::PrefillOut prefill(const models::PrefillRequest& req, spec::Drafter* = nullptr) override;
-    models::FamilyCaps family_caps() const noexcept override {
-        models::FamilyCaps caps{};
-        caps.has_runtime = true;
-        caps.supports_logprobs = supports_logprobs_.load(std::memory_order_acquire);
-        return caps;
+    const float* step_logits(std::span<const int32_t>, int) override { return &dummy_logit_; }
+    void prefill(std::span<const models::PrefillRequest> reqs, std::span<models::PrefillOut> out,
+                 spec::Drafter* = nullptr) override;
+    spec::Stats run_spec_decode(const models::SpecRequest&,
+                                FunctionRef<bool(std::span<const int32_t>)>) override {
+        return {};
     }
-    spec::Stats run_spec_decode(const float*, int, int, const Sampling&, std::span<const int32_t>, spec::Drafter&, FunctionRef<bool(std::span<const int32_t>)>, CancelToken, std::span<const int32_t>, spec::RoundSink*) override { return {}; }
-    void copy_logits_to_host(const float*, std::span<float> out) const override { std::fill(out.begin(), out.end(), 0.0f); }
-    void clear_caches() override {}
-    models::KvMemoryStats kv_memory_stats() const noexcept override { return {}; }
+    void clear_caches(bool = false) override {}
 
   private:
     struct ActiveCancel {
@@ -134,12 +99,13 @@ class ContractRuntime : public models::Model {
     void remove_cancel(uint64_t id) noexcept;
     nn::SlotSample make_sample(const nn::SlotSampling& s);
     ContractConfig opt_; ModelConfig cfg_{}; gpu::Facts facts_{}; gpu::Paths paths_{};
-    weights::edit::Plan edit_{}; weights::Policy policy_{}; nn::BatchSpec spec_{};
+    weights::edit::Plan edit_{}; weights::Policy policy_{};
     std::array<int, 1> widths_{1}; float dummy_logit_ = 0.0f;
     std::vector<int32_t> batch_tokens_;
     std::vector<nn::SlotError> batch_errors_;
     std::vector<TokenLogprob> batch_logprobs_;
-    std::atomic<bool> supports_logprobs_{true}, in_prefill_{false}, in_decode_{false}, stopping_{false};
+    std::atomic<bool> in_prefill_{false}, in_decode_{false}, stopping_{false},
+        supports_logprobs_{true};
     std::mutex delay_mu_; std::condition_variable delay_cv_;
     uint64_t next_cancel_id_ = 1;
     std::vector<ActiveCancel> active_cancels_;

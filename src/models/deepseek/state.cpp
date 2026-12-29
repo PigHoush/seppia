@@ -690,13 +690,13 @@ bool RuntimeState::describe_state_bundle(std::span<const int32_t> page_ids,
     out_bundle.vram_segments.segments.reserve(kv_sources.size() * 4u + window_rings.size() + 16u);
     for (const auto& src : kv_sources) {
         if (!kv_res && src.comp_page_stride_bytes > 0) {
-            cuda::append_coalesced_plane_segments(out_bundle.vram_segments,
+            core::append_coalesced_plane_segments(out_bundle.vram_segments,
                                                   src.compressed_kv_data(),
                                                   src.comp_page_stride_bytes, page_ids,
                                                   mapped_kv_pages);
         }
         if (src.idx_page_stride_bytes > 0) {
-            cuda::append_coalesced_plane_segments(out_bundle.vram_segments, src.indexer_k_data(),
+            core::append_coalesced_plane_segments(out_bundle.vram_segments, src.indexer_k_data(),
                                                   src.idx_page_stride_bytes, page_ids,
                                                   mapped_kv_pages);
         }

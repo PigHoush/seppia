@@ -15,9 +15,11 @@
 #include "kernels/moe/cache.h"
 #include "kernels/rope/rope.h"
 #include "models/common/elastic.h"
-#include "nn/step_graph_cache.h"
+#include "cuda/graph_cache.h"
+#include "nn/batch.h"
 #include "moe/spill.h"
-#include "models/common/step_graph.h"
+#include "models/common/step.h"
+#include "models/common/warm.h"
 #include "models/common/reclaim.h"
 #include "models/inkling2/internal.h"
 #include "seppia/kv.h"
@@ -1129,15 +1131,15 @@ void test_park_async_followed_by_overwrite_and_vmm_shrink(const GpuContext& ctx)
     const std::size_t kp = st->kv.k_page_bytes;
     const std::size_t vp = st->kv.v_page_bytes;
     const std::size_t ap = st->kv.aux_page_bytes;
-    cuda::PackPlan plan;
+    core::PackPlan plan;
     for (int f = 0; f < models::inkling2::k_full_visits; ++f) {
         const auto fi = static_cast<std::size_t>(f);
-        cuda::append_coalesced_plane_segments(plan, st->kv.k_ptrs[fi], kp, pids,
+        core::append_coalesced_plane_segments(plan, st->kv.k_ptrs[fi], kp, pids,
                                               st->kv.mapped_pages);
-        cuda::append_coalesced_plane_segments(plan, st->kv.v_ptrs[fi], vp, pids,
+        core::append_coalesced_plane_segments(plan, st->kv.v_ptrs[fi], vp, pids,
                                               st->kv.mapped_pages);
         if (ap > 0 && st->kv.aux_ptrs[fi] != nullptr) {
-            cuda::append_coalesced_plane_segments(plan, st->kv.aux_ptrs[fi], ap, pids,
+            core::append_coalesced_plane_segments(plan, st->kv.aux_ptrs[fi], ap, pids,
                                                   st->kv.mapped_pages);
         }
     }
@@ -1475,55 +1477,62 @@ void test_transition_faults_bind_experts_and_warm_reservoir(GpuContext& ctx) {
         }
 
         perf::state().reset();
-        nn::StepGraphCache<> cache;
-        const nn::StepKey k1{.bucket_rows = 1};
-        const nn::StepKey k2{.bucket_rows = 2};
-        cache.bind_experts(false, ctx.stream.get());
+        cuda::GraphCache<nn::StepKey> cache;
+        models::MoeTier tier{};
+        tier.graphs = &cache;
+        tier.stream = ctx.stream.get();
+        auto key_for = [&](uint16_t rows) {
+            return nn::StepKey{.bucket_rows = rows, .direct_experts = tier.direct_experts};
+        };
+        tier.bind_expert_dispatch(false, false);
         cache.prepare(0, [&] {
-            (void)nn::capture_or_replay(cache, k2, ctx.stream.get(), [&] {
+            (void)cuda::capture_or_replay(cache, key_for(2), ctx.stream.get(), [&] {
                 CUDA_CHECK(cudaMemsetAsync(kv_heap.base(), 0x2A, 64, ctx.stream.get()));
             });
         });
-        cache.bind_experts(true, ctx.stream.get());
+        tier.bind_expert_dispatch(true, false);
         SEPPIA_TEST_EQ(cache.size(), 1u);
-        SEPPIA_TEST_CHECK(!cache.contains(k2));
+        SEPPIA_TEST_CHECK(!cache.contains(key_for(2)));
         cache.prepare(0, [&] {
-            (void)nn::capture_or_replay(cache, k1, ctx.stream.get(), [&] {
+            (void)cuda::capture_or_replay(cache, key_for(1), ctx.stream.get(), [&] {
                 CUDA_CHECK(cudaMemsetAsync(kv_heap.base(), 0x3B, 64, ctx.stream.get()));
             });
         });
         SEPPIA_TEST_EQ(cache.size(), 2u);
-        SEPPIA_TEST_CHECK(cache.contains(k1));
-        SEPPIA_TEST_CHECK(!cache.contains(k2));
+        SEPPIA_TEST_CHECK(cache.contains(key_for(1)));
+        SEPPIA_TEST_CHECK(!cache.contains(key_for(2)));
         SEPPIA_TEST_EQ(perf::state().live_graph_instantiations.load(std::memory_order_relaxed),
                        uint64_t{0});
 
         kv_heap.grow(2 * gran, gran);
         kv_heap.shrink(gran);
-        cache.bind_experts(false, ctx.stream.get());
+        tier.bind_expert_dispatch(false, false);
         SEPPIA_TEST_EQ(cache.size(), 2u);
-        SEPPIA_TEST_CHECK(!cache.contains(k1));
-        SEPPIA_TEST_CHECK(cache.contains(k2));
-        const auto replay_remapped = nn::capture_or_replay(cache, k2, ctx.stream.get(), [] {
-            throw std::logic_error("unexpected remapped recapture");
-        });
+        SEPPIA_TEST_CHECK(!cache.contains(key_for(1)));
+        SEPPIA_TEST_CHECK(cache.contains(key_for(2)));
+        const auto replay_remapped =
+            cuda::capture_or_replay(cache, key_for(2), ctx.stream.get(), [] {
+                throw std::logic_error("unexpected remapped recapture");
+            });
         SEPPIA_TEST_EQ(replay_remapped.status, cuda::GraphReplay::hit);
-        cache.bind_experts(true, ctx.stream.get());
-        const auto replay_direct = nn::capture_or_replay(cache, k1, ctx.stream.get(), [] {
-            throw std::logic_error("unexpected direct recapture");
-        });
+        tier.bind_expert_dispatch(true, false);
+        const auto replay_direct =
+            cuda::capture_or_replay(cache, key_for(1), ctx.stream.get(), [] {
+                throw std::logic_error("unexpected direct recapture");
+            });
         SEPPIA_TEST_EQ(replay_direct.status, cuda::GraphReplay::hit);
         SEPPIA_TEST_EQ(perf::state().live_graph_instantiations.load(std::memory_order_relaxed),
                        uint64_t{0});
 
-        cache.bind_experts(false, ctx.stream.get(), true);
+        tier.bind_expert_dispatch(false, true);
         SEPPIA_TEST_EQ(cache.size(), 1u);
-        SEPPIA_TEST_CHECK(cache.contains(k2));
-        cache.bind_experts(true, ctx.stream.get(), true);
+        SEPPIA_TEST_CHECK(cache.contains(key_for(2)));
+        tier.bind_expert_dispatch(true, true);
         SEPPIA_TEST_EQ(cache.size(), 0u);
-        const auto replay_after_trim = nn::capture_or_replay(cache, k1, ctx.stream.get(), [&] {
-            CUDA_CHECK(cudaMemsetAsync(kv_heap.base(), 0x4C, 64, ctx.stream.get()));
-        });
+        const auto replay_after_trim =
+            cuda::capture_or_replay(cache, key_for(1), ctx.stream.get(), [&] {
+                CUDA_CHECK(cudaMemsetAsync(kv_heap.base(), 0x4C, 64, ctx.stream.get()));
+            });
         SEPPIA_TEST_EQ(replay_after_trim.status, cuda::GraphReplay::captured);
         SEPPIA_TEST_EQ(perf::state().live_graph_instantiations.load(std::memory_order_relaxed),
                        uint64_t{1});
@@ -1561,95 +1570,23 @@ void test_m2_moe_cache_bank_commit_slots_direct_recovery_and_rollback(const GpuC
         bank.live_slots = 2;
         bank.max_slots = experts;
 
-        struct StubDispatchModel final : public models::Model {
-            ModelConfig cfg{};
-            gpu::Facts facts_v{};
-            gpu::Paths paths_v{};
-            weights::edit::Plan edit_v{};
-            weights::Policy pol_v{};
-            int* direct_calls = nullptr;
-            int* remapped_calls = nullptr;
-            int* trim_calls = nullptr;
-            bool* fail_direct = nullptr;
-
-            const ModelConfig& config() const noexcept override { return cfg; }
-            const gpu::Facts& facts() const noexcept override { return facts_v; }
-            const gpu::Paths& paths() const noexcept override { return paths_v; }
-            Stream stream() const noexcept override { return nullptr; }
-            const weights::edit::Plan& edit_plan() const noexcept override { return edit_v; }
-            const weights::Policy& resolved_policy() const noexcept override { return pol_v; }
-            uint64_t model_hash() const noexcept override { return 0; }
-            std::string_view family_name() const noexcept override { return "stub"; }
-            std::string_view default_model_id() const noexcept override { return "stub"; }
-            int vocab_size() const noexcept override { return 1; }
-            int max_ctx_tokens() const noexcept override { return 16; }
-            void clamp_max_ctx_tokens(int, int = 0) override {}
-            kv::Format kv_format() const noexcept override { return kv::Format::bf16; }
-            bool has_vision() const noexcept override { return false; }
-            bool has_drafter() const noexcept override { return false; }
-            bool has_width(int) const noexcept override { return false; }
-            std::span<const int> verify_widths() const noexcept override { return {}; }
-            spec::SharedWeights shared_drafter_weights() const noexcept override { return {}; }
-            void bind_drafter(spec::Drafter*) override {}
-            nn::BatchSpec batch_spec() const noexcept override { return {}; }
-            void init_batch_pool(const mem::PoolConfig&) override {}
-            void warm_batch_graphs(std::span<const int>, std::span<const int>,
-                                   std::size_t) override {}
-            void reset_state() override {}
-            void reset_slot(int32_t) override {}
-            void set_slot_modifiers(int32_t, const Sampling&,
-                                    std::span<const int32_t>) override {}
-            void copy_slot(nn::SlotRef, nn::SlotRef) override {}
-            nn::SlotSample sample_slot_logits(int32_t, const nn::SlotSampling&,
-                                                        const uint32_t*, int) override {
-                return {};
-            }
-            nn::BatchOut step_batch(const nn::BatchRequest&) override { return {}; }
-            void set_inputs(std::span<const int32_t>, int) override {}
-            const float* run_step(int) override { return nullptr; }
-            const float* run_step_eager(int) override { return nullptr; }
-            void run_greedy_step1() override {}
-            const float* decode_logits(int32_t, int) override { return nullptr; }
-            models::PrefillOut prefill(const models::PrefillRequest&,
-                                          spec::Drafter*) override {
-                return {};
-            }
-            spec::Stats run_spec_decode(
-                const float*, int, int, const Sampling&, std::span<const int32_t>, spec::Drafter&,
-                FunctionRef<bool(std::span<const int32_t>)>, CancelToken,
-                std::span<const int32_t>, spec::RoundSink*) override {
-                return {};
-            }
-            void copy_logits_to_host(const float*, std::span<float>) const override {}
-            void clear_caches() override {}
-            models::KvMemoryStats kv_memory_stats() const noexcept override { return {}; }
-            void bind_expert_dispatch(bool direct, bool trim_inactive) override {
-                if (trim_inactive) ++(*trim_calls);
-                if (direct) {
-                    ++(*direct_calls);
-                    SEPPIA_TEST_CHECK(!trim_inactive);
-                    if (*fail_direct) {
-                        throw mem::Exhausted({mem::ResourceKind::device, 0},
-                                                   "injected bind_dispatch pressure");
-                    }
-                } else {
-                    ++(*remapped_calls);
-                }
-            }
-        };
-
         int prepare_worker_calls = 0;
         int dispatch_direct_calls = 0;
         int dispatch_remapped_calls = 0;
         int dispatch_trim_calls = 0;
         bool fail_direct_bind = false;
-        StubDispatchModel stub_owner;
-        stub_owner.direct_calls = &dispatch_direct_calls;
-        stub_owner.remapped_calls = &dispatch_remapped_calls;
-        stub_owner.trim_calls = &dispatch_trim_calls;
-        stub_owner.fail_direct = &fail_direct_bind;
         const auto bind_dispatch = [&](bool direct, bool trim_inactive) {
-            stub_owner.bind_expert_dispatch(direct, trim_inactive);
+            if (trim_inactive) ++dispatch_trim_calls;
+            if (direct) {
+                ++dispatch_direct_calls;
+                SEPPIA_TEST_CHECK(!trim_inactive);
+                if (fail_direct_bind) {
+                    throw mem::Exhausted({mem::ResourceKind::device, 0},
+                                         "injected bind_dispatch pressure");
+                }
+            } else {
+                ++dispatch_remapped_calls;
+            }
         };
 
         SEPPIA_TEST_EQ(bank.direct_experts(), 0);

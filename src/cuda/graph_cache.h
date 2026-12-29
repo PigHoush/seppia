@@ -80,6 +80,8 @@ struct GraphCache {
     GraphCache& operator=(const GraphCache&) = delete;
 
     std::size_t max_entries() const noexcept { return max_entries_; }
+    std::size_t size() const noexcept { return entries.size(); }
+    bool is_preparing() const noexcept { return preparing; }
     void seal() noexcept { sealed_ = true; }
     bool is_sealed() const noexcept { return sealed_; }
 

@@ -6,7 +6,8 @@
 #include "cuda/buffer.h"
 #include "core/perf.h"
 #include "cuda/stream.h"
-#include "nn/step_graph_cache.h"
+#include "cuda/graph_cache.h"
+#include "nn/batch.h"
 #include "nn/logprob.h"
 #include "nn/sampler.h"
 #include "vision/encode.h"
@@ -68,36 +69,34 @@ void test_graph_capture_exception_and_cache_bind(const GpuContext& ctx) {
     SEPPIA_TEST_CHECK(cuda::memory_ledger().snapshot().healthy);
 
     perf::state().reset();
-    nn::StepGraphCache<> cache;
-    const nn::StepKey k1{.bucket_rows = 1};
-    const auto res = nn::capture_or_replay(cache, k1, ctx.stream.get(), [&] {
+    cuda::GraphCache<nn::StepKey> cache;
+    const nn::StepKey k1{.bucket_rows = 1, .direct_experts = false};
+    const nn::StepKey k1_direct{.bucket_rows = 1, .direct_experts = true};
+    const auto res = cuda::capture_or_replay(cache, k1, ctx.stream.get(), [&] {
         CUDA_CHECK(cudaMemsetAsync(buf.data(), 0x22, buf.bytes(), ctx.stream.get()));
     });
     SEPPIA_TEST_CHECK(res.status == cuda::GraphReplay::captured);
     SEPPIA_TEST_EQ(perf::state().live_graph_instantiations.load(std::memory_order_relaxed),
                    uint64_t{1});
     SEPPIA_TEST_EQ(cache.size(), std::size_t{1});
-    cache.bind_experts(true, ctx.stream.get());
-    SEPPIA_TEST_EQ(cache.size(), std::size_t{1});
-    SEPPIA_TEST_CHECK(!cache.contains(k1));
-    const auto res_direct = nn::capture_or_replay(cache, k1, ctx.stream.get(), [&] {
+    SEPPIA_TEST_CHECK(!cache.contains(k1_direct));
+    const auto res_direct = cuda::capture_or_replay(cache, k1_direct, ctx.stream.get(), [&] {
         CUDA_CHECK(cudaMemsetAsync(buf.data(), 0x33, buf.bytes(), ctx.stream.get()));
     });
     SEPPIA_TEST_CHECK(res_direct.status == cuda::GraphReplay::captured);
     SEPPIA_TEST_EQ(cache.size(), std::size_t{2});
     SEPPIA_TEST_EQ(perf::state().live_graph_instantiations.load(std::memory_order_relaxed),
                    uint64_t{2});
-    cache.bind_experts(false, ctx.stream.get());
-    const auto res_hit = nn::capture_or_replay(cache, k1, ctx.stream.get(), [] {
+    const auto res_hit = cuda::capture_or_replay(cache, k1, ctx.stream.get(), [] {
         throw std::logic_error("unexpected recapture");
     });
     SEPPIA_TEST_EQ(res_hit.status, cuda::GraphReplay::hit);
     SEPPIA_TEST_EQ(perf::state().live_graph_instantiations.load(std::memory_order_relaxed),
                    uint64_t{2});
-    cache.bind_experts(true, ctx.stream.get(), true);
+    cache.trim_where([](const auto& e) { return !e.key.direct_experts; }, ctx.stream.get());
     SEPPIA_TEST_EQ(cache.size(), std::size_t{1});
-    SEPPIA_TEST_CHECK(cache.contains(k1));
-    cache.bind_experts(false, ctx.stream.get(), true);
+    SEPPIA_TEST_CHECK(cache.contains(k1_direct));
+    cache.trim_where([](const auto& e) { return e.key.direct_experts; }, ctx.stream.get());
     SEPPIA_TEST_EQ(cache.size(), std::size_t{0});
     ctx.sync();
 }

@@ -30,10 +30,11 @@ void launch_nvfp4_cvt_probe_120a(const float* in_f32, uint32_t* out_u32, cudaStr
 
 using namespace seppia;
 using namespace seppia::test::l0;
-namespace moe = seppia::kernels::moe;
 namespace kq = seppia::kernels;
 
 namespace {
+
+namespace moe = seppia::kernels::moe;
 
 constexpr int k_h = seppia::models::inkling2::k_hidden;
 constexpr int k_i = seppia::models::inkling2::k_inter;
@@ -2461,8 +2462,6 @@ bool test_prefill_moe_nvfp4_120a(const GpuContext& ctx, Rng& rng) {
     return ok;
 }
 
-}  // namespace
-
 bool test_moe_nvfp4_fp16tc_outlier_and_spills(const GpuContext& ctx, Rng& rng) {
     bool ok = true;
     const moe::Shape shapes[] = {
@@ -3871,7 +3870,10 @@ bool test_active_rows_dev_and_neg_idx_safety(GpuContext& ctx, Rng& rng) {
     return true;
 }
 
+}  // namespace
+
 int main(int argc, char** argv) {
+    namespace moe = seppia::kernels::moe;
     if (!require_gpu()) return seppia::test::k_skip_code;
     const bool fast = (argc > 1 && std::strcmp(argv[1], "--fast") == 0);
     return seppia::test::run("kernels_moe_experts", [&] {

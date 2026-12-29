@@ -317,10 +317,12 @@ def _internal_h(spec: ScaffoldSpec) -> str:
     f = spec.family
     incs = [
         "cuda/arena.h",
+        "cuda/graph_cache.h",
         "cuda/stream.h",
         "models/common/kv_lifecycle.h",
         "models/common/model.h",
-        "models/common/step_graph.h",
+        "models/common/step.h",
+        "models/common/warm.h",
         f"models/{f}/arch.h",
         f"models/{f}/probe.h",
         "nn/batch.h",
@@ -329,7 +331,6 @@ def _internal_h(spec: ScaffoldSpec) -> str:
         "nn/head.h",
         "nn/norm.h",
         "nn/pruned_head.h",
-        "nn/step_graph_cache.h",
         "seppia/function_ref.h",
     ]
     if spec.is_moe:
@@ -357,24 +358,19 @@ def _internal_h(spec: ScaffoldSpec) -> str:
     state_extra_block = ("\n" + "\n".join(state_extra)) if state_extra else ""
 
     spec_decl = (
-        "\n    std::unique_ptr<spec::Drafter> make_native_drafter(\n"
-        "        spec::Kind kind, const spec::Settings& settings, int max_ctx_tokens) override;"
+        "    std::unique_ptr<spec::Drafter> make_native_drafter(\n"
+        "        spec::Kind kind, const spec::Settings& settings, int max_ctx_tokens) override;\n"
         if spec.has_spec
         else ""
     )
     run_spec_decl = (
         "    spec::Stats run_spec_decode(\n"
-        "        const float* first_logits_dev, int prompt_tokens, int max_new_tokens,\n"
-        "        const Sampling& sampling, std::span<const int32_t> stop_ids,\n"
-        "        spec::Drafter& drafter,\n"
-        "        FunctionRef<bool(std::span<const int32_t>)> on_tokens,\n"
-        "        CancelToken cancel, std::span<const int32_t> prompt_tokens_vec = {},\n"
-        "        spec::RoundSink* sink = nullptr) override;\n"
+        "        const models::SpecRequest& req,\n"
+        "        FunctionRef<bool(std::span<const int32_t>)> on_tokens) override;\n"
         if spec.has_spec
         else "    spec::Stats run_spec_decode(\n"
-        "        const float*, int, int, const Sampling&, std::span<const int32_t>, spec::Drafter&,\n"
-        "        FunctionRef<bool(std::span<const int32_t>)>, CancelToken,\n"
-        "        std::span<const int32_t> = {}, spec::RoundSink* = nullptr) override {\n"
+        "        const models::SpecRequest&,\n"
+        "        FunctionRef<bool(std::span<const int32_t>)>) override {\n"
         "        return {};\n"
         "    }\n"
     )
@@ -401,84 +397,54 @@ def _internal_h(spec: ScaffoldSpec) -> str:
         "  public:\n"
         "    Model(const RuntimeConfig& cfg, weights::edit::Plan edit_plan);\n"
         "    ~Model() override = default;\n\n"
-        "    const ModelConfig& config() const noexcept override { return cfg_.model; }\n"
-        "    const gpu::Facts& facts() const noexcept override { return cfg_.facts; }\n"
-        "    const gpu::Paths& paths() const noexcept override { return cfg_.profile.precision.paths; }\n"
-        "    Stream stream() const noexcept override { return stream_.get(); }\n"
-        "    const weights::edit::Plan& edit_plan() const noexcept override { return edit_plan_; }\n"
-        "    const weights::Policy& resolved_policy() const noexcept override { return cfg_.policy; }\n"
-        "    uint64_t model_hash() const noexcept override { return 0; }\n"
-        "    std::string_view family_name() const noexcept override { return k_family_name; }\n"
-        "    std::string_view default_model_id() const noexcept override { return k_family_name; }\n"
-        "    FamilyCaps family_caps() const noexcept override { return family().caps; }\n"
-        "    int vocab_size() const noexcept override { return cfg_.model.vocab_size; }\n"
-        "    int max_ctx_tokens() const noexcept override { return state_.max_ctx_tokens; }\n"
-        "    void clamp_max_ctx_tokens(int new_max_ctx_tokens, int = 0) override {\n"
-        "        if (new_max_ctx_tokens > 0 && new_max_ctx_tokens < state_.max_ctx_tokens) {\n"
-        "            state_.max_ctx_tokens = new_max_ctx_tokens;\n"
-        "        }\n"
-        "    }\n"
-        "    kv::Format kv_format() const noexcept override { return cfg_.memory_plan.resolved_kv_format; }\n"
-        f"    bool has_vision() const noexcept override {{ return {'state_.vision != nullptr' if spec.vision else 'false'}; }}\n"
-        "    bool has_drafter() const noexcept override { return drafter_ != nullptr; }\n"
-        "    bool has_width(int m) const noexcept override { return m == 1; }\n"
-        "    std::span<const int> verify_widths() const noexcept override { return {}; }\n"
-        "    spec::SharedWeights shared_drafter_weights() const noexcept override { return {}; }\n"
-        "    void bind_drafter(spec::Drafter* drafter) override { drafter_ = drafter; }\n"
-        "    nn::BatchSpec batch_spec() const noexcept override;\n"
-        "    void init_batch_pool(const mem::PoolConfig&) override {}\n"
-        "    void warm_batch_graphs(std::span<const int> slot_buckets,\n"
-        "                           std::span<const int> verify_row_buckets,\n"
-        "                           std::size_t vram_floor_bytes = 0) override;\n"
-        "    void reset_state() override { reset_slot(0); }\n"
-        "    void set_slot_modifiers(int32_t, const Sampling&, std::span<const int32_t>) override {}\n"
-        "    void copy_slot(nn::SlotRef, nn::SlotRef) override {}\n"
-        "    nn::SlotSample sample_slot_logits(int32_t, const nn::SlotSampling&, const uint32_t* = nullptr,\n"
-        "                                      int = 0) override {\n"
-        "        return {};\n"
-        "    }\n"
+        "    void prefill(std::span<const PrefillRequest> reqs,\n"
+        "                 std::span<PrefillOut> out,\n"
+        "                 spec::Drafter* drafter = nullptr) override;\n"
         "    nn::BatchOut step_batch(const nn::BatchRequest&) override { return {}; }\n"
-        "    void prepare_transfer(Stream, std::optional<nn::SlotRef>) override {}\n"
+        "    const float* step_logits(std::span<const int32_t> tokens, int pos_tokens) override;\n"
+        "    nn::SlotSample sample_logits(const models::SampleRequest&) override { return {}; }\n"
+        "    void set_slot_modifiers(int32_t, const Sampling&, std::span<const int32_t>) override {}\n"
+        f"{run_spec_decl}"
+        f"{spec_decl}"
+        "    void bind_drafter(spec::Drafter* drafter) override;\n"
+        "    void init_batch_pool(const mem::PoolConfig&) override {}\n"
+        "    void warm_graphs(std::span<const int> slot_buckets,\n"
+        "                     std::span<const int> verify_row_buckets,\n"
+        "                     std::size_t vram_floor_bytes = 0) override;\n"
+        "    void clear_caches(bool graphs_only = false) override {\n"
+        "        step_graphs_.clear(stream_.get());\n"
+        "        if (!graphs_only && drafter_) drafter_->clear_caches();\n"
+        "    }\n"
+        "    int resize_kv(const models::KvResizeRequest& req) override;\n"
+        "    void reset_slot(int32_t slot_id) override;\n"
+        "    void copy_slot(nn::SlotRef, nn::SlotRef) override {}\n"
+        "    void update_kv_pages(const models::KvPageOp&) override {}\n"
         "    bool describe_state_bundle(std::span<const int32_t>, std::optional<nn::SlotRef>,\n"
-        "                               StateBundle& out_bundle) const override {\n"
+        "                               StateBundle& out_bundle,\n"
+        "                               Stream = nullptr) override {\n"
         "        out_bundle = StateBundle{};\n"
         "        return false;\n"
         "    }\n"
-        "    void finalize_unpack(Stream, std::optional<nn::SlotRef>) override {}\n"
-        "    bool apply_slot_metadata(nn::SlotRef, std::span<const int32_t> metadata) override {\n"
+        "    bool restore_slot_state(nn::SlotRef, std::span<const int32_t> metadata,\n"
+        "                            Stream = nullptr) override {\n"
         "        return metadata.empty();\n"
-        "    }\n"
-        "    void set_inputs(std::span<const int32_t>, int) override {}\n"
-        "    const float* run_step(int) override { return nullptr; }\n"
-        "    const float* run_step_eager(int) override { return nullptr; }\n"
-        "    void run_greedy_step1() override {}\n"
-        f"{run_spec_decl}"
-        "    void copy_logits_to_host(const float*, std::span<float>) const override {}\n"
-        "    void clear_caches() override {\n"
-        "        step_graphs_.clear(stream_.get());\n"
-        "        if (drafter_) drafter_->clear_caches();\n"
-        "    }\n"
-        "    KvMemoryStats kv_memory_stats() const noexcept override {\n"
-        "        return state_.kv.kv_memory_stats();\n"
         "    }\n\n"
         "    void load_weights();\n"
         "    void init_state();\n"
-        "    void reset_slot(int32_t slot_id) override;\n"
+        "    void sync_info();\n"
         "    nn::LmHead make_lm_head() const noexcept;\n"
-        "    void forward_step(nn::Ctx& c, int rows);\n"
-        "    PrefillOut prefill(const PrefillRequest& req, spec::Drafter* drafter = nullptr) override;\n"
-        f"    const float* decode_logits(int32_t token_id, int pos_tokens) override;{spec_decl}\n\n"
+        "    void forward_step(nn::Ctx& c, int rows);\n\n"
         "  private:\n"
         "    RuntimeConfig cfg_{};\n"
         "    weights::edit::Plan edit_plan_{};\n"
         "    cuda::OwnedStream stream_{};\n"
         "    spec::Drafter* drafter_ = nullptr;\n"
-        "    nn::StepGraphCache<std::monostate> step_graphs_{64};\n"
+        "    cuda::GraphCache<nn::StepKey> step_graphs_{64};\n"
         "    Weights weights_{};\n"
         "    State state_{};\n"
         "};"
     )
-    return _unit(incs, ["cstddef", "cstdint", "memory", "span", "string_view", "variant", "vector"], f, body, header=True)
+    return _unit(incs, ["cstddef", "cstdint", "memory", "span", "string_view", "vector"], f, body, header=True)
 
 
 def _family_cpp(spec: ScaffoldSpec) -> str:
@@ -530,15 +496,38 @@ def _load_cpp(spec: ScaffoldSpec) -> str:
 
 def _state_cpp(spec: ScaffoldSpec) -> str:
     f = spec.family
+    has_vision = "state_.vision != nullptr" if spec.vision else "false"
     body = f"""\
-        nn::BatchSpec Model::batch_spec() const noexcept {{
+        void Model::sync_info() {{
+            info_.config = &cfg_.model;
+            info_.facts = cfg_.facts;
+            info_.paths = cfg_.profile.precision.paths;
+            info_.stream = stream_.get();
+            info_.edit_plan = &edit_plan_;
+            info_.resolved_policy = &cfg_.policy;
+            info_.family_name = k_family_name;
+            info_.default_model_id = k_family_name;
+            info_.caps = family().caps;
+            info_.vocab_size = cfg_.model.vocab_size;
+            info_.logits_row_stride = cfg_.model.vocab_size;
+            info_.max_ctx_tokens = state_.max_ctx_tokens;
+            info_.kv_format = cfg_.memory_plan.resolved_kv_format;
+            info_.has_vision = {has_vision};
+            info_.has_drafter = drafter_ != nullptr;
             nn::BatchSpec s{{}};
             s.max_slots = 1;
             s.max_neural_spec_slots =
                 (drafter_ != nullptr)
                     ? std::min(s.max_slots, drafter_->slot_caps().max_neural_slots)
                     : 0;
-            return s;
+            info_.batch_spec = s;
+            kv_pool_ = &state_.kv;
+            set_kv_memory_stats(state_.kv.kv_memory_stats());
+        }}
+
+        void Model::bind_drafter(spec::Drafter* drafter) {{
+            drafter_ = drafter;
+            sync_info();
         }}
 
         void Model::init_state() {{
@@ -547,11 +536,22 @@ def _state_cpp(spec: ScaffoldSpec) -> str:
             nn::Ctx mc = nn::Ctx::measure();
             forward_step(mc, 1);
             state_.scratch.resize(mc.total_bytes(), stream_.get());
+            sync_info();
         }}
 
-        void Model::warm_batch_graphs(std::span<const int> slot_buckets,
-                                      std::span<const int> verify_row_buckets,
-                                      std::size_t vram_floor_bytes) {{
+        int Model::resize_kv(const models::KvResizeRequest& req) {{
+            if (req.mode == models::KvResizeMode::clamp_ctx) {{
+                if (req.target > 0 && req.target < state_.max_ctx_tokens) {{
+                    state_.max_ctx_tokens = req.target;
+                    info_.max_ctx_tokens = state_.max_ctx_tokens;
+                }}
+            }}
+            return info_.batch_spec.mapped_kv_pages;
+        }}
+
+        void Model::warm_graphs(std::span<const int> slot_buckets,
+                                std::span<const int> verify_row_buckets,
+                                std::size_t vram_floor_bytes) {{
             const models::WarmGraphPlan plan{{
                 .graphs_enabled = cfg_.use_cuda_graphs,
                 .pool_initialized = true,
@@ -564,8 +564,9 @@ def _state_cpp(spec: ScaffoldSpec) -> str:
         }}
 
         void Model::reset_slot(int32_t slot_id) {{
-            SEPPIA_CHECK(slot_id >= 0, "{f}: negative slot_id");
-            state_.slots.clear_slot(slot_id);
+            const int32_t resolved = (slot_id == models::Model::k_all_slots) ? 0 : slot_id;
+            SEPPIA_CHECK(resolved >= 0, "{f}: negative slot_id");
+            state_.slots.clear_slot(resolved);
         }}
     """
     return _unit([f"models/{f}/internal.h", "core/check.h"], ["algorithm"], f, body)
@@ -605,23 +606,29 @@ def _forward_step_fn(spec: ScaffoldSpec) -> str:
 
 def _prefill_fn() -> str:
     return (
-        "PrefillOut Model::prefill(const PrefillRequest& req, spec::Drafter*) {\n"
-        "    const int rows = static_cast<int>(req.tokens.size());\n"
-        "    if (rows <= 0) return PrefillOut{};\n"
-        "    nn::Ctx ctx = nn::Ctx::over(state_.scratch.at(0), state_.scratch.capacity_bytes(), stream_.get());\n"
-        "    forward_step(ctx, rows);\n"
-        "    return PrefillOut{.last_logits_dev = nullptr, .processed_tokens = rows, .cancelled = false};\n"
+        "void Model::prefill(std::span<const PrefillRequest> reqs,\n"
+        "                    std::span<PrefillOut> out, spec::Drafter*) {\n"
+        "    for (std::size_t i = 0; i < reqs.size(); ++i) {\n"
+        "        const int rows = static_cast<int>(reqs[i].tokens.size());\n"
+        "        if (rows <= 0) {\n"
+        "            out[i] = PrefillOut{};\n"
+        "            continue;\n"
+        "        }\n"
+        "        nn::Ctx ctx = nn::Ctx::over(state_.scratch.at(0), state_.scratch.capacity_bytes(), stream_.get());\n"
+        "        forward_step(ctx, rows);\n"
+        "        out[i] = PrefillOut{.last_logits_dev = nullptr, .processed_tokens = rows, .cancelled = false};\n"
+        "    }\n"
         "}"
     )
 
 
 def _decode_fn(f: str) -> str:
     return (
-        "const float* Model::decode_logits(int32_t token_id, int pos_tokens) {\n"
-        "    (void)token_id;\n"
+        "const float* Model::step_logits(std::span<const int32_t> tokens, int pos_tokens) {\n"
+        f'    SEPPIA_CHECK(!tokens.empty(), "{f}: empty step_logits tokens");\n'
         f'    SEPPIA_CHECK(pos_tokens >= 0, "{f}: negative decode position");\n'
         "    nn::Ctx ctx = nn::Ctx::over(state_.scratch.at(0), state_.scratch.capacity_bytes(), stream_.get());\n"
-        "    forward_step(ctx, 1);\n"
+        "    forward_step(ctx, static_cast<int>(tokens.size()));\n"
         "    return nullptr;\n"
         "}"
     )
@@ -774,7 +781,7 @@ def _spec_cpp(spec: ScaffoldSpec) -> str:
         "    }\n"
         "    spec::VerifyStepOutcome verify_step(const spec::VerifyStepRequest& req,\n"
         "                                        spec::Drafter&) override {\n"
-        "        (void)rt.decode_logits(req.tokens[0], req.pos);\n"
+        "        (void)rt.step_logits(req.tokens, req.pos);\n"
         "        return {};\n"
         "    }\n"
         "    void commit_or_rollback(const spec::StateCommit&) override {}\n"
@@ -785,21 +792,18 @@ def _spec_cpp(spec: ScaffoldSpec) -> str:
         f"{init_body}\n"
         "}\n\n"
         "spec::Stats Model::run_spec_decode(\n"
-        "    const float* first_logits_dev, int prompt_tokens, int max_new_tokens,\n"
-        "    const Sampling& sampling, std::span<const int32_t> stop_ids,\n"
-        "    spec::Drafter& drafter,\n"
-        "    FunctionRef<bool(std::span<const int32_t>)> on_tokens,\n"
-        "    CancelToken cancel, std::span<const int32_t> prompt_tokens_vec,\n"
-        "    spec::RoundSink* sink) {\n"
+        "    const models::SpecRequest& req,\n"
+        "    FunctionRef<bool(std::span<const int32_t>)> on_tokens) {\n"
         "    FamilyVerify vm(*this);\n"
         "    const spec::VerifyConfig cfg{\n"
         "        .stream = stream_.get(),\n"
         "        .vocab_size = cfg_.model.vocab_size,\n"
         "        .max_ctx_tokens = state_.max_ctx_tokens,\n"
         "    };\n"
-        "    return spec::Verify::run(vm, cfg, first_logits_dev, prompt_tokens, max_new_tokens,\n"
-        "                             sampling, stop_ids, drafter, on_tokens, cancel,\n"
-        "                             prompt_tokens_vec, sink);\n"
+        "    return spec::Verify::run(vm, cfg, req.first_logits_dev, req.start_pos,\n"
+        "                             req.max_new_tokens, req.sampling, req.stop_ids,\n"
+        "                             *req.drafter, on_tokens, req.cancel,\n"
+        "                             req.prompt_ids, req.sink);\n"
         "}"
     )
     return _unit(incs, ["memory", "span"], f, body)

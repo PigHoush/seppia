@@ -178,56 +178,59 @@ class SnapFakeRuntime final : public models::Model {
         : spec_(spec), grid_(grid), max_ctx_(max_ctx) {
         cfg_ = ModelConfig::inkling2_mini();
         cfg_.vocab_size = 1024;
+        info_.config = &cfg_;
+        info_.facts = facts_;
+        info_.paths = paths_;
+        info_.edit_plan = &edit_;
+        info_.resolved_policy = &policy_;
+        info_.model_hash = 0x540540ULL;
+        info_.family_name = "snap_fake";
+        info_.default_model_id = "snap-fake";
+        info_.vocab_size = cfg_.vocab_size;
+        info_.logits_row_stride = cfg_.vocab_size;
+        info_.max_ctx_tokens = max_ctx_;
+        info_.kv_format = kv::Format::fp8;
+        info_.has_vision = true;
+        info_.vision_grid = grid_;
+        info_.supports_sliced_vision = allow_sliced_vision;
+        info_.verify_widths = widths_;
+        info_.batch_spec = spec_;
     }
 
-    const ModelConfig& config() const noexcept override { return cfg_; }
-    const gpu::Facts& facts() const noexcept override { return facts_; }
-    const gpu::Paths& paths() const noexcept override { return paths_; }
-    Stream stream() const noexcept override { return nullptr; }
-    const weights::edit::Plan& edit_plan() const noexcept override { return edit_; }
-    const weights::Policy& resolved_policy() const noexcept override { return policy_; }
-    uint64_t model_hash() const noexcept override { return 0x540540ULL; }
-    std::string_view family_name() const noexcept override { return "snap_fake"; }
-    std::string_view default_model_id() const noexcept override { return "snap-fake"; }
-    int vocab_size() const noexcept override { return cfg_.vocab_size; }
-    int max_ctx_tokens() const noexcept override { return max_ctx_; }
-    void clamp_max_ctx_tokens(int, int = 0) override {}
-    kv::Format kv_format() const noexcept override { return kv::Format::fp8; }
-    bool has_vision() const noexcept override { return true; }
-    vision::GridSpec vision_grid() const noexcept override { return grid_; }
-    bool supports_sliced_vision() const noexcept override { return allow_sliced_vision; }
-    bool has_drafter() const noexcept override { return false; }
-    bool has_width(int m) const noexcept override { return m == 1; }
-    std::span<const int> verify_widths() const noexcept override { return widths_; }
-    spec::SharedWeights shared_drafter_weights() const noexcept override { return {}; }
-    void bind_drafter(spec::Drafter*) override {}
-    nn::BatchSpec batch_spec() const noexcept override { return spec_; }
-    void warm_batch_graphs(std::span<const int>, std::span<const int>, std::size_t = 0) override {}
-    void clear_caches() override {}
-    models::KvMemoryStats kv_memory_stats() const noexcept override { return {}; }
+    void set_allow_sliced_vision(bool v) noexcept {
+        allow_sliced_vision = v;
+        info_.supports_sliced_vision = v;
+    }
+
+    void warm_graphs(std::span<const int>, std::span<const int>, std::size_t = 0) override {}
+    void clear_caches(bool = false) override {}
     void init_batch_pool(const mem::PoolConfig& cfg) override {
         spec_.max_slots = cfg.max_slots;
         spec_.max_kv_pages = cfg.kv.reserved_pages;
         spec_.mapped_kv_pages = cfg.kv.initial_mapped_pages;
         spec_.checkpoint_slots = cfg.checkpoint_slots;
+        info_.batch_spec = spec_;
         slot_pos_.assign(static_cast<std::size_t>(cfg.max_slots + cfg.checkpoint_slots), 0);
     }
-    int grow_kv_pages(int target_pages, int = 0) override {
-        spec_.mapped_kv_pages = std::min(spec_.max_kv_pages, std::max(spec_.mapped_kv_pages, target_pages));
+    int resize_kv(const models::KvResizeRequest& req) override {
+        if (req.mode == models::KvResizeMode::grow) {
+            spec_.mapped_kv_pages =
+                std::min(spec_.max_kv_pages, std::max(spec_.mapped_kv_pages, req.target));
+        } else if (req.mode == models::KvResizeMode::shrink) {
+            spec_.mapped_kv_pages = std::max(0, std::min(spec_.mapped_kv_pages, req.target));
+        }
+        info_.batch_spec = spec_;
         return spec_.mapped_kv_pages;
     }
-    int shrink_kv_pages(int target_pages, bool = false) override {
-        spec_.mapped_kv_pages = std::max(0, std::min(spec_.mapped_kv_pages, target_pages));
-        return spec_.mapped_kv_pages;
-    }
-    void reset_state() override { std::fill(slot_pos_.begin(), slot_pos_.end(), 0); }
     void reset_slot(int32_t slot_id) override {
+        if (slot_id == models::Model::k_all_slots) {
+            std::fill(slot_pos_.begin(), slot_pos_.end(), 0);
+            return;
+        }
         if (slot_id >= 0 && static_cast<std::size_t>(slot_id) < slot_pos_.size()) {
             slot_pos_[static_cast<std::size_t>(slot_id)] = 0;
         }
     }
-    void recover() override {}
-    void set_slot_pages(int32_t, std::span<const int32_t>) override {}
     void copy_slot(nn::SlotRef dst, nn::SlotRef src) override {
         const auto idx = [&](nn::SlotRef ref) -> std::size_t {
             return static_cast<std::size_t>(ref.kind == nn::SlotKind::checkpoint
@@ -243,27 +246,29 @@ class SnapFakeRuntime final : public models::Model {
             }
         }
     }
-    void copy_kv_pages(std::span<const int32_t>, std::span<const int32_t>) override {}
-    void set_slot_modifiers(int32_t, const Sampling&, std::span<const int32_t>) override {}
-    models::PrefillOut prefill(const models::PrefillRequest& req, spec::Drafter*) override {
-        prefill_chunks.emplace_back(req.start_pos, req.total_seq_tokens);
-        if (!allow_sliced_vision) {
-            for (const PromptImage& img : req.images) {
-                const int img_end = img.token_pos + grid_.tokens(img.height_px, img.width_px);
-                SEPPIA_TEST_CHECK(img.token_pos >= req.start_pos && img_end <= req.total_seq_tokens);
+    void prefill(std::span<const models::PrefillRequest> reqs,
+                 std::span<models::PrefillOut> out, spec::Drafter*) override {
+        for (std::size_t i = 0; i < reqs.size(); ++i) {
+            const auto& req = reqs[i];
+            prefill_chunks.emplace_back(req.start_pos, req.total_seq_tokens);
+            if (!allow_sliced_vision) {
+                for (const PromptImage& img : req.images) {
+                    const int img_end = img.token_pos + grid_.tokens(img.height_px, img.width_px);
+                    SEPPIA_TEST_CHECK(img.token_pos >= req.start_pos &&
+                                      img_end <= req.total_seq_tokens);
+                }
             }
+            if (req.slot_id >= 0 && static_cast<std::size_t>(req.slot_id) < slot_pos_.size()) {
+                slot_pos_[static_cast<std::size_t>(req.slot_id)] = req.total_seq_tokens;
+            }
+            out[i] = models::PrefillOut{
+                .last_logits_dev = req.wants_logits ? dummy_logits_.data() : nullptr,
+                .processed_tokens = static_cast<int>(req.tokens.size()),
+                .cancelled = false,
+            };
         }
-        if (req.slot_id >= 0 && static_cast<std::size_t>(req.slot_id) < slot_pos_.size()) {
-            slot_pos_[static_cast<std::size_t>(req.slot_id)] = req.total_seq_tokens;
-        }
-        return models::PrefillOut{
-            .last_logits_dev = req.wants_logits ? dummy_logits_.data() : nullptr,
-            .processed_tokens = static_cast<int>(req.tokens.size()),
-            .cancelled = false,
-        };
     }
-    nn::SlotSample sample_slot_logits(int32_t, const nn::SlotSampling&,
-                                                const uint32_t*, int) override {
+    nn::SlotSample sample_logits(const models::SampleRequest&) override {
         return nn::SlotSample{42, nn::SlotError::none, std::nullopt};
     }
     nn::BatchOut step_batch(const nn::BatchRequest& req) override {
@@ -282,20 +287,10 @@ class SnapFakeRuntime final : public models::Model {
             .was_graph_capture = false,
         };
     }
-    void set_inputs(std::span<const int32_t>, int) override {}
-    const float* run_step(int) override { return dummy_logits_.data(); }
-    const float* run_step_eager(int) override { return dummy_logits_.data(); }
-    void run_greedy_step1() override {}
-    const float* decode_logits(int32_t, int) override { return dummy_logits_.data(); }
-    spec::Stats run_spec_decode(const float*, int, int, const Sampling&,
-                                      std::span<const int32_t>, spec::Drafter&,
-                                      FunctionRef<bool(std::span<const int32_t>)>,
-                                      CancelToken, std::span<const int32_t>,
-                                      spec::RoundSink*) override {
+    const float* step_logits(std::span<const int32_t>, int) override { return dummy_logits_.data(); }
+    spec::Stats run_spec_decode(const models::SpecRequest&,
+                                FunctionRef<bool(std::span<const int32_t>)>) override {
         return {};
-    }
-    void copy_logits_to_host(const float*, std::span<float> out_host) const override {
-        std::fill(out_host.begin(), out_host.end(), 0.0f);
     }
 
     bool allow_sliced_vision = false;
@@ -644,7 +639,7 @@ void test_plan_prefill_split_snapping_matrix() {
         spec.checkpoint_slots = 4;
 
         SnapFakeRuntime rt(spec, grid, 16384);
-        rt.allow_sliced_vision = allow_sliced;
+        rt.set_allow_sliced_vision(allow_sliced);
         rt.init_batch_pool(mem::PoolConfig{
             .max_slots = 2,
             .kv = {.reserved_pages = 1024, .initial_mapped_pages = 1024},
@@ -738,7 +733,7 @@ void test_plan_prefill_split_snapping_matrix() {
         spec.checkpoint_slots = 4;
 
         SnapFakeRuntime rt(spec, grid, 4096);
-        rt.allow_sliced_vision = false;
+        rt.set_allow_sliced_vision(false);
         rt.init_batch_pool(mem::PoolConfig{
             .max_slots = 2,
             .kv = {.reserved_pages = 256, .initial_mapped_pages = 256},

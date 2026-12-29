@@ -20,9 +20,8 @@
 
 namespace seppia::models::deepseek {
 
-void Model::warm_batch_graphs(std::span<const int> slot_buckets,
-                              std::span<const int> verify_row_buckets,
-                              std::size_t vram_floor_bytes) {
+void Model::warm_graphs(std::span<const int> slot_buckets, std::span<const int> verify_row_buckets,
+                        std::size_t vram_floor_bytes) {
     if (!cfg_.use_cuda_graphs || !batch_pool_initialized_) return;
     ensure_state();
     std::vector<int> valid_buckets;
@@ -41,44 +40,41 @@ void Model::warm_batch_graphs(std::span<const int> slot_buckets,
         return;
     }
 
+    models::WarmFlags warm_flags = models::k_warm_second_slot | models::k_warm_seal_after;
+    if (cfg_.use_cuda_graphs) warm_flags |= models::k_warm_graphs_enabled;
+    if (batch_pool_initialized_) warm_flags |= models::k_warm_pool_ready;
     const models::WarmGraphPlan warm_plan{
-        .graphs_enabled = cfg_.use_cuda_graphs,
-        .pool_initialized = batch_pool_initialized_,
-        .fast_head = false,
-        .record_taps = false,
-        .supports_batch_trees = false,
-        .warm_second_slot_decode = true,
-        .warm_topk_verify = false,
+        .flags = warm_flags,
         .max_slots = std::min(state_->max_slots, state_->mapped_kv_pages),
         .max_verify_rows = 0,
         .vram_floor_bytes = vram_floor_bytes,
-        .seal_after_warm = true,
     };
 
     try {
-        models::warm_runtime_graphs(
-            *this, step_graphs_, warm_plan, valid_buckets, verify_row_buckets, [&] {
-                const int max_r = max_compress_ratio();
-                for (int width : verify_widths_) {
-                    const bool requested =
-                        std::ranges::find(verify_row_buckets, width) != verify_row_buckets.end();
-                    if (width == 1 ? !decode1 : !requested && !drafter_) continue;
+        const auto extra_warm = [&] {
+            const int max_r = max_compress_ratio();
+            for (int width : verify_widths_) {
+                const bool requested =
+                    std::ranges::find(verify_row_buckets, width) != verify_row_buckets.end();
+                if (width == 1 ? !decode1 : !requested && !drafter_) continue;
 
-                    const int pos_start = (width == 1) ? 1 : 0;
-                    for (int pos = pos_start; pos < max_r; ++pos) {
-                        const auto run_solo = [&](std::span<const int32_t> tokens) {
-                            if (pos > 0) {
-                                set_inputs(tokens.first(static_cast<std::size_t>(pos)), 0);
-                                (void)run_step_eager(pos);
-                                cuda::sync_setup(stream_.get());
-                            }
-                            set_inputs(tokens.subspan(static_cast<std::size_t>(pos)), pos);
-                            (void)run_step_impl(width, true, width > 1);
-                        };
-                        prepare_solo(*this, pos + width, run_solo);
-                    }
+                const int pos_start = (width == 1) ? 1 : 0;
+                for (int pos = pos_start; pos < max_r; ++pos) {
+                    const auto run_solo = [&](std::span<const int32_t> tokens) {
+                        if (pos > 0) {
+                            set_inputs(tokens.first(static_cast<std::size_t>(pos)), 0);
+                            (void)run_step_eager(pos);
+                            cuda::sync_setup(stream_.get());
+                        }
+                        set_inputs(tokens.subspan(static_cast<std::size_t>(pos)), pos);
+                        (void)run_step_impl(width, true, width > 1);
+                    };
+                    prepare_solo(*this, pos + width, run_solo);
                 }
-            });
+            }
+        };
+        models::warm_runtime_graphs(*this, step_graphs_, warm_plan, valid_buckets,
+                                    verify_row_buckets, extra_warm);
     } catch (...) {
         state_->engram_worker.cancel_noexcept();
         if (state_->engram_copy_stream) cuda::drain_teardown(state_->engram_copy_stream.get());
@@ -86,24 +82,23 @@ void Model::warm_batch_graphs(std::span<const int> slot_buckets,
     }
 }
 
-nn::SlotSample Model::sample_slot_logits(int32_t slot_id, const nn::SlotSampling& sampling,
-                                           const uint32_t* bitmask_host,
-                                           int bitmask_stride_words) {
+nn::SlotSample Model::sample_logits(const SampleRequest& req) {
     ensure_state();
     const auto* logits = static_cast<const float*>(state_->logits_dev.data());
-    return models::sample_slot_logits(sampler_, slot_id, state_->max_slots, logits,
-                                      state_->step_rows_cap, logits, weights_->cfg.vocab_size,
-                                      sampling, bitmask_host, bitmask_stride_words, stream_.get());
-}
-
-nn::SlotSample Model::sample_logits_row(int32_t slot_id, const float* logits_dev,
-                                          int64_t logits_stride_elems, int row_idx,
-                                          const nn::SlotSampling& sampling,
-                                          const uint32_t* bitmask_host, int bitmask_stride_words) {
-    ensure_state();
-    return models::sample_logits_row(sampler_, slot_id, state_->max_slots, logits_dev, nullptr,
-                                     logits_stride_elems, weights_->cfg.vocab_size, row_idx,
-                                     sampling, bitmask_host, bitmask_stride_words, stream_.get());
+    return sampler_.sample_row({
+        .slot_id = req.slot_id,
+        .max_slots = state_->max_slots,
+        .logits_dev = req.row_idx >= 0 ? req.logits_dev : logits,
+        .fallback_logits_dev = req.row_idx >= 0 ? nullptr : logits,
+        .logits_stride_elems =
+            req.logits_stride_elems > 0 ? req.logits_stride_elems : weights_->cfg.vocab_size,
+        .row_idx = req.row_idx,
+        .batch_rows = state_->step_rows_cap,
+        .sampling = req.sampling,
+        .bitmask_host = req.bitmask_host,
+        .bitmask_stride_words = req.bitmask_stride_words,
+        .stream = stream_.get(),
+    });
 }
 
 bool Model::prepare_batch_step_state(const spec::BatchStepPlan& plan, Stream s) {

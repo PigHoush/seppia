@@ -1214,12 +1214,11 @@ class Inkling2Verify final : public models::ModelVerify {
     bool last_is_dflash_tree_ = false;
 };
 
-spec::Stats Model::run_spec_decode(
-    const float* first_logits_dev, int start_pos, int max_new_tokens, const Sampling& sampling,
-    std::span<const int32_t> stop_ids, spec::Drafter& drafter,
-    FunctionRef<bool(std::span<const int32_t>)> on_tokens, CancelToken cancel,
-    std::span<const int32_t> prompt_ids, spec::RoundSink* sink) {
-    SEPPIA_CHECK(first_logits_dev != nullptr, "inkling2::run_spec_decode: null logits");
+spec::Stats Model::run_spec_decode(const SpecRequest& req,
+                                   FunctionRef<bool(std::span<const int32_t>)> on_tokens) {
+    SEPPIA_CHECK(req.drafter != nullptr, "inkling2::run_spec_decode: null drafter");
+    spec::Drafter& drafter = *req.drafter;
+    SEPPIA_CHECK(req.first_logits_dev != nullptr, "inkling2::run_spec_decode: null logits");
     if (state_->kv.mapped_ctx == 0) bind_single_stream(cfg_.max_ctx_tokens, cfg_.max_ctx_tokens);
     SEPPIA_CHECK(cfg_.enable_spec && !verify_widths_.empty(),
                  "inkling2::run_spec_decode: speculation not enabled");
@@ -1266,15 +1265,15 @@ spec::Stats Model::run_spec_decode(
         Model& m_;
     };
     AutoGrowSink auto_grow(*this);
-    spec::RoundSink* active_sink = sink != nullptr ? sink : &auto_grow;
+    spec::RoundSink* active_sink = req.sink != nullptr ? req.sink : &auto_grow;
 
     Inkling2Verify vm(*this, slot0_pages, drafter,
                       static_cast<MappedControlBlock*>(chain_host_.data()),
                       static_cast<MappedControlBlock*>(chain_host_.device_ptr()), s, widths,
                       max_verify_w);
-    return spec::run_verify(vm, cfg, first_logits_dev, start_pos, max_new_tokens, sampling,
-                            stop_ids, drafter, on_tokens, cancel, prompt_ids, active_sink,
-                            &draft_host_io_);
+    return spec::run_verify(vm, cfg, req.first_logits_dev, req.start_pos, req.max_new_tokens,
+                            req.sampling, req.stop_ids, drafter, on_tokens, req.cancel,
+                            req.prompt_ids, active_sink, &draft_host_io_);
 }
 
 }  // namespace seppia::models::inkling2

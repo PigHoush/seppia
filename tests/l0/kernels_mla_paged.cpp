@@ -944,7 +944,7 @@ void test_deepseek_runtime_paged_batch_park_rollback_and_i9_r02(GpuContext& ctx)
     const models::KvMemoryStats kv_init = rt.kv_memory_stats();
     if (cuda::vmm_supported()) {
         const std::array<int, 1> warm_slots = {4};
-        rt.warm_batch_graphs(warm_slots, {});
+        rt.warm_graphs(warm_slots, {});
         const std::array<int32_t, 2> warm_pages_s0 = {6, 2};
         const std::array<int32_t, 2> warm_pages_s1 = {7, 3};
         std::vector<int32_t> wp0(20, 11);
@@ -1011,9 +1011,10 @@ void test_deepseek_runtime_paged_batch_park_rollback_and_i9_r02(GpuContext& ctx)
         .total_seq_tokens = static_cast<int>(p0.size()),
         .wants_logits = true,
     });
-    const float* solo_logits_dev = rt.decode_logits(42, static_cast<int>(p0.size()));
+    const std::array<int32_t, 1> tok42{42};
+    const float* solo_logits_dev = rt.step_logits(tok42, static_cast<int>(p0.size()));
     std::vector<float> solo_logits(static_cast<std::size_t>(rt.vocab_size()), 0.0f);
-    rt.copy_logits_to_host(solo_logits_dev, solo_logits);
+    rt.download_logits(solo_logits_dev, solo_logits);
 
     rt.reset_slot(0);
     rt.reset_slot(1);
@@ -1054,7 +1055,7 @@ void test_deepseek_runtime_paged_batch_park_rollback_and_i9_r02(GpuContext& ctx)
     SEPPIA_TEST_CHECK(bres.logits_dev != nullptr);
 
     std::vector<float> batch_s0_logits(static_cast<std::size_t>(rt.vocab_size()), 0.0f);
-    rt.copy_logits_to_host(bres.logits_dev, batch_s0_logits);
+    rt.download_logits(bres.logits_dev, batch_s0_logits);
     float max_diff = 0.0f;
     for (std::size_t i = 0; i < solo_logits.size(); ++i) {
         max_diff = std::max(max_diff, std::fabs(solo_logits[i] - batch_s0_logits[i]));
@@ -1077,9 +1078,10 @@ void test_deepseek_runtime_paged_batch_park_rollback_and_i9_r02(GpuContext& ctx)
     }
     cuda::sync_download(rt.stream());
 
-    const float* next_ref_dev = rt.decode_logits(13, static_cast<int>(p0.size()) + 1);
+    const std::array<int32_t, 1> tok13{13};
+    const float* next_ref_dev = rt.step_logits(tok13, static_cast<int>(p0.size()) + 1);
     std::vector<float> next_ref(static_cast<std::size_t>(rt.vocab_size()), 0.0f);
-    rt.copy_logits_to_host(next_ref_dev, next_ref);
+    rt.download_logits(next_ref_dev, next_ref);
 
     rt.reset_slot(0);
     rt.set_slot_pages(0, pages_s0);
@@ -1089,10 +1091,10 @@ void test_deepseek_runtime_paged_batch_park_rollback_and_i9_r02(GpuContext& ctx)
                                    cudaMemcpyHostToDevice, rt.stream()));
         cursor += seg.bytes;
     }
-    SEPPIA_TEST_CHECK(rt.apply_slot_metadata(s0_ref, meta));
-    const float* next_restored_dev = rt.decode_logits(13, static_cast<int>(p0.size()) + 1);
+    SEPPIA_TEST_CHECK(rt.restore_slot_state(s0_ref, meta));
+    const float* next_restored_dev = rt.step_logits(tok13, static_cast<int>(p0.size()) + 1);
     std::vector<float> next_restored(static_cast<std::size_t>(rt.vocab_size()), 0.0f);
-    rt.copy_logits_to_host(next_restored_dev, next_restored);
+    rt.download_logits(next_restored_dev, next_restored);
     for (std::size_t i = 0; i < next_ref.size(); ++i) {
         SEPPIA_TEST_CHECK(std::fabs(next_ref[i] - next_restored[i]) <= 1e-4f);
     }
@@ -1119,8 +1121,16 @@ void test_deepseek_runtime_paged_batch_park_rollback_and_i9_r02(GpuContext& ctx)
     Sampling greedy{};
     greedy.temperature = 0.0f;
     const spec::Stats st = rt.run_spec_decode(
-        pre_spec.last_logits_dev, static_cast<int>(p0.size()), 6, greedy, {}, drafter, {},
-        CancelToken{}, p0, &hook);
+        models::SpecRequest{
+            .first_logits_dev = pre_spec.last_logits_dev,
+            .start_pos = static_cast<int>(p0.size()),
+            .max_new_tokens = 6,
+            .sampling = greedy,
+            .drafter = &drafter,
+            .prompt_ids = p0,
+            .sink = &hook,
+        },
+        {});
     SEPPIA_TEST_CHECK(st.rounds >= 2);
     SEPPIA_TEST_EQ(hook.calls, st.rounds - 1);
 
@@ -1136,8 +1146,16 @@ void test_deepseek_runtime_paged_batch_park_rollback_and_i9_r02(GpuContext& ctx)
     TestSink cancel_hook{};
     cancel_hook.keep_going = false;
     const spec::Stats st_cancel = rt.run_spec_decode(
-        pre_cancel.last_logits_dev, static_cast<int>(p0.size()), 8, greedy, {}, drafter, {},
-        CancelToken{}, p0, &cancel_hook);
+        models::SpecRequest{
+            .first_logits_dev = pre_cancel.last_logits_dev,
+            .start_pos = static_cast<int>(p0.size()),
+            .max_new_tokens = 8,
+            .sampling = greedy,
+            .drafter = &drafter,
+            .prompt_ids = p0,
+            .sink = &cancel_hook,
+        },
+        {});
     SEPPIA_TEST_EQ(cancel_hook.calls, 1);
     SEPPIA_TEST_EQ(st_cancel.finish, FinishReason::cancelled);
 }

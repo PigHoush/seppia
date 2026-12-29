@@ -999,4 +999,49 @@ void Linear::add_to(Ctx& c, RmsNormRef norm, Tensor<const Bf16> x, Tensor<Bf16> 
     run_linear(*this, c, norm, x, detail::OutKind::add_h, h, nullptr);
 }
 
+bool any_dp4a_weight(int tokens, std::span<const weights::Dense* const> ws) noexcept {
+    if (tokens <= 0 || tokens > kernels::dense::k_max_batch_decode_m) return false;
+    for (const weights::Dense* w : ws) {
+        if (w != nullptr && w->data != nullptr && kernels::dense::can_prepare_q8_1(*w, tokens)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool prepare_shared_q8(Ctx& c, Tensor<const Bf16> x,
+                       std::span<const weights::Dense* const> ws) {
+    if (c.is_measuring() || x.rows <= 0 || x.rows > kernels::dense::k_max_batch_decode_m) {
+        return false;
+    }
+    int n_dp4a = 0;
+    bool needs_sum = false;
+    for (const weights::Dense* w : ws) {
+        if (w == nullptr || w->data == nullptr || !kernels::dense::can_prepare_q8_1(*w, x.rows)) {
+            continue;
+        }
+        ++n_dp4a;
+        needs_sum = needs_sum || kernels::dense::q8_1_needs_sum(w->format);
+    }
+    if (n_dp4a < 2) return false;
+    kernels::dense::prepare_q8_1(x.data, x.rows, x.cols, needs_sum, c.q8_ws, c.stream);
+    return true;
+}
+
+void run_dense_proj(Ctx& c, Tensor<const Bf16> x, const weights::Dense& w, Tensor<Bf16> out,
+                    const gpu::Facts& facts, const gpu::Paths& paths, bool x_q8_ready,
+                    int q8_slot) {
+    const int m = x.rows;
+    if (m <= 0) return;
+    if (x_q8_ready && kernels::dense::can_prepare_q8_1(w, m)) {
+        if (!c.is_measuring()) {
+            kernels::dense::gemv_bf16_prepared(x.data, m, w.cols, w, out.data, facts, paths,
+                                               c.stream, q8_slot, c.q8_ws);
+        }
+        return;
+    }
+    const Linear lin{w, nullptr, &facts, &paths};
+    lin.forward(c, x, out);
+}
+
 }  // namespace seppia::nn

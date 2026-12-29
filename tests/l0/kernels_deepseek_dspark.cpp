@@ -238,13 +238,13 @@ void test_r6b_graph_key_source_mask() {
     c.family_bits = 0x154u | (uint64_t{1} << 32u);
     SEPPIA_TEST_CHECK(!(a == c));
 
-    nn::StepGraphCache<int> cache(4);
-    cache.cache.entries.emplace_back().key = a;
-    cache.cache.entries.emplace_back().key = b;
-    cache.cache.entries.emplace_back().key = c;
-    SEPPIA_TEST_EQ(cache.find(a), &cache.cache.entries[0]);
-    SEPPIA_TEST_EQ(cache.find(b), &cache.cache.entries[1]);
-    SEPPIA_TEST_EQ(cache.find(c), &cache.cache.entries[2]);
+    cuda::GraphCache<nn::StepKey> cache(4);
+    cache.entries.emplace_back().key = a;
+    cache.entries.emplace_back().key = b;
+    cache.entries.emplace_back().key = c;
+    SEPPIA_TEST_EQ(cache.find(a), &cache.entries[0]);
+    SEPPIA_TEST_EQ(cache.find(b), &cache.entries[1]);
+    SEPPIA_TEST_EQ(cache.find(c), &cache.entries[2]);
 }
 
 }  // namespace

@@ -117,7 +117,15 @@ void Model::ensure_prefill_scratch(int chunk_tokens) {
     state_->prefill_scratch_hwm = target;
 }
 
-PrefillOut Model::prefill(const PrefillRequest& req, spec::Drafter* drafter) {
+void Model::prefill(std::span<const PrefillRequest> reqs, std::span<PrefillOut> out,
+                    spec::Drafter* drafter) {
+    SEPPIA_CHECK(out.size() >= reqs.size(), "nemochonk::prefill: output span too small");
+    for (std::size_t i = 0; i < reqs.size(); ++i) {
+        out[i] = prefill_one(reqs[i], drafter);
+    }
+}
+
+PrefillOut Model::prefill_one(const PrefillRequest& req, spec::Drafter* drafter) {
     PrefillOut out{};
     const int n_tok = static_cast<int>(req.tokens.size());
     if (n_tok <= 0) return out;
@@ -274,6 +282,10 @@ PrefillOut Model::prefill(const PrefillRequest& req, spec::Drafter* drafter) {
         moe::k_spill_max_decode_rows);
     if (chunk_dec.updated_ceiling != cur_ceiling) {
         state_->prefill_chunk_ceiling.store(chunk_dec.updated_ceiling, std::memory_order_release);
+        const int base = std::max(1, cfg_.profile.prefill_chunk_tokens);
+        set_effective_prefill_chunk_tokens(chunk_dec.updated_ceiling > 0
+                                               ? std::min(base, chunk_dec.updated_ceiling)
+                                               : base);
     }
     const int chunk_cap = chunk_dec.exec_chunk_cap;
     const int exec_chunk = std::min(n_tok, chunk_cap);
@@ -630,6 +642,7 @@ PrefillOut Model::prefill(const PrefillRequest& req, spec::Drafter* drafter) {
 
     out.processed_tokens = done;
     out.last_logits_dev = req.wants_logits ? slot_logits_dst : nullptr;
+    moe_tier_.refresh_stats();
     return out;
 }
 

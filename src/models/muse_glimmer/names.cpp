@@ -1,65 +1,17 @@
 #include "models/muse_glimmer/names.h"
 
-#include "weights/nvfp4_reorder.h"
+#include "models/common/schema.h"
 #include "weights/layout.h"
+#include "weights/nvfp4_reorder.h"
 
 #include <algorithm>
 #include <array>
-#include <charconv>
 #include <stdexcept>
 #include <utility>
 #include <vector>
 
 namespace seppia::models::muse_glimmer {
 namespace {
-
-bool parse_prefix_index(std::string_view key, std::string_view prefix, int& out_idx,
-                        std::string_view& out_rest) noexcept {
-    if (!key.starts_with(prefix)) return false;
-    key.remove_prefix(prefix.size());
-    const std::size_t dot = key.find('.');
-    if (dot == std::string_view::npos || dot == 0) return false;
-    int value = -1;
-    const auto [ptr, ec] = std::from_chars(key.data(), key.data() + dot, value);
-    if (ec != std::errc{} || ptr != key.data() + dot || value < 0) return false;
-    out_idx = value;
-    out_rest = key.substr(dot + 1);
-    return true;
-}
-
-struct TensorSuffix {
-    std::string_view stem;
-    std::string_view suffix;
-    bool is_scale = false;
-    bool is_input_scale = false;
-};
-
-std::optional<TensorSuffix> split_weight_suffix(std::string_view name) noexcept {
-    constexpr std::string_view k_weight = ".weight";
-    constexpr std::string_view k_scale = ".weight_scale";
-    constexpr std::string_view k_scale_2 = ".weight_scale_2";
-    constexpr std::string_view k_scale_inv = ".weight_scale_inv";
-    constexpr std::string_view k_input_scale = ".input_scale";
-
-    if (name.ends_with(k_weight)) {
-        return TensorSuffix{name.substr(0, name.size() - k_weight.size()), k_weight, false, false};
-    }
-    if (name.ends_with(k_scale_2)) {
-        return TensorSuffix{name.substr(0, name.size() - k_scale_2.size()), k_scale_2, true, false};
-    }
-    if (name.ends_with(k_scale_inv)) {
-        return TensorSuffix{name.substr(0, name.size() - k_scale_inv.size()), k_scale_inv, true,
-                            false};
-    }
-    if (name.ends_with(k_scale)) {
-        return TensorSuffix{name.substr(0, name.size() - k_scale.size()), k_scale, true, false};
-    }
-    if (name.ends_with(k_input_scale)) {
-        return TensorSuffix{name.substr(0, name.size() - k_input_scale.size()), k_input_scale, true,
-                            true};
-    }
-    return std::nullopt;
-}
 
 std::optional<MappedKey> map_layer_rest(int layer_idx, std::string_view rest, HfNormLayout layout) {
     const std::string pfx = "blk." + std::to_string(layer_idx) + ".";
@@ -242,13 +194,13 @@ std::optional<MappedKey> map_key(std::string_view key, const ArchParams& params,
     HfNormLayout effective_layout = HfNormLayout::canonical;
     bool matched_layer = false;
 
-    if (parse_prefix_index(key, "model.language_model.layers.", layer_idx, rest)) {
+    if (models::parse_layer_index_prefix(key, "model.language_model.layers.", layer_idx, rest)) {
         effective_layout = layout_override.value_or(HfNormLayout::canonical);
         matched_layer = true;
-    } else if (parse_prefix_index(key, "model.layers.", layer_idx, rest)) {
+    } else if (models::parse_layer_index_prefix(key, "model.layers.", layer_idx, rest)) {
         effective_layout = layout_override.value_or(HfNormLayout::legacy);
         matched_layer = true;
-    } else if (parse_prefix_index(key, "blk.", layer_idx, rest)) {
+    } else if (models::parse_layer_index_prefix(key, "blk.", layer_idx, rest)) {
         effective_layout = HfNormLayout::canonical;
         matched_layer = true;
     }
@@ -283,59 +235,6 @@ std::string gguf_block_key(int layer_idx, std::string_view suffix) {
     return "blk." + std::to_string(layer_idx) + "." + std::string(suffix);
 }
 
-bool can_fuse_parts(const weights::checkpoint::Bundle& bundle, std::span<const std::string> names,
-                    bool check_input_scale) {
-    if (names.size() < 2) return false;
-    auto strip_stem = [](std::string_view n) noexcept -> std::string_view {
-        return n.ends_with(".weight") ? n.substr(0, n.size() - 7u) : n;
-    };
-    const bool is_gguf = bundle.container() == weights::Container::gguf;
-    if (!is_gguf) {
-        const auto m0 = weights::probe_modelopt_nvfp4(bundle, strip_stem(names[0]));
-        if (m0.has_value()) {
-            const float s2_0 = weights::read_scalar_f32(bundle, m0->weight_global_scale);
-            const bool has_in0 = !m0->input_scale.empty();
-            const float in0 = has_in0 ? weights::read_scalar_f32(bundle, m0->input_scale) : 0.0f;
-            for (std::size_t i = 1; i < names.size(); ++i) {
-                const auto mi = weights::probe_modelopt_nvfp4(bundle, strip_stem(names[i]));
-                if (!mi.has_value()) return false;
-                if (weights::read_scalar_f32(bundle, mi->weight_global_scale) != s2_0) return false;
-                if (check_input_scale) {
-                    const bool has_ini = !mi->input_scale.empty();
-                    if (has_ini != has_in0) return false;
-                    if (has_ini && weights::read_scalar_f32(bundle, mi->input_scale) != in0) {
-                        return false;
-                    }
-                }
-            }
-            return true;
-        }
-        const auto c0 = weights::probe_ct_nvfp4(bundle, strip_stem(names[0]));
-        if (c0.has_value()) {
-            const float g0 = weights::read_scalar_f32(bundle, c0->weight_global_scale);
-            for (std::size_t i = 1; i < names.size(); ++i) {
-                const auto ci = weights::probe_ct_nvfp4(bundle, strip_stem(names[i]));
-                if (!ci.has_value()) return false;
-                if (weights::read_scalar_f32(bundle, ci->weight_global_scale) != g0) return false;
-            }
-            return true;
-        }
-    }
-    const weights::checkpoint::TensorInfo* t0 = bundle.find(names[0]);
-    if (t0 == nullptr) return false;
-    for (std::size_t i = 1; i < names.size(); ++i) {
-        const weights::checkpoint::TensorInfo* ti = bundle.find(names[i]);
-        if (ti == nullptr || ti->storage != t0->storage) return false;
-    }
-    if (t0->storage == weights::Storage::nvfp4_ggml) {
-        const float g0 = weights::read_gguf_nvfp4_dense_scale(bundle, names[0]);
-        for (std::size_t i = 1; i < names.size(); ++i) {
-            if (weights::read_gguf_nvfp4_dense_scale(bundle, names[i]) != g0) return false;
-        }
-    }
-    return true;
-}
-
 WeightNames::WeightNames(const weights::checkpoint::Bundle& bundle, const ArchParams& arch)
     : gguf(bundle.container() == weights::Container::gguf) {
     if (!gguf) {
@@ -350,12 +249,12 @@ WeightNames::WeightNames(const weights::checkpoint::Bundle& bundle, const ArchPa
             layer(l, "self_attn.v_proj.weight", "attn_v.weight"),
             layer(l, "self_attn.gate_proj.weight", "attn_gate.weight"),
         };
-        if (!can_fuse_parts(bundle, qkvg_names, false)) fuse_qkvg = false;
+        if (!models::can_fuse_dense_parts(bundle, qkvg_names, false)) fuse_qkvg = false;
         const std::array<std::string, 2> gu_names{
             layer(l, "mlp.gate_proj.weight", "ffn_gate.weight"),
             layer(l, "mlp.up_proj.weight", "ffn_up.weight"),
         };
-        if (!can_fuse_parts(bundle, gu_names, true)) fuse_gate_up = false;
+        if (!models::can_fuse_dense_parts(bundle, gu_names, true)) fuse_gate_up = false;
     }
 }
 

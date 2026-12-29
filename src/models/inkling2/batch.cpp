@@ -44,7 +44,7 @@ std::size_t single_layer_page_bytes(kv::Format fmt, const ArchParams& arch) noex
 }
 
 void describe_inkling2_segments(const State& st, std::span<const int32_t> page_ids,
-                                std::optional<nn::SlotRef> state_slot, cuda::PackPlan& plan) {
+                                std::optional<nn::SlotRef> state_slot, core::PackPlan& plan) {
     plan.clear();
     plan.segments.reserve(static_cast<std::size_t>(st.arch.full_visits) * 7u + 8u);
     std::optional<int> phys_slot;
@@ -67,7 +67,7 @@ void describe_inkling2_segments(const State& st, std::span<const int32_t> page_i
 
 }  // namespace
 
-nn::BatchSpec Model::batch_spec() const noexcept {
+nn::BatchSpec Model::build_batch_spec() const noexcept {
     nn::BatchSpec s{};
     s.branch_mode = nn::BranchMode::checkpointed;
     s.page_tokens = k_page_tokens;
@@ -270,21 +270,40 @@ void Model::init_batch_pool(const mem::PoolConfig& cfg) {
     bind_single_stream(bounds.reserved_ctx_tokens, bounds.initial_kv_pages * k_page_tokens);
     allocate_batch_state();
     state_->batch_pool_initialized = true;
+    sync_model_info();
 }
 
-int Model::grow_kv_pages(int target_pages, int min_target_pages) {
-    const models::ElasticVmmOutcome res =
-        state_->kv.grow_pages(target_pages, min_target_pages, elastic_kv_args());
-    return res.mapped_pages;
-}
-
-int Model::shrink_kv_pages(int target_pages, bool release_to_driver) {
-    const models::ElasticVmmOutcome res =
-        state_->kv.shrink_pages(target_pages, release_to_driver, elastic_kv_args());
-    return res.mapped_pages;
+int Model::resize_kv(const KvResizeRequest& req) {
+    if (!state_) return 0;
+    switch (req.mode) {
+        case KvResizeMode::grow: {
+            const models::ElasticVmmOutcome res =
+                state_->kv.grow_pages(req.target, req.min_or_tail, elastic_kv_args());
+            sync_model_info();
+            return res.mapped_pages;
+        }
+        case KvResizeMode::shrink: {
+            const models::ElasticVmmOutcome res =
+                state_->kv.shrink_pages(req.target, req.release_to_driver, elastic_kv_args());
+            sync_model_info();
+            return res.mapped_pages;
+        }
+        case KvResizeMode::clamp_ctx:
+            if (req.target > 0) {
+                state_->kv.clamp_max_ctx(req.target, req.min_or_tail);
+                cfg_.max_ctx_tokens = std::min(cfg_.max_ctx_tokens, state_->kv.max_ctx);
+                sync_model_info();
+            }
+            return state_->kv.mapped_pages;
+    }
+    return state_->kv.mapped_pages;
 }
 
 void Model::reset_slot(int32_t slot_id) {
+    if (slot_id == k_all_slots) {
+        reset_all_state();
+        return;
+    }
     SEPPIA_CHECK(slot_id >= 0 && slot_id < state_->slots.max_slots,
                  "inkling2::reset_slot: invalid slot");
     const Stream s = stream_.get();
@@ -294,14 +313,14 @@ void Model::reset_slot(int32_t slot_id) {
     if (sampler_.is_initialized()) sampler_.reset_slot(slot_id, s);
 }
 
-void Model::set_slot_pages(int32_t slot_id, std::span<const int32_t> page_ids) {
-    state_->slots.set_slot_pages(slot_id, page_ids, stream_.get());
+void Model::update_kv_pages(const KvPageOp& op) {
+    if (!state_) return;
+    models::apply_paged_kv_op(state_->kv, state_->slots, stream_.get(), op);
 }
 
 void Model::set_slot_modifiers(int32_t slot_id, const Sampling& sampling,
                                std::span<const int32_t> history_tokens) {
-    models::set_slot_modifiers(sampler_, slot_id, sampling, history_tokens,
-                              stream_.get());
+    sampler_.set_slot_modifiers(slot_id, sampling, history_tokens, stream_.get());
 }
 
 void Model::copy_slot(nn::SlotRef dst_ref, nn::SlotRef src_ref) {
@@ -331,37 +350,27 @@ void Model::copy_slot(nn::SlotRef dst_ref, nn::SlotRef src_ref) {
     }
 }
 
-void Model::copy_kv_pages(std::span<const int32_t> dst_pages, std::span<const int32_t> src_pages) {
-    state_->kv.copy_kv_pages(dst_pages, src_pages, stream_.get());
-}
-
-nn::SlotSample Model::sample_slot_logits(int32_t slot_id, const nn::SlotSampling& sampling,
-                                           const uint32_t* bitmask_host,
-                                           int bitmask_stride_words) {
-    return models::sample_slot_logits(sampler_, slot_id, state_->slots.max_slots,
-                                     state_->dev_batch_logits, state_->batch_logits_rows,
-                                     scratch_->last_logits_dev, arch_.logits_stride, sampling,
-                                     bitmask_host, bitmask_stride_words, stream_.get());
-}
-
-nn::SlotSample Model::sample_logits_row(int32_t slot_id, const float* logits_dev,
-                                          int64_t logits_stride_elems, int row_idx,
-                                          const nn::SlotSampling& sampling,
-                                          const uint32_t* bitmask_host, int bitmask_stride_words) {
-    return models::sample_logits_row(sampler_, slot_id, state_->slots.max_slots,
-                                    logits_dev, state_->dev_batch_logits, logits_stride_elems,
-                                    arch_.logits_stride, row_idx, sampling, bitmask_host,
-                                    bitmask_stride_words, stream_.get());
-}
-
-void Model::prepare_transfer(Stream stream, std::optional<nn::SlotRef> state_slot) {
-    (void)stream;
-    (void)state_slot;
+nn::SlotSample Model::sample_logits(const SampleRequest& req) {
+    return sampler_.sample_row({
+        .slot_id = req.slot_id,
+        .max_slots = state_->slots.max_slots,
+        .logits_dev = req.row_idx >= 0 ? req.logits_dev : state_->dev_batch_logits,
+        .fallback_logits_dev =
+            req.row_idx >= 0 ? state_->dev_batch_logits : scratch_->last_logits_dev,
+        .logits_stride_elems =
+            req.logits_stride_elems > 0 ? req.logits_stride_elems : arch_.logits_stride,
+        .row_idx = req.row_idx,
+        .batch_rows = state_->batch_logits_rows,
+        .sampling = req.sampling,
+        .bitmask_host = req.bitmask_host,
+        .bitmask_stride_words = req.bitmask_stride_words,
+        .stream = stream_.get(),
+    });
 }
 
 bool Model::describe_state_bundle(std::span<const int32_t> page_ids,
-                                  std::optional<nn::SlotRef> state_slot,
-                                  StateBundle& out_bundle) const {
+                                  std::optional<nn::SlotRef> state_slot, StateBundle& out_bundle,
+                                  Stream) {
     out_bundle = StateBundle{};
     if (!state_) return false;
     if (state_slot.has_value() && !is_valid_slot_ref(state_->slots, *state_slot)) return false;
@@ -383,12 +392,9 @@ bool Model::describe_state_bundle(std::span<const int32_t> page_ids,
     return !out_bundle.empty();
 }
 
-void Model::finalize_unpack(Stream stream, std::optional<nn::SlotRef> state_slot) {
-    (void)stream;
-    (void)state_slot;
-}
-
-bool Model::apply_slot_metadata(nn::SlotRef state_slot, std::span<const int32_t> metadata) {
+bool Model::restore_slot_state(nn::SlotRef state_slot, std::span<const int32_t> metadata,
+                               Stream unpack_stream) {
+    if (unpack_stream != nullptr) return true;
     if (!state_ || !is_valid_slot_ref(state_->slots, state_slot)) return false;
     if (metadata.size() != k_slot_metadata_words) return false;
     if (static_cast<uint32_t>(metadata[0]) != k_state_bundle_magic) return false;
@@ -531,35 +537,34 @@ nn::BatchOut Model::step_batch(const nn::BatchRequest& req) {
     return res;
 }
 
-void Model::warm_batch_graphs(std::span<const int> slot_buckets,
-                              std::span<const int> verify_row_buckets,
-                              std::size_t vram_floor_bytes) {
+void Model::warm_graphs(std::span<const int> slot_buckets, std::span<const int> verify_row_buckets,
+                        std::size_t vram_floor_bytes) {
     const bool taps = drafter_ && drafter_->has_taps();
     const bool fast_head =
         pruned_head_.ready || dense::supports_s8tc_q6k_topk(weights_->unembed, 1, 1);
+    models::WarmFlags warm_flags = models::k_warm_topk_verify | models::k_warm_dense_verify_slow |
+                                   models::k_warm_dense_decode | models::k_warm_seal_after;
+    if (cfg_.use_cuda_graphs) warm_flags |= models::k_warm_graphs_enabled;
+    if (state_->batch_pool_initialized) warm_flags |= models::k_warm_pool_ready;
+    if (fast_head) warm_flags |= models::k_warm_fast_head;
+    if (taps) warm_flags |= models::k_warm_record_taps;
+    if (state_->slots.max_slots > 1) warm_flags |= models::k_warm_second_slot;
     const models::WarmGraphPlan plan{
-        .graphs_enabled = cfg_.use_cuda_graphs,
-        .pool_initialized = state_->batch_pool_initialized,
-        .fast_head = fast_head,
-        .record_taps = taps,
-        .supports_batch_trees = false,
-        .warm_second_slot_decode = (state_->slots.max_slots > 1),
-        .warm_topk_verify = true,
-        .warm_dense_verify_when_slow = true,
-        .use_extended_decode_flags = true,
+        .flags = warm_flags,
         .max_slots = state_->slots.max_slots,
         .max_verify_rows = std::min(state_->batch_logits_rows, state_->batch_stash_max_rows),
         .max_decode_m = seppia::kernels::control::k_max_decode_rows,
         .vram_floor_bytes = vram_floor_bytes,
-        .seal_after_warm = true,
     };
-    models::warm_runtime_graphs(*this, step_graphs_, plan, slot_buckets, verify_row_buckets, [&] {
+    const auto extra_warm = [&] {
         prepare_single_stream_graphs();
         state_->reset(stream_.get());
         scratch_->reset_counters(stream_.get());
         if (drafter_) drafter_->reset(stream_.get());
         cuda::sync_setup(stream_.get());
-    });
+    };
+    models::warm_runtime_graphs(*this, step_graphs_, plan, slot_buckets, verify_row_buckets,
+                                extra_warm);
 }
 
 }  // namespace seppia::models::inkling2

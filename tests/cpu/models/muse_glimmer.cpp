@@ -3,6 +3,7 @@
 #include "models/common/footprint.h"
 #include "models/common/probe.h"
 #include "models/common/registry.h"
+#include "models/common/schema.h"
 #include "models/muse_glimmer/arch.h"
 #include "models/muse_glimmer/names.h"
 #include "models/muse_glimmer/probe.h"
@@ -303,7 +304,7 @@ void test_json_and_gguf_probe() {
     SEPPIA_TEST_CHECK(fp.prefer_default_kv_format);
     SEPPIA_TEST_CHECK(fp.has_slot_checkpoints);
     const std::size_t expected_sampler_slot =
-        models::sampler_per_slot_state_bytes(det_hf.config.vocab_size);
+        nn::sampler_per_slot_state_bytes(det_hf.config.vocab_size);
     SEPPIA_TEST_EQ(fp.bytes_per_slot_state, (std::size_t{78} << 20) + expected_sampler_slot);
     SEPPIA_TEST_EQ(fp.bytes_per_checkpoint, std::size_t{78} << 20);
     SEPPIA_TEST_EQ(fp.vision_dynamic_peak_bytes, 0u);
@@ -315,7 +316,7 @@ void test_json_and_gguf_probe() {
     const mem::ModelFootprint fp_gguf = models::probe_footprint(det_gguf, gguf_fpin);
     SEPPIA_TEST_EQ(fp_gguf.bytes_per_slot_state,
                    (std::size_t{78} << 20) +
-                       models::sampler_per_slot_state_bytes(det_gguf.config.vocab_size));
+                       nn::sampler_per_slot_state_bytes(det_gguf.config.vocab_size));
     SEPPIA_TEST_EQ(fp_gguf.bytes_per_checkpoint, std::size_t{78} << 20);
 
     const auto fp8_idx = static_cast<std::size_t>(kv::Format::fp8);
@@ -765,7 +766,7 @@ void test_concurrent_probe_and_chat_tsan() {
                     const mem::ModelFootprint fp = models::probe_footprint(det_gguf, fpin);
                     SEPPIA_TEST_EQ(fp.bytes_per_slot_state,
                                    (std::size_t{78} << 20) +
-                                       models::sampler_per_slot_state_bytes(
+                                       nn::sampler_per_slot_state_bytes(
                                            det_gguf.config.vocab_size));
 
                     const auto mapped = mg::build_safetensors_key_map(sample_keys, default_params);
@@ -1364,8 +1365,8 @@ void test_can_fuse_parts_nvfp4_ggml_scale_guard() {
     weights::checkpoint::Bundle bundle(path);
     const std::array<std::string, 2> same_names{"blk.0.attn_q.weight", "blk.0.attn_k.weight"};
     const std::array<std::string, 2> diff_names{"blk.0.attn_q.weight", "blk.0.attn_v.weight"};
-    SEPPIA_TEST_CHECK(mg::can_fuse_parts(bundle, same_names, false));
-    SEPPIA_TEST_CHECK(!mg::can_fuse_parts(bundle, diff_names, false));
+    SEPPIA_TEST_CHECK(models::can_fuse_dense_parts(bundle, same_names, false));
+    SEPPIA_TEST_CHECK(!models::can_fuse_dense_parts(bundle, diff_names, false));
 }
 
 void test_issue648b_muse_glimmer_bound_arena_ssot() {

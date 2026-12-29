@@ -337,8 +337,15 @@ void run_round(q4::Model& rt, spec::Drafter& drafter, DeviceArray<float>& first,
         return ids.size() == 1;
     };
     const auto stats = rt.run_spec_decode(
-        first.get(), t.pos, t.live + 1, sample, std::span(stops).first(stop ? 1 : 0), drafter,
-        collect_ids, CancelToken{});
+        models::SpecRequest{
+            .first_logits_dev = first.get(),
+            .start_pos = t.pos,
+            .max_new_tokens = t.live + 1,
+            .sampling = sample,
+            .stop_ids = std::span(stops).first(stop ? 1 : 0),
+            .drafter = &drafter,
+        },
+        collect_ids);
     cuda::sync_download(stream);
     SEPPIA_TEST_EQ(stats.rounds, 1);
     SEPPIA_TEST_EQ(stats.draft_tokens, t.live - 1);

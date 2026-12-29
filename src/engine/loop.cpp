@@ -1618,7 +1618,6 @@ bool Loop::Impl::admit_session(std::shared_ptr<Request> req) {
         const int grow_pref =
             std::max(lo_pref, preferred_pages(ks, kv_pool_.config().grow_step_pages));
         std::exception_ptr grow_err;
-        runtime_.sync_pending_draft_prompt();
         discard_pending_batch_draft();
         if (lo_min > ks.mapped_pages || grow_pref > ks.mapped_pages) {
             try {
@@ -1737,7 +1736,7 @@ bool Loop::Impl::admit_session(std::shared_ptr<Request> req) {
         }
         if (restored && current && !is_request_cancelled(*req)) {
             const bool meta_ok =
-                has_slot_state ? runtime_.apply_slot_metadata(slot, source->entry.runtime_metadata)
+                has_slot_state ? runtime_.restore_slot_state(slot, source->entry.runtime_metadata)
                                : source->entry.runtime_metadata.empty();
             if (!meta_ok) {
                 restored = false;
@@ -2084,7 +2083,7 @@ void Loop::Impl::finish_prefill_slot(ActiveReq& active_req, const SplitPlan& spl
     }
 
     if (allow_solo_spec && active_.size() == 1 && active_req.slot_id == 0 && drafter_ != nullptr &&
-        !active_req.req->sampling.logprobs && !runtime_.kv_resident_stats().is_active &&
+        !active_req.req->sampling.logprobs && !runtime_.kv_resident_active() &&
         (runtime_.supports_paged_solo_spec() || is_identity_pages(kv_pool_.slot_pages(0)))) {
         bool has_waiting = false;
         {
@@ -2109,8 +2108,12 @@ void Loop::Impl::finish_prefill_slot(ActiveReq& active_req, const SplitPlan& spl
         }
     }
 
-    const nn::SlotSample sample = runtime_.sample_slot_logits(
-        active_req.slot_id, build_slot_sampling(active_req, false), bm_ptr, bm_ptr ? stride : 0);
+    const nn::SlotSample sample = runtime_.sample_logits(models::SampleRequest{
+        .slot_id = active_req.slot_id,
+        .sampling = build_slot_sampling(active_req, false),
+        .bitmask_host = bm_ptr,
+        .bitmask_stride_words = bm_ptr ? stride : 0,
+    });
     if (sample.error == nn::SlotError::invalid_logits) {
         if (const std::size_t idx = find_active_idx(); idx < active_.size()) {
             fail_active(idx, std::make_exception_ptr(
@@ -2341,7 +2344,8 @@ void Loop::Impl::step_prefill_sessions(std::size_t leader_idx, int decode_count,
     std::exception_ptr prefill_err;
     try {
         if (is_packed) {
-            results = runtime_.prefill_batch(reqs, drafter_);
+            results.resize(reqs.size());
+            runtime_.prefill(reqs, results, drafter_);
         } else {
             results.push_back(runtime_.prefill(reqs.front(), drafter_));
         }

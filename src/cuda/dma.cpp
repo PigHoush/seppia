@@ -32,7 +32,7 @@ void SegmentCursor::seek(std::size_t byte_offset) noexcept {
 
 template <bool k_pack, class StagePtr>
 std::size_t SegmentCursor::advance_ops(StagePtr stage_dev, std::size_t limit_bytes,
-                                       std::vector<Copy>& out_ops) {
+                                       std::vector<core::Copy>& out_ops) {
     out_ops.clear();
     if (limit_bytes == 0) return 0;
     if (stage_dev == nullptr) {
@@ -43,7 +43,7 @@ std::size_t SegmentCursor::advance_ops(StagePtr stage_dev, std::size_t limit_byt
     auto* const stage = static_cast<StageBytePtr>(stage_dev);
     std::size_t copied = 0;
     while (copied < limit_bytes && seg_idx_ < segments_.size()) {
-        const Segment& seg = segments_[seg_idx_];
+        const core::Segment& seg = segments_[seg_idx_];
         if (seg.bytes == 0 || seg_off_ >= seg.bytes) {
             ++seg_idx_;
             seg_off_ = 0;
@@ -54,13 +54,13 @@ std::size_t SegmentCursor::advance_ops(StagePtr stage_dev, std::size_t limit_byt
         }
         const std::size_t take = std::min(limit_bytes - copied, seg.bytes - seg_off_);
         if constexpr (k_pack) {
-            out_ops.push_back(Copy{
+            out_ops.push_back(core::Copy{
                 stage + copied,
                 static_cast<const std::byte*>(seg.ptr) + seg_off_,
                 take,
             });
         } else {
-            out_ops.push_back(Copy{
+            out_ops.push_back(core::Copy{
                 static_cast<std::byte*>(seg.ptr) + seg_off_,
                 stage + copied,
                 take,
@@ -78,12 +78,12 @@ std::size_t SegmentCursor::advance_ops(StagePtr stage_dev, std::size_t limit_byt
 }
 
 std::size_t SegmentCursor::next_pack_ops(void* stage_dev, std::size_t max_bytes,
-                                         std::vector<Copy>& out_ops) {
+                                         std::vector<core::Copy>& out_ops) {
     return advance_ops<true>(stage_dev, max_bytes, out_ops);
 }
 
 std::size_t SegmentCursor::next_unpack_ops(const void* stage_dev, std::size_t chunk_bytes,
-                                           std::vector<Copy>& out_ops) {
+                                           std::vector<core::Copy>& out_ops) {
     return advance_ops<false>(stage_dev, chunk_bytes, out_ops);
 }
 
@@ -132,17 +132,17 @@ DeviceAliasCache& device_alias_cache() noexcept {
 }  // namespace
 #endif
 
-void DmaBatch::copy_per_op_async(std::span<const Copy> ops, Stream stream) {
-    for (const Copy& op : ops) {
+void DmaBatch::copy_per_op_async(std::span<const core::Copy> ops, Stream stream) {
+    for (const core::Copy& op : ops) {
         if (op.bytes == 0) continue;
         CUDA_CHECK(cudaMemcpyAsync(op.dst, op.src, op.bytes, cudaMemcpyDefault, stream));
     }
 }
 
-void DmaBatch::copy_async(std::span<const Copy> ops, Stream stream) {
+void DmaBatch::copy_async(std::span<const core::Copy> ops, Stream stream) {
     if (ops.empty()) return;
     bool has_nonzero = false;
-    for (const Copy& op : ops) {
+    for (const core::Copy& op : ops) {
         if (op.bytes == 0) continue;
         if (op.dst == nullptr || op.src == nullptr) {
             throw std::invalid_argument("cuda::DmaBatch::copy_async: null pointer");

@@ -274,9 +274,18 @@ bool Loop::Impl::step_solo_spec(ActiveReq& active_req) {
     };
 
     const spec::Stats spec_stats = runtime_.run_spec_decode(
-        active_req.first_logits_dev, active_req.seq_tokens, budget_tokens, active_req.req->sampling,
-        active_req.req->stop_ids, *drafter_, on_tokens_chunk,
-        effective_cancel_token(*active_req.req), active_req.req->prompt_ids, &sink);
+        models::SpecRequest{
+            .first_logits_dev = active_req.first_logits_dev,
+            .start_pos = active_req.seq_tokens,
+            .max_new_tokens = budget_tokens,
+            .sampling = active_req.req->sampling,
+            .stop_ids = active_req.req->stop_ids,
+            .drafter = drafter_,
+            .cancel = effective_cancel_token(*active_req.req),
+            .prompt_ids = active_req.req->prompt_ids,
+            .sink = &sink,
+        },
+        on_tokens_chunk);
 
     active_req.req->stats.spec_rounds += spec_stats.rounds;
     active_req.req->stats.spec_draft_tokens += spec_stats.draft_tokens;
@@ -981,7 +990,6 @@ Loop::Impl::DecodeStepPlan Loop::Impl::prepare_decode_step() {
     DecodeStepPlan plan{};
     plan.dev_drafts.slot_src_idx.fill(-1);
 
-    runtime_.sync_pending_draft_prompt();
     for (std::size_t i = active_.size(); i-- > 0;) {
         if (!active_[i]->is_prefilling && is_request_cancelled(*active_[i]->req)) {
             finish_active(i, FinishReason::cancelled, false);
@@ -1008,11 +1016,11 @@ Loop::Impl::DecodeStepPlan Loop::Impl::prepare_decode_step() {
 
     const int active_decode_count = static_cast<int>(plan.decode_indices.size());
     plan.active_decode_count = active_decode_count;
-    plan.bucket_slots = nn::pick_slot_bucket(active_decode_count, batch_spec_.max_slots);
+    plan.bucket_slots = mem::pick_slot_bucket(active_decode_count, batch_spec_.max_slots);
     const int page_tokens = kv_pool_.config().page_tokens;
     const spec::SlotCaps slot_caps = drafter_ ? drafter_->slot_caps() : spec::SlotCaps{};
     plan.drafter_max_tokens = drafter_ ? drafter_->max_tokens() : 0;
-    plan.max_verify_rows = nn::floor_verify_bucket_rows(
+    plan.max_verify_rows = mem::floor_verify_bucket_rows(
         std::min(batch_spec_.max_spec_verify_rows, nn::k_max_spec_verify_rows));
     const int eff_verify_cap = spec::effective_verify_row_cap(
         active_decode_count, plan.max_verify_rows, batch_spec_.has_offloaded_experts);
@@ -1379,7 +1387,7 @@ Loop::Impl::DecodeStepPlan Loop::Impl::prepare_decode_step() {
         window_plan.use_spec = true;
         window_plan.total_rows = active_decode_count * plan.batch_tree_nodes;
         window_plan.verify_bucket_rows =
-            nn::pick_verify_bucket_rows(std::max(window_plan.total_rows, plan.bucket_slots));
+            mem::pick_verify_bucket_rows(std::max(window_plan.total_rows, plan.bucket_slots));
         for (int decode_index = 0; decode_index < active_decode_count; ++decode_index) {
             const auto didx = static_cast<std::size_t>(decode_index);
             chosen_draft_counts[didx] = plan.batch_tree_nodes - 1;
@@ -1582,7 +1590,7 @@ Loop::Impl::DecodeStepPlan Loop::Impl::prepare_decode_step() {
     plan.use_spec = window_plan.use_spec;
     plan.verify_bucket_rows =
         plan.use_spec
-            ? std::min(nn::pick_verify_bucket_rows(std::max(row_cursor, plan.bucket_slots)),
+            ? std::min(mem::pick_verify_bucket_rows(std::max(row_cursor, plan.bucket_slots)),
                        plan.max_verify_rows)
             : 0;
     plan.record_taps =
@@ -1744,10 +1752,15 @@ void Loop::Impl::commit_decode_delta(const DecodeStepPlan& plan, const nn::Batch
             bonus_sampling.rng_counter += static_cast<uint64_t>(committed_tokens);
             bonus_sampling.has_bitmask = masked;
             bonus_sampling.has_modifiers = false;
-            const nn::SlotSample resampled = runtime_.sample_logits_row(
-                ar.slot_id, batch_result.logits_dev, batch_result.logits_row_stride_elems,
-                row_offset + committed_tokens, bonus_sampling,
-                masked ? bonus_bitmask_words.data() : nullptr, masked ? bitmask_stride_words : 0);
+            const nn::SlotSample resampled = runtime_.sample_logits(models::SampleRequest{
+                .slot_id = ar.slot_id,
+                .logits_dev = batch_result.logits_dev,
+                .logits_stride_elems = batch_result.logits_row_stride_elems,
+                .row_idx = row_offset + committed_tokens,
+                .sampling = bonus_sampling,
+                .bitmask_host = masked ? bonus_bitmask_words.data() : nullptr,
+                .bitmask_stride_words = masked ? bitmask_stride_words : 0,
+            });
             if (resampled.error == nn::SlotError::none && resampled.token_id >= 0) {
                 const std::array<int32_t, 1> bonus_arr{resampled.token_id};
                 std::vector<int32_t> bonus_out;

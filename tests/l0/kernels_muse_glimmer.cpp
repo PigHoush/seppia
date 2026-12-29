@@ -589,14 +589,15 @@ void test_mixed_modelopt_fp8_pb_wo_and_nvfp4() {
             const models::PrefillOut pre_mixed = rt_mixed.prefill(pre_req);
             const models::PrefillOut pre_ref = rt_ref.prefill(pre_req);
             std::vector<float> got_pre(k_vocab), ref_pre(k_vocab);
-            rt_mixed.copy_logits_to_host(pre_mixed.last_logits_dev, got_pre);
-            rt_ref.copy_logits_to_host(pre_ref.last_logits_dev, ref_pre);
+            rt_mixed.download_logits(pre_mixed.last_logits_dev, got_pre);
+            rt_ref.download_logits(pre_ref.last_logits_dev, ref_pre);
 
-            const float* dec_mixed = rt_mixed.decode_logits(11, static_cast<int>(prompt.size()));
-            const float* dec_ref = rt_ref.decode_logits(11, static_cast<int>(prompt.size()));
+            const std::array<int32_t, 1> tok11{11};
+            const float* dec_mixed = rt_mixed.step_logits(tok11, static_cast<int>(prompt.size()));
+            const float* dec_ref = rt_ref.step_logits(tok11, static_cast<int>(prompt.size()));
             std::vector<float> got_dec(k_vocab), ref_dec(k_vocab);
-            rt_mixed.copy_logits_to_host(dec_mixed, got_dec);
-            rt_ref.copy_logits_to_host(dec_ref, ref_dec);
+            rt_mixed.download_logits(dec_mixed, got_dec);
+            rt_ref.download_logits(dec_ref, ref_dec);
 
             auto check_parity = [with_lora, verbose](const char* stage,
                                                      const std::vector<float>& got,

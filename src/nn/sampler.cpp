@@ -371,6 +371,7 @@ void SlotSampler::copy_slot(int dst_slot, int src_slot, Stream stream) {
 
 void SlotSampler::set_slot_modifiers(int slot_id, const Sampling& sampling,
                                  std::span<const int32_t> history_ids, Stream stream) {
+    if (!is_initialized()) return;
     SEPPIA_CHECK(slot_id >= 0 && slot_id < max_slots_,
                  "models::SlotSampler::set_slot_modifiers: slot_id out of range");
     auto& sp = slot_penalties_[static_cast<std::size_t>(slot_id)];
@@ -686,6 +687,32 @@ void SlotSampler::emit_sample_topk(const int32_t* topk_ids_dev, const float* top
         dev_slot_sampling_, dev_draft_token_ids_, dev_sampled_tokens_, dev_slot_accepted_tokens_,
         dev_slot_errors_, stream, slot_trees_dev,
         slot_trees_dev != nullptr ? dev_slot_tree_commits_ : nullptr);
+}
+
+SlotSample SlotSampler::sample_row(const SampleRowArgs& args) {
+    const int limit_slots = args.max_slots > 0 ? args.max_slots : max_slots_;
+    SEPPIA_CHECK(args.slot_id >= 0 && args.slot_id < limit_slots,
+                 "nn::SlotSampler::sample_row: slot_id out of range");
+    const int64_t stride = args.logits_stride_elems > 0 ? args.logits_stride_elems
+                                                        : static_cast<int64_t>(vocab_size_);
+    SEPPIA_CHECK(stride > 0, "nn::SlotSampler::sample_row: invalid logits stride");
+    const float* logits_ptr = nullptr;
+    if (args.row_idx >= 0) {
+        const float* const base =
+            args.logits_dev != nullptr ? args.logits_dev : args.fallback_logits_dev;
+        SEPPIA_CHECK(base != nullptr, "nn::SlotSampler::sample_row: null logits pointer");
+        logits_ptr =
+            base + static_cast<std::size_t>(args.row_idx) * static_cast<std::size_t>(stride);
+    } else {
+        logits_ptr =
+            (args.logits_dev != nullptr && args.slot_id < args.batch_rows)
+                ? (args.logits_dev +
+                   static_cast<std::size_t>(args.slot_id) * static_cast<std::size_t>(stride))
+                : args.fallback_logits_dev;
+        SEPPIA_CHECK(logits_ptr != nullptr, "nn::SlotSampler::sample_row: null logits pointer");
+    }
+    return sample_single_logits(args.slot_id, logits_ptr, stride, args.sampling, args.bitmask_host,
+                                args.bitmask_stride_words, args.stream);
 }
 
 void SlotSampler::commit_slot_tokens(int slot_id, std::span<const int32_t> tokens, Stream stream) {

@@ -4,7 +4,6 @@
 #include "pool_case.h"
 #include "models/common/elastic_plan.h"
 #include "models/common/footprint.h"
-#include "nn/step_key.h"
 #include "models/common/reclaim.h"
 #include "plan_fixtures.h"
 #include "seppia/gpu.h"
@@ -269,40 +268,40 @@ class StrictVmmMockRuntime final : public models::Model {
         spec_.branch_mode = branch_mode;
         spec_.max_spec_verify_rows = 0;
         slot_state_.resize(static_cast<std::size_t>(max_slots + std::max(0, checkpoint_slots)));
+        info_.config = &cfg_;
+        info_.facts = facts_;
+        info_.paths = paths_;
+        info_.edit_plan = &edit_;
+        info_.resolved_policy = &policy_;
+        info_.model_hash = 0x43604350ULL;
+        info_.family_name = "strict_vmm_mock";
+        info_.default_model_id = "strict-vmm-mock";
+        info_.vocab_size = cfg_.vocab_size;
+        info_.logits_row_stride = cfg_.vocab_size;
+        info_.max_ctx_tokens = spec_.max_kv_pages * spec_.page_tokens;
+        info_.kv_format = kv::Format::fp8;
+        info_.supports_paged_solo_spec = true;
+        info_.verify_widths = widths_;
+        info_.batch_spec = spec_;
+        moe_tier_.set_cached_stats({live_moe_slots_, max_moe_slots_, 0}, {});
+        moe_ = &moe_tier_;
     }
 
-    const ModelConfig& config() const noexcept override { return cfg_; }
-    const gpu::Facts& facts() const noexcept override { return facts_; }
-    const gpu::Paths& paths() const noexcept override { return paths_; }
-    Stream stream() const noexcept override { return nullptr; }
-    const weights::edit::Plan& edit_plan() const noexcept override { return edit_; }
-    const weights::Policy& resolved_policy() const noexcept override { return policy_; }
-    uint64_t model_hash() const noexcept override { return 0x43604350ULL; }
-    std::string_view family_name() const noexcept override { return "strict_vmm_mock"; }
-    std::string_view default_model_id() const noexcept override { return "strict-vmm-mock"; }
-    int vocab_size() const noexcept override { return cfg_.vocab_size; }
-    int max_ctx_tokens() const noexcept override { return spec_.max_kv_pages * spec_.page_tokens; }
-    void clamp_max_ctx_tokens(int, int = 0) override {}
-    kv::Format kv_format() const noexcept override { return kv::Format::fp8; }
-    bool has_vision() const noexcept override { return has_vision_; }
-    vision::GridSpec vision_grid() const noexcept override {
-        return has_vision_ ? vision::GridSpec{.tile_px = 32} : vision::GridSpec{};
+    void enable_vision() noexcept {
+        has_vision_ = true;
+        info_.has_vision = true;
+        info_.vision_grid = vision::GridSpec{.tile_px = 32};
     }
-    void enable_vision() noexcept { has_vision_ = true; }
-    bool has_drafter() const noexcept override { return has_drafter_; }
-    bool supports_paged_solo_spec() const noexcept override { return true; }
-    bool has_width(int m) const noexcept override { return m == 1; }
-    std::span<const int> verify_widths() const noexcept override { return widths_; }
-    spec::SharedWeights shared_drafter_weights() const noexcept override { return {}; }
-    void bind_drafter(spec::Drafter* d) override { has_drafter_ = (d != nullptr); }
-    nn::BatchSpec batch_spec() const noexcept override {
+    void bind_drafter(spec::Drafter* d) override {
+        has_drafter_ = (d != nullptr);
+        info_.has_drafter = has_drafter_;
+    }
+    void warm_graphs(std::span<const int>, std::span<const int>, std::size_t = 0) override {}
+    void clear_caches(bool = false) override {}
+    nn::BatchSpec batch_spec() const noexcept {
         std::lock_guard lk(mu_);
         return spec_;
     }
-    void warm_batch_graphs(std::span<const int>, std::span<const int>, std::size_t = 0) override {}
-    void set_slot_modifiers(int32_t, const Sampling&, std::span<const int32_t>) override {}
-    void clear_caches() override {}
-    models::KvMemoryStats kv_memory_stats() const noexcept override { return {}; }
 
     void init_batch_pool(const mem::PoolConfig& cfg) override {
         std::lock_guard lk(mu_);
@@ -311,57 +310,52 @@ class StrictVmmMockRuntime final : public models::Model {
         spec_.mapped_kv_pages = cfg.kv.initial_mapped_pages;
         init_pages_ = cfg.kv.initial_mapped_pages;
         spec_.checkpoint_slots = cfg.checkpoint_slots;
+        info_.batch_spec = spec_;
+        info_.max_ctx_tokens = spec_.max_kv_pages * spec_.page_tokens;
         slot_state_.assign(static_cast<std::size_t>(cfg.max_slots + cfg.checkpoint_slots), {});
     }
 
-    int grow_kv_pages(int target_pages, int = 0) override {
+    int resize_kv(const models::KvResizeRequest& req) override {
         std::lock_guard lk(mu_);
-        if (oom_next_grow_above_pages_ > 0 && target_pages > oom_next_grow_above_pages_) {
-            return spec_.mapped_kv_pages;
-        }
-        const int next = std::clamp(target_pages, spec_.mapped_kv_pages, spec_.max_kv_pages);
-        if (next > spec_.mapped_kv_pages) {
-            const int extra = next - init_pages_;
+        if (req.mode == models::KvResizeMode::grow) {
+            if (oom_next_grow_above_pages_ > 0 && req.target > oom_next_grow_above_pages_) {
+                return spec_.mapped_kv_pages;
+            }
+            const int next = std::clamp(req.target, spec_.mapped_kv_pages, spec_.max_kv_pages);
+            if (next > spec_.mapped_kv_pages) {
+                const int extra = next - init_pages_;
+                const int drop = std::min(max_moe_slots_, extra / 2);
+                live_moe_slots_ = std::max(0, max_moe_slots_ - drop);
+                spec_.mapped_kv_pages = next;
+            }
+        } else if (req.mode == models::KvResizeMode::shrink) {
+            const int next = std::clamp(req.target, init_pages_, spec_.mapped_kv_pages);
+            if (incremental_restore_ && next == spec_.mapped_kv_pages) {
+                ++restore_calls_;
+                live_moe_slots_ = std::min(max_moe_slots_, live_moe_slots_ + 1);
+                moe_tier_.set_cached_stats({live_moe_slots_, max_moe_slots_, 0}, {});
+                return next;
+            }
+            if (next < spec_.mapped_kv_pages) ++shrink_calls_;
+            spec_.mapped_kv_pages = next;
+            const int extra = std::max(0, next - init_pages_);
             const int drop = std::min(max_moe_slots_, extra / 2);
             live_moe_slots_ = std::max(0, max_moe_slots_ - drop);
-            spec_.mapped_kv_pages = next;
         }
+        info_.batch_spec = spec_;
+        moe_tier_.set_cached_stats({live_moe_slots_, max_moe_slots_, 0}, {});
         return spec_.mapped_kv_pages;
-    }
-
-    int shrink_kv_pages(int target_pages, bool = false) override {
-        std::lock_guard lk(mu_);
-        const int next = std::clamp(target_pages, init_pages_, spec_.mapped_kv_pages);
-        if (incremental_restore_ && next == spec_.mapped_kv_pages) {
-            ++restore_calls_;
-            live_moe_slots_ = std::min(max_moe_slots_, live_moe_slots_ + 1);
-            return next;
-        }
-        if (next < spec_.mapped_kv_pages) ++shrink_calls_;
-        spec_.mapped_kv_pages = next;
-        const int extra = std::max(0, next - init_pages_);
-        const int drop = std::min(max_moe_slots_, extra / 2);
-        live_moe_slots_ = std::max(0, max_moe_slots_ - drop);
-        return spec_.mapped_kv_pages;
-    }
-
-    void reset_state() override {
-        std::lock_guard lk(mu_);
-        for (auto& s : slot_state_) s = {};
     }
 
     void reset_slot(int32_t slot_id) override {
         std::lock_guard lk(mu_);
+        if (slot_id == models::Model::k_all_slots) {
+            for (auto& s : slot_state_) s = {};
+            return;
+        }
         if (slot_id >= 0 && static_cast<std::size_t>(slot_id) < slot_state_.size()) {
             slot_state_[static_cast<std::size_t>(slot_id)] = {};
         }
-    }
-
-    void set_slot_pages(int32_t slot_id, std::span<const int32_t> page_ids) override {
-        std::lock_guard lk(mu_);
-        check_pages_locked(page_ids, "set_slot_pages", /*allow_sentinel=*/true);
-        slot_state_[static_cast<std::size_t>(slot_id)].pages.assign(page_ids.begin(),
-                                                                    page_ids.end());
     }
 
     void copy_slot(nn::SlotRef dst, nn::SlotRef src) override {
@@ -371,11 +365,16 @@ class StrictVmmMockRuntime final : public models::Model {
         slot_state_[static_cast<std::size_t>(di)] = slot_state_[static_cast<std::size_t>(si)];
     }
 
-    void copy_kv_pages(std::span<const int32_t> dst_pages,
-                       std::span<const int32_t> src_pages) override {
+    void update_kv_pages(const models::KvPageOp& op) override {
         std::lock_guard lk(mu_);
-        check_pages_locked(dst_pages, "copy_kv_pages(dst)");
-        check_pages_locked(src_pages, "copy_kv_pages(src)");
+        if (op.kind == models::KvPageOpKind::set_slot) {
+            check_pages_locked(op.pages, "set_slot_pages", /*allow_sentinel=*/true);
+            slot_state_[static_cast<std::size_t>(op.slot_id)].pages.assign(op.pages.begin(),
+                                                                           op.pages.end());
+        } else if (op.kind == models::KvPageOpKind::copy) {
+            check_pages_locked(op.pages, "copy_kv_pages(dst)");
+            check_pages_locked(op.src_pages, "copy_kv_pages(src)");
+        }
     }
 
     std::size_t pack_pages(std::span<const int32_t> page_ids, std::optional<nn::SlotRef>,
@@ -391,30 +390,25 @@ class StrictVmmMockRuntime final : public models::Model {
         check_pages_locked(page_ids, "unpack_pages");
     }
 
-    models::PrefillOut prefill(const models::PrefillRequest& req, spec::Drafter*) override {
+    void prefill(std::span<const models::PrefillRequest> reqs,
+                 std::span<models::PrefillOut> out, spec::Drafter*) override {
         std::lock_guard lk(mu_);
-        check_pages_locked(req.page_ids, "prefill");
-        auto& st = slot_state_[static_cast<std::size_t>(req.slot_id)];
-        st.pos = req.start_pos + static_cast<int>(req.tokens.size());
-        return models::PrefillOut{
-            .last_logits_dev = req.wants_logits ? &dummy_logit_ : nullptr,
-            .processed_tokens = static_cast<int>(req.tokens.size()),
-            .cancelled = false,
-        };
+        for (std::size_t i = 0; i < reqs.size(); ++i) {
+            const auto& req = reqs[i];
+            check_pages_locked(req.page_ids, "prefill");
+            auto& st = slot_state_[static_cast<std::size_t>(req.slot_id)];
+            st.pos = req.start_pos + static_cast<int>(req.tokens.size());
+            out[i] = models::PrefillOut{
+                .last_logits_dev = req.wants_logits ? &dummy_logit_ : nullptr,
+                .processed_tokens = static_cast<int>(req.tokens.size()),
+                .cancelled = false,
+            };
+        }
     }
 
-    std::vector<models::PrefillOut> prefill_batch(std::span<const models::PrefillRequest> reqs,
-                                                     spec::Drafter* d) override {
-        std::vector<models::PrefillOut> out;
-        out.reserve(reqs.size());
-        for (const auto& r : reqs) out.push_back(prefill(r, d));
-        return out;
-    }
-
-    nn::SlotSample sample_slot_logits(int32_t slot_id, const nn::SlotSampling&,
-                                                const uint32_t*, int) override {
+    nn::SlotSample sample_logits(const models::SampleRequest& req) override {
         std::lock_guard lk(mu_);
-        const int pos = slot_state_[static_cast<std::size_t>(slot_id)].pos;
+        const int pos = slot_state_[static_cast<std::size_t>(req.slot_id)].pos;
         return nn::SlotSample{(pos % 500) + 1, nn::SlotError::none, std::nullopt};
     }
 
@@ -437,26 +431,20 @@ class StrictVmmMockRuntime final : public models::Model {
         };
     }
 
-    void set_inputs(std::span<const int32_t>, int) override {}
-    const float* run_step(int) override { return &dummy_logit_; }
-    const float* run_step_eager(int) override { return &dummy_logit_; }
-    void run_greedy_step1() override {}
-    const float* decode_logits(int32_t, int) override { return &dummy_logit_; }
+    const float* step_logits(std::span<const int32_t>, int) override { return &dummy_logit_; }
     spec::Stats run_spec_decode(
-        const float*, int start_pos, int max_new_tokens, const Sampling&,
-        std::span<const int32_t>, spec::Drafter&,
-        FunctionRef<bool(std::span<const int32_t>)> on_tokens, CancelToken cancel,
-        std::span<const int32_t>, spec::RoundSink* hook) override {
+        const models::SpecRequest& req,
+        FunctionRef<bool(std::span<const int32_t>)> on_tokens) override {
         spec::Stats st{};
-        int pos = start_pos;
+        int pos = req.start_pos;
         int generated = 0;
-        while (generated < max_new_tokens) {
-            if (cancel.is_requested()) {
+        while (generated < req.max_new_tokens) {
+            if (req.cancel.is_requested()) {
                 st.finish = FinishReason::cancelled;
                 break;
             }
-            const int take = std::min(3, max_new_tokens - generated);
-            if (hook != nullptr && !hook->before_round(pos, take)) {
+            const int take = std::min(3, req.max_new_tokens - generated);
+            if (req.sink != nullptr && !req.sink->before_round(pos, take)) {
                 st.finish = FinishReason::length;
                 break;
             }
@@ -475,7 +463,7 @@ class StrictVmmMockRuntime final : public models::Model {
             pos += take;
             ++st.rounds;
             st.accepted_tokens += std::max(0, take - 1);
-            if (hook != nullptr && !hook->after_round(pos, slice)) {
+            if (req.sink != nullptr && !req.sink->after_round(pos, slice)) {
                 st.finish = FinishReason::length;
                 break;
             }
@@ -483,13 +471,6 @@ class StrictVmmMockRuntime final : public models::Model {
         st.generated_tokens = generated;
         st.drafter_synced = true;
         return st;
-    }
-    void copy_logits_to_host(const float*, std::span<float> out) const override {
-        std::fill(out.begin(), out.end(), 0.0f);
-    }
-    moe::CacheSummary cache_summary() const noexcept override {
-        std::lock_guard lk(mu_);
-        return moe::CacheSummary{live_moe_slots_, max_moe_slots_, 0};
     }
 
     int mapped_pages() const {
@@ -513,6 +494,7 @@ class StrictVmmMockRuntime final : public models::Model {
         std::lock_guard lk(mu_);
         live_moe_slots_ = live;
         incremental_restore_ = true;
+        moe_tier_.set_cached_stats({live_moe_slots_, max_moe_slots_, 0}, {});
     }
     int restore_calls() const {
         std::lock_guard lk(mu_);
@@ -548,6 +530,7 @@ class StrictVmmMockRuntime final : public models::Model {
     gpu::Paths paths_{};
     weights::edit::Plan edit_{};
     weights::Policy policy_{};
+    models::MoeTier moe_tier_{};
     std::array<int, 1> widths_{1};
     mutable std::mutex mu_;
     nn::BatchSpec spec_{};

@@ -87,21 +87,64 @@ Model::Model(const RuntimeConfig& cfg, weights::edit::Plan edit_plan)
                                      cfg_.loras, hash_extras, 0, has_table_override);
 
     init_perf_gates(cfg_.facts, cfg_.profile.precision.paths, cfg_.use_cuda_graphs, false, true);
+
+    slot_sampler_ = &sampler_;
+    weight_heap_ = weights_ ? &weights_->weight_heap : nullptr;
+
+    const int pt = std::max(1, schedule_.page_tokens());
+    info_.config = &cfg_.model;
+    info_.facts = cfg_.facts;
+    info_.paths = cfg_.profile.precision.paths;
+    info_.stream = stream_.get();
+    info_.edit_plan = &edit_plan_;
+    info_.resolved_policy = weights_ ? &weights_->resolved_policy : &cfg_.policy;
+    info_.model_hash = model_hash_;
+    info_.family_name = "deepseek";
+    info_.default_model_id = k_default_model_id;
+    info_.caps = family().caps;
+    info_.vocab_size = cfg_.model.vocab_size;
+    info_.logits_row_stride = cfg_.model.vocab_size;
+    info_.kv_format = kv_format_;
+    info_.kv_page_tokens = pt;
+    info_.kv_bytes_per_page =
+        static_cast<std::size_t>(pt) *
+        static_cast<std::size_t>(schedule_.kv_bytes_per_token(kv_format_ == kv::Format::bf16));
+    info_.kv_fixed_bytes = 0;
+    info_.has_vision = (vision_ != nullptr && vision_->loaded());
+    info_.vision_grid = schedule_.vision.grid;
+    info_.has_native_mtp =
+        cfg_.model.has_mtp && weights_ != nullptr && weights_->has_dspark_weights;
+    info_.verify_widths = verify_widths_;
+    info_.shared_weights = spec::SharedWeights{
+        .embed = weights_->embed,
+        .embed_norm_dev = nullptr,
+        .unembed = weights_->lm_head,
+        .valid_vocab_size = weights_->cfg.vocab_size,
+        .image_placeholder_token_id = k_image_token_id,
+        .embed_on_host = false,
+        .q8_workspace_dev = q8_workspace_.data(),
+        .q8_workspace_bytes = q8_workspace_.bytes(),
+    };
+    sync_model_info();
+}
+
+void Model::sync_model_info() noexcept {
+    kv_resident_ = state_ ? state_->kv_resident.get() : nullptr;
+    info_.max_ctx_tokens = max_ctx_;
+    info_.pruned_unembed_active = state_ != nullptr && state_->pruned_head.ready;
+    info_.has_drafter = (drafter_ != nullptr);
+    info_.kv_resident_active = state_ != nullptr && state_->kv_resident_active();
+    info_.supports_paged_solo_spec = !info_.kv_resident_active;
+    info_.batch_spec = build_batch_spec();
+    register_working_arenas({state_ ? &state_->scratch : nullptr});
+    set_effective_prefill_chunk_tokens(
+        resolve_prefill_chunk_tokens(cfg_.profile.prefill_chunk_tokens));
+    set_kv_memory_stats(compute_kv_memory_stats());
 }
 
 Model::~Model() noexcept {
     step_graphs_.clear(stream_.get());
     if (stream_.get() != nullptr) cuda::drain_teardown(stream_.get());
-}
-
-std::size_t Model::kv_bytes_for(int ctx_tokens) const noexcept {
-    if (ctx_tokens <= 0) return 0;
-    return static_cast<std::size_t>(ctx_tokens) *
-           static_cast<std::size_t>(schedule_.kv_bytes_per_token(kv_format_ == kv::Format::bf16));
-}
-
-bool Model::has_width(int m) const noexcept {
-    return std::find(verify_widths_.begin(), verify_widths_.end(), m) != verify_widths_.end();
 }
 
 int Model::max_compress_ratio() const noexcept {
@@ -139,19 +182,6 @@ std::size_t Model::estimate_slot_state_bytes(bool bf16_kv) const noexcept {
     return mem::sat_add(ckpt_b, sampler_b);
 }
 
-spec::SharedWeights Model::shared_drafter_weights() const noexcept {
-    return spec::SharedWeights{
-        .embed = weights_->embed,
-        .embed_norm_dev = nullptr,
-        .unembed = weights_->lm_head,
-        .valid_vocab_size = weights_->cfg.vocab_size,
-        .image_placeholder_token_id = k_image_token_id,
-        .embed_on_host = false,
-        .q8_workspace_dev = q8_workspace_.data(),
-        .q8_workspace_bytes = q8_workspace_.bytes(),
-    };
-}
-
 void Model::ensure_state() {
     if (state_ != nullptr) return;
     const int page_tokens = schedule_.page_tokens();
@@ -184,9 +214,10 @@ void Model::ensure_state() {
     state_ = std::make_unique<RuntimeState>(weights_->cfg, schedule_, kv_format_, sc, stream_.get());
     reserve_state_engram_stages();
     mapped_kv_pages_ = state_->mapped_kv_pages;
+    sync_model_info();
 }
 
-nn::BatchSpec Model::batch_spec() const noexcept {
+nn::BatchSpec Model::build_batch_spec() const noexcept {
     const int pt = schedule_.page_tokens();
     const int max_pages =
         state_ ? state_->max_kv_pages
@@ -241,6 +272,7 @@ void Model::init_batch_pool(const mem::PoolConfig& cfg) {
 
     if (geom_changed) {
         max_ctx_ = target_ctx;
+        kv_resident_ = nullptr;
         state_.reset();
         ensure_state();
     }
@@ -252,33 +284,73 @@ void Model::init_batch_pool(const mem::PoolConfig& cfg) {
         sampler_.init(weights_->cfg.vocab_size, max_slots_, sampler_rows, stream_.get());
     }
     step_graphs_.clear(stream_.get());
+    sync_model_info();
 }
 
-int Model::grow_kv_pages(int target_pages, int min_target_pages) {
-    ensure_state();
-    const int mapped = state_->grow_kv_pages(
-        target_pages, min_target_pages, cfg_.vram_floor_bytes, cfg_.required_vram_floor(),
-        cfg_.facts.is_wddm, this, drafter_, stream_.get());
-    mapped_kv_pages_ = mapped;
-    return mapped;
+int Model::resize_kv(const KvResizeRequest& req) {
+    switch (req.mode) {
+        case KvResizeMode::grow: {
+            ensure_state();
+            const int mapped = state_->grow_kv_pages(
+                req.target, req.min_or_tail, cfg_.vram_floor_bytes, cfg_.required_vram_floor(),
+                cfg_.facts.is_wddm, this, drafter_, stream_.get());
+            mapped_kv_pages_ = mapped;
+            sync_model_info();
+            return mapped;
+        }
+        case KvResizeMode::shrink: {
+            if (!state_) return mapped_kv_pages_;
+            const int mapped = state_->shrink_kv_pages(
+                req.target, req.release_to_driver, cfg_.vram_floor_bytes, cfg_.required_vram_floor(),
+                cfg_.facts.is_wddm, this, drafter_, stream_.get());
+            mapped_kv_pages_ = mapped;
+            sync_model_info();
+            return mapped;
+        }
+        case KvResizeMode::clamp_ctx: {
+            const int new_max_ctx_tokens = req.target;
+            const int checkpoint_tail_pages = req.min_or_tail;
+            if (new_max_ctx_tokens <= 0) return mapped_kv_pages_;
+            const int pt = std::max(1, schedule_.page_tokens());
+            const int clamped_ctx = std::min(max_ctx_, new_max_ctx_tokens);
+            const int new_max_pages =
+                std::max(1, math::ceil_div(clamped_ctx, pt) + std::max(0, checkpoint_tail_pages));
+            if (clamped_ctx >= max_ctx_ && new_max_pages >= reserved_kv_pages_) {
+                return mapped_kv_pages_;
+            }
+            max_ctx_ = clamped_ctx;
+            if (reserved_kv_pages_ > new_max_pages) reserved_kv_pages_ = new_max_pages;
+            if (init_kv_pages_ > new_max_pages) init_kv_pages_ = new_max_pages;
+            if (state_) {
+                state_->max_ctx = std::min(state_->max_ctx, new_max_ctx_tokens);
+                state_->max_kv_pages = std::min(state_->max_kv_pages, new_max_pages);
+                state_->init_mapped_pages =
+                    std::min(state_->init_mapped_pages, state_->max_kv_pages);
+                if (state_->mapped_kv_pages > new_max_pages) {
+                    (void)shrink_kv_pages(new_max_pages, false);
+                }
+                mapped_kv_pages_ = state_->mapped_kv_pages;
+            } else {
+                mapped_kv_pages_ = std::min(mapped_kv_pages_, new_max_pages);
+            }
+            sync_model_info();
+            return mapped_kv_pages_;
+        }
+    }
+    return mapped_kv_pages_;
 }
 
-int Model::shrink_kv_pages(int target_pages, bool release_to_driver) {
-    if (!state_) return mapped_kv_pages_;
-    const int mapped = state_->shrink_kv_pages(
-        target_pages, release_to_driver, cfg_.vram_floor_bytes, cfg_.required_vram_floor(),
-        cfg_.facts.is_wddm, this, drafter_, stream_.get());
-    mapped_kv_pages_ = mapped;
-    return mapped;
-}
-
-void Model::reset_state() {
+void Model::reset_all_state() {
     if (state_) state_->reset(stream_.get());
     pending_tokens_.clear();
     pending_pos_ = 0;
 }
 
 void Model::reset_slot(int32_t slot_id) {
+    if (slot_id == k_all_slots) {
+        reset_all_state();
+        return;
+    }
     const Stream s = stream_.get();
     if (!state_) {
         if (slot_id == 0) {
@@ -298,91 +370,62 @@ void Model::reset_slot(int32_t slot_id) {
     }
 }
 
-void Model::set_slot_pages(int32_t slot_id, std::span<const int32_t> page_ids) {
-    ensure_state();
-    if (!page_ids.empty()) {
-        const int need = max_page_id_in(page_ids) + 1;
-        if (need > state_->mapped_kv_pages) {
-            (void)grow_kv_pages(need, need);
+void Model::update_kv_pages(const KvPageOp& op) {
+    switch (op.kind) {
+        case KvPageOpKind::set_slot: {
+            ensure_state();
+            if (!op.pages.empty()) {
+                const int need = max_page_id_in(op.pages) + 1;
+                if (need > state_->mapped_kv_pages) (void)grow_kv_pages(need, need);
+            }
+            state_->set_slot_pages(op.slot_id, op.pages, stream_.get());
+            return;
         }
+        case KvPageOpKind::copy: {
+            ensure_state();
+            const int need = std::max(max_page_id_in(op.pages), max_page_id_in(op.src_pages)) + 1;
+            if (need > state_->mapped_kv_pages) (void)grow_kv_pages(need, need);
+            state_->copy_kv_pages(op.pages, op.src_pages, stream_.get());
+            return;
+        }
+        case KvPageOpKind::invalidate:
+            if (state_ && state_->kv_resident_active()) {
+                state_->kv_resident->invalidate_pages(op.pages, stream_.get());
+            }
+            return;
     }
-    state_->set_slot_pages(slot_id, page_ids, stream_.get());
 }
 
 void Model::set_slot_modifiers(int32_t slot_id, const Sampling& sampling,
                                std::span<const int32_t> history_tokens) {
-    models::set_slot_modifiers(sampler_, slot_id, sampling, history_tokens, stream_.get());
+    sampler_.set_slot_modifiers(slot_id, sampling, history_tokens, stream_.get());
 }
 
 void Model::copy_slot(nn::SlotRef dst, nn::SlotRef src) {
     ensure_state();
     state_->copy_slot(dst, src, stream_.get());
-    if (dst.kind == nn::SlotKind::active && src.kind == nn::SlotKind::active && sampler_.is_initialized()) {
+    if (dst.kind == nn::SlotKind::active && src.kind == nn::SlotKind::active &&
+        sampler_.is_initialized()) {
         sampler_.copy_slot(dst.id, src.id, stream_.get());
     }
 }
 
-void Model::copy_kv_pages(std::span<const int32_t> dst_pages,
-                          std::span<const int32_t> src_pages) {
-    ensure_state();
-    const int need = std::max(max_page_id_in(dst_pages), max_page_id_in(src_pages)) + 1;
-    if (need > state_->mapped_kv_pages) {
-        (void)grow_kv_pages(need, need);
-    }
-    state_->copy_kv_pages(dst_pages, src_pages, stream_.get());
-}
-
-void Model::invalidate_kv_pages(std::span<const int32_t> page_ids) {
-    if (state_ && state_->kv_resident_active()) {
-        state_->kv_resident->invalidate_pages(page_ids, stream_.get());
-    }
-}
-
-std::size_t Model::host_kv_pages_bytes(std::span<const int32_t> page_ids) const {
-    return (state_ && state_->kv_resident_active())
-               ? state_->kv_resident->host_pages_bytes(page_ids)
-               : 0u;
-}
-
-void Model::pack_host_kv_pages(std::span<const int32_t> page_ids, std::size_t offset_bytes,
-                               std::size_t len_bytes, std::byte* dst) const {
-    if (state_ && state_->kv_resident_active()) {
-        state_->kv_resident->pack_host_pages(page_ids, offset_bytes, len_bytes, dst);
-    }
-}
-
-void Model::unpack_host_kv_pages(std::span<const int32_t> page_ids, std::size_t offset_bytes,
-                                 std::size_t len_bytes, const std::byte* src) {
-    if (state_ && state_->kv_resident_active()) {
-        state_->kv_resident->unpack_host_pages(page_ids, offset_bytes, len_bytes, src,
-                                               stream_.get());
-    }
-}
-
-KvResidentStats Model::kv_resident_stats() const noexcept {
-    if (!state_ || !state_->kv_resident_active()) return {};
-    return state_->kv_resident->cached_stats();
-}
-
-void Model::prepare_transfer(Stream stream, std::optional<nn::SlotRef> /*state_slot*/) {
-    if (state_ && state_->kv_resident_active()) {
-        state_->kv_resident->drain_d2h_host();
-        cuda::sync_download(stream != nullptr ? stream : stream_.get());
-    }
-}
-
 bool Model::describe_state_bundle(std::span<const int32_t> page_ids,
-                                  std::optional<nn::SlotRef> state_slot,
-                                  StateBundle& out_bundle) const {
+                                  std::optional<nn::SlotRef> state_slot, StateBundle& out_bundle,
+                                  Stream prepare_stream) {
+    if (prepare_stream != nullptr && state_ && state_->kv_resident_active()) {
+        state_->kv_resident->drain_d2h_host();
+        cuda::sync_download(prepare_stream);
+    }
     out_bundle = StateBundle{};
     if (!state_) return false;
     return state_->describe_state_bundle(page_ids, state_slot, host_kv_pages_bytes(page_ids),
                                          out_bundle);
 }
 
-void Model::finalize_unpack(Stream /*stream*/, std::optional<nn::SlotRef> /*state_slot*/) {}
-
-bool Model::apply_slot_metadata(nn::SlotRef state_slot, std::span<const int32_t> metadata) {
+bool Model::restore_slot_state(nn::SlotRef state_slot, std::span<const int32_t> metadata,
+                               Stream unpack_stream) {
+    if (unpack_stream != nullptr) return true;
     ensure_state();
     return state_->apply_slot_metadata(state_slot, metadata, stream_.get());
 }
@@ -763,19 +806,9 @@ const float* Model::run_step(int m) { return run_step_impl(m, true); }
 
 const float* Model::run_step_eager(int m) { return run_step_impl(m, false); }
 
-void Model::run_greedy_step1() {
-    const float* logits = run_step(1);
-    nn::Sampler sampler{};
-    nn::Ctx c =
-        nn::Ctx::over(state_->scratch.data(), state_->scratch.capacity_bytes(), stream_.get());
-    sampler.argmax(c, nn::Tensor<const float>{logits, 1, weights_->cfg.vocab_size},
-                   &state_->step_out_ptr()->argmax_token, weights_->cfg.vocab_size,
-                   sampler_.head_workspace());
-}
-
-const float* Model::decode_logits(int32_t token, int position) {
-    set_inputs(std::span<const int32_t>(&token, 1), position);
-    return run_step(1);
+const float* Model::step_logits(std::span<const int32_t> tokens, int pos) {
+    set_inputs(tokens, pos);
+    return run_step(static_cast<int>(tokens.size()));
 }
 
 PrefillOut Model::prefill_layer_major(const PrefillRequest& req,
@@ -1063,7 +1096,15 @@ std::size_t Model::vision_encode_scratch_bytes(std::span<const PromptImage> imag
     return vision::measure_vision_request(images, vision_.get());
 }
 
-PrefillOut Model::prefill(const PrefillRequest& req, spec::Drafter* drafter) {
+void Model::prefill(std::span<const PrefillRequest> reqs, std::span<PrefillOut> out,
+                    spec::Drafter* drafter) {
+    SEPPIA_CHECK(out.size() >= reqs.size(), "deepseek::prefill: output span too small");
+    for (std::size_t i = 0; i < reqs.size(); ++i) {
+        out[i] = prefill_one(reqs[i], drafter);
+    }
+}
+
+PrefillOut Model::prefill_one(const PrefillRequest& req, spec::Drafter* drafter) {
     ensure_state();
     PrefillOut res{};
     const int total = static_cast<int>(req.tokens.size());
@@ -1286,53 +1327,14 @@ PrefillOut Model::prefill(const PrefillRequest& req, spec::Drafter* drafter) {
     return res;
 }
 
-void Model::copy_logits_to_host(const float* logits_dev, std::span<float> out_host) const {
-    models::copy_logits_to_host(logits_dev, out_host, weights_->cfg.vocab_size, stream_.get());
-}
-
-bool Model::sleep_to_ram(std::size_t ram_floor_bytes) {
-    if (!weights_ || !weights_->weight_heap.can_park_to_host()) return false;
-    clear_caches();
-    return weights_->weight_heap.park_to_host(stream_.get(), ram_floor_bytes);
-}
-
-bool Model::wake_from_ram() {
-    if (!weights_) return false;
-    if (!weights_->weight_heap.restore_from_host(stream_.get())) return false;
+void Model::clear_caches(bool graphs_only) {
     step_graphs_.clear(stream_.get());
-    return true;
-}
-
-void Model::clear_caches() {
-    step_graphs_.clear(stream_.get());
+    if (graphs_only) return;
     if (state_) state_->prefill_io_arena.resize(0, stream_.get());
     if (drafter_) drafter_->clear_caches();
 }
 
-void Model::clamp_max_ctx_tokens(int new_max_ctx_tokens, int checkpoint_tail_pages) {
-    if (new_max_ctx_tokens <= 0) return;
-    const int pt = std::max(1, schedule_.page_tokens());
-    const int clamped_ctx = std::min(max_ctx_, new_max_ctx_tokens);
-    const int new_max_pages =
-        std::max(1, math::ceil_div(clamped_ctx, pt) + std::max(0, checkpoint_tail_pages));
-    if (clamped_ctx >= max_ctx_ && new_max_pages >= reserved_kv_pages_) return;
-    max_ctx_ = clamped_ctx;
-    if (reserved_kv_pages_ > new_max_pages) reserved_kv_pages_ = new_max_pages;
-    if (init_kv_pages_ > new_max_pages) init_kv_pages_ = new_max_pages;
-    if (state_) {
-        state_->max_ctx = std::min(state_->max_ctx, new_max_ctx_tokens);
-        state_->max_kv_pages = std::min(state_->max_kv_pages, new_max_pages);
-        state_->init_mapped_pages = std::min(state_->init_mapped_pages, state_->max_kv_pages);
-        if (state_->mapped_kv_pages > new_max_pages) {
-            (void)shrink_kv_pages(new_max_pages, false);
-        }
-        mapped_kv_pages_ = state_->mapped_kv_pages;
-    } else {
-        mapped_kv_pages_ = std::min(mapped_kv_pages_, new_max_pages);
-    }
-}
-
-KvMemoryStats Model::kv_memory_stats() const noexcept {
+KvMemoryStats Model::compute_kv_memory_stats() const noexcept {
     std::size_t committed = 0;
     std::size_t reserved = 0;
     if (state_) {

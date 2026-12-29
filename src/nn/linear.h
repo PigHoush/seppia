@@ -68,4 +68,29 @@ struct Linear {
 
 static_assert(std::is_trivially_copyable_v<Linear>);
 
+enum class Q8Input : std::uint8_t { none, prepare, ready };
+
+bool any_dp4a_weight(int tokens, std::span<const weights::Dense* const> ws) noexcept;
+
+inline bool any_dp4a_weight(int tokens,
+                            std::initializer_list<const weights::Dense*> ws) noexcept {
+    return any_dp4a_weight(tokens, std::span<const weights::Dense* const>(ws.begin(), ws.size()));
+}
+
+inline kernels::dense::Q8Scratch q8_scratch_if(const Ctx& c, bool enabled, int slot = 0) {
+    return enabled ? kernels::dense::q8_1_scratch(c.q8_ws, slot) : kernels::dense::Q8Scratch{};
+}
+
+bool prepare_shared_q8(Ctx& c, Tensor<const Bf16> x,
+                       std::span<const weights::Dense* const> ws);
+
+inline bool prepare_shared_q8(Ctx& c, Tensor<const Bf16> x,
+                              std::initializer_list<const weights::Dense*> ws) {
+    return prepare_shared_q8(c, x, std::span<const weights::Dense* const>(ws.begin(), ws.size()));
+}
+
+void run_dense_proj(Ctx& c, Tensor<const Bf16> x, const weights::Dense& w, Tensor<Bf16> out,
+                    const gpu::Facts& facts, const gpu::Paths& paths, bool x_q8_ready = false,
+                    int q8_slot = 0);
+
 }  // namespace seppia::nn

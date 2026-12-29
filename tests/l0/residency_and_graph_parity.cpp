@@ -6,9 +6,11 @@
 #include "cuda/check.h"
 #include "cuda/heap.h"
 #include "cuda/buffer.h"
+#include "cuda/stream.h"
 #include "core/perf.h"
 #include "kernels/dense/dense.h"
-#include "nn/step_graph_cache.h"
+#include "cuda/graph_cache.h"
+#include "nn/batch.h"
 #include "nn/ctx.h"
 #include "nn/linear.h"
 #include "nn/mlp.h"
@@ -70,6 +72,7 @@ void verify_graph_admission(const GpuContext& ctx) {
         ctx.sync();
         SEPPIA_TEST_EQ(marker.download().front(), value);
     };
+    emit(0);
     const auto owned = account().owned_bytes;
     cuda::Graph graph;
     int captures = 0;
@@ -190,36 +193,34 @@ void verify_graph_admission(const GpuContext& ctx) {
     SEPPIA_TEST_EQ(result.status, GraphReplay::hit);
     check_marker(25);
     perf::state().reset();
-    nn::StepGraphCache<int> step_cache(2);
-    const nn::StepKey k4{.bucket_rows = 4};
-    result = nn::prepare_graph(step_cache, k4, stream, [&] { emit(24); });
+    cuda::GraphCache<nn::StepKey> step_cache(2);
+    const nn::StepKey k4{.bucket_rows = 4, .direct_experts = false};
+    const nn::StepKey k4_direct{.bucket_rows = 4, .direct_experts = true};
+    result = cuda::prepare_graph(step_cache, k4, stream, [&] { emit(24); });
     SEPPIA_TEST_EQ(result.status, GraphReplay::captured);
-    step_cache.bind_experts(true, stream);
-    SEPPIA_TEST_CHECK(!step_cache.contains(k4));
+    SEPPIA_TEST_CHECK(!step_cache.contains(k4_direct));
     SEPPIA_TEST_EQ(step_cache.size(), 1u);
-    result = nn::prepare_graph(step_cache, k4, stream, [&] { emit(26); });
+    result = cuda::prepare_graph(step_cache, k4_direct, stream, [&] { emit(26); });
     SEPPIA_TEST_EQ(result.status, GraphReplay::captured);
     SEPPIA_TEST_EQ(perf::state().live_graph_instantiations.load(std::memory_order_relaxed),
                    uint64_t{0});
     check_marker(26);
     SEPPIA_TEST_EQ(step_cache.size(), 2u);
-    step_cache.bind_experts(false, stream);
-    SEPPIA_TEST_EQ(step_cache.size(), 2u);
     SEPPIA_TEST_CHECK(step_cache.contains(k4));
-    result = nn::capture_or_replay(step_cache, k4, stream, unexpected);
+    result = cuda::capture_or_replay(step_cache, k4, stream, unexpected);
     SEPPIA_TEST_EQ(result.status, GraphReplay::hit);
     SEPPIA_TEST_EQ(perf::state().live_graph_instantiations.load(std::memory_order_relaxed),
                    uint64_t{0});
     check_marker(24);
-    step_cache.bind_experts(true, stream, true);
+    step_cache.trim_where([](const auto& e) { return !e.key.direct_experts; }, stream);
     SEPPIA_TEST_EQ(step_cache.size(), 1u);
-    SEPPIA_TEST_CHECK(step_cache.contains(k4));
-    result = nn::capture_or_replay(step_cache, k4, stream, unexpected);
+    SEPPIA_TEST_CHECK(step_cache.contains(k4_direct));
+    result = cuda::capture_or_replay(step_cache, k4_direct, stream, unexpected);
     SEPPIA_TEST_EQ(result.status, GraphReplay::hit);
     check_marker(26);
-    step_cache.bind_experts(false, stream, true);
+    step_cache.trim_where([](const auto& e) { return e.key.direct_experts; }, stream);
     SEPPIA_TEST_EQ(step_cache.size(), 0u);
-    result = nn::capture_or_replay(step_cache, k4, stream, [&] { emit(24); });
+    result = cuda::capture_or_replay(step_cache, k4, stream, [&] { emit(24); });
     SEPPIA_TEST_EQ(result.status, GraphReplay::captured);
     SEPPIA_TEST_EQ(perf::state().live_graph_instantiations.load(std::memory_order_relaxed),
                    uint64_t{1});
@@ -390,7 +391,7 @@ void verify_graph_and_park_restore_parity(const GpuContext& ctx, weights::Q8Work
     const std::size_t scratch_bytes = std::max<std::size_t>(meas.total_bytes(), 4096u);
     cuda::Arena scratch(scratch_bytes);
 
-    auto run_forward = [&](int m) {
+    auto run_forward = [&](int m, std::size_t* out_peak = nullptr) {
         nn::Ctx c = nn::Ctx::over(scratch.data(), scratch.capacity_bytes(), ctx.stream.get(), {},
                                   q8_ws);
         auto sc = c.scope();
@@ -399,6 +400,7 @@ void verify_graph_and_park_restore_parity(const GpuContext& ctx, weights::Q8Work
         const nn::Tensor<__nv_bfloat16> ty{
             reinterpret_cast<__nv_bfloat16*>(d_y.get()), m, k_hidden};
         mlp.forward(c, norm, tx, ty);
+        if (out_peak != nullptr) *out_peak = c.total_bytes();
     };
     auto poison_all = [&] {
         d_y.poison_nan(ctx.stream.get());
@@ -420,8 +422,10 @@ void verify_graph_and_park_restore_parity(const GpuContext& ctx, weights::Q8Work
     const std::vector<double> eager_m1 = download_prefix_f64(1);
 
     poison_all();
-    run_forward(4);
+    std::size_t exec_peak_m4 = 0;
+    run_forward(4, &exec_peak_m4);
     ctx.sync();
+    SEPPIA_TEST_EQ(exec_peak_m4, meas.total_bytes());
     const std::vector<double> eager_m4 = download_prefix_f64(4);
 
     perf::GraphStats gstats;
@@ -511,6 +515,44 @@ void verify_graph_and_park_restore_parity(const GpuContext& ctx, weights::Q8Work
 
     store->clear();
     cache.clear(ctx.stream.get());
+
+    static_assert(!std::is_copy_constructible_v<cuda::StreamFork>);
+    static_assert(!std::is_copy_assignable_v<cuda::StreamFork>);
+    static_assert(std::is_move_constructible_v<cuda::StreamFork>);
+    static_assert(std::is_move_assignable_v<cuda::StreamFork>);
+    {
+        cuda::OwnedStream side = cuda::OwnedStream::create(false);
+        cuda::Event ev_start = cuda::Event::create();
+        cuda::Event ev_done = cuda::Event::create();
+        cuda::Event empty_ev;
+        SEPPIA_TEST_THROWS(
+            cuda::StreamFork(ctx.stream.get(), ctx.stream.get(), ev_start, ev_done),
+            std::invalid_argument);
+        SEPPIA_TEST_THROWS(cuda::StreamFork(ctx.stream.get(), side.get(), ev_start, empty_ev),
+                           std::invalid_argument);
+        DeviceArray<uint8_t> mark_a(1);
+        DeviceArray<uint8_t> mark_b(1);
+        mark_a.poison(0, ctx.stream.get());
+        mark_b.poison(0, ctx.stream.get());
+        cuda::Graph fork_graph;
+        fork_graph.capture(ctx.stream.get(), [&] {
+            cuda::StreamFork fork(ctx.stream.get(), side.get(), ev_start, ev_done);
+            cuda::StreamFork moved = std::move(fork);
+            SEPPIA_TEST_CHECK(!fork.is_active());
+            SEPPIA_TEST_CHECK(moved.is_active());
+            mark_a.poison(42, moved.stream());
+            moved.mark_done();
+            mark_b.poison(77, ctx.stream.get());
+            moved.join();
+            SEPPIA_TEST_CHECK(!moved.is_active());
+        });
+        fork_graph.instantiate(ctx.stream.get());
+        fork_graph.launch(ctx.stream.get());
+        ctx.sync();
+        SEPPIA_TEST_EQ(mark_a.download().front(), uint8_t{42});
+        SEPPIA_TEST_EQ(mark_b.download().front(), uint8_t{77});
+        fork_graph.release();
+    }
 }
 
 }  // namespace

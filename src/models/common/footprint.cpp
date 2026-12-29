@@ -45,8 +45,8 @@ void finalize_family_footprint(mem::ModelFootprint& fp, const FamilyFootprintSpe
     fp.prefer_default_kv_format = spec.prefer_default_kv;
 
     const std::size_t layers_u = static_cast<std::size_t>(std::max(0, full_layers));
-    const std::size_t sampler_slot = sampler_per_slot_state_bytes(cfg.vocab_size);
-    const std::size_t sampler_verify = sampler_per_verify_row_bytes(cfg.vocab_size);
+    const std::size_t sampler_slot = nn::sampler_per_slot_state_bytes(cfg.vocab_size);
+    const std::size_t sampler_verify = nn::sampler_per_verify_row_bytes(cfg.vocab_size);
     const std::size_t base_slot =
         spec.base_slot_state_bytes > 0 ? spec.base_slot_state_bytes : fp.bytes_per_slot_state;
     const std::size_t default_verify =

@@ -839,65 +839,24 @@ const float* Model::run_step(int m) {
     return state_->dev_logits;
 }
 
-const float* Model::run_step_eager(int m) {
-    SEPPIA_CHECK(m >= 1 && m <= k_max_decode_m, "qwen4::run_step_eager: decode width out of range");
-    core::ScopedRestore<bool> restore(graphs_enabled_, false);
-    return run_step(m);
-}
-
-void Model::run_greedy_step1() {
+const float* Model::step_logits(std::span<const int32_t> tokens, int pos) {
     sync_pending_draft_prompt();
     flush_pending_gdn_if_needed(stream_.get());
-    ensure_kv_capacity(state_->cur_pos + 1);
-    const std::span<const int32_t> tok_span(state_->last_set_tokens.data(), 1);
-    stage_embed_if_host(tok_span);
-    const bool ple_uva = state_->has_ple && weights_->ple_uva.active();
-    stage_ple_slot0_for_step(tok_span);
-    set_l2_window_suspended(false);
-    const bool fast_greedy = seppia::kernels::dense::supports_s8tc_q6k_topk(weights_->lm_head, 1, 1) ||
-                             seppia::kernels::dense::exl3_supports_gemv_topk(weights_->lm_head, 1, 1) ||
-                             state_->pruned_head.ready;
-    const nn::StepKey key = make_step_key(
-        1,
-        static_cast<uint8_t>(fast_greedy ? nn::StepHeadKind::pruned_argmax
-                                         : nn::StepHeadKind::dense_logits),
-        nn::StepKind::linear_decode,
-        current_step_flags(slot0_block_table() != nullptr, wants_sparse_qsa(state_->cur_pos + 1)),
-        1);
-    (void)run_step_graph(key, allow_staged_ple_graph());
-    if (!fast_greedy) {
-        nn::Ctx c = nn::Ctx::over(state_->decode_scratch.data(),
-                                  state_->decode_scratch.capacity_bytes(), stream_.get());
-        nn::Sampler sampler{};
-        const seppia::kernels::head::Workspace hws{state_->head_scratch, state_->head_scratch_bytes,
-                                           state_->head_counters, state_->head_counter_bytes};
-        sampler.argmax(c, {state_->dev_logits, 1, model_.vocab_size}, state_->dev_argmax,
-                       model_.vocab_size, hws);
+    set_inputs(tokens, pos);
+    const float* logits = run_step(static_cast<int>(tokens.size()));
+    if (tokens.size() == 1) {
+        shift_slot_ple_prev(0, tokens);
+        state_->cur_pos = pos + 1;
+        if (!state_->slots.host_slot_pos.empty()) state_->slots.host_slot_pos[0] = state_->cur_pos;
     }
-    if (state_->has_ple && !ple_uva) {
-        state_->ple_consumed_event[0].record(stream_.get());
-        state_->ple_ring.set_dev_in_use(0, true);
-    }
-}
-
-const float* Model::decode_logits(int32_t token, int position) {
-    sync_pending_draft_prompt();
-    flush_pending_gdn_if_needed(stream_.get());
-    const std::array<int32_t, 1> tok{token};
-    set_inputs(tok, position);
-    const float* logits = run_step(1);
-    shift_slot_ple_prev(0, tok);
-    state_->cur_pos = position + 1;
-    if (!state_->slots.host_slot_pos.empty()) state_->slots.host_slot_pos[0] = state_->cur_pos;
     return logits;
 }
 
-spec::Stats Model::run_spec_decode(
-    const float* first_logits_dev, int start_pos, int max_new_tokens, const Sampling& sampling,
-    std::span<const int32_t> stop_ids, spec::Drafter& drafter,
-    FunctionRef<bool(std::span<const int32_t>)> on_tokens, CancelToken cancel,
-    std::span<const int32_t> prompt_ids, spec::RoundSink* sink) {
-    SEPPIA_CHECK(sampling.forced.empty() && state_->gdn_stash_max_rows >= k_max_decode_m,
+spec::Stats Model::run_spec_decode(const SpecRequest& req,
+                                   FunctionRef<bool(std::span<const int32_t>)> on_tokens) {
+    SEPPIA_CHECK(req.drafter != nullptr, "qwen4::run_spec_decode: null drafter");
+    spec::Drafter& drafter = *req.drafter;
+    SEPPIA_CHECK(req.sampling.forced.empty() && state_->gdn_stash_max_rows >= k_max_decode_m,
                  "qwen4::run_spec_decode: requires unforced sampling and initialized stash");
 
     const bool seal_wide_ready =
@@ -938,7 +897,7 @@ spec::Stats Model::run_spec_decode(
                 if (rt.state_) rt.state_->pending_gdn.reset();
             }
         }
-    } scope(*this, start_pos);
+    } scope(*this, req.start_pos);
 
     const std::vector<int32_t>* slot0_pages =
         (slot0_block_table() != nullptr && !state_->slots.host_slot_pages.empty())
@@ -966,9 +925,11 @@ spec::Stats Model::run_spec_decode(
     cfg.seal_wide_ready = seal_wide_ready;
     cfg.has_offloaded_experts = has_live_offloaded_experts(*weights_);
 
-    return spec::run_verify(vm, cfg, first_logits_dev, start_pos, max_new_tokens, sampling,
-                            stop_ids, drafter, on_tokens, cancel, prompt_ids, sink,
-                            &draft_host_io_);
+    const spec::Stats stats = spec::run_verify(
+        vm, cfg, req.first_logits_dev, req.start_pos, req.max_new_tokens, req.sampling,
+        req.stop_ids, drafter, on_tokens, req.cancel, req.prompt_ids, req.sink, &draft_host_io_);
+    moe_tier_.refresh_stats();
+    return stats;
 }
 
 }  // namespace seppia::models::qwen4

@@ -2,7 +2,6 @@
 #include "models/common/adapter_stage.h"
 #include "nn/batch.h"
 #include "models/common/footprint.h"
-#include "nn/step_key.h"
 #include "nn/dispatch.h"
 #include "test_support.h"
 
@@ -20,7 +19,6 @@ namespace {
 
 void test_step_key_and_sampler_sizing() {
     static_assert(std::is_trivially_copyable_v<nn::StepKey>);
-    static_assert(nn::StepKeyLike<nn::StepKey>);
 
     nn::StepKey a{
         .bucket_rows = 4,
@@ -160,8 +158,8 @@ void test_footprint_finalizer_and_kv_mask() {
     SEPPIA_TEST_CHECK(fp8_kv.keys.stride_bytes > 0u);
     SEPPIA_TEST_EQ(fp8_kv.index.stride_bytes, 64u * static_cast<std::size_t>(fp8_kv.page_tokens));
     SEPPIA_TEST_EQ(fp8_kv.index.copies, 4u);
-    const std::size_t sampler_slot = models::sampler_per_slot_state_bytes(in.config.vocab_size);
-    const std::size_t sampler_verify = models::sampler_per_verify_row_bytes(in.config.vocab_size);
+    const std::size_t sampler_slot = nn::sampler_per_slot_state_bytes(in.config.vocab_size);
+    const std::size_t sampler_verify = nn::sampler_per_verify_row_bytes(in.config.vocab_size);
     SEPPIA_TEST_EQ(fp8_kv.bytes_per_slot_state, 4096u + sampler_slot);
     SEPPIA_TEST_EQ(fp8_kv.bytes_per_verify_row, 8192u + sampler_verify);
     SEPPIA_TEST_EQ(fp8_kv.fixed_bytes, 512u);

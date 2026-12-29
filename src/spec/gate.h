@@ -67,7 +67,7 @@ constexpr CanonicalBatchTreeWidths canonical_batch_tree_widths(int active_slots,
     if (active_slots < 2 || verify_row_cap <= 0 || max_nodes < 4) return out;
     for (const int k : {4, 5, 6, 8}) {
         if (k > max_nodes || active_slots * k > verify_row_cap) continue;
-        const int b = nn::pick_verify_bucket_rows(active_slots * k);
+        const int b = mem::pick_verify_bucket_rows(active_slots * k);
         if (out.count > 0 && out.buckets[static_cast<std::size_t>(out.count - 1)] == b) {
             out.widths[static_cast<std::size_t>(out.count - 1)] = k;
         } else if (out.count == 0 || out.widths[static_cast<std::size_t>(out.count - 1)] != k) {
@@ -94,7 +94,7 @@ constexpr int effective_verify_row_cap(int active_slots, int max_verify_rows,
                      active_slots * offloaded_slot_block_size(active_slots));
         capped_rows = std::min(capped_rows, offloaded_cap);
     }
-    return nn::floor_verify_bucket_rows(capped_rows);
+    return mem::floor_verify_bucket_rows(capped_rows);
 }
 
 struct WarmVerifyCaps {
@@ -105,7 +105,7 @@ static_assert(std::is_trivially_copyable_v<WarmVerifyCaps>);
 
 constexpr WarmVerifyCaps plan_warm_verify_caps(int max_slots, int max_verify_rows,
                                                bool has_offloaded_experts) noexcept {
-    const int clamped = nn::floor_verify_bucket_rows(max_verify_rows);
+    const int clamped = mem::floor_verify_bucket_rows(max_verify_rows);
     const int solo = std::min(clamped, effective_verify_row_cap(1, clamped, has_offloaded_experts));
     const int batch_slots = std::min(4, std::max(1, max_slots));
     const int batch =

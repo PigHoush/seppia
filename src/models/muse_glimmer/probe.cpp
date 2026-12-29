@@ -9,6 +9,7 @@
 #include "spec/dflash2/config.h"
 #include "models/common/footprint.h"
 #include "models/common/probe.h"
+#include "models/common/schema.h"
 #include "weights/layout.h"
 #include "models/muse_glimmer/names.h"
 #include "models/muse_glimmer/prompt.h"
@@ -54,48 +55,6 @@ int infer_periodic_full_interval(std::span<const uint8_t> is_sliding) noexcept {
         if ((is_sliding[static_cast<std::size_t>(i)] != 0u) != expected_sliding) return 0;
     }
     return interval;
-}
-
-std::vector<uint8_t> parse_gguf_sliding_pattern(const weights::gguf::File& file, std::string_view prefix,
-                                                int num_layers) {
-    const weights::gguf::Array* arr =
-        file.kv_array(std::string(prefix) + "attention.sliding_window_pattern");
-    if (arr == nullptr) return {};
-    if (arr->size() != static_cast<std::size_t>(num_layers)) {
-        throw std::invalid_argument(
-            "muse_glimmer: gguf attention.sliding_window_pattern length mismatch");
-    }
-    std::vector<uint8_t> flags(static_cast<std::size_t>(num_layers), 0u);
-    if (const auto* bv = std::get_if<std::vector<bool>>(&arr->data)) {
-        for (int i = 0; i < num_layers; ++i) {
-            flags[static_cast<std::size_t>(i)] = (*bv)[static_cast<std::size_t>(i)] ? 1u : 0u;
-        }
-        return flags;
-    }
-    if (const auto* u8v = std::get_if<std::vector<uint8_t>>(&arr->data)) {
-        for (int i = 0; i < num_layers; ++i) {
-            const uint8_t v = (*u8v)[static_cast<std::size_t>(i)];
-            if (v > 1u) {
-                throw std::invalid_argument(
-                    "muse_glimmer: gguf attention.sliding_window_pattern value out of range");
-            }
-            flags[static_cast<std::size_t>(i)] = v;
-        }
-        return flags;
-    }
-    if (const auto* u32v = std::get_if<std::vector<uint32_t>>(&arr->data)) {
-        for (int i = 0; i < num_layers; ++i) {
-            const uint32_t v = (*u32v)[static_cast<std::size_t>(i)];
-            if (v > 1u) {
-                throw std::invalid_argument(
-                    "muse_glimmer: gguf attention.sliding_window_pattern value out of range");
-            }
-            flags[static_cast<std::size_t>(i)] = static_cast<uint8_t>(v);
-        }
-        return flags;
-    }
-    throw std::invalid_argument(
-        "muse_glimmer: unsupported gguf attention.sliding_window_pattern element type");
 }
 
 void parse_json(const JsonProbeView& view, ModelConfig& cfg) {
@@ -580,7 +539,8 @@ ArchParams parse_arch_gguf(const weights::gguf::File& file, std::string_view pre
     arch.has_centered_layer_norms = false;
     arch.has_vision = false;
 
-    std::vector<uint8_t> pattern = parse_gguf_sliding_pattern(file, prefix, arch.num_layers);
+    std::vector<uint8_t> pattern = parse_gguf_u8_flag_array(
+        file, prefix, "attention.sliding_window_pattern", arch.num_layers, "muse_glimmer");
     if (!pattern.empty()) {
         arch.is_sliding = std::move(pattern);
         arch.layer_rope_theta.resize(static_cast<std::size_t>(arch.num_layers));

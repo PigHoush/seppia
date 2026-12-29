@@ -17,30 +17,75 @@
 namespace seppia::models::qwen35 {
 namespace {
 
-void record_slot_page_update(models::KvSlots& slots, int32_t slot_id, int32_t logical_page,
-                             int32_t page_id) {
-    auto& bt = slots.host_slot_pages[static_cast<std::size_t>(slot_id)];
-    const auto idx = static_cast<std::size_t>(logical_page);
-    if (bt.size() <= idx) bt.resize(idx + 1u, -1);
-    bt[idx] = page_id;
-}
+struct PackedPrefillBatch {
+    std::vector<int32_t> tokens;
+    std::vector<nn::PrefillSlotSlice> slices;
+    bool any_logits = false;
+    bool any_taps = false;
+};
 
-void patch_batch_page_updates(models::KvSlots& slots, const nn::BatchRequest& req,
-                              int32_t* dev_block_tables, int32_t* host_page_updates,
-                              Stream stream) {
-    for (int i = 0; i < req.active_slots; ++i) {
-        const nn::SlotInput& slot = req.slots[static_cast<std::size_t>(i)];
-        if (slot.slot_id >= 0 && slot.slot_id < slots.max_slots && slot.new_page_id >= 0 &&
-            slot.new_logical_page >= 0 && slot.new_logical_page < slots.max_pages_per_slot) {
-            record_slot_page_update(slots, slot.slot_id, slot.new_logical_page, slot.new_page_id);
-            host_page_updates[i] = slot.new_page_id;
-            CUDA_CHECK(cudaMemcpyAsync(
-                dev_block_tables +
-                    static_cast<std::size_t>(slot.slot_id) * slots.max_pages_per_slot +
-                    slot.new_logical_page,
-                host_page_updates + i, sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+bool try_pack_prefill_batch(std::span<const PrefillRequest> reqs, std::span<PrefillOut> out,
+                            int packed_cap_tokens, int max_slots, const int32_t* dev_block_tables,
+                            int max_pages_per_slot, float* dev_batch_logits, int vocab_size,
+                            FunctionRef<void(int32_t)> reset_slot,
+                            FunctionRef<void(int32_t, std::span<const int32_t>)> set_slot_pages,
+                            PackedPrefillBatch& batch_out) {
+    batch_out = {};
+    for (const PrefillRequest& req : reqs) {
+        if (static_cast<int>(req.tokens.size()) <= 64) return false;
+    }
+    const char* fallback_reason = packed_cap_tokens > 0 ? nullptr : "packed prefill pool not ready";
+    int total_tokens = 0;
+    for (const PrefillRequest& req : reqs) {
+        if (fallback_reason != nullptr) break;
+        if (!req.images.empty()) {
+            fallback_reason = "multimodal request in batch";
+        } else if (req.page_ids.empty()) {
+            fallback_reason = "unpaged request in batch";
+        } else if (req.cancel.is_requested()) {
+            fallback_reason = "cancelled request in batch";
+        } else if ((total_tokens += static_cast<int>(req.tokens.size())) > packed_cap_tokens) {
+            fallback_reason = "packed token count exceeds chunk cap";
         }
     }
+    if (fallback_reason != nullptr) {
+        perf::state().note("packed_prefill_fallback", fallback_reason);
+        return false;
+    }
+    std::array<bool, nn::k_max_active_slots> seen{};
+    batch_out.tokens.reserve(static_cast<std::size_t>(total_tokens));
+    batch_out.slices.reserve(reqs.size());
+    for (std::size_t i = 0; i < reqs.size(); ++i) {
+        const PrefillRequest& req = reqs[i];
+        const int n = static_cast<int>(req.tokens.size());
+        SEPPIA_CHECK(n > 0 && req.slot_id >= 0 && req.slot_id < max_slots &&
+                         !seen[static_cast<std::size_t>(req.slot_id)],
+                     "qwen35::try_pack_prefill_batch: invalid or duplicate slot_id");
+        seen[static_cast<std::size_t>(req.slot_id)] = true;
+        if (req.start_pos == 0) reset_slot(req.slot_id);
+        set_slot_pages(req.slot_id, req.page_ids);
+        const int32_t* bt = dev_block_tables +
+                            static_cast<std::size_t>(req.slot_id) * max_pages_per_slot;
+        batch_out.slices.push_back(nn::PrefillSlotSlice{
+            .slot_id = req.slot_id,
+            .offset = static_cast<int>(batch_out.tokens.size()),
+            .tokens = n,
+            .start_pos = req.start_pos,
+            .block_table = bt,
+        });
+        batch_out.tokens.insert(batch_out.tokens.end(), req.tokens.begin(), req.tokens.end());
+        batch_out.any_logits = batch_out.any_logits || req.wants_logits;
+        batch_out.any_taps = batch_out.any_taps || req.record_taps;
+        out[i] = PrefillOut{
+            .last_logits_dev =
+                req.wants_logits
+                    ? (dev_batch_logits + static_cast<std::size_t>(req.slot_id) * vocab_size)
+                    : nullptr,
+            .processed_tokens = n,
+            .cancelled = false,
+        };
+    }
+    return true;
 }
 
 StepInDev make_batch_step_in(const spec::BatchStepPlan& plan, const spec::PendingCommits& gdn,
@@ -74,9 +119,8 @@ StepInDev make_batch_step_in(const spec::BatchStepPlan& plan, const spec::Pendin
 
 }  // namespace
 
-void Model::warm_batch_graphs(std::span<const int> slot_buckets,
-                              std::span<const int> verify_row_buckets,
-                              std::size_t vram_floor_bytes) {
+void Model::warm_graphs(std::span<const int> slot_buckets,
+                        std::span<const int> verify_row_buckets, std::size_t vram_floor_bytes) {
     if (!graphs_enabled_ || !batch_pool_initialized_) return;
 
     const bool fast =
@@ -85,22 +129,21 @@ void Model::warm_batch_graphs(std::span<const int> slot_buckets,
     const bool trees =
         fast && batch_spec().supports_batch_trees && drafter_ && drafter_->supports_tree_mode();
     const Stream stream = stream_.get();
+    models::WarmFlags warm_flags = models::k_warm_second_slot | models::k_warm_topk_verify |
+                                   models::k_warm_dense_decode | models::k_warm_seal_after;
+    if (graphs_enabled_) warm_flags |= models::k_warm_graphs_enabled;
+    if (batch_pool_initialized_) warm_flags |= models::k_warm_pool_ready;
+    if (fast) warm_flags |= models::k_warm_fast_head;
+    if (taps) warm_flags |= models::k_warm_record_taps;
+    if (trees) warm_flags |= models::k_warm_trees;
     const models::WarmGraphPlan plan{
-        .graphs_enabled = graphs_enabled_,
-        .pool_initialized = batch_pool_initialized_,
-        .fast_head = fast,
-        .record_taps = taps,
-        .supports_batch_trees = trees,
-        .warm_second_slot_decode = true,
-        .warm_topk_verify = true,
-        .use_extended_decode_flags = true,
+        .flags = warm_flags,
         .max_slots = slots_.max_slots,
         .max_verify_rows = batch_logits_rows_,
         .max_decode_m = k_max_decode_m,
         .vram_floor_bytes = vram_floor_bytes,
-        .seal_after_warm = true,
     };
-    models::warm_runtime_graphs(*this, step_graphs_, plan, slot_buckets, verify_row_buckets, [&] {
+    const auto extra_warm = [&] {
         if (!fast) {
             for (int slots : slot_buckets) {
                 if (slots < 1 || slots > slots_.max_slots) continue;
@@ -114,7 +157,10 @@ void Model::warm_batch_graphs(std::span<const int> slot_buckets,
                 : std::min({drafter_->max_tokens() + 1, k_max_decode_m, batch_logits_rows_});
         for (int rows = 2; rows <= linear_limit; ++rows) {
             if (std::ranges::find(verify_row_buckets, rows) == verify_row_buckets.end()) {
-                models::prepare_verify(*this, 1, rows, fast, taps, false, true);
+                const models::WarmFlags verify_flags =
+                    models::k_warm_dense_decode | (fast ? models::k_warm_fast_head : models::k_warm_none) |
+                    (taps ? models::k_warm_record_taps : models::k_warm_none);
+                models::prepare_verify(*this, {.slots = 1, .rows = rows, .flags = verify_flags});
             }
         }
         if (weights_->embed_on_host || kv::is_sealed(kv_.format)) return;
@@ -194,30 +240,31 @@ void Model::warm_batch_graphs(std::span<const int> slot_buckets,
                 }
             }
         }
+    };
+    models::warm_runtime_graphs(*this, step_graphs_, plan, slot_buckets, verify_row_buckets,
+                                extra_warm);
+}
+
+nn::SlotSample Model::sample_logits(const SampleRequest& req) {
+    SEPPIA_CHECK(batch_pool_initialized_, "qwen35::sample_logits: pool not initialized");
+    if (req.row_idx >= 0) {
+        flush_pending_gdn_if_needed(stream_.get());
+        step_io_.wait_in_consumed();
+    }
+    return sampler_.sample_row({
+        .slot_id = req.slot_id,
+        .max_slots = slots_.max_slots,
+        .logits_dev = req.row_idx >= 0 ? req.logits_dev : dev_batch_logits_,
+        .fallback_logits_dev = dev_batch_logits_,
+        .logits_stride_elems =
+            req.logits_stride_elems > 0 ? req.logits_stride_elems : model_.vocab_size,
+        .row_idx = req.row_idx,
+        .batch_rows = batch_logits_rows_,
+        .sampling = req.sampling,
+        .bitmask_host = req.bitmask_host,
+        .bitmask_stride_words = req.bitmask_stride_words,
+        .stream = stream_.get(),
     });
-}
-
-nn::SlotSample Model::sample_slot_logits(int32_t slot_id, const nn::SlotSampling& sampling,
-                                           const uint32_t* bitmask_host,
-                                           int bitmask_stride_words) {
-    SEPPIA_CHECK(batch_pool_initialized_, "qwen35::sample_slot_logits: pool not initialized");
-    return models::sample_slot_logits(sampler_, slot_id, slots_.max_slots, dev_batch_logits_,
-                                      batch_logits_rows_, dev_batch_logits_, model_.vocab_size,
-                                      sampling, bitmask_host, bitmask_stride_words, stream_.get());
-}
-
-nn::SlotSample Model::sample_logits_row(int32_t slot_id, const float* logits_dev,
-                                          int64_t logits_stride_elems, int row_idx,
-                                          const nn::SlotSampling& sampling,
-                                          const uint32_t* bitmask_host,
-                                          int bitmask_stride_words) {
-    SEPPIA_CHECK(batch_pool_initialized_, "qwen35::sample_logits_row: pool not initialized");
-    flush_pending_gdn_if_needed(stream_.get());
-    step_io_.wait_in_consumed();
-    return models::sample_logits_row(sampler_, slot_id, slots_.max_slots, logits_dev,
-                                     dev_batch_logits_, logits_stride_elems, model_.vocab_size,
-                                     row_idx, sampling, bitmask_host, bitmask_stride_words,
-                                     stream_.get());
 }
 
 nn::BatchOut Model::step_solo_linear_t1(const nn::BatchRequest& req) {
@@ -228,7 +275,7 @@ nn::BatchOut Model::step_solo_linear_t1(const nn::BatchRequest& req) {
 
     if (slot0.new_page_id >= 0 && slot0.new_logical_page >= 0 &&
         slot0.new_logical_page < slots_.max_pages_per_slot) {
-        record_slot_page_update(slots_, 0, slot0.new_logical_page, slot0.new_page_id);
+        slots_.record_page(0, slot0.new_logical_page, slot0.new_page_id);
         host_page_updates_[0] = slot0.new_page_id;
         CUDA_CHECK(cudaMemcpyAsync(dev_block_tables_ + slot0.new_logical_page, host_page_updates_,
                                    sizeof(int32_t), cudaMemcpyHostToDevice, stream));
@@ -291,15 +338,8 @@ nn::BatchOut Model::step_solo_linear_t1(const nn::BatchRequest& req) {
         pending_spill_settle_rows_ = 0;
     }
     result.was_graph_capture = (replay.status == cuda::GraphReplay::captured);
-    if (req.record_taps) {
-        if (num_taps_ > 0 && dev_taps_ != nullptr) {
-            result.verified_taps_bf16_dev = dev_taps_;
-            result.tap_row_stride_elems = num_taps_ * model_.hidden;
-        } else if (wants_final_h_ && dev_final_h_ != nullptr) {
-            result.verified_taps_bf16_dev = reinterpret_cast<const uint16_t*>(dev_final_h_);
-            result.tap_row_stride_elems = model_.hidden;
-        }
-    }
+    models::attach_batch_taps(result, req.record_taps, dev_taps_, num_taps_,
+                              wants_final_h_ ? dev_final_h_ : nullptr, model_.hidden);
     return result;
 }
 
@@ -335,7 +375,7 @@ nn::BatchOut Model::step_batch(const nn::BatchRequest& req) {
 
     const int next_gdn_bank = pending_gdn_.next_bank();
     step_io_.wait_in_consumed();
-    patch_batch_page_updates(slots_, req, dev_block_tables_, host_page_updates_, stream);
+    models::patch_batch_page_updates(slots_, req, dev_block_tables_, host_page_updates_, stream);
     const StepInDev in = make_batch_step_in(plan, pending_gdn_, next_gdn_bank, rope_pos_delta_);
     *step_io_.in_host() = in;
 
@@ -390,15 +430,8 @@ nn::BatchOut Model::step_batch(const nn::BatchRequest& req) {
         pending_spill_settle_rows_ = 0;
     }
     result.was_graph_capture = (replay.status == cuda::GraphReplay::captured);
-    if (req.record_taps) {
-        if (num_taps_ > 0 && dev_taps_ != nullptr) {
-            result.verified_taps_bf16_dev = dev_taps_;
-            result.tap_row_stride_elems = num_taps_ * model_.hidden;
-        } else if (wants_final_h_ && dev_final_h_ != nullptr) {
-            result.verified_taps_bf16_dev = reinterpret_cast<const uint16_t*>(dev_final_h_);
-            result.tap_row_stride_elems = model_.hidden;
-        }
-    }
+    models::attach_batch_taps(result, req.record_taps, dev_taps_, num_taps_,
+                              wants_final_h_ ? dev_final_h_ : nullptr, model_.hidden);
 
     if (num_gdn_ > 0) {
         pending_gdn_.arm_or_copy_batch_gdn(
@@ -407,94 +440,38 @@ nn::BatchOut Model::step_batch(const nn::BatchRequest& req) {
             static_cast<std::size_t>(gdn_conv_slot_stride_elems_),
             gdn_conv_elems(model_) * sizeof(float), stream);
     }
+    moe_tier_.refresh_stats();
     return result;
 }
 
-std::vector<PrefillOut> Model::prefill_batch(std::span<const PrefillRequest> reqs,
-                                                spec::Drafter* drafter) {
-    if (reqs.empty()) return {};
-    if (reqs.size() == 1) return {prefill(reqs[0], drafter)};
-    if (weights_->spill_moe != nullptr) return models::Model::prefill_batch(reqs, drafter);
+void Model::prefill(std::span<const PrefillRequest> reqs, std::span<PrefillOut> out,
+                    spec::Drafter* drafter) {
+    SEPPIA_CHECK(out.size() >= reqs.size(), "qwen35::prefill: output span too small");
+    if (reqs.empty()) return;
+    auto run_serial = [&] {
+        for (std::size_t i = 0; i < reqs.size(); ++i) out[i] = prefill_one(reqs[i], drafter);
+    };
+    if (reqs.size() == 1 || weights_->spill_moe != nullptr) {
+        run_serial();
+        return;
+    }
     ensure_pool_initialized();
-
-    bool any_short_prompt = false;
-    for (const PrefillRequest& req : reqs) {
-        if (static_cast<int>(req.tokens.size()) <= 64) {
-            any_short_prompt = true;
-            break;
-        }
-    }
-    if (any_short_prompt) {
-        std::vector<PrefillOut> results;
-        results.reserve(reqs.size());
-        for (const PrefillRequest& req : reqs) results.push_back(prefill(req, drafter));
-        return results;
-    }
-
-    const int eff_cap = batch_spec().packed_prefill_cap_tokens;
-    const char* fallback_reason = eff_cap > 0 ? nullptr : "packed prefill pool not ready";
-    int total_tokens = 0;
-    for (const PrefillRequest& req : reqs) {
-        if (fallback_reason != nullptr) break;
-        if (!req.images.empty()) {
-            fallback_reason = "multimodal request in batch";
-        } else if (req.page_ids.empty()) {
-            fallback_reason = "unpaged request in batch";
-        } else if (req.cancel.is_requested()) {
-            fallback_reason = "cancelled request in batch";
-        } else if ((total_tokens += static_cast<int>(req.tokens.size())) > eff_cap) {
-            fallback_reason = "packed token count exceeds chunk cap";
-        }
-    }
-    if (fallback_reason != nullptr) {
-        perf::state().note("packed_prefill_fallback", fallback_reason);
-        return models::Model::prefill_batch(reqs, drafter);
+    PackedPrefillBatch packed{};
+    const auto do_reset_slot = [&](int32_t sid) { reset_slot(sid); };
+    const auto do_set_pages = [&](int32_t sid, std::span<const int32_t> pages) {
+        set_slot_pages(sid, pages);
+    };
+    if (!try_pack_prefill_batch(reqs, out, batch_spec().packed_prefill_cap_tokens, slots_.max_slots,
+                                dev_block_tables_, slots_.max_pages_per_slot, dev_batch_logits_,
+                                model_.vocab_size, do_reset_slot, do_set_pages, packed)) {
+        run_serial();
+        return;
     }
 
     flush_pending_gdn_if_needed(stream_.get());
-
-    std::array<bool, nn::k_max_active_slots> seen{};
-    std::vector<int32_t> packed_tokens;
-    packed_tokens.reserve(static_cast<std::size_t>(total_tokens));
-    std::vector<PrefillSlotSlice> slices;
-    slices.reserve(reqs.size());
-    std::vector<PrefillOut> results(reqs.size());
-    bool any_logits = false;
-    bool any_taps = false;
-
-    for (std::size_t i = 0; i < reqs.size(); ++i) {
-        const PrefillRequest& req = reqs[i];
-        const int n = static_cast<int>(req.tokens.size());
-        SEPPIA_CHECK(n > 0 && req.slot_id >= 0 && req.slot_id < slots_.max_slots &&
-                         !seen[static_cast<std::size_t>(req.slot_id)],
-                     "qwen35::prefill_batch: invalid or duplicate slot_id");
-        seen[static_cast<std::size_t>(req.slot_id)] = true;
-        if (req.start_pos == 0) reset_slot(req.slot_id);
-        set_slot_pages(req.slot_id, req.page_ids);
-        const int32_t* bt = dev_block_tables_ +
-                            static_cast<std::size_t>(req.slot_id) * slots_.max_pages_per_slot;
-        slices.push_back(PrefillSlotSlice{
-            .slot_id = req.slot_id,
-            .offset = static_cast<int>(packed_tokens.size()),
-            .tokens = n,
-            .start_pos = req.start_pos,
-            .block_table = bt,
-        });
-        packed_tokens.insert(packed_tokens.end(), req.tokens.begin(), req.tokens.end());
-        any_logits = any_logits || req.wants_logits;
-        any_taps = any_taps || req.record_taps;
-        results[i] = PrefillOut{
-            .last_logits_dev = req.wants_logits
-                                   ? (dev_batch_logits_ +
-                                      static_cast<std::size_t>(req.slot_id) * model_.vocab_size)
-                                   : nullptr,
-            .processed_tokens = n,
-            .cancelled = false,
-        };
-    }
-
-    run_prefill_chunk(packed_tokens, slices, nullptr, {}, nullptr, any_logits, any_taps, drafter);
-    return results;
+    run_prefill_chunk(packed.tokens, packed.slices, nullptr, {}, nullptr, packed.any_logits,
+                      packed.any_taps, drafter);
+    moe_tier_.refresh_stats();
 }
 
 }  // namespace seppia::models::qwen35

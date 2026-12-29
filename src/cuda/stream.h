@@ -192,4 +192,93 @@ class [[nodiscard]] ActivityFence {
     Stream stream_ = nullptr;
 };
 
+class [[nodiscard]] StreamFork {
+  public:
+    StreamFork() noexcept = default;
+    StreamFork(Stream main_stream, Stream side_stream, Event& start_ev, Event& done_ev)
+        : main_(main_stream), side_(side_stream), done_(&done_ev), active_(true) {
+        if (main_stream == nullptr || side_stream == nullptr || main_stream == side_stream ||
+            !start_ev || !done_ev) {
+            active_ = false;
+            throw std::invalid_argument(
+                "cuda::StreamFork requires distinct non-null streams and initialized events");
+        }
+        start_ev.record(main_);
+        start_ev.wait(side_);
+    }
+
+    ~StreamFork() noexcept { join_noexcept(); }
+
+    StreamFork(const StreamFork&) = delete;
+    StreamFork& operator=(const StreamFork&) = delete;
+
+    StreamFork(StreamFork&& other) noexcept
+        : main_(std::exchange(other.main_, nullptr)),
+          side_(std::exchange(other.side_, nullptr)),
+          done_(std::exchange(other.done_, nullptr)),
+          active_(std::exchange(other.active_, false)),
+          done_recorded_(std::exchange(other.done_recorded_, false)) {}
+
+    StreamFork& operator=(StreamFork&& other) noexcept {
+        if (this != &other) {
+            join_noexcept();
+            main_ = std::exchange(other.main_, nullptr);
+            side_ = std::exchange(other.side_, nullptr);
+            done_ = std::exchange(other.done_, nullptr);
+            active_ = std::exchange(other.active_, false);
+            done_recorded_ = std::exchange(other.done_recorded_, false);
+        }
+        return *this;
+    }
+
+    Stream stream() const noexcept { return side_; }
+    bool is_active() const noexcept { return active_; }
+
+    void mark_done() {
+        if (!active_ || done_recorded_) return;
+        done_->record(side_);
+        done_recorded_ = true;
+    }
+
+    void release_join() noexcept {
+        active_ = false;
+        done_recorded_ = false;
+    }
+
+    void join() {
+        if (!active_) return;
+        active_ = false;
+        if (!done_recorded_) {
+            done_->record(side_);
+            done_recorded_ = true;
+        }
+        done_->wait(main_);
+    }
+
+  private:
+    void join_noexcept() noexcept {
+        if (!active_) return;
+        active_ = false;
+        if (done_ != nullptr && *done_ && side_ != nullptr && main_ != nullptr) {
+            cudaError_t err = cudaSuccess;
+            if (!done_recorded_) {
+                err = cudaEventRecord(done_->get(), side_);
+                done_recorded_ = (err == cudaSuccess);
+            }
+            if (err == cudaSuccess) {
+                err = cudaStreamWaitEvent(main_, done_->get(), 0);
+            }
+            if (err != cudaSuccess) {
+                (void)cudaGetLastError();
+            }
+        }
+    }
+
+    Stream main_ = nullptr;
+    Stream side_ = nullptr;
+    Event* done_ = nullptr;
+    bool active_ = false;
+    bool done_recorded_ = false;
+};
+
 }  // namespace seppia::cuda

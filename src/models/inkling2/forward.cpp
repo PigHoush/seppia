@@ -284,10 +284,9 @@ void Model::run_topk_step1(int top_k, bool use_pruned, const head::SamplingParam
                       scratch_->sampled_dev, s);
 }
 
-const float* Model::decode_logits(int32_t token, int position) {
-    const int32_t tok[1] = {token};
-    set_inputs(tok, position);
-    return run_step(1);
+const float* Model::step_logits(std::span<const int32_t> tokens, int pos) {
+    set_inputs(tokens, pos);
+    return run_step(static_cast<int>(tokens.size()));
 }
 
 void Model::decode_visit_attn(
@@ -1624,7 +1623,15 @@ std::size_t Model::measure_decode_scratch(int max_m) {
     return peak;
 }
 
-PrefillOut Model::prefill(const PrefillRequest& req, spec::Drafter* drafter) {
+void Model::prefill(std::span<const PrefillRequest> reqs, std::span<PrefillOut> out,
+                    spec::Drafter* drafter) {
+    SEPPIA_CHECK(out.size() >= reqs.size(), "inkling2::prefill: output span too small");
+    for (std::size_t i = 0; i < reqs.size(); ++i) {
+        out[i] = prefill_one(reqs[i], drafter);
+    }
+}
+
+PrefillOut Model::prefill_one(const PrefillRequest& req, spec::Drafter* drafter) {
     if (state_->kv.mapped_ctx == 0) bind_single_stream(cfg_.max_ctx_tokens, cfg_.max_ctx_tokens);
     spec::Drafter* active_drafter = drafter;
     const int total = static_cast<int>(req.tokens.size());

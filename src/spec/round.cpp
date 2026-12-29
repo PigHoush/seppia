@@ -22,12 +22,12 @@ BatchStepPlan plan_batch_step(const nn::BatchRequest& req, int max_slots, int ma
             }
         }
     } else {
-        exec_rows = nn::pick_verify_bucket_rows(clamped);
+        exec_rows = mem::pick_verify_bucket_rows(clamped);
     }
     if (max_logits_rows > 0) exec_rows = std::min(exec_rows, max_logits_rows);
     const int req_slots = std::max({1, req.active_slots, req.bucket_slots});
     const int capture_slots =
-        std::min(exec_rows, nn::pick_slot_bucket(req_slots, std::max(1, max_slots)));
+        std::min(exec_rows, mem::pick_slot_bucket(req_slots, std::max(1, max_slots)));
     const bool use_batch_tree = req.has_batch_trees() && supports_batch_trees &&
                                 capture_slots <= kernels::k_max_batch_tree_slots;
     const bool use_device_trees =

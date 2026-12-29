@@ -1,8 +1,10 @@
 #pragma once
 
 #include "kernels/blas/blas.h"
+#include "kernels/dense/dense.h"
 #include "kernels/moe/cache.h"
 #include "kernels/moe/moe.h"
+#include "moe/spill.h"
 #include "nn/ctx.h"
 #include "nn/dispatch.h"
 #include "nn/tensor.h"
@@ -94,5 +96,51 @@ struct MoE {
 };
 
 static_assert(std::is_trivially_copyable_v<MoE>);
+
+struct MoeLayerWeights {
+    const Bf16* router_w = nullptr;
+    weights::Expert experts{};
+    kernels::moe::ExpertLora expert_lora{};
+    weights::Dense shared_gate{};
+    weights::Dense shared_up{};
+    weights::Dense shared_down{};
+    weights::Dense shared_gate_inp{};
+    kernels::moe::cache::Table cache{};
+    int spill_index = -1;
+};
+
+struct MoeLayerArgs {
+    const gpu::Facts* facts = nullptr;
+    const gpu::Paths* paths = nullptr;
+    kernels::moe::Shape shape{};
+    int shared_inter = 0;
+    float rms_norm_eps = 1e-6f;
+    RouterScore router_score = RouterScore::softmax;
+
+    Tensor<const Bf16> x{};
+    Tensor<Bf16> h{};
+    const float* next_norm_w = nullptr;
+    Tensor<Bf16> next_norm_out{};
+    const float* cvec_dir = nullptr;
+
+    bool is_prefill = false;
+    const std::int32_t* active_rows_dev = nullptr;
+    bool want_next_q8 = false;
+    bool* next_q8_ready_out = nullptr;
+
+    kernels::dense::Workspace router_ws{};
+    kernels::moe::Workspace moe_ws{};
+    const moe::MoeCache* moe_cache = nullptr;
+    moe::SpillMoe* spill_moe = nullptr;
+    moe::SpillMoe::PrefillScope* active_spill_prefill = nullptr;
+    const void* next_prefetch_ptr = nullptr;
+    std::size_t next_prefetch_bytes = 0;
+
+    Stream aux_stream = nullptr;
+    cuda::Event* fork_event = nullptr;
+    cuda::Event* join_event = nullptr;
+};
+
+void run_moe_layer(Ctx& c, const MoeLayerWeights& mw, const MoeLayerArgs& args);
 
 }  // namespace seppia::nn

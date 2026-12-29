@@ -66,18 +66,90 @@ models::ElasticKvArgs Model::elastic_kv_args(bool invalidate_graphs) {
     };
 }
 
-void Model::drain_prefill_tok_ring() {
-    for (std::size_t i = 0; i < ev_prefill_tok_done_.size(); ++i) {
-        if (prefill_tok_in_flight_[i] && ev_prefill_tok_done_[i]) {
-            cuda::sync_stage(ev_prefill_tok_done_[i]);
-            prefill_tok_in_flight_[i] = false;
+Model::HostEmbedStage::~HostEmbedStage() noexcept { teardown(); }
+
+Model::HostEmbedStage::HostEmbedStage(HostEmbedStage&& other) noexcept
+    : buf_(std::move(other.buf_)),
+      done_(std::move(other.done_)),
+      in_flight_(std::exchange(other.in_flight_, false)),
+      cap_bytes_(std::exchange(other.cap_bytes_, 0)) {}
+
+Model::HostEmbedStage& Model::HostEmbedStage::operator=(HostEmbedStage&& other) noexcept {
+    if (this == &other) return *this;
+    teardown();
+    buf_ = std::move(other.buf_);
+    done_ = std::move(other.done_);
+    in_flight_ = std::exchange(other.in_flight_, false);
+    cap_bytes_ = std::exchange(other.cap_bytes_, 0);
+    return *this;
+}
+
+void Model::HostEmbedStage::drain() {
+    if (in_flight_ && done_) {
+        cuda::sync_stage(done_);
+        in_flight_ = false;
+    }
+}
+
+void Model::HostEmbedStage::teardown() noexcept {
+    if (in_flight_ && done_) {
+        cuda::drain_teardown(done_);
+        in_flight_ = false;
+    }
+}
+
+void Model::HostEmbedStage::upload_bf16_rows(const weights::Dense& embed, int vocab_size,
+                                             int hidden, std::span<const int32_t> tokens,
+                                             void* dst_dev, Stream stream,
+                                             const char* fallback_note) {
+    const int n_tok = static_cast<int>(tokens.size());
+    if (n_tok <= 0) return;
+    const auto* base = static_cast<const std::byte*>(embed.data);
+    const std::size_t row_b = static_cast<std::size_t>(hidden) * sizeof(uint16_t);
+    constexpr std::size_t k_embed_stage_max_bytes = std::size_t{2} << 20;
+    const std::size_t total_b = static_cast<std::size_t>(n_tok) * row_b;
+    const std::size_t want_b = std::min(total_b, std::max(row_b, k_embed_stage_max_bytes));
+    if (want_b > cap_bytes_) {
+        drain();
+        if (auto p = cuda::try_pin(want_b); p && p->is_pinned()) {
+            buf_ = std::move(*p);
+            cap_bytes_ = buf_.bytes();
+        } else {
+            perf::state().note("pageable_h2d", fallback_note);
+            buf_ = cuda::PinnedHost::unpinned(want_b);
+            cap_bytes_ = want_b;
+        }
+        if (!done_) {
+            done_ = cuda::Event::create(cudaEventDisableTiming);
         }
     }
-    if (prefill_embed_in_flight_ && ev_prefill_embed_done_) {
-        cuda::sync_stage(ev_prefill_embed_done_);
-        prefill_embed_in_flight_ = false;
+    std::byte* stage = buf_.data();
+    const int rows_per_chunk = std::max(1, static_cast<int>(cap_bytes_ / row_b));
+    auto* dst_base = static_cast<std::byte*>(dst_dev);
+    for (int t0 = 0; t0 < n_tok; t0 += rows_per_chunk) {
+        const int chunk = std::min(rows_per_chunk, n_tok - t0);
+        drain();
+        for (int i = 0; i < chunk; ++i) {
+            const int32_t tid =
+                std::clamp(tokens[static_cast<std::size_t>(t0 + i)], 0, vocab_size - 1);
+            std::memcpy(stage + static_cast<std::size_t>(i) * row_b,
+                        base + static_cast<std::size_t>(tid) * row_b, row_b);
+        }
+        CUDA_CHECK(cudaMemcpyAsync(dst_base + static_cast<std::size_t>(t0) * row_b, stage,
+                                   static_cast<std::size_t>(chunk) * row_b, cudaMemcpyHostToDevice,
+                                   stream));
+        if (done_) {
+            done_.record(stream);
+            in_flight_ = true;
+        } else {
+            cuda::sync_setup(stream);
+        }
     }
-    prefill_tok_ring_slot_ = 0;
+}
+
+void Model::drain_prefill_tok_ring() {
+    prefill_tok_ring_.drain();
+    prefill_embed_stage_.drain();
 }
 
 std::size_t Model::kv_page_bytes_total() const noexcept {
@@ -95,7 +167,7 @@ std::size_t Model::measure_spec_verify_row_bytes() const noexcept {
            nn::SlotSampler::per_verify_row_bytes(model_.vocab_size);
 }
 
-nn::BatchSpec Model::batch_spec() const noexcept {
+nn::BatchSpec Model::build_batch_spec() const noexcept {
     nn::BatchSpec s{};
     const bool has_rec = num_gdn_ > 0 || kv::is_sealed(kv_.format);
     s.branch_mode = has_rec ? nn::BranchMode::checkpointed : nn::BranchMode::any_page;
@@ -124,9 +196,9 @@ nn::BatchSpec Model::batch_spec() const noexcept {
     }
     s.spec_verify_row_bytes = measure_spec_verify_row_bytes();
     if (batch_pool_initialized_ && slots_.max_slots >= 2 && dev_block_tables_ != nullptr &&
-        dev_batch_logits_ != nullptr && host_prefill_tokens_[0] != nullptr &&
-        host_prefill_tokens_[1] != nullptr) {
-        s.packed_prefill_cap_tokens = std::min(prefill_chunk_cap(), prefill_tok_cap_);
+        dev_batch_logits_ != nullptr && prefill_tok_ring_.is_ready()) {
+        s.packed_prefill_cap_tokens =
+            std::min(prefill_chunk_cap(), prefill_tok_ring_.capacity_tokens());
     }
     s.has_offloaded_experts =
         (weights_ != nullptr &&
@@ -166,7 +238,6 @@ void Model::allocate_gdn_stash(int max_rows) {
     const int v_heads = model_.gdn_v_heads > 0 ? model_.gdn_v_heads : k_gdn_v_heads;
     const int gdn_hd = model_.gdn_head_dim > 0 ? model_.gdn_head_dim : k_gdn_head_dim;
     const int qkv_dim = (2 * k_heads + v_heads) * gdn_hd;
-    const bool sealed = kv::is_sealed(kv_.format);
 
     Bump sb = Bump::measure();
     std::array<std::vector<std::size_t>, 2> qkv_off{};
@@ -215,22 +286,6 @@ void Model::allocate_gdn_stash(int max_rows) {
     dev_gdn_commit_descs_[0] = reinterpret_cast<kernels::gdn::CommitLayerArgs*>(base + desc_off0);
     dev_gdn_commit_descs_[1] = reinterpret_cast<kernels::gdn::CommitLayerArgs*>(base + desc_off1);
     gdn_stash_max_rows_ = max_rows;
-
-    seal_kv_stash_.assign(static_cast<std::size_t>(num_full_), nullptr);
-    if (sealed && num_full_ > 0) {
-        const std::size_t row_b = 2u * static_cast<std::size_t>(model_.kv_heads) *
-                                  static_cast<std::size_t>(model_.head_dim) * sizeof(uint16_t);
-        const std::size_t layer_b =
-            math::align_up(static_cast<std::size_t>(max_rows) * row_b, k_align);
-        seal_stash_arena_.resize(static_cast<std::size_t>(num_full_) * layer_b, stream_.get());
-        auto* sbase = static_cast<std::byte*>(seal_stash_arena_.data());
-        for (int f = 0; f < num_full_; ++f) {
-            seal_kv_stash_[static_cast<std::size_t>(f)] =
-                sbase + static_cast<std::size_t>(f) * layer_b;
-        }
-    } else {
-        seal_stash_arena_ = cuda::Arena{};
-    }
     upload_gdn_commit_descs(stream_.get());
 }
 
@@ -275,24 +330,7 @@ void Model::upload_gdn_commit_descs(Stream stream) {
 }
 
 spec::GqaCommitTarget Model::gqa_commit_target() const noexcept {
-    return spec::GqaCommitTarget{
-        .format = kv_.format,
-        .num_full_layers = num_full_,
-        .shape = kernels::attn::GqaShape{model_.q_heads, model_.kv_heads, model_.head_dim},
-        .kv_k = kv_.k_ptrs.data(),
-        .kv_v = kv_.v_ptrs.data(),
-        .kv_aux = kv_.aux_ptrs.data(),
-        .kv_k_sink = kv_.k_sink_ptrs.data(),
-        .kv_v_sink = kv_.v_sink_ptrs.data(),
-        .kv_k_win = kv_.k_win_ptrs.data(),
-        .kv_v_win = kv_.v_win_ptrs.data(),
-        .seal_kv_stash = kv::is_sealed(kv_.format) ? seal_kv_stash_.data() : nullptr,
-        .k_page_stride_bytes = static_cast<int64_t>(kv_.k_page_bytes),
-        .v_page_stride_bytes = static_cast<int64_t>(kv_.v_page_bytes),
-        .aux_page_stride_bytes = static_cast<int64_t>(kv_.aux_page_bytes),
-        .sink_slot_stride_bytes = static_cast<int64_t>(kv_.sink_slot_stride_bytes),
-        .win_slot_stride_bytes = static_cast<int64_t>(kv_.win_slot_stride_bytes),
-    };
+    return kv_.gqa_commit_target(seal_kv_stash_, {model_.q_heads, model_.kv_heads, model_.head_dim});
 }
 
 void Model::flush_pending_gdn_if_needed(Stream stream) {
@@ -458,39 +496,15 @@ void Model::init_batch_pool(const mem::PoolConfig& cfg) {
         kv_.mapped_ctx = std::min(max_ctx, initial_pages * page_tokens);
     }
 
-    const bool sealed = kv::is_sealed(kv_.format);
-    kv_.k_sink_ptrs.assign(nf, nullptr);
-    kv_.v_sink_ptrs.assign(nf, nullptr);
-    kv_.k_win_ptrs.assign(nf, nullptr);
-    kv_.v_win_ptrs.assign(nf, nullptr);
-    if (sealed && nf > 0) {
-        const std::size_t sink_b = math::align_up(kv::seal_sink_visit_bytes(model_), k_align);
-        const std::size_t win_b = math::align_up(kv::seal_win_visit_bytes(model_), k_align);
-        kv_.sink_slot_stride_bytes = sink_b;
-        kv_.win_slot_stride_bytes = win_b;
-        const std::size_t slots_u = static_cast<std::size_t>(total_slots_);
-        Bump sb = Bump::measure();
-        std::vector<std::size_t> ks_off(nf), vs_off(nf), kw_off(nf), vw_off(nf);
-        for (std::size_t f = 0; f < nf; ++f) {
-            ks_off[f] = weights::bump_offset(sb, slots_u * sink_b, k_align);
-            vs_off[f] = weights::bump_offset(sb, slots_u * sink_b, k_align);
-            kw_off[f] = weights::bump_offset(sb, slots_u * win_b, k_align);
-            vw_off[f] = weights::bump_offset(sb, slots_u * win_b, k_align);
-        }
-        seal_arena_.resize(sb.used_bytes(k_align), stream);
-        CUDA_CHECK(cudaMemsetAsync(seal_arena_.data(), 0, seal_arena_.capacity_bytes(), stream));
-        auto* base = static_cast<std::byte*>(seal_arena_.data());
-        for (std::size_t f = 0; f < nf; ++f) {
-            kv_.k_sink_ptrs[f] = base + ks_off[f];
-            kv_.v_sink_ptrs[f] = base + vs_off[f];
-            kv_.k_win_ptrs[f] = base + kw_off[f];
-            kv_.v_win_ptrs[f] = base + vw_off[f];
-        }
-    } else {
-        seal_arena_ = cuda::Arena{};
-        kv_.sink_slot_stride_bytes = 0;
-        kv_.win_slot_stride_bytes = 0;
-    }
+    const int max_verify_rows = std::clamp(
+        std::max({cfg.max_spec_verify_rows, cfg.max_slots, k_max_decode_m}), k_max_decode_m,
+        k_max_step_rows);
+    fitted_spec_verify_rows_ = max_verify_rows;
+    batch_logits_rows_ = static_cast<int>(step_row_bucket_for(max_verify_rows));
+
+    seal_kv_stash_.assign(nf, nullptr);
+    kv_.init_seal_buffers(total_slots_, model_.kv_heads, model_.head_dim, batch_logits_rows_,
+                          seal_arena_, seal_stash_arena_, seal_kv_stash_, stream);
 
     const auto ng = static_cast<std::size_t>(num_gdn_);
     const std::size_t conv_stride = math::align_up(gdn_conv_elems(model_), std::size_t{64});
@@ -552,12 +566,6 @@ void Model::init_batch_pool(const mem::PoolConfig& cfg) {
             aux_stream_ ? aux_stream_.get() : nullptr);
     }
 
-    const int max_verify_rows = std::clamp(
-        std::max({cfg.max_spec_verify_rows, cfg.max_slots, k_max_decode_m}), k_max_decode_m,
-        k_max_step_rows);
-    fitted_spec_verify_rows_ = max_verify_rows;
-    batch_logits_rows_ = static_cast<int>(step_row_bucket_for(max_verify_rows));
-
     const FixedArenaLayout fl =
         plan_fixed_arena(model_, cfg_.facts, cfg_.profile.precision.paths, weights_->embed_on_host,
                          batch_logits_rows_, cfg.max_slots, reserved_pages, true, sizeof(StepInDev),
@@ -595,25 +603,12 @@ void Model::init_batch_pool(const mem::PoolConfig& cfg) {
     step_io_.allocate(false, "qwen35: StepIn/StepOut fell back to pageable host memory");
 
     drain_prefill_tok_ring();
-    host_prefill_tokens_ = {nullptr, nullptr};
-    prefill_tok_cap_ = 0;
     rope_pos_delta_.fill(0);
 
     const int tok_cap = std::max(64, kv_.max_ctx > 0
                                          ? std::min(cfg_.profile.prefill_chunk_tokens, kv_.max_ctx)
                                          : cfg_.profile.prefill_chunk_tokens);
-    const std::size_t slot_bytes =
-        math::align_up(static_cast<std::size_t>(tok_cap) * sizeof(int32_t), k_align);
-    if (auto p = cuda::try_pin(2u * slot_bytes)) {
-        prefill_tok_pinned_ = std::move(*p);
-        auto* tok_base = prefill_tok_pinned_.data();
-        host_prefill_tokens_[0] = reinterpret_cast<int32_t*>(tok_base);
-        host_prefill_tokens_[1] = reinterpret_cast<int32_t*>(tok_base + slot_bytes);
-        prefill_tok_cap_ = tok_cap;
-    } else {
-        prefill_tok_pinned_.reset();
-        perf::state().note("unpinned_host", "qwen35: prefill token staging fell back to pageable");
-    }
+    prefill_tok_ring_.init(tok_cap, "qwen35: prefill token staging fell back to pageable");
 
     const std::size_t sp_trees_b = math::align_up(
         static_cast<std::size_t>(nn::k_max_active_slots) * sizeof(kernels::TreeSpec), k_align);
@@ -645,12 +640,33 @@ void Model::init_batch_pool(const mem::PoolConfig& cfg) {
     if (num_taps_ > 0) ensure_taps_capacity(batch_logits_rows_, num_taps_);
     allocate_scratch();
     batch_pool_initialized_ = true;
+    sync_model_info();
     cuda::sync_setup(stream);
 }
 
-int Model::grow_kv_pages(int target_pages, int min_target_pages) {
-    if (!batch_pool_initialized_ || !kv_vmm_) return kv_.mapped_pages;
-    return kv_.grow_pages(target_pages, min_target_pages, elastic_kv_args(true)).mapped_pages;
+int Model::resize_kv(const KvResizeRequest& req) {
+    switch (req.mode) {
+        case KvResizeMode::grow: {
+            if (!batch_pool_initialized_ || !kv_vmm_) return kv_.mapped_pages;
+            const int mapped =
+                kv_.grow_pages(req.target, req.min_or_tail, elastic_kv_args(true)).mapped_pages;
+            sync_model_info();
+            return mapped;
+        }
+        case KvResizeMode::shrink: {
+            if (!batch_pool_initialized_ || !kv_vmm_) return kv_.mapped_pages;
+            const int mapped =
+                kv_.shrink_pages(req.target, req.release_to_driver, elastic_kv_args(true))
+                    .mapped_pages;
+            sync_model_info();
+            return mapped;
+        }
+        case KvResizeMode::clamp_ctx:
+            kv_.clamp_max_ctx(req.target, req.min_or_tail);
+            sync_model_info();
+            return kv_.mapped_pages;
+    }
+    return kv_.mapped_pages;
 }
 
 void Model::ensure_unpaged_kv_pages(int needed_tokens) {
@@ -667,16 +683,7 @@ void Model::recover() {
     }
 }
 
-int Model::shrink_kv_pages(int target_pages, bool release_to_driver) {
-    if (!batch_pool_initialized_ || !kv_vmm_) return kv_.mapped_pages;
-    return kv_.shrink_pages(target_pages, release_to_driver, elastic_kv_args(true)).mapped_pages;
-}
-
-void Model::clamp_max_ctx_tokens(int new_max_ctx_tokens, int checkpoint_tail_pages) {
-    kv_.clamp_max_ctx(new_max_ctx_tokens, checkpoint_tail_pages);
-}
-
-void Model::reset_state() {
+void Model::reset_all_state() {
     Stream stream = stream_.get();
     flush_pending_gdn_if_needed(stream);
     if (weights_ != nullptr && weights_->spill_moe != nullptr) {
@@ -699,8 +706,8 @@ void Model::reset_state() {
 }
 
 void Model::reset_slot(int32_t slot_id) {
-    if (!batch_pool_initialized_) {
-        reset_state();
+    if (slot_id == k_all_slots || !batch_pool_initialized_) {
+        reset_all_state();
         return;
     }
     SEPPIA_CHECK(slot_id >= 0 && slot_id < slots_.max_slots,
@@ -714,15 +721,19 @@ void Model::reset_slot(int32_t slot_id) {
     sampler_.reset_slot(slot_id, stream);
 }
 
-void Model::set_slot_pages(int32_t slot_id, std::span<const int32_t> page_ids) {
-    SEPPIA_CHECK(batch_pool_initialized_, "qwen35::set_slot_pages: pool not initialized");
-    slots_.set_slot_pages(slot_id, page_ids, stream_.get());
+void Model::update_kv_pages(const KvPageOp& op) {
+    if (op.kind == KvPageOpKind::invalidate) {
+        kv_.invalidate_kv_pages(op.pages, stream_.get());
+        return;
+    }
+    SEPPIA_CHECK(batch_pool_initialized_, "qwen35::update_kv_pages: pool not initialized");
+    models::apply_paged_kv_op(kv_, slots_, stream_.get(), op);
 }
 
 void Model::set_slot_modifiers(int32_t slot_id, const Sampling& sampling,
                                std::span<const int32_t> history_tokens) {
     if (!batch_pool_initialized_) return;
-    models::set_slot_modifiers(sampler_, slot_id, sampling, history_tokens, stream_.get());
+    sampler_.set_slot_modifiers(slot_id, sampling, history_tokens, stream_.get());
 }
 
 void Model::copy_slot(nn::SlotRef dst, nn::SlotRef src) {
@@ -763,24 +774,16 @@ void Model::copy_slot(nn::SlotRef dst, nn::SlotRef src) {
     }
 }
 
-void Model::copy_kv_pages(std::span<const int32_t> dst_pages, std::span<const int32_t> src_pages) {
-    SEPPIA_CHECK(batch_pool_initialized_, "qwen35::copy_kv_pages: pool not initialized");
-    kv_.copy_kv_pages(dst_pages, src_pages, stream_.get());
-}
-
-void Model::prepare_transfer(Stream stream, std::optional<nn::SlotRef>) {
-    flush_pending_gdn_if_needed(stream);
-}
-
 bool Model::describe_state_bundle(std::span<const int32_t> page_ids,
-                                  std::optional<nn::SlotRef> state_slot,
-                                  StateBundle& out_bundle) const {
+                                  std::optional<nn::SlotRef> state_slot, StateBundle& out_bundle,
+                                  Stream prepare_stream) {
+    if (prepare_stream != nullptr) flush_pending_gdn_if_needed(prepare_stream);
     out_bundle = StateBundle{};
     SEPPIA_CHECK(batch_pool_initialized_, "qwen35::describe_state_bundle: pool not initialized");
     const std::optional<int> phys_slot =
         state_slot.has_value() ? std::optional<int>{slots_.resolve_phys_slot(*state_slot)}
                                : std::nullopt;
-    cuda::PackPlan& plan = out_bundle.vram_segments;
+    core::PackPlan& plan = out_bundle.vram_segments;
     plan.segments.reserve(static_cast<std::size_t>(num_full_) * 3u +
                           static_cast<std::size_t>(num_gdn_) * 2u + 32u);
     kv_.describe_kv_segments(page_ids, phys_slot, plan);
@@ -815,27 +818,28 @@ bool Model::describe_state_bundle(std::span<const int32_t> page_ids,
     return !out_bundle.empty();
 }
 
-void Model::finalize_unpack(Stream stream, std::optional<nn::SlotRef> state_slot) {
-    if (!state_slot.has_value() || num_gdn_ <= 0) return;
-    const int phys = slots_.resolve_phys_slot(*state_slot);
-    const auto src_bank = static_cast<std::size_t>(pending_gdn_.cur_bank() & 1);
-    const auto dst_bank = src_bank ^ 1u;
-    const std::size_t conv_b = gdn_conv_elems(model_) * sizeof(float);
-    const std::size_t slot_off = static_cast<std::size_t>(phys) * gdn_conv_slot_stride_elems_;
-    std::vector<core::Copy> ops;
-    ops.reserve(static_cast<std::size_t>(num_gdn_));
-    for (int g = 0; g < num_gdn_; ++g) {
-        const auto gi = static_cast<std::size_t>(g);
-        ops.push_back(core::Copy{
-            gdn_conv_[dst_bank][gi] + slot_off,
-            gdn_conv_[src_bank][gi] + slot_off,
-            conv_b,
-        });
+bool Model::restore_slot_state(nn::SlotRef state_slot, std::span<const int32_t> metadata,
+                               Stream unpack_stream) {
+    if (unpack_stream != nullptr) {
+        if (num_gdn_ <= 0) return true;
+        const int phys = slots_.resolve_phys_slot(state_slot);
+        const auto src_bank = static_cast<std::size_t>(pending_gdn_.cur_bank() & 1);
+        const auto dst_bank = src_bank ^ 1u;
+        const std::size_t conv_b = gdn_conv_elems(model_) * sizeof(float);
+        const std::size_t slot_off = static_cast<std::size_t>(phys) * gdn_conv_slot_stride_elems_;
+        std::vector<core::Copy> ops;
+        ops.reserve(static_cast<std::size_t>(num_gdn_));
+        for (int g = 0; g < num_gdn_; ++g) {
+            const auto gi = static_cast<std::size_t>(g);
+            ops.push_back(core::Copy{
+                gdn_conv_[dst_bank][gi] + slot_off,
+                gdn_conv_[src_bank][gi] + slot_off,
+                conv_b,
+            });
+        }
+        dma_batch_.copy_async(ops, unpack_stream);
+        return true;
     }
-    dma_batch_.copy_async(ops, stream);
-}
-
-bool Model::apply_slot_metadata(nn::SlotRef state_slot, std::span<const int32_t> metadata) {
     if (!batch_pool_initialized_) return false;
     const int phys = try_resolve_phys_slot(slots_, state_slot);
     if (phys < 0) return false;
@@ -852,26 +856,6 @@ bool Model::apply_slot_metadata(nn::SlotRef state_slot, std::span<const int32_t>
     if (delta > 0 || delta < -max_ctx) return false;
     rope_pos_delta_[static_cast<std::size_t>(phys)] = delta;
     return true;
-}
-
-bool Model::sleep_to_ram(std::size_t ram_floor_bytes) {
-    if (weights_ == nullptr) return false;
-    Stream stream = stream_.get();
-    flush_pending_gdn_if_needed(stream);
-    clear_caches();
-    cuda::sync_setup(stream);
-    return weights_->heap.park_to_host(stream, ram_floor_bytes);
-}
-
-bool Model::wake_from_ram() {
-    if (weights_ == nullptr) return false;
-    return models::wake_heap_from_ram(weights_->heap, stream_.get());
-}
-
-KvMemoryStats Model::kv_memory_stats() const noexcept {
-    if (!batch_pool_initialized_) return {};
-    const std::size_t arena_b = kv_vmm_ ? 0u : kv_arena_.capacity_bytes();
-    return kv_.kv_memory_stats(arena_b, arena_b);
 }
 
 std::size_t Model::vision_encode_scratch_bytes(std::span<const PromptImage> images) const {

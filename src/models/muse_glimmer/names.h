@@ -85,9 +85,6 @@ std::unordered_map<std::string, std::string> build_safetensors_key_map(
 
 std::string gguf_block_key(int layer_idx, std::string_view suffix);
 
-bool can_fuse_parts(const weights::checkpoint::Bundle& bundle, std::span<const std::string> names,
-                    bool check_input_scale);
-
 struct WeightNames {
     bool gguf = false;
     bool has_vision = false;

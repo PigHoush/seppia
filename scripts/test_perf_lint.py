@@ -2287,7 +2287,7 @@ def test_c1a_family_collapse_rules() -> None:
         assert any(f.rule == "spill-window-unguarded" for f in perf_lint.scan_file(p2_bad, root=root))
         p2_ok = write_case(
             root,
-            "src/models/common/step_graph.cpp",
+            "src/models/common/step.cpp",
             "void f(SpillMoe* spill_moe, Stream s) { spill_moe->begin_window(s); spill_moe->after_graph_launch(s); }\n",
         )
         assert not any(f.rule == "spill-window-unguarded" for f in perf_lint.scan_file(p2_ok, root=root))
@@ -2339,7 +2339,7 @@ def test_c1a_family_collapse_rules() -> None:
         assert any(f.rule == "graph-live-capture-post-seal" for f in perf_lint.scan_file(p5_bad, root=root))
         p5_ok = write_case(
             root,
-            "src/models/common/step_graph.h",
+            "src/models/common/step.h",
             "void warm() { cache.prepare(0, [&] {}); }\n",
         )
         assert not any(f.rule == "graph-live-capture-post-seal" for f in perf_lint.scan_file(p5_ok, root=root))

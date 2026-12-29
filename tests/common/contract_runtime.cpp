@@ -45,12 +45,30 @@ ContractRuntime::ContractRuntime(const ContractConfig& cfg) : opt_(cfg) {
     cfg_ = ModelConfig::inkling2_mini();
     const int page_toks = std::max(1, (cfg.max_ctx_tokens + 65535) / 65536);
     const int max_pages = std::max(64, (cfg.max_ctx_tokens + page_toks - 1) / page_toks + 64);
-    spec_.page_tokens = page_toks;
-    spec_.min_prefix_align_tokens = page_toks;
-    spec_.max_slots = std::max(1, std::max(cfg.max_batch_slots, cfg.max_batch));
-    spec_.max_kv_pages = max_pages;
-    spec_.mapped_kv_pages = max_pages;
-    spec_.checkpoint_slots = 4;
+    info_.config = &cfg_;
+    info_.facts = facts_;
+    info_.paths = paths_;
+    info_.edit_plan = &edit_;
+    info_.resolved_policy = &policy_;
+    info_.model_hash = 0xC0472AC7ULL;
+    info_.family_name = "contract";
+    info_.default_model_id = opt_.model_id;
+    info_.caps.has_runtime = true;
+    info_.caps.supports_logprobs = true;
+    info_.vocab_size = cfg_.vocab_size;
+    info_.logits_row_stride = cfg_.vocab_size;
+    info_.max_ctx_tokens = opt_.max_ctx_tokens;
+    info_.kv_format = kv::Format::k8v4;
+    info_.has_vision = opt_.has_vision;
+    info_.vision_grid = opt_.vision_grid;
+    info_.supports_sliced_vision = opt_.supports_sliced_vision;
+    info_.verify_widths = widths_;
+    info_.batch_spec.page_tokens = page_toks;
+    info_.batch_spec.min_prefix_align_tokens = page_toks;
+    info_.batch_spec.max_slots = std::max(1, std::max(cfg.max_batch_slots, cfg.max_batch));
+    info_.batch_spec.max_kv_pages = max_pages;
+    info_.batch_spec.mapped_kv_pages = max_pages;
+    info_.batch_spec.checkpoint_slots = 4;
 }
 
 ContractRuntime::CancelScope::CancelScope(ContractRuntime& rt, CancelToken c)
@@ -82,12 +100,22 @@ void ContractRuntime::remove_cancel(uint64_t id) noexcept {
 }
 
 void ContractRuntime::stop_waits() noexcept { stopping_.store(true, std::memory_order_release); delay_cv_.notify_all(); }
-int ContractRuntime::grow_kv_pages(int target, int /*min_target_pages*/) {
-    return (spec_.mapped_kv_pages =
-                std::min(spec_.max_kv_pages, std::max(spec_.mapped_kv_pages, target)));
-}
-int ContractRuntime::shrink_kv_pages(int target, bool /*release_to_driver*/) {
-    return (spec_.mapped_kv_pages = std::max(0, std::min(spec_.mapped_kv_pages, target)));
+int ContractRuntime::resize_kv(const models::KvResizeRequest& req) {
+    auto& spec = info_.batch_spec;
+    if (req.mode == models::KvResizeMode::grow) {
+        spec.mapped_kv_pages = std::min(spec.max_kv_pages, std::max(spec.mapped_kv_pages, req.target));
+    } else if (req.mode == models::KvResizeMode::shrink) {
+        spec.mapped_kv_pages = std::max(0, std::min(spec.mapped_kv_pages, req.target));
+    } else if (req.mode == models::KvResizeMode::clamp_ctx) {
+        opt_.max_ctx_tokens = std::max(1, std::min(opt_.max_ctx_tokens, req.target));
+        info_.max_ctx_tokens = opt_.max_ctx_tokens;
+        const int pt = std::max(1, spec.page_tokens);
+        const int new_max_pages =
+            std::max(1, (opt_.max_ctx_tokens + pt - 1) / pt + std::max(0, req.min_or_tail));
+        if (spec.max_kv_pages > new_max_pages) spec.max_kv_pages = new_max_pages;
+        if (spec.mapped_kv_pages > spec.max_kv_pages) spec.mapped_kv_pages = spec.max_kv_pages;
+    }
+    return spec.mapped_kv_pages;
 }
 
 bool ContractRuntime::wait_cancellable(double delay_s, CancelToken cancel) {
@@ -122,12 +150,15 @@ nn::SlotSample ContractRuntime::make_sample(const nn::SlotSampling& s) {
     return out;
 }
 
-models::PrefillOut ContractRuntime::prefill(const models::PrefillRequest& req, spec::Drafter*) {
+void ContractRuntime::prefill(std::span<const models::PrefillRequest> reqs,
+                              std::span<models::PrefillOut> out, spec::Drafter*) {
     in_prefill_.store(true, std::memory_order_release);
     struct ClearGuard { std::atomic<bool>& f; ~ClearGuard() noexcept { f.store(false, std::memory_order_release); } } g{in_prefill_};
-    if (opt_.on_prefill_start) opt_.on_prefill_start();
-    const bool ok = wait_cancellable(opt_.prefill_delay_s, req.cancel);
-    return models::PrefillOut{&dummy_logit_, ok ? static_cast<int>(req.tokens.size()) : 0, !ok};
+    for (std::size_t i = 0; i < reqs.size(); ++i) {
+        if (opt_.on_prefill_start) opt_.on_prefill_start();
+        const bool ok = wait_cancellable(opt_.prefill_delay_s, reqs[i].cancel);
+        out[i] = models::PrefillOut{&dummy_logit_, ok ? static_cast<int>(reqs[i].tokens.size()) : 0, !ok};
+    }
 }
 
 bool ContractRuntime::wait_decode_delay() {
@@ -153,9 +184,9 @@ bool ContractRuntime::wait_decode_delay() {
     return !stopping_.load(std::memory_order_acquire) && !any_cancel();
 }
 
-nn::SlotSample ContractRuntime::sample_slot_logits(int32_t, const nn::SlotSampling& s, const uint32_t*, int) {
+nn::SlotSample ContractRuntime::sample_logits(const models::SampleRequest& req) {
     (void)wait_decode_delay();
-    return make_sample(s);
+    return make_sample(req.sampling);
 }
 
 nn::BatchOut ContractRuntime::step_batch(const nn::BatchRequest& req) {

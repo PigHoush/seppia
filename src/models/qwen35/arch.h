@@ -121,24 +121,6 @@ constexpr std::size_t gdn_state_bytes(const ModelConfig& cfg) noexcept {
            (gdn_conv_elems(cfg) + gdn_rec_elems(cfg)) * sizeof(float);
 }
 
-constexpr bool fits_moe_decode_cache(bool cache_active, int live_slots, int fetch_scratch_slots,
-                                     int experts, int tokens, int top_k) noexcept {
-    if (!cache_active || live_slots >= experts) return true;
-    return static_cast<int64_t>(tokens) * top_k <=
-           static_cast<int64_t>(live_slots) + fetch_scratch_slots;
-}
-
-constexpr bool use_prefill_moe_path(bool is_prefill, int tokens, int decode_limit,
-                                    bool cache_active, int live_slots, int fetch_scratch_slots,
-                                    int experts, int top_k,
-                                    bool allow_chunked_decode = false) noexcept {
-    const bool fits = fits_moe_decode_cache(cache_active, live_slots, fetch_scratch_slots, experts,
-                                            tokens, top_k);
-    if (is_prefill || !fits) return true;
-    if (allow_chunked_decode && tokens <= 64) return false;
-    return tokens > decode_limit;
-}
-
 struct FixedArenaLayout {
     kernels::dense::WorkspaceBytes router_ws{};
     kernels::moe::WorkspaceBytes moe_ws{};

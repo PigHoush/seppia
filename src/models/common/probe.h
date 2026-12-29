@@ -25,6 +25,16 @@ inline int json_int(const nlohmann::json& j, const char* key, int fallback) noex
     return it->get<int>();
 }
 
+inline int json_int_or_first(const nlohmann::json& j, const char* key, int fallback) noexcept {
+    const auto it = j.find(key);
+    if (it == j.end()) return fallback;
+    if (it->is_number_integer()) return it->get<int>();
+    if (it->is_array() && !it->empty() && (*it)[0].is_number_integer()) {
+        return (*it)[0].get<int>();
+    }
+    return fallback;
+}
+
 inline float json_float(const nlohmann::json& j, const char* key, float fallback) noexcept {
     const auto it = j.find(key);
     if (it == j.end() || !it->is_number()) return fallback;

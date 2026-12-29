@@ -115,6 +115,60 @@ Model::Model(const RuntimeConfig& cfg, weights::edit::Plan edit_plan)
     perf::state().sliding_l2_split().hit(false, "whole chunk", false);
 
     cuda::sync_setup(stream_.get());
+
+    kv_pool_ = &state_->kv;
+    kv_resident_ = &state_->kv.resident;
+    slot_sampler_ = &sampler_;
+    weight_heap_ = weights_ ? &weights_->heap : nullptr;
+
+    info_.config = &cfg_.model;
+    info_.facts = cfg_.facts;
+    info_.paths = cfg_.profile.precision.paths;
+    info_.stream = stream_.get();
+    info_.edit_plan = &edit_plan_;
+    info_.resolved_policy = &resolved_policy_;
+    info_.model_hash = model_hash_;
+    info_.family_name = "inkling2";
+    info_.default_model_id = "inkling-2-mini";
+    info_.caps = family().caps;
+    info_.vocab_size = arch_.vocab_unpadded;
+    info_.logits_row_stride = arch_.logits_stride;
+    info_.kv_format = state_->kv.format;
+    info_.kv_page_tokens = k_page_tokens;
+    info_.has_vision = (vision_ != nullptr);
+    info_.vision_grid = vision::GridSpec{
+        .tile_px = vision_ ? vision_->tile_px() : VisionArch::production().tile_px(),
+    };
+    info_.verify_widths = verify_widths_;
+    info_.shared_weights = spec::SharedWeights{
+        .embed = weights_ ? weights_->embed : weights::Dense{},
+        .embed_norm_dev = weights_ ? weights_->embed_norm : nullptr,
+        .unembed = weights_ ? weights_->unembed : weights::Dense{},
+        .valid_vocab_size = arch_.vocab_unpadded,
+        .image_placeholder_token_id = arch_.image_placeholder_token_id,
+        .q8_workspace_dev = state_ ? state_->q8_workspace.data() : nullptr,
+        .q8_workspace_bytes = state_ ? state_->q8_workspace.bytes() : 0,
+    };
+    sync_model_info();
+}
+
+void Model::sync_model_info() noexcept {
+    info_.max_ctx_tokens = cfg_.max_ctx_tokens;
+    info_.pruned_unembed_active = pruned_head_.ready;
+    info_.has_drafter = (drafter_ != nullptr);
+    info_.kv_resident_active = state_ != nullptr && state_->kv.resident.is_active();
+    info_.batch_spec = build_batch_spec();
+    info_.kv_bytes_per_page = info_.batch_spec.kv_page_bytes;
+    if (scratch_ && state_) {
+        register_working_arenas(
+            {&scratch_->arena, &state_->batch_scratch_arena, &state_->batch_spec_arena});
+    } else {
+        register_working_arenas({});
+    }
+    set_effective_prefill_chunk_tokens(
+        scratch_ ? scratch_->max_prefill_chunk
+                 : resolve_prefill_chunk_tokens(cfg_.profile.prefill_chunk_tokens, arch_.window));
+    set_kv_memory_stats(state_ ? state_->kv.kv_memory_stats() : KvMemoryStats{});
 }
 
 Model::~Model() {
@@ -188,39 +242,18 @@ nn::StepKey Model::make_step_key(std::uint8_t step_kind, nn::HeadSamplePath head
     };
 }
 
-bool Model::has_width(int m) const noexcept {
-    const int slot = width_slot(m);
-    return slot >= 0 && width_enabled_[static_cast<std::size_t>(slot)];
-}
-
 std::size_t Model::vision_encode_scratch_bytes(std::span<const PromptImage> images) const {
     return vision::measure_vision_request(images, vision_.get());
 }
 
-spec::SharedWeights Model::shared_drafter_weights() const noexcept {
-    spec::SharedWeights sw{};
-    if (weights_ != nullptr) {
-        sw.embed = weights_->embed;
-        sw.embed_norm_dev = weights_->embed_norm;
-        sw.unembed = weights_->unembed;
-        sw.valid_vocab_size = arch_.vocab_unpadded;
-        sw.image_placeholder_token_id = arch_.image_placeholder_token_id;
-    }
-    if (state_ != nullptr) {
-        sw.q8_workspace_dev = state_->q8_workspace.data();
-        sw.q8_workspace_bytes = state_->q8_workspace.bytes();
-    }
-    return sw;
-}
-
 std::unique_ptr<spec::Drafter> Model::make_native_drafter(spec::Kind kind,
-                                                           const spec::Settings& settings,
-                                                           int max_ctx_tokens) {
-    const spec::SharedWeights sw = shared_drafter_weights();
+                                                          const spec::Settings& settings,
+                                                          int max_ctx_tokens) {
+    const spec::SharedWeights sw = shared_weights();
     if (sw.embed.data == nullptr) return nullptr;
     return make_inkling2_drafter(kind, settings, cfg_.facts, cfg_.use_cuda_graphs,
-                                        cfg_.model_path, sw, max_ctx_tokens, stream_.get(),
-                                        cfg_.vram_floor_bytes, arch_);
+                                 cfg_.model_path, sw, max_ctx_tokens, stream_.get(),
+                                 cfg_.vram_floor_bytes, arch_);
 }
 
 seppia::kernels::head::pruned::Handle Model::pruned_unembed() const noexcept {
@@ -232,6 +265,7 @@ void Model::bind_drafter(spec::Drafter* drafter) {
     if (state_ != nullptr && state_->kv.mapped_ctx > 0) {
         bind_single_stream(cfg_.max_ctx_tokens, state_->kv.mapped_ctx);
     }
+    sync_model_info();
 }
 
 void Model::invalidate_kv_graphs() {
@@ -247,32 +281,12 @@ void Model::invalidate_kv_graphs() {
     step_graphs_.clear(stream_.get());
 }
 
-bool Model::can_sleep_to_ram() const noexcept {
-    return weights_ != nullptr && weights_->heap.can_park_to_host();
-}
-
-bool Model::sleep_to_ram(std::size_t ram_floor_bytes) {
-    if (weights_ == nullptr || !weights_->heap.can_park_to_host()) return false;
-    clear_caches();
-    return weights_->heap.park_to_host(stream_.get(), ram_floor_bytes);
-}
-
-bool Model::wake_from_ram() {
-    if (weights_ == nullptr) return false;
-    return weights_->heap.restore_from_host(stream_.get());
-}
-
-void Model::clear_caches() {
+void Model::clear_caches(bool graphs_only) {
     invalidate_kv_graphs();
+    if (graphs_only) return;
     if (drafter_) drafter_->clear_caches();
     wide_.dev_buf.reset();
     wide_.initialized = false;
-}
-
-void Model::clamp_max_ctx_tokens(int new_max_ctx_tokens, int checkpoint_tail_pages) {
-    if (!state_ || new_max_ctx_tokens <= 0) return;
-    state_->kv.clamp_max_ctx(new_max_ctx_tokens, checkpoint_tail_pages);
-    cfg_.max_ctx_tokens = std::min(cfg_.max_ctx_tokens, state_->kv.max_ctx);
 }
 
 void Model::bind_single_stream(int reserved_ctx_tokens, int initial_mapped_ctx_tokens) {
@@ -300,6 +314,7 @@ void Model::bind_single_stream(int reserved_ctx_tokens, int initial_mapped_ctx_t
         if (cfg_.enable_spec) perf::state().spec_graph().hit(false, "disabled by config", false);
     }
     cuda::sync_setup(stream_.get());
+    sync_model_info();
 }
 
 void Model::prepare_single_stream_graphs() {
@@ -345,7 +360,7 @@ void Model::prepare_single_stream_graphs() {
                                       (record_taps ? k_step_flag_record_taps : 0u));
         const nn::StepKey dense_key =
             make_step_key(k_step_solo_decode, nn::HeadSamplePath::dense_logits, 1, m, base_flags);
-        (void)nn::prepare_graph(step_graphs_, dense_key, stream_.get(), [&] {
+        (void)cuda::prepare_graph(step_graphs_, dense_key, stream_.get(), [&] {
             nn::Ctx c = nn::Ctx::over(scratch_->decode_base, scratch_->decode_bytes, stream_.get(),
                                       {}, {state_->q8_workspace.data(), state_->q8_workspace.bytes()});
             forward_step(c, dense_key);
@@ -356,7 +371,7 @@ void Model::prepare_single_stream_graphs() {
                 static_cast<std::uint8_t>(record_taps ? k_step_flag_record_taps : 0u);
             const nn::StepKey greedy_key =
                 make_step_key(k_step_solo_decode, nn::HeadSamplePath::pruned_argmax, 1, 1, g_flags);
-            (void)nn::prepare_graph(step_graphs_, greedy_key, stream_.get(), [&] {
+            (void)cuda::prepare_graph(step_graphs_, greedy_key, stream_.get(), [&] {
                 nn::Ctx c = nn::Ctx::over(
                     scratch_->decode_base, scratch_->decode_bytes, stream_.get(), {},
                     {state_->q8_workspace.data(), state_->q8_workspace.bytes()});
@@ -495,7 +510,7 @@ void Model::prepare_single_stream_graphs() {
                     make_step_key(k_step_dflash_tree, hp, 1, k_inkling2_max_tree_nodes, tflags, 0);
                 ctrl::set_step_inputs(zero_toks.data(), 1, 0, scratch_->token_dev,
                                       scratch_->pos_dev, stream_.get());
-                (void)nn::prepare_graph(step_graphs_, tree_key, stream_.get(), [&] {
+                (void)cuda::prepare_graph(step_graphs_, tree_key, stream_.get(), [&] {
                     nn::Ctx c = nn::Ctx::over(
                         scratch_->decode_base, scratch_->decode_bytes, stream_.get(), {},
                         {state_->q8_workspace.data(), state_->q8_workspace.bytes()});
@@ -513,7 +528,7 @@ void Model::prepare_single_stream_graphs() {
     cuda::sync_setup(stream_.get());
 }
 
-void Model::reset_state() {
+void Model::reset_all_state() {
     state_->reset(stream_.get());
     scratch_->reset_counters(stream_.get());
 }
@@ -523,10 +538,6 @@ void Model::set_inputs(std::span<const int32_t> tokens, int position) {
     SEPPIA_CHECK(has_width(m), "inkling2::Model::set_inputs: width not enabled");
     ctrl::set_step_inputs(tokens.data(), m, position, scratch_->token_dev, scratch_->pos_dev,
                           stream_.get());
-}
-
-void Model::copy_logits_to_host(const float* logits_dev, std::span<float> out_host) const {
-    models::copy_logits_to_host(logits_dev, out_host, arch_.vocab_unpadded, stream_.get());
 }
 
 void Model::init_segments() {

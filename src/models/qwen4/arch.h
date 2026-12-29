@@ -1,7 +1,7 @@
 #pragma once
 
 #include "core/math.h"
-#include "nn/step_key.h"
+#include "nn/batch.h"
 #include "models/qwen4/kernels/ple_tree.h"
 #include "kernels/attn/gqa_qsa.h"
 #include "seppia/gpu_facts.h"

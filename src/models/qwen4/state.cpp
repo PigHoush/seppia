@@ -61,7 +61,7 @@ std::size_t Model::measure_spec_verify_row_bytes() const noexcept {
            nn::SlotSampler::per_verify_row_bytes(model_.vocab_size);
 }
 
-nn::BatchSpec Model::batch_spec() const noexcept {
+nn::BatchSpec Model::build_batch_spec() const noexcept {
     nn::BatchSpec s{};
     const bool has_rec =
         state_->num_gdn > 0 || state_->has_ple || kv::is_sealed(state_->kv.format);
@@ -551,23 +551,50 @@ void Model::init_batch_pool(const mem::PoolConfig& cfg) {
     allocate_scratch();
     resize_mtp_drafter_ctx(drafter_, total_ctx);
     state_->batch_pool_initialized = true;
+    sync_model_info();
 }
 
-int Model::grow_kv_pages(int target_pages, int min_target_pages) {
-    sync_pending_draft_prompt();
-    std::array<Stream, 2> aux{};
-    return state_->kv.grow_pages(target_pages, min_target_pages, make_elastic_kv_args(aux))
-        .mapped_pages;
-}
-
-int Model::shrink_kv_pages(int target_pages, bool release_to_driver) {
-    sync_pending_draft_prompt();
-    std::array<Stream, 2> aux{};
-    return state_->kv.shrink_pages(target_pages, release_to_driver, make_elastic_kv_args(aux))
-        .mapped_pages;
+int Model::resize_kv(const KvResizeRequest& req) {
+    if (!state_) return 0;
+    switch (req.mode) {
+        case KvResizeMode::grow: {
+            sync_pending_draft_prompt();
+            std::array<Stream, 2> aux{};
+            const int mapped =
+                state_->kv.grow_pages(req.target, req.min_or_tail, make_elastic_kv_args(aux))
+                    .mapped_pages;
+            sync_model_info();
+            return mapped;
+        }
+        case KvResizeMode::shrink: {
+            sync_pending_draft_prompt();
+            std::array<Stream, 2> aux{};
+            const int mapped =
+                state_->kv
+                    .shrink_pages(req.target, req.release_to_driver, make_elastic_kv_args(aux))
+                    .mapped_pages;
+            sync_model_info();
+            return mapped;
+        }
+        case KvResizeMode::clamp_ctx:
+            if (req.target > 0) {
+                state_->kv.clamp_max_ctx(req.target, req.min_or_tail);
+                const int ratio = model_.indexer_compress_ratio > 0 ? model_.indexer_compress_ratio
+                                                                    : k_idx_compress;
+                state_->max_qsa_blocks =
+                    math::ceil_div(state_->kv.max_pages * state_->kv.page_tokens, ratio);
+                sync_model_info();
+            }
+            return state_->kv.mapped_pages;
+    }
+    return state_->kv.mapped_pages;
 }
 
 void Model::reset_slot(int32_t slot_id) {
+    if (slot_id == k_all_slots) {
+        reset_all_state();
+        return;
+    }
     SEPPIA_CHECK(slot_id >= 0 && slot_id < state_->slots.max_slots,
                  "qwen4::reset_slot: invalid slot");
     sync_pending_draft_prompt();
@@ -608,13 +635,14 @@ void Model::reset_slot(int32_t slot_id) {
     if (sampler_.is_initialized()) sampler_.reset_slot(slot_id, s);
 }
 
-void Model::set_slot_pages(int32_t slot_id, std::span<const int32_t> page_ids) {
-    state_->slots.set_slot_pages(slot_id, page_ids, stream_.get());
+void Model::update_kv_pages(const KvPageOp& op) {
+    if (!state_) return;
+    models::apply_paged_kv_op(state_->kv, state_->slots, stream_.get(), op);
 }
 
 void Model::set_slot_modifiers(int32_t slot_id, const Sampling& sampling,
                                std::span<const int32_t> history_tokens) {
-    models::set_slot_modifiers(sampler_, slot_id, sampling, history_tokens, stream_.get());
+    sampler_.set_slot_modifiers(slot_id, sampling, history_tokens, stream_.get());
 }
 
 void Model::copy_slot(nn::SlotRef dst_ref, nn::SlotRef src_ref) {
@@ -673,34 +701,6 @@ void Model::copy_slot(nn::SlotRef dst_ref, nn::SlotRef src_ref) {
     }
 }
 
-void Model::copy_kv_pages(std::span<const int32_t> dst_pages, std::span<const int32_t> src_pages) {
-    state_->kv.copy_kv_pages(dst_pages, src_pages, stream_.get());
-}
-
-void Model::invalidate_kv_pages(std::span<const int32_t> page_ids) {
-    if (state_) state_->kv.invalidate_kv_pages(page_ids, stream_.get());
-}
-
-std::size_t Model::host_kv_pages_bytes(std::span<const int32_t> page_ids) const {
-    return state_ ? state_->kv.host_kv_pages_bytes(page_ids) : 0;
-}
-
-void Model::pack_host_kv_pages(std::span<const int32_t> page_ids, std::size_t offset_bytes,
-                               std::size_t len_bytes, std::byte* dst) const {
-    if (state_) state_->kv.pack_host_kv_pages(page_ids, offset_bytes, len_bytes, dst);
-}
-
-void Model::unpack_host_kv_pages(std::span<const int32_t> page_ids, std::size_t offset_bytes,
-                                 std::size_t len_bytes, const std::byte* src) {
-    if (state_) {
-        state_->kv.unpack_host_kv_pages(page_ids, offset_bytes, len_bytes, src, stream_.get());
-    }
-}
-
-KvResidentStats Model::kv_resident_stats() const noexcept {
-    return state_ ? state_->kv.kv_resident_stats() : KvResidentStats{};
-}
-
 void Model::recover() {
     sync_pending_draft_prompt();
     drain_ple_staging();
@@ -709,43 +709,37 @@ void Model::recover() {
     }
 }
 
-nn::SlotSample Model::sample_slot_logits(int32_t slot_id, const nn::SlotSampling& sampling,
-                                           const uint32_t* bitmask_host, int bitmask_stride_words) {
+nn::SlotSample Model::sample_logits(const SampleRequest& req) {
     sync_pending_draft_prompt();
     flush_pending_gdn_if_needed(stream_.get());
     wait_step_in_consumed();
-    return models::sample_slot_logits(sampler_, slot_id, state_->slots.max_slots,
-                                      state_->dev_batch_logits, state_->batch_logits_rows,
-                                      state_->dev_logits, model_.vocab_size, sampling, bitmask_host,
-                                      bitmask_stride_words, stream_.get());
-}
-
-nn::SlotSample Model::sample_logits_row(int32_t slot_id, const float* logits_dev,
-                                          int64_t logits_stride_elems, int row_idx,
-                                          const nn::SlotSampling& sampling,
-                                          const uint32_t* bitmask_host, int bitmask_stride_words) {
-    sync_pending_draft_prompt();
-    flush_pending_gdn_if_needed(stream_.get());
-    wait_step_in_consumed();
-    return models::sample_logits_row(sampler_, slot_id, state_->slots.max_slots, logits_dev,
-                                     state_->dev_batch_logits, logits_stride_elems,
-                                     model_.vocab_size, row_idx, sampling, bitmask_host,
-                                     bitmask_stride_words, stream_.get());
-}
-
-void Model::prepare_transfer(Stream stream, std::optional<nn::SlotRef> state_slot) {
-    if (state_slot.has_value()) {
-        flush_pending_gdn_if_needed(stream);
-    }
-    if (state_ && state_->kv.resident.is_active()) {
-        state_->kv.resident.drain_d2h_host();
-        cuda::sync_download(stream);
-    }
+    return sampler_.sample_row({
+        .slot_id = req.slot_id,
+        .max_slots = state_->slots.max_slots,
+        .logits_dev = req.row_idx >= 0 ? req.logits_dev : state_->dev_batch_logits,
+        .fallback_logits_dev =
+            req.row_idx >= 0 ? state_->dev_batch_logits : state_->dev_logits,
+        .logits_stride_elems =
+            req.logits_stride_elems > 0 ? req.logits_stride_elems : model_.vocab_size,
+        .row_idx = req.row_idx,
+        .batch_rows = state_->batch_logits_rows,
+        .sampling = req.sampling,
+        .bitmask_host = req.bitmask_host,
+        .bitmask_stride_words = req.bitmask_stride_words,
+        .stream = stream_.get(),
+    });
 }
 
 bool Model::describe_state_bundle(std::span<const int32_t> page_ids,
-                                  std::optional<nn::SlotRef> state_slot,
-                                  StateBundle& out_bundle) const {
+                                  std::optional<nn::SlotRef> state_slot, StateBundle& out_bundle,
+                                  Stream prepare_stream) {
+    if (prepare_stream != nullptr) {
+        if (state_slot.has_value()) flush_pending_gdn_if_needed(prepare_stream);
+        if (state_ && state_->kv.resident.is_active()) {
+            state_->kv.resident.drain_d2h_host();
+            cuda::sync_download(prepare_stream);
+        }
+    }
     out_bundle = StateBundle{};
     out_bundle.family_magic = k_qwen4_bundle_magic;
     out_bundle.schema_version = k_qwen4_bundle_schema_version;
@@ -754,7 +748,7 @@ bool Model::describe_state_bundle(std::span<const int32_t> page_ids,
     if (state_ == nullptr) return !out_bundle.empty();
 
     const State& st = *state_;
-    cuda::PackPlan& plan = out_bundle.vram_segments;
+    core::PackPlan& plan = out_bundle.vram_segments;
     plan.segments.reserve(static_cast<std::size_t>(st.kv.num_layers) * 4u + 64u);
     std::optional<int> phys_slot;
     if (state_slot.has_value()) {
@@ -811,22 +805,22 @@ bool Model::describe_state_bundle(std::span<const int32_t> page_ids,
     return !out_bundle.empty();
 }
 
-void Model::finalize_unpack(Stream stream, std::optional<nn::SlotRef> state_slot) {
-    if (!state_slot.has_value() || state_ == nullptr) return;
-    Stream s = stream != nullptr ? stream : stream_.get();
-    const int slot = state_->slots.resolve_phys_slot(*state_slot);
-    if (state_->gdn_conv_slot_stride <= 0) return;
-    const std::size_t cb = static_cast<std::size_t>(state_->gdn_conv_slot_stride) * sizeof(float);
-    for (int g = 0; g < state_->num_gdn; ++g) {
-        const auto gi = static_cast<std::size_t>(g);
-        const std::size_t off =
-            static_cast<std::size_t>(slot) * static_cast<std::size_t>(state_->gdn_conv_slot_stride);
-        CUDA_CHECK(cudaMemcpyAsync(state_->gdn_conv[1][gi] + off, state_->gdn_conv[0][gi] + off, cb,
-                                   cudaMemcpyDeviceToDevice, s));
+bool Model::restore_slot_state(nn::SlotRef state_slot, std::span<const int32_t> metadata,
+                               Stream unpack_stream) {
+    if (unpack_stream != nullptr) {
+        if (state_ == nullptr) return true;
+        const int slot = state_->slots.resolve_phys_slot(state_slot);
+        if (state_->gdn_conv_slot_stride <= 0) return true;
+        const std::size_t cb = static_cast<std::size_t>(state_->gdn_conv_slot_stride) * sizeof(float);
+        for (int g = 0; g < state_->num_gdn; ++g) {
+            const auto gi = static_cast<std::size_t>(g);
+            const std::size_t off = static_cast<std::size_t>(slot) *
+                                    static_cast<std::size_t>(state_->gdn_conv_slot_stride);
+            CUDA_CHECK(cudaMemcpyAsync(state_->gdn_conv[1][gi] + off, state_->gdn_conv[0][gi] + off,
+                                       cb, cudaMemcpyDeviceToDevice, unpack_stream));
+        }
+        return true;
     }
-}
-
-bool Model::apply_slot_metadata(nn::SlotRef state_slot, std::span<const int32_t> metadata) {
     if (state_ == nullptr) return false;
     const std::optional<int> slot_opt = try_resolve_phys_slot(state_->slots, state_slot);
     if (!slot_opt.has_value()) return false;

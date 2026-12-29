@@ -263,8 +263,8 @@ def _make_minimal_valid_repo(root: Path) -> None:
         encoding="utf-8",
     )
     (root / "src" / "models" / "alpha" / "state.cpp").write_text(
-        "bool AlphaRuntime::describe_state_bundle(std::span<const int32_t>, std::optional<SlotRef>, StateBundle&) const { return false; }\n"
-        "bool AlphaRuntime::apply_slot_metadata(SlotRef, std::span<const int32_t> m) { return m.empty(); }\n",
+        "bool AlphaRuntime::describe_state_bundle(std::span<const int32_t>, std::optional<SlotRef>, StateBundle&, Stream) { return false; }\n"
+        "bool AlphaRuntime::restore_slot_state(SlotRef, std::span<const int32_t> m, Stream) { return m.empty(); }\n",
         encoding="utf-8",
     )
     (root / "tests" / "common" / "synthetic").mkdir(parents=True, exist_ok=True)

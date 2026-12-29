@@ -130,6 +130,59 @@ Model::Model(const RuntimeConfig& cfg, weights::edit::Plan edit_plan)
     if (weights_->exl3_mtp_disabled) {
         ps.note("exl3_no_mtp", "EXL3 MTP .trellis weights are not loaded; MTP drafter inactive");
     }
+
+    kv_pool_ = &state_->kv;
+    kv_resident_ = &state_->kv.resident;
+    slot_sampler_ = &sampler_;
+    weight_heap_ = &weights_->heap;
+    moe_tier_.cache = &weights_->moe_cache;
+    moe_tier_.spill = weights_->spill_moe.get();
+    moe_tier_.plan = &cfg_.memory_plan;
+    moe_tier_.graphs = &step_graphs_;
+    moe_tier_.stream = stream_.get();
+    moe_ = &moe_tier_;
+
+    const int pt = seppia::kernels::attn::k_kv_page_tokens;
+    const KvLayerBytes page_b = single_layer_kv_bytes(state_->kv.format, pt, model_);
+    const int n_full = state_->kv.num_layers;
+    info_.config = &model_;
+    info_.facts = cfg_.facts;
+    info_.paths = cfg_.profile.precision.paths;
+    info_.stream = stream_.get();
+    info_.edit_plan = &edit_plan_;
+    info_.resolved_policy = &weights_->resolved_policy;
+    info_.model_hash = weights_->hash;
+    info_.family_name = "qwen4";
+    info_.default_model_id = "qwen4-35b-a3b";
+    info_.caps = family().caps;
+    info_.vocab_size = model_.vocab_size;
+    info_.logits_row_stride = model_.vocab_size;
+    info_.kv_format = state_->kv.format;
+    info_.kv_page_tokens = pt;
+    info_.kv_bytes_per_page = static_cast<std::size_t>(std::max(0, n_full)) * page_b.sum();
+    info_.kv_fixed_bytes =
+        kv::is_sealed(state_->kv.format)
+            ? static_cast<std::size_t>(std::max(0, n_full)) *
+                  (2u * seppia::kernels::attn::gqa_seal_sink_bytes(model_.kv_heads, model_.head_dim) +
+                   2u * seppia::kernels::attn::gqa_seal_win_bytes(model_.kv_heads, model_.head_dim))
+            : 0u;
+    info_.has_vision = (vision_ != nullptr);
+    info_.vision_grid = vision::GridSpec{
+        .tile_px = vision_ != nullptr ? vision_->config().tile_px()
+                                      : vision::Config::standard_27l().tile_px()};
+    info_.has_native_mtp = weights_->has_mtp_tensors;
+    info_.verify_widths = verify_widths_;
+    info_.shared_weights = spec::SharedWeights{
+        .embed = weights_->embed,
+        .embed_norm_dev = nullptr,
+        .unembed = weights_->lm_head,
+        .valid_vocab_size = model_.vocab_size,
+        .image_placeholder_token_id = model_.ple_image_token_id,
+        .embed_on_host = weights_->embed_on_host,
+        .q8_workspace_dev = state_->q8_workspace.data(),
+        .q8_workspace_bytes = state_->q8_workspace.bytes(),
+    };
+    sync_model_info();
 }
 
 void Model::drain_ple_staging() noexcept {
@@ -185,36 +238,29 @@ Model::~Model() noexcept {
     if (weights_ != nullptr) report_cache(*weights_, stream_.get());
 }
 
-spec::SharedWeights Model::shared_drafter_weights() const noexcept {
-    spec::SharedWeights sw{};
-    if (weights_ != nullptr) {
-        sw.embed = weights_->embed;
-        sw.embed_norm_dev = nullptr;
-        sw.unembed = weights_->lm_head;
-        sw.valid_vocab_size = model_.vocab_size;
-        sw.image_placeholder_token_id = model_.ple_image_token_id;
-        sw.embed_on_host = weights_->embed_on_host;
+void Model::sync_model_info() noexcept {
+    info_.max_ctx_tokens = state_ ? state_->kv.max_ctx : 0;
+    info_.pruned_unembed_active = state_ != nullptr && state_->pruned_head.ready;
+    info_.has_drafter = (drafter_ != nullptr);
+    info_.kv_resident_active = state_ != nullptr && state_->kv.resident.is_active();
+    info_.supports_paged_solo_spec = !info_.kv_resident_active;
+    info_.batch_spec = build_batch_spec();
+    if (state_) {
+        register_working_arenas(
+            {&state_->decode_scratch, &state_->prefill_scratch, &state_->fixed_io_arena});
+        set_effective_prefill_chunk_tokens(state_->prefill_chunk_cap);
+        set_kv_memory_stats(state_->kv.kv_memory_stats());
+    } else {
+        register_working_arenas({});
+        set_effective_prefill_chunk_tokens(0);
+        set_kv_memory_stats({});
     }
-    if (state_ != nullptr) {
-        sw.q8_workspace_dev = state_->q8_workspace.data();
-        sw.q8_workspace_bytes = state_->q8_workspace.bytes();
-    }
-    return sw;
-}
-
-bool Model::has_native_mtp() const noexcept {
-    return weights_ != nullptr && weights_->has_mtp_tensors;
-}
-
-SpillStats Model::spill_stats() const noexcept {
-    if (weights_ == nullptr) return {};
-    return moe::summarize_spill_stats(weights_->moe_cache, weights_->spill_moe.get(),
-                                      cfg_.memory_plan);
+    moe_tier_.refresh_stats();
 }
 
 std::unique_ptr<spec::Drafter> Model::make_native_drafter(spec::Kind kind,
-                                                           const spec::Settings& settings,
-                                                           int max_ctx_tokens) {
+                                                          const spec::Settings& settings,
+                                                          int max_ctx_tokens) {
     if (!has_native_mtp()) return nullptr;
     return make_mtp_drafter(*this, kind, settings, max_ctx_tokens);
 }
@@ -230,6 +276,7 @@ void Model::bind_drafter(spec::Drafter* drafter) {
         const std::span<const int> ids = drafter_->requested_tap_layers();
         if (ids.empty()) {
             wants_raw_hc_ = true;
+            sync_model_info();
             return;
         }
         for (std::size_t i = 0; i < ids.size(); ++i) {
@@ -242,6 +289,7 @@ void Model::bind_drafter(spec::Drafter* drafter) {
         }
         num_taps_ = static_cast<int>(ids.size());
     }
+    sync_model_info();
 }
 
 models::ElasticKvArgs Model::make_elastic_kv_args(std::array<Stream, 2>& aux_streams) noexcept {
@@ -889,32 +937,13 @@ void Model::ensure_kv_capacity(int needed_tokens) {
     (void)grow_kv_pages(target_pages);
 }
 
-void Model::clamp_max_ctx_tokens(int new_max_ctx_tokens, int checkpoint_tail_pages) {
-    if (!state_ || new_max_ctx_tokens <= 0) return;
-    state_->kv.clamp_max_ctx(new_max_ctx_tokens, checkpoint_tail_pages);
-    const int ratio =
-        model_.indexer_compress_ratio > 0 ? model_.indexer_compress_ratio : k_idx_compress;
-    state_->max_qsa_blocks =
-        math::ceil_div(state_->kv.max_pages * state_->kv.page_tokens, ratio);
-}
-
-void Model::clear_caches() {
+void Model::clear_caches(bool graphs_only) {
     clear_all_graphs();
-    if (vision_) vision_->release_scratch();
-    if (drafter_) drafter_->clear_caches();
-}
-
-bool Model::sleep_to_ram(std::size_t ram_floor_bytes) {
-    if (!weights_) return false;
+    if (graphs_only) return;
     sync_pending_draft_prompt();
     flush_pending_gdn_if_needed(stream_.get());
-    clear_caches();
-    cuda::sync_setup(stream_.get());
-    return weights_->heap.park_to_host(stream_.get(), ram_floor_bytes);
-}
-
-bool Model::wake_from_ram() {
-    return weights_ != nullptr && weights_->heap.restore_from_host(stream_.get());
+    if (vision_) vision_->release_scratch();
+    if (drafter_) drafter_->clear_caches();
 }
 
 bool Model::can_use_pruned_unembed() const noexcept {
@@ -929,7 +958,7 @@ void Model::init_pruned_unembed() {
         cfg_.vram_floor_bytes, "qwen4: insufficient free VRAM for pruned unembed index");
 }
 
-void Model::reset_state() {
+void Model::reset_all_state() {
     sync_pending_draft_prompt();
     flush_pending_gdn_if_needed(stream_.get());
     if (weights_ != nullptr && weights_->spill_moe != nullptr) {
@@ -994,10 +1023,6 @@ void Model::reset_state() {
     state_->slots.clear_slot(0);
     state_->cur_pos = 0;
     state_->rope_pos_delta.fill(0);
-}
-
-void Model::copy_logits_to_host(const float* logits_dev, std::span<float> out_host) const {
-    models::copy_logits_to_host(logits_dev, out_host, model_.vocab_size, stream_.get());
 }
 
 }  // namespace seppia::models::qwen4

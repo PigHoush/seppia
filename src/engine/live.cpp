@@ -26,7 +26,7 @@
 #include "models/common/elastic.h"
 #include "models/common/model.h"
 #include "models/common/registry.h"
-#include "models/common/step_graph.h"
+#include "models/common/warm.h"
 #include "nn/sampler.h"
 #include "nn/embedding.h"
 #include "seppia/engine.h"
@@ -331,7 +331,7 @@ class LiveEngine final : public Engine {
         weights::edit::Plan edit_plan = weights::edit::upload(selection.edit, nullptr, cfg.model);
         runtime_ = models::open_model(cfg, std::move(edit_plan));
 
-        const spec::SharedWeights shared_weights = runtime_->shared_drafter_weights();
+        const spec::SharedWeights shared_weights = runtime_->shared_weights();
         const DrafterResolution drafter_res = validate_runtime_drafter(
             selection, runtime_->has_native_mtp(), shared_weights.embed.data != nullptr);
         const spec::Kind drafter_kind = drafter_res.kind;
@@ -534,7 +534,8 @@ class LiveEngine final : public Engine {
                                      device->account.observed_used_bytes);
             }
             if (cache) cache->report(committed_plan_.expert_layers);
-            auto arenas = runtime_->working_arenas();
+            const auto rt_arenas = runtime_->working_arenas();
+            std::vector<mem::Backing> arenas(rt_arenas.begin(), rt_arenas.end());
             if (park_bounce_) arenas.push_back({park_bounce_.data(), park_bounce_.bytes()});
             log::info("engine: layout_v1 " +
                       mem::format_layout(committed_plan_, stage, generation, arenas,
@@ -587,15 +588,15 @@ class LiveEngine final : public Engine {
             int extra_resident_verify_pairs = 0;
             if (params.use_graphs && drafter_ != nullptr && committed_plan_.pool.max_slots > 1) {
                 const int max_verify_rows =
-                    nn::floor_verify_bucket_rows(committed_plan_.pool.max_spec_verify_rows);
+                    mem::floor_verify_bucket_rows(committed_plan_.pool.max_spec_verify_rows);
                 const spec::WarmVerifyCaps off_caps = spec::plan_warm_verify_caps(
                     committed_plan_.pool.max_slots, max_verify_rows, true);
                 const spec::WarmVerifyCaps res_caps = spec::plan_warm_verify_caps(
                     committed_plan_.pool.max_slots, max_verify_rows, false);
-                for (int bucket : nn::k_slot_buckets) {
+                for (int bucket : mem::k_slot_buckets) {
                     const int slots = std::min(bucket, committed_plan_.pool.max_slots);
                     if (slots > 1) {
-                        for (int rows : nn::k_verify_bucket_rows) {
+                        for (int rows : mem::k_verify_bucket_rows) {
                             if (rows > off_caps.batch_rows && rows <= res_caps.batch_rows &&
                                 rows <= slots * kernels::control::k_max_decode_m) {
                                 ++extra_resident_verify_pairs;
@@ -637,7 +638,9 @@ class LiveEngine final : public Engine {
                          fill_plan.fill_ceilings.cap_bytes}});
                 const auto bind_after_fill = [&](bool direct, bool trim_inactive) {
                     if (direct) fill_budget.reset();
-                    runtime_->bind_expert_dispatch(direct, trim_inactive);
+                    if (auto* moe = runtime_->moe()) {
+                        moe->bind_expert_dispatch(direct, trim_inactive);
+                    }
                     prepare_worker(committed_plan_.pool, steady_primary_floor, params.use_graphs);
                     if (direct) prepared_after_fill = true;
                     if (!direct && !fill_budget) {
@@ -796,8 +799,9 @@ class LiveEngine final : public Engine {
 
     bool prepare_bundle(std::span<const int32_t> page_ids, std::optional<nn::SlotRef> state_slot,
                         models::StateBundle& bundle, const char* context) {
-        runtime_->prepare_transfer(runtime_->stream(), state_slot);
-        if (!runtime_->describe_state_bundle(page_ids, state_slot, bundle)) return false;
+        if (!runtime_->describe_state_bundle(page_ids, state_slot, bundle, runtime_->stream())) {
+            return false;
+        }
         SEPPIA_CHECK(bundle.family_magic != 0u && bundle.schema_version >= 1u, context);
         return bundle.total_bytes() > 0;
     }
@@ -807,7 +811,7 @@ class LiveEngine final : public Engine {
     }
 
     template <class SubmitFn>
-    bool submit_park(const cuda::PackPlan& pack_plan, std::size_t park_chunk_bytes,
+    bool submit_park(const core::PackPlan& pack_plan, std::size_t park_chunk_bytes,
                      SubmitFn&& submit) {
         if (park_capacity(pack_plan.total_bytes, park_chunk_bytes) == 0) return false;
         const Stream aux = aux_park_stream_.get();
@@ -826,7 +830,7 @@ class LiveEngine final : public Engine {
         return false;
     }
 
-    bool transfer_pages_d2h(const cuda::PackPlan& pack_plan, std::size_t offset_bytes,
+    bool transfer_pages_d2h(const core::PackPlan& pack_plan, std::size_t offset_bytes,
                             std::size_t total_bytes, std::byte* host_dst, bool host_is_pinned,
                             Stream stream) {
         SEPPIA_CHECK(stream == aux_park_stream_.get() && host_dst &&
@@ -1018,7 +1022,9 @@ class LiveEngine final : public Engine {
                     invalidate_restored_host_pages(*runtime_, page_ids);
                     host_pages_unpacked = false;
                 }
-                runtime_->finalize_unpack(aux, state_slot);
+                if (state_slot.has_value()) {
+                    (void)runtime_->restore_slot_state(*state_slot, {}, aux);
+                }
             }
         } catch (...) {
             cuda::drain_teardown(aux);
@@ -1139,6 +1145,7 @@ class LiveEngine final : public Engine {
             });
         }
         st.parking = store_ ? store_->stats() : tier::Stats{};
+        if (auto* moe = runtime_->moe()) moe->refresh_stats();
         st.spill = runtime_->spill_stats();
 
         {
@@ -1171,7 +1178,7 @@ class LiveEngine final : public Engine {
     bool supports_sliced_vision() const noexcept override {
         return runtime_ && runtime_->supports_sliced_vision();
     }
-    int vision_tile_px() const noexcept override { return runtime_->vision_tile_px(); }
+    int vision_tile_px() const noexcept override { return runtime_->vision_grid().tile_px; }
 
     std::size_t resident_vram_bytes() const noexcept override {
         std::lock_guard lock(stats_mu_);
@@ -1414,7 +1421,6 @@ class LiveEngine final : public Engine {
                         .wants_logits = true,
                     },
                     drafter_.get());
-                runtime_->sync_pending_draft_prompt();
                 runtime_->reset_slot(0);
                 if (drafter_) {
                     drafter_->reset(runtime_->stream());
@@ -1427,7 +1433,7 @@ class LiveEngine final : public Engine {
             if (pool.prefill_chunk_tokens > 1) prepare(1);
         }
         std::vector<int> warm_slot_buckets;
-        for (int bucket : nn::k_slot_buckets) {
+        for (int bucket : mem::k_slot_buckets) {
             const int slots = std::min(bucket, pool.max_slots);
             warm_slot_buckets.push_back(slots);
             if (!use_graphs) {
@@ -1437,7 +1443,7 @@ class LiveEngine final : public Engine {
         }
         if (use_graphs) {
             const int max_verify_rows =
-                nn::floor_verify_bucket_rows(pool.max_spec_verify_rows);
+                mem::floor_verify_bucket_rows(pool.max_spec_verify_rows);
             if (drafter_ != nullptr && pool.neural_slots > 0 && max_verify_rows > 1) {
                 for (int count : {4, 3, 2, 1, 8}) {
                     if (count > pool.neural_slots) continue;
@@ -1453,7 +1459,7 @@ class LiveEngine final : public Engine {
                 pool.max_slots, max_verify_rows, bspec.has_offloaded_experts);
             auto build_verify_buckets = [](int cap) {
                 std::vector<int> out;
-                for (int rows : nn::k_verify_bucket_rows) {
+                for (int rows : mem::k_verify_bucket_rows) {
                     if (rows > 1 && rows <= cap) out.push_back(rows);
                 }
                 return out;
@@ -1463,7 +1469,7 @@ class LiveEngine final : public Engine {
             if (verify_caps.solo_rows != verify_caps.batch_rows &&
                 warm_slot_buckets.size() > 1) {
                 const std::array<int, 1> solo_slot{1};
-                runtime_->warm_batch_graphs(solo_slot, solo_verify_buckets, vram_floor);
+                runtime_->warm_graphs(solo_slot, solo_verify_buckets, vram_floor);
                 std::vector<int> batch_slot_buckets;
                 batch_slot_buckets.reserve(warm_slot_buckets.size());
                 for (int slots : warm_slot_buckets) {
@@ -1471,9 +1477,9 @@ class LiveEngine final : public Engine {
                 }
                 const std::vector<int> batch_verify_buckets =
                     build_verify_buckets(verify_caps.batch_rows);
-                runtime_->warm_batch_graphs(batch_slot_buckets, batch_verify_buckets, vram_floor);
+                runtime_->warm_graphs(batch_slot_buckets, batch_verify_buckets, vram_floor);
             } else {
-                runtime_->warm_batch_graphs(warm_slot_buckets, solo_verify_buckets, vram_floor);
+                runtime_->warm_graphs(warm_slot_buckets, solo_verify_buckets, vram_floor);
             }
         }
     }

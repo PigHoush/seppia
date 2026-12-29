@@ -162,10 +162,6 @@ bool mx_no_splitk(const weights::Dense& w, int tokens, const gpu::Facts& facts,
            (seppia::kernels::dense::mx_mma_scratch_bytes(w.rows, w.cols, tokens, facts) == 0);
 }
 
-seppia::kernels::dense::Q8Scratch q8_scratch_if(const nn::Ctx& c, bool enabled, int slot = 0) {
-    return enabled ? seppia::kernels::dense::q8_1_scratch(c.q8_ws, slot) : seppia::kernels::dense::Q8Scratch{};
-}
-
 template <typename T>
 T* row_ptr(T* base, int row, int cols) noexcept {
     return base ? (base + static_cast<std::size_t>(row) * static_cast<std::size_t>(cols)) : nullptr;
@@ -3932,7 +3928,7 @@ void Model::run_prefill_chunk(std::span<PrefillSlice> slices, bool packed_slices
     }
 }
 
-PrefillOut Model::prefill(const PrefillRequest& req, spec::Drafter* drafter) {
+PrefillOut Model::prefill_one(const PrefillRequest& req, spec::Drafter* drafter) {
     sync_pending_draft_prompt();
     flush_pending_gdn_if_needed(stream_.get());
     Qwen4L2SuspendScope l2_suspend(stream_.get(),
@@ -4310,14 +4306,22 @@ PrefillOut Model::prefill(const PrefillRequest& req, spec::Drafter* drafter) {
         cuda::sync_setup(stream_.get());
         encoded_imgs.clear();
     }
+    sync_pending_draft_prompt();
+    moe_tier_.refresh_stats();
     return PrefillOut{req.wants_logits ? last_logits_ptr : nullptr, done, false};
 }
 
-std::vector<PrefillOut> Model::prefill_batch(std::span<const PrefillRequest> reqs,
-                                                       spec::Drafter* drafter) {
-    if (reqs.empty()) return {};
-    if (reqs.size() == 1) return {prefill(reqs[0], drafter)};
-    if (weights_->spill_moe != nullptr) return models::Model::prefill_batch(reqs, drafter);
+void Model::prefill(std::span<const PrefillRequest> reqs, std::span<PrefillOut> out,
+                    spec::Drafter* drafter) {
+    SEPPIA_CHECK(out.size() >= reqs.size(), "qwen4::prefill: output span too small");
+    if (reqs.empty()) return;
+    auto run_serial = [&] {
+        for (std::size_t b = 0; b < reqs.size(); ++b) out[b] = prefill_one(reqs[b], drafter);
+    };
+    if (reqs.size() == 1 || weights_->spill_moe != nullptr) {
+        run_serial();
+        return;
+    }
 
     const bool use_uva_ple = state_->has_ple && weights_->ple_uva.active();
     bool all_small_graphed =
@@ -4334,19 +4338,18 @@ std::vector<PrefillOut> Model::prefill_batch(std::span<const PrefillRequest> req
         }
     }
     if (all_small_graphed) {
-        std::vector<PrefillOut> results(reqs.size());
         std::size_t slot0_idx = reqs.size();
         for (std::size_t b = 0; b < reqs.size(); ++b) {
             if (reqs[b].slot_id == 0) {
                 slot0_idx = b;
                 continue;
             }
-            results[b] = prefill(reqs[b], drafter);
+            out[b] = prefill_one(reqs[b], drafter);
         }
         if (slot0_idx < reqs.size()) {
-            results[slot0_idx] = prefill(reqs[slot0_idx], drafter);
+            out[slot0_idx] = prefill_one(reqs[slot0_idx], drafter);
         }
-        return results;
+        return;
     }
 
     const int effective_cap = std::min(prefill_chunk_cap(), state_->prefill_tok_ring_cap);
@@ -4365,14 +4368,15 @@ std::vector<PrefillOut> Model::prefill_batch(std::span<const PrefillRequest> req
     }
     if (fallback_reason != nullptr) {
         perf::state().note("packed_prefill_fallback", fallback_reason);
-        return models::Model::prefill_batch(reqs, drafter);
+        run_serial();
+        return;
     }
 
     SEPPIA_CHECK(state_->slots.dev_block_tables != nullptr &&
                      state_->slots.max_pages_per_slot > 0 && state_->dev_batch_logits != nullptr,
-                 "qwen4::prefill_batch: batch pool buffers not initialized");
+                 "qwen4::prefill: batch pool buffers not initialized");
     SEPPIA_CHECK(total_tokens > 0 && total_tokens <= effective_cap,
-                 "qwen4::prefill_batch: total tokens out of range");
+                 "qwen4::prefill: total tokens out of range");
 
     sync_pending_draft_prompt();
     flush_pending_gdn_if_needed(stream_.get());
@@ -4382,7 +4386,6 @@ std::vector<PrefillOut> Model::prefill_batch(std::span<const PrefillRequest> req
     std::array<bool, nn::k_max_active_slots> seen_slots{};
     std::vector<PrefillSlice> slices;
     slices.reserve(reqs.size());
-    std::vector<PrefillOut> results(reqs.size());
     int offset = 0;
     for (std::size_t b = 0; b < reqs.size(); ++b) {
         const PrefillRequest& req = reqs[b];
@@ -4390,11 +4393,11 @@ std::vector<PrefillOut> Model::prefill_batch(std::span<const PrefillRequest> req
         SEPPIA_CHECK(n > 0 && req.start_pos >= 0 && req.start_pos + n <= state_->kv.max_ctx &&
                          req.start_pos + n <= static_cast<int>(req.page_ids.size()) *
                                                   seppia::kernels::attn::k_kv_page_tokens,
-                     "qwen4::prefill_batch: invalid prompt bounds");
+                     "qwen4::prefill: invalid prompt bounds");
         SEPPIA_CHECK(req.slot_id >= 0 && req.slot_id < state_->slots.max_slots &&
                          req.slot_id < state_->batch_logits_rows &&
                          !seen_slots[static_cast<std::size_t>(req.slot_id)],
-                     "qwen4::prefill_batch: invalid or duplicate slot_id");
+                     "qwen4::prefill: invalid or duplicate slot_id");
         seen_slots[static_cast<std::size_t>(req.slot_id)] = true;
         set_slot_pages(req.slot_id, req.page_ids);
         reset_slot_prefill_state(*state_, req.slot_id, req.start_pos);
@@ -4406,7 +4409,7 @@ std::vector<PrefillOut> Model::prefill_batch(std::span<const PrefillRequest> req
             .record_taps = req.record_taps,
             .wants_logits = req.wants_logits,
         });
-        results[b] = PrefillOut{nullptr, n, false};
+        out[b] = PrefillOut{nullptr, n, false};
         offset += n;
     }
 
@@ -4454,8 +4457,9 @@ std::vector<PrefillOut> Model::prefill_batch(std::span<const PrefillRequest> req
     run_prefill_chunk(slices, true, total_tokens, use_ple_async, ple_uva, chunk_ple_slot, {},
                       nullptr, {}, drafter, false, false);
 
-    for (std::size_t b = 0; b < reqs.size(); ++b) results[b].last_logits_dev = slices[b].logits_out;
-    return results;
+    for (std::size_t b = 0; b < reqs.size(); ++b) out[b].last_logits_dev = slices[b].logits_out;
+    sync_pending_draft_prompt();
+    moe_tier_.refresh_stats();
 }
 
 }  // namespace seppia::models::qwen4

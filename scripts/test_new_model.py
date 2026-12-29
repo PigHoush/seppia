@@ -125,31 +125,27 @@ def assert_template_invariants(
     assert "nn::RmsNorm<__nv_bfloat16>" in internal_h, f"{family}: RmsNorm must specify template arg"
     assert '#include "nn/batch.h"' in internal_h, f"{family}: must use shared nn/batch.h"
     assert f'#include "models/{family}/probe.h"' in internal_h, f"{family}: internal.h must include probe.h"
-    assert "FamilyCaps family_caps() const noexcept override { return family().caps; }" in internal_h
     assert "pick_step_row_bucket" not in internal_h, f"{family}: must not define per-family pick_step_row_bucket"
-    assert "nn::BatchSpec batch_spec() const noexcept override;" in internal_h
-    assert "void warm_batch_graphs(" in internal_h
-    assert "std::string_view default_model_id() const noexcept override" in internal_h
+    assert "void warm_graphs(" in internal_h
     assert "finalize_reserve_bytes" not in internal_h
-    assert "void clear_caches() override" in internal_h
-    assert "KvMemoryStats kv_memory_stats() const noexcept override" in internal_h
+    assert "void clear_caches(bool graphs_only = false) override" in internal_h
     assert "class Model final : public models::Model" in internal_h, f"{family}: must use flat Model final : public models::Model"
-    assert "nn::StepGraphCache<" in internal_h, f"{family}: must use nn::StepGraphCache"
+    assert "cuda::GraphCache<nn::StepKey" in internal_h, f"{family}: must use cuda::GraphCache<nn::StepKey>"
     assert "models::PagedKv kv;" in internal_h and "models::KvSlots slots{};" in internal_h, (
         f"{family}: must hold flat PagedKv + KvSlots"
     )
     assert "StepGraphKey" not in internal_h, f"{family}: must not define legacy StepGraphKey"
-    assert "PrefillOut prefill(const PrefillRequest& req, spec::Drafter* drafter = nullptr) override;" in internal_h
-    assert "const float* decode_logits(int32_t token_id, int pos_tokens) override;" in internal_h
+    assert "void prefill(std::span<const PrefillRequest> reqs," in internal_h
+    assert "const float* step_logits(std::span<const int32_t> tokens, int pos_tokens) override;" in internal_h
     load_cpp = (fam_dir / "load.cpp").read_text(encoding="utf-8")
     assert '#include "models/common/loader.h"' in load_cpp, f"{family}: load.cpp must include shared loader.h"
     family_cpp = (fam_dir / f"{family}.cpp").read_text(encoding="utf-8")
     assert "init_perf_gates(" in family_cpp, f"{family}: {family}.cpp must call init_perf_gates()"
     state_cpp = (fam_dir / "state.cpp").read_text(encoding="utf-8")
-    assert "slot_caps().max_neural_slots" in state_cpp, f"{family}: batch_spec must query dynamic slot_caps"
-    assert "void Model::warm_batch_graphs(" in state_cpp, f"{family}: state.cpp must implement warm_batch_graphs"
+    assert "slot_caps().max_neural_slots" in state_cpp, f"{family}: sync_info must query dynamic slot_caps"
+    assert "void Model::warm_graphs(" in state_cpp, f"{family}: state.cpp must implement warm_graphs"
     assert "models::warm_runtime_graphs(" in state_cpp and ".seal_after_warm = true" in state_cpp, (
-        f"{family}: warm_batch_graphs must use models::warm_runtime_graphs with seal_after_warm = true"
+        f"{family}: warm_graphs must use models::warm_runtime_graphs with seal_after_warm = true"
     )
     prompt_cpp = (fam_dir / "prompt.cpp").read_text(encoding="utf-8")
     assert "text::ChatDialect d{};" in prompt_cpp, f"{family}: avoid -Wmissing-field-initializers on ChatDialect"

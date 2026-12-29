@@ -1189,87 +1189,13 @@ void test_butcher_c3_l2_restore_any_page_metadata_and_sealkv_fence() {
     }
 
     // 2. P1: BranchMode::any_page real DiskStore park+restore + corrupt metadata auto-detach.
-    class ForwardingContractRuntime : public models::Model {
-      public:
-        explicit ForwardingContractRuntime(const test::ContractConfig& cfg) : inner_(cfg) {}
-        const ModelConfig& config() const noexcept override { return inner_.config(); }
-        const gpu::Facts& facts() const noexcept override { return inner_.facts(); }
-        const gpu::Paths& paths() const noexcept override { return inner_.paths(); }
-        Stream stream() const noexcept override { return inner_.stream(); }
-        const weights::edit::Plan& edit_plan() const noexcept override { return inner_.edit_plan(); }
-        const weights::Policy& resolved_policy() const noexcept override { return inner_.resolved_policy(); }
-        uint64_t model_hash() const noexcept override { return inner_.model_hash(); }
-        std::string_view family_name() const noexcept override { return inner_.family_name(); }
-        std::string_view default_model_id() const noexcept override { return inner_.default_model_id(); }
-        int vocab_size() const noexcept override { return inner_.vocab_size(); }
-        int max_ctx_tokens() const noexcept override { return inner_.max_ctx_tokens(); }
-        void clamp_max_ctx_tokens(int n, int tail = 0) override {
-            inner_.clamp_max_ctx_tokens(n, tail);
-        }
-        kv::Format kv_format() const noexcept override { return inner_.kv_format(); }
-        bool has_vision() const noexcept override { return inner_.has_vision(); }
-        vision::GridSpec vision_grid() const noexcept override { return inner_.vision_grid(); }
-        bool supports_sliced_vision() const noexcept override { return inner_.supports_sliced_vision(); }
-        std::size_t vision_encode_scratch_bytes(std::span<const PromptImage> imgs) const noexcept override {
-            return inner_.vision_encode_scratch_bytes(imgs);
-        }
-        bool has_drafter() const noexcept override { return inner_.has_drafter(); }
-        bool has_width(int m) const noexcept override { return inner_.has_width(m); }
-        std::span<const int> verify_widths() const noexcept override { return inner_.verify_widths(); }
-        spec::SharedWeights shared_drafter_weights() const noexcept override {
-            return inner_.shared_drafter_weights();
-        }
-        void bind_drafter(spec::Drafter* d) override { inner_.bind_drafter(d); }
-        nn::BatchSpec batch_spec() const noexcept override { return inner_.batch_spec(); }
-        void init_batch_pool(const mem::PoolConfig& c) override { inner_.init_batch_pool(c); }
-        void warm_batch_graphs(std::span<const int> a, std::span<const int> b, std::size_t m = 0) override {
-            inner_.warm_batch_graphs(a, b, m);
-        }
-        int grow_kv_pages(int target, int min_target = 0) override { return inner_.grow_kv_pages(target, min_target); }
-        int shrink_kv_pages(int target, bool rel = false) override { return inner_.shrink_kv_pages(target, rel); }
-        void reset_state() override { inner_.reset_state(); }
-        void reset_slot(int32_t s) override { inner_.reset_slot(s); }
-        void set_slot_modifiers(int32_t s, const Sampling& sm, std::span<const int32_t> h) override {
-            inner_.set_slot_modifiers(s, sm, h);
-        }
-        void copy_slot(nn::SlotRef a, nn::SlotRef b) override { inner_.copy_slot(a, b); }
-        nn::SlotSample sample_slot_logits(int32_t s, const nn::SlotSampling& sm,
-                                                    const uint32_t* p = nullptr, int n = 0) override {
-            return inner_.sample_slot_logits(s, sm, p, n);
-        }
-        nn::BatchOut step_batch(const nn::BatchRequest& req) override { return inner_.step_batch(req); }
-        void set_inputs(std::span<const int32_t> t, int p) override { inner_.set_inputs(t, p); }
-        const float* run_step(int p) override { return inner_.run_step(p); }
-        const float* run_step_eager(int p) override { return inner_.run_step_eager(p); }
-        void run_greedy_step1() override { inner_.run_greedy_step1(); }
-        const float* decode_logits(int32_t s, int p) override { return inner_.decode_logits(s, p); }
-        models::PrefillOut prefill(const models::PrefillRequest& req, spec::Drafter* d = nullptr) override {
-            return inner_.prefill(req, d);
-        }
-        models::FamilyCaps family_caps() const noexcept override { return inner_.family_caps(); }
-        spec::Stats run_spec_decode(const float* l, int a, int b, const Sampling& sm,
-                                          std::span<const int32_t> h, spec::Drafter& d,
-                                          FunctionRef<bool(std::span<const int32_t>)> cb,
-                                          CancelToken c, std::span<const int32_t> e,
-                                          spec::RoundSink* hk) override {
-            return inner_.run_spec_decode(l, a, b, sm, h, d, cb, c, e, hk);
-        }
-        void copy_logits_to_host(const float* l, std::span<float> out) const override {
-            inner_.copy_logits_to_host(l, out);
-        }
-        void clear_caches() override { inner_.clear_caches(); }
-        models::KvMemoryStats kv_memory_stats() const noexcept override { return inner_.kv_memory_stats(); }
-
-      protected:
-        test::ContractRuntime inner_;
-    };
-
     {
-        class StrictAnyPageRuntime final : public ForwardingContractRuntime {
+        class StrictAnyPageRuntime final : public test::ContractRuntime {
           public:
             explicit StrictAnyPageRuntime(const test::ContractConfig& cfg)
-                : ForwardingContractRuntime(cfg) {}
-            bool apply_slot_metadata(nn::SlotRef, std::span<const int32_t>) override {
+                : test::ContractRuntime(cfg) {}
+            bool restore_slot_state(nn::SlotRef, std::span<const int32_t>,
+                                    Stream = nullptr) override {
                 apply_calls.fetch_add(1, std::memory_order_relaxed);
                 return false;
             }
@@ -1341,36 +1267,34 @@ void test_butcher_c3_l2_restore_any_page_metadata_and_sealkv_fence() {
 
     // 3. P1: SealKV extra_evicted async park reads must be fenced before copy_kv_pages().
     {
-        class SealFenceRuntime final : public ForwardingContractRuntime {
+        class SealFenceRuntime final : public test::ContractRuntime {
           public:
             explicit SealFenceRuntime(const test::ContractConfig& cfg)
-                : ForwardingContractRuntime(cfg) {}
-            kv::Format kv_format() const noexcept override { return kv::Format::seal4; }
-            nn::BatchSpec batch_spec() const noexcept override {
-                nn::BatchSpec s = inner_.batch_spec();
-                s.branch_mode = nn::BranchMode::checkpointed;
-                s.page_tokens = 16;
-                s.min_prefix_align_tokens = 16;
-                s.max_slots = 2;
-                s.recommended_max_slots = 2;
-                s.max_kv_pages = 32;
-                s.mapped_kv_pages = 32;
-                s.checkpoint_slots = 2;
-                return s;
+                : test::ContractRuntime(cfg) {
+                info_.kv_format = kv::Format::seal4;
+                info_.batch_spec.branch_mode = nn::BranchMode::checkpointed;
+                info_.batch_spec.page_tokens = 16;
+                info_.batch_spec.min_prefix_align_tokens = 16;
+                info_.batch_spec.max_slots = 2;
+                info_.batch_spec.recommended_max_slots = 2;
+                info_.batch_spec.max_kv_pages = 32;
+                info_.batch_spec.mapped_kv_pages = 32;
+                info_.batch_spec.checkpoint_slots = 2;
             }
             bool describe_state_bundle(std::span<const int32_t>,
                                        std::optional<nn::SlotRef> state_slot,
-                                       models::StateBundle& out_bundle) const override {
+                                       models::StateBundle& out_bundle,
+                                       Stream = nullptr) override {
                 out_bundle = models::StateBundle{};
                 if (state_slot.has_value()) out_bundle.slot_metadata = {0x5EA1, 1};
                 return state_slot.has_value();
             }
-            bool apply_slot_metadata(nn::SlotRef, std::span<const int32_t> meta) override {
+            bool restore_slot_state(nn::SlotRef, std::span<const int32_t> meta,
+                                    Stream = nullptr) override {
                 return meta.size() == 2u && meta[0] == 0x5EA1 && meta[1] == 1;
             }
-            void copy_kv_pages(std::span<const int32_t> dst,
-                               std::span<const int32_t>) override {
-                if (!dst.empty()) {
+            void update_kv_pages(const models::KvPageOp& op) override {
+                if (op.kind == models::KvPageOpKind::copy && !op.pages.empty()) {
                     copy_calls.fetch_add(1, std::memory_order_relaxed);
                     if (park_pending->load(std::memory_order_acquire)) {
                         unfenced_overlaps.fetch_add(1, std::memory_order_relaxed);

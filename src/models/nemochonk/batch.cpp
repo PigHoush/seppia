@@ -98,28 +98,27 @@ constexpr int k_graph_top_k = seppia::kernels::head::pruned::k_max_top_k;
 
 }  // namespace
 
-nn::SlotSample Model::sample_slot_logits(int32_t slot_id, const nn::SlotSampling& sampling,
-                                           const uint32_t* bitmask_host,
-                                           int bitmask_stride_words) {
+nn::SlotSample Model::sample_logits(const SampleRequest& req) {
     SEPPIA_CHECK(state_->batch_pool_initialized,
-                 "nemochonk::sample_slot_logits: init_batch_pool not called");
-    return models::sample_slot_logits(sampler_, slot_id, slots_.max_slots, state_->dev_batch_logits,
-                                     state_->batch_logits_rows, state_->dev_logits,
-                                     model_.vocab_size, sampling, bitmask_host,
-                                     bitmask_stride_words, stream_.get());
-}
-
-nn::SlotSample Model::sample_logits_row(int32_t slot_id, const float* logits_dev,
-                                          int64_t logits_stride_elems, int row_idx,
-                                          const nn::SlotSampling& sampling,
-                                          const uint32_t* bitmask_host, int bitmask_stride_words) {
-    SEPPIA_CHECK(state_->batch_pool_initialized,
-                 "nemochonk::sample_logits_row: init_batch_pool not called");
-    flush_pending_gdp_if_needed(stream_.get());
-    return models::sample_logits_row(sampler_, slot_id, slots_.max_slots, logits_dev,
-                                    state_->dev_batch_logits, logits_stride_elems,
-                                    model_.vocab_size, row_idx, sampling, bitmask_host,
-                                    bitmask_stride_words, stream_.get());
+                 "nemochonk::sample_logits: init_batch_pool not called");
+    if (req.row_idx >= 0) {
+        flush_pending_gdp_if_needed(stream_.get());
+    }
+    return sampler_.sample_row({
+        .slot_id = req.slot_id,
+        .max_slots = slots_.max_slots,
+        .logits_dev = req.row_idx >= 0 ? req.logits_dev : state_->dev_batch_logits,
+        .fallback_logits_dev =
+            req.row_idx >= 0 ? state_->dev_batch_logits : state_->dev_logits,
+        .logits_stride_elems =
+            req.logits_stride_elems > 0 ? req.logits_stride_elems : model_.vocab_size,
+        .row_idx = req.row_idx,
+        .batch_rows = state_->batch_logits_rows,
+        .sampling = req.sampling,
+        .bitmask_host = req.bitmask_host,
+        .bitmask_stride_words = req.bitmask_stride_words,
+        .stream = stream_.get(),
+    });
 }
 
 nn::BatchOut Model::step_batch(const nn::BatchRequest& req) {
@@ -226,36 +225,33 @@ nn::BatchOut Model::step_batch(const nn::BatchRequest& req) {
     finish_batch_gdp_and_positions(*state_, slots_, weights_->spill_moe.get(), req, res,
                                    capture_slots, exec_rows, defer_gdp);
     if (kv_.resident.is_active()) kv_.resident.poll_stats(stream);
+    moe_tier_.refresh_stats();
     return res;
 }
 
-void Model::warm_batch_graphs(std::span<const int> slot_buckets,
-                              std::span<const int> verify_row_buckets,
-                              std::size_t vram_floor_bytes) {
+void Model::warm_graphs(std::span<const int> slot_buckets, std::span<const int> verify_row_buckets,
+                        std::size_t vram_floor_bytes) {
     if (!graphs_enabled_ || !state_->batch_pool_initialized) return;
 
     const bool fast = pruned_head_.ready;
     const bool taps = drafter_ && num_taps_ > 0 && state_->dev_taps;
     const Stream stream = stream_.get();
+    models::WarmFlags warm_flags =
+        models::k_warm_topk_verify | models::k_warm_dense_decode | models::k_warm_seal_after;
+    if (graphs_enabled_) warm_flags |= models::k_warm_graphs_enabled;
+    if (state_->batch_pool_initialized) warm_flags |= models::k_warm_pool_ready;
+    if (fast) warm_flags |= models::k_warm_fast_head;
+    if (taps) warm_flags |= models::k_warm_record_taps;
     const models::WarmGraphPlan plan{
-        .graphs_enabled = graphs_enabled_,
-        .pool_initialized = state_->batch_pool_initialized,
-        .fast_head = fast,
-        .record_taps = taps,
-        .supports_batch_trees = false,
-        .warm_second_slot_decode = false,
-        .warm_topk_verify = true,
-        .warm_dense_verify_when_slow = false,
-        .use_extended_decode_flags = true,
+        .flags = warm_flags,
         .max_slots = slots_.max_slots,
         .max_verify_rows = state_->batch_logits_rows,
         .max_decode_m = k_max_decode_m,
         .vram_floor_bytes = vram_floor_bytes,
-        .seal_after_warm = true,
     };
     const bool warm_sparse_dsa =
         model_.indexer_budget > 0 && kv_.max_ctx > model_.indexer_budget;
-    models::warm_runtime_graphs(*this, step_graphs_, plan, slot_buckets, verify_row_buckets, [&] {
+    const auto extra_warm = [&] {
         const auto warm_sparse_batch = [&](int slots, int rows, models::WarmHead head,
                                            bool rec_taps) {
             if (!warm_sparse_dsa || slots < 1 || slots > slots_.max_slots) return;
@@ -452,7 +448,9 @@ void Model::warm_batch_graphs(std::span<const int> slot_buckets,
                 if (taps) warm_solo_for_row(rows, true);
             }
         }
-    });
+    };
+    models::warm_runtime_graphs(*this, step_graphs_, plan, slot_buckets, verify_row_buckets,
+                                extra_warm);
 }
 
 }  // namespace seppia::models::nemochonk

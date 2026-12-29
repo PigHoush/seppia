@@ -149,7 +149,7 @@ std::vector<float> LogitsSession::prefill_logits(std::span<const int32_t> ids) {
     }
     const models::PrefillOut res = runtime_->prefill(req, nullptr);
     std::vector<float> out(static_cast<std::size_t>(runtime_->vocab_size()));
-    runtime_->copy_logits_to_host(res.last_logits_dev, out);
+    runtime_->download_logits(res.last_logits_dev, out);
     return out;
 }
 
@@ -195,12 +195,13 @@ std::vector<float> LogitsSession::decode_logits(int32_t token, int pos) {
             throw std::runtime_error("validate::LogitsSession::decode_logits: missing batch logits");
         }
         std::vector<float> out(static_cast<std::size_t>(runtime_->vocab_size()));
-        runtime_->copy_logits_to_host(res.logits_dev, out);
+        runtime_->download_logits(res.logits_dev, out);
         return out;
     }
-    const float* logits_dev = runtime_->decode_logits(token, pos);
+    const std::array<int32_t, 1> tok{token};
+    const float* logits_dev = runtime_->step_logits(tok, pos);
     std::vector<float> out(static_cast<std::size_t>(runtime_->vocab_size()));
-    runtime_->copy_logits_to_host(logits_dev, out);
+    runtime_->download_logits(logits_dev, out);
     return out;
 }
 
@@ -238,8 +239,8 @@ std::vector<std::vector<float>> LogitsSession::verify_width_logits(
             std::min(static_cast<std::size_t>(i), decode_tokens.size() - 1u);
         step_tokens[static_cast<std::size_t>(i)] = decode_tokens[src_idx];
     }
-    runtime_->set_inputs(step_tokens, static_cast<int>(prompt.size()));
-    const float* const logits_dev = runtime_->run_step(width);
+    const float* const logits_dev =
+        runtime_->step_logits(step_tokens, static_cast<int>(prompt.size()));
     if (logits_dev == nullptr) {
         throw std::runtime_error("validate::LogitsSession::verify_width_logits: null logits");
     }
@@ -251,7 +252,7 @@ std::vector<std::vector<float>> LogitsSession::verify_width_logits(
     rows.reserve(static_cast<std::size_t>(n_compare));
     for (int r = 0; r < n_compare; ++r) {
         std::vector<float> host_row(vocab);
-        runtime_->copy_logits_to_host(
+        runtime_->download_logits(
             logits_dev + static_cast<std::size_t>(r) * static_cast<std::size_t>(stride), host_row);
         rows.push_back(std::move(host_row));
     }
@@ -390,7 +391,7 @@ std::vector<BatchVerifyRow> LogitsSession::verify_batch_rounds_logits(
                 std::vector<float> host_row(vocab);
                 const std::size_t row_off = static_cast<std::size_t>(b * rows_per_slot + r) *
                                             static_cast<std::size_t>(res.logits_row_stride_elems);
-                runtime_->copy_logits_to_host(res.logits_dev + row_off, host_row);
+                runtime_->download_logits(res.logits_dev + row_off, host_row);
                 out.push_back(BatchVerifyRow{b, round, step_idx, std::move(host_row)});
             }
             const int accepted =

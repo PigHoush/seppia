@@ -4,7 +4,8 @@
 #include "models/common/kv_lifecycle.h"
 #include "models/common/model.h"
 #include "nn/sampler.h"
-#include "models/common/step_graph.h"
+#include "models/common/step.h"
+#include "models/common/warm.h"
 #include "models/deepseek/arch.h"
 #include "models/deepseek/deepseek.h"
 #include "models/deepseek/dspark.h"
@@ -38,120 +39,38 @@ class Model final : public models::Model {
     Model(const Model&) = delete;
     Model& operator=(const Model&) = delete;
 
-    const ModelConfig& config() const noexcept override { return cfg_.model; }
-    const gpu::Facts& facts() const noexcept override { return cfg_.facts; }
-    const gpu::Paths& paths() const noexcept override { return cfg_.profile.precision.paths; }
-    Stream stream() const noexcept override { return stream_.get(); }
-    const weights::edit::Plan& edit_plan() const noexcept override { return edit_plan_; }
-    const weights::Policy& resolved_policy() const noexcept override {
-        return weights_ ? weights_->resolved_policy : cfg_.policy;
-    }
-    uint64_t model_hash() const noexcept override { return model_hash_; }
-    std::string_view family_name() const noexcept override { return "deepseek"; }
-    std::string_view default_model_id() const noexcept override { return k_default_model_id; }
-    FamilyCaps family_caps() const noexcept override { return family().caps; }
-    int vocab_size() const noexcept override { return cfg_.model.vocab_size; }
-    int max_ctx_tokens() const noexcept override { return max_ctx_; }
-    kv::Format kv_format() const noexcept override { return kv_format_; }
-    std::size_t kv_bytes_for(int ctx_tokens) const noexcept override;
-    bool has_vision() const noexcept override { return vision_ != nullptr && vision_->loaded(); }
-    vision::GridSpec vision_grid() const noexcept override { return schedule_.vision.grid; }
-    std::size_t vision_encode_scratch_bytes(
-        std::span<const PromptImage> images) const override;
-    bool has_drafter() const noexcept override { return drafter_ != nullptr; }
-    bool has_native_mtp() const noexcept override {
-        return cfg_.model.has_mtp && weights_ != nullptr && weights_->has_dspark_weights;
-    }
-    bool pruned_unembed_active() const noexcept override {
-        return state_ != nullptr && state_->pruned_head.ready;
-    }
-    bool has_width(int m) const noexcept override;
-    std::span<const int> verify_widths() const noexcept override { return verify_widths_; }
-    bool supports_paged_solo_spec() const noexcept override {
-        return !(state_ && state_->kv_resident_active());
-    }
-    int effective_prefill_chunk_tokens() const noexcept override {
-        return resolve_prefill_chunk_tokens(cfg_.profile.prefill_chunk_tokens);
-    }
-
-    spec::SharedWeights shared_drafter_weights() const noexcept override;
+    std::size_t vision_encode_scratch_bytes(std::span<const PromptImage> images) const override;
     std::unique_ptr<spec::Drafter> make_native_drafter(spec::Kind kind,
-                                                        const spec::Settings& settings,
-                                                        int max_ctx_tokens) override;
-    void bind_drafter(spec::Drafter* drafter) override { drafter_ = drafter; }
-    nn::BatchSpec batch_spec() const noexcept override;
-    std::vector<mem::Backing> working_arenas() const override {
-        return state_ ? arena_backings(state_->scratch) : std::vector<mem::Backing>{};
+                                                       const spec::Settings& settings,
+                                                       int max_ctx_tokens) override;
+    void bind_drafter(spec::Drafter* drafter) override {
+        drafter_ = drafter;
+        sync_model_info();
     }
     void init_batch_pool(const mem::PoolConfig& cfg) override;
-    void warm_batch_graphs(std::span<const int> slot_buckets,
-                           std::span<const int> verify_row_buckets,
-                           std::size_t vram_floor_bytes = 0) override;
-    int grow_kv_pages(int target_pages, int min_target_pages = 0) override;
-    int shrink_kv_pages(int target_pages, bool release_to_driver = false) override;
-    void reset_state() override;
+    void warm_graphs(std::span<const int> slot_buckets, std::span<const int> verify_row_buckets,
+                     std::size_t vram_floor_bytes = 0) override;
+    int resize_kv(const KvResizeRequest& req) override;
     void reset_slot(int32_t slot_id) override;
-    void set_slot_pages(int32_t slot_id, std::span<const int32_t> page_ids) override;
     void set_slot_modifiers(int32_t slot_id, const Sampling& sampling,
                             std::span<const int32_t> history_tokens) override;
-    bool slot_has_modifiers(int32_t slot_id) const noexcept override {
-        return sampler_.is_initialized() && sampler_.slot_has_modifiers(slot_id);
-    }
-    void commit_slot_tokens(int32_t slot_id, std::span<const int32_t> tokens) override {
-        if (sampler_.is_initialized()) sampler_.commit_slot_tokens(slot_id, tokens, stream_.get());
-    }
     void copy_slot(nn::SlotRef dst, nn::SlotRef src) override;
-    void copy_kv_pages(std::span<const int32_t> dst_pages,
-                       std::span<const int32_t> src_pages) override;
-    void invalidate_kv_pages(std::span<const int32_t> page_ids) override;
-    std::size_t host_kv_pages_bytes(std::span<const int32_t> page_ids) const override;
-    void pack_host_kv_pages(std::span<const int32_t> page_ids, std::size_t offset_bytes,
-                            std::size_t len_bytes, std::byte* dst) const override;
-    void unpack_host_kv_pages(std::span<const int32_t> page_ids, std::size_t offset_bytes,
-                              std::size_t len_bytes, const std::byte* src) override;
-    KvResidentStats kv_resident_stats() const noexcept override;
-    nn::SlotSample sample_slot_logits(int32_t slot_id, const nn::SlotSampling& sampling,
-                                        const uint32_t* bitmask_host = nullptr,
-                                        int bitmask_stride_words = 0) override;
-    nn::SlotSample sample_logits_row(int32_t slot_id, const float* logits_dev,
-                                       int64_t logits_stride_elems, int row_idx,
-                                       const nn::SlotSampling& sampling,
-                                       const uint32_t* bitmask_host = nullptr,
-                                       int bitmask_stride_words = 0) override;
+    void update_kv_pages(const KvPageOp& op) override;
+    nn::SlotSample sample_logits(const SampleRequest& req) override;
     nn::BatchOut step_batch(const nn::BatchRequest& req) override;
-    void prepare_transfer(Stream stream, std::optional<nn::SlotRef> state_slot) override;
     bool describe_state_bundle(std::span<const int32_t> page_ids,
-                               std::optional<nn::SlotRef> state_slot,
-                               StateBundle& out_bundle) const override;
-    void finalize_unpack(Stream stream, std::optional<nn::SlotRef> state_slot) override;
-    bool apply_slot_metadata(nn::SlotRef state_slot, std::span<const int32_t> metadata) override;
+                               std::optional<nn::SlotRef> state_slot, StateBundle& out_bundle,
+                               Stream prepare_stream = nullptr) override;
+    bool restore_slot_state(nn::SlotRef state_slot, std::span<const int32_t> metadata,
+                            Stream unpack_stream = nullptr) override;
+    const float* step_logits(std::span<const int32_t> tokens, int pos) override;
+    void prefill(std::span<const PrefillRequest> reqs, std::span<PrefillOut> out,
+                 spec::Drafter* drafter = nullptr) override;
+    using models::Model::prefill;
+    spec::Stats run_spec_decode(const SpecRequest& req,
+                                FunctionRef<bool(std::span<const int32_t>)> on_tokens) override;
+    void clear_caches(bool graphs_only = false) override;
 
-    void set_inputs(std::span<const int32_t> tokens, int position) override;
-    const float* run_step(int m) override;
-    const float* run_step_eager(int m) override;
-    void run_greedy_step1() override;
-    const float* decode_logits(int32_t token, int position) override;
-
-    PrefillOut prefill(const PrefillRequest& req, spec::Drafter* drafter = nullptr) override;
-
-    spec::Stats run_spec_decode(const float* first_logits_dev, int start_pos, int max_new_tokens,
-                                const Sampling& sampling, std::span<const int32_t> stop_ids,
-                                spec::Drafter& drafter,
-                                FunctionRef<bool(std::span<const int32_t>)> on_tokens,
-                                CancelToken cancel, std::span<const int32_t> prompt_ids = {},
-                                spec::RoundSink* sink = nullptr) override;
-
-    void copy_logits_to_host(const float* logits_dev, std::span<float> out_host) const override;
-
-    bool can_sleep_to_ram() const noexcept override {
-        return weights_ != nullptr && weights_->weight_heap.can_park_to_host();
-    }
-    bool sleep_to_ram(std::size_t ram_floor_bytes) override;
-    bool wake_from_ram() override;
-    void clear_caches() override;
-    void invalidate_graphs() override { step_graphs_.clear(stream_.get()); }
-    void clamp_max_ctx_tokens(int new_max_ctx_tokens, int checkpoint_tail_pages = 0) override;
-    KvMemoryStats kv_memory_stats() const noexcept override;
     std::size_t graph_cache_size() const noexcept {  // dead-wiring-ok: test-hook
         return step_graphs_.size();
     }
@@ -159,6 +78,14 @@ class Model final : public models::Model {
   private:
     friend class DeepseekVerify;
 
+    void sync_model_info() noexcept;
+    nn::BatchSpec build_batch_spec() const noexcept;
+    KvMemoryStats compute_kv_memory_stats() const noexcept;
+    void reset_all_state();
+    PrefillOut prefill_one(const PrefillRequest& req, spec::Drafter* drafter);
+    void set_inputs(std::span<const int32_t> tokens, int position);
+    const float* run_step(int m);
+    const float* run_step_eager(int m);
     const float* run_step_impl(int m, bool allow_graph, bool record_verify_history = false);
     bool prepare_batch_step_state(const spec::BatchStepPlan& plan, Stream s);
     spec::VerifyStepOutcome spec_verify_step(const spec::VerifyStepRequest& req);
@@ -195,7 +122,7 @@ class Model final : public models::Model {
     std::vector<uint8_t> h_prefill_mask_;
     cuda::DeviceBuffer q8_workspace_;
     mutable nn::SlotSampler sampler_;
-    nn::StepGraphCache<> step_graphs_{128};
+    cuda::GraphCache<nn::StepKey> step_graphs_{128};
     spec::DraftCostModel solo_draft_cost_{};
     spec::DraftHostIo draft_host_io_;
     cuda::Arena spec_buf_dev_;

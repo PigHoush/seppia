@@ -5,6 +5,7 @@
 #include "models/qwen35/arch.h"
 #include "models/qwen35/probe.h"
 #include "models/qwen35/prompt.h"
+#include "nn/dispatch.h"
 #include "seppia/gpu.h"
 #include "seppia/kv.h"
 #include "test_support.h"
@@ -409,16 +410,50 @@ void test_spilled_moe_split_fill_eligibility() {
         weights::QuantFormat::q4_k, weights::QuantFormat::q6_k, weights::GateUpLayout::split, 8,
         cfg.hidden, cfg.inter_size, cfg.experts, cfg.top_k);
     SEPPIA_TEST_CHECK(s8tc_m2 && s8tc_m8 && !s8tc_q6k);
-    SEPPIA_TEST_CHECK(
-        !q35::use_prefill_moe_path(false, 8, 64, true, 64, 64, cfg.experts, cfg.top_k));
-    SEPPIA_TEST_CHECK(
-        q35::use_prefill_moe_path(false, 64, 32, false, 256, 0, cfg.experts, cfg.top_k, false));
-    SEPPIA_TEST_CHECK(
-        !q35::use_prefill_moe_path(false, 64, 32, false, 256, 0, cfg.experts, cfg.top_k, true));
-    SEPPIA_TEST_CHECK(
-        q35::use_prefill_moe_path(false, 65, 32, false, 256, 0, cfg.experts, cfg.top_k, true));
-    SEPPIA_TEST_CHECK(
-        q35::use_prefill_moe_path(true, 64, 32, false, 256, 0, cfg.experts, cfg.top_k, true));
+    SEPPIA_TEST_CHECK(!nn::use_prefill_moe_path({.is_prefill = false,
+                                                 .tokens = 8,
+                                                 .decode_limit = 64,
+                                                 .cache_active = true,
+                                                 .live_slots = 64,
+                                                 .fetch_scratch_slots = 64,
+                                                 .experts = cfg.experts,
+                                                 .top_k = cfg.top_k}));
+    SEPPIA_TEST_CHECK(nn::use_prefill_moe_path({.is_prefill = false,
+                                                .tokens = 64,
+                                                .decode_limit = 32,
+                                                .cache_active = false,
+                                                .live_slots = 256,
+                                                .fetch_scratch_slots = 0,
+                                                .experts = cfg.experts,
+                                                .top_k = cfg.top_k,
+                                                .allow_chunked_decode = false}));
+    SEPPIA_TEST_CHECK(!nn::use_prefill_moe_path({.is_prefill = false,
+                                                 .tokens = 64,
+                                                 .decode_limit = 32,
+                                                 .cache_active = false,
+                                                 .live_slots = 256,
+                                                 .fetch_scratch_slots = 0,
+                                                 .experts = cfg.experts,
+                                                 .top_k = cfg.top_k,
+                                                 .allow_chunked_decode = true}));
+    SEPPIA_TEST_CHECK(nn::use_prefill_moe_path({.is_prefill = false,
+                                                .tokens = 65,
+                                                .decode_limit = 32,
+                                                .cache_active = false,
+                                                .live_slots = 256,
+                                                .fetch_scratch_slots = 0,
+                                                .experts = cfg.experts,
+                                                .top_k = cfg.top_k,
+                                                .allow_chunked_decode = true}));
+    SEPPIA_TEST_CHECK(nn::use_prefill_moe_path({.is_prefill = true,
+                                                .tokens = 64,
+                                                .decode_limit = 32,
+                                                .cache_active = false,
+                                                .live_slots = 256,
+                                                .fetch_scratch_slots = 0,
+                                                .experts = cfg.experts,
+                                                .top_k = cfg.top_k,
+                                                .allow_chunked_decode = true}));
 
     SEPPIA_TEST_CHECK(kernels::moe::can_split_moe_fill(
         2, 64, cfg.experts, 2, {.fused_s8tc = s8tc_m2, .aux_ready = true, .pdl = false}));

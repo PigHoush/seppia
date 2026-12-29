@@ -1,5 +1,5 @@
 #include "nn/dispatch.h"
-#include "models/common/step_graph.h"
+#include "models/common/step.h"
 #include "models/deepseek/forward.h"
 
 #include "core/check.h"

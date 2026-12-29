@@ -382,6 +382,7 @@ seppia_static_library(seppia_models_common_host
   src/models/common/elastic_plan.cpp
   src/models/common/footprint.cpp
   src/models/common/kv_slabs.cpp
+  src/models/common/schema.cpp
 )
 target_link_libraries(seppia_models_common_host PUBLIC seppia_core seppia_mem seppia_moe_plan seppia_lora_host seppia_weights_io seppia_text seppia_vision_cpu)
 target_link_libraries(seppia_models_common_host PRIVATE nlohmann_json::nlohmann_json)
@@ -820,9 +821,22 @@ if(SEPPIA_ENABLE_CUDA)
   )
   seppia_link(seppia_weights_gpu PUBLIC seppia_weights_io seppia_cuda seppia_kernels_dense)
 
+  seppia_static_library(seppia_moe
+    src/moe/cache.cpp
+    src/moe/spill.cpp
+  )
+  target_compile_definitions(seppia_moe PUBLIC SEPPIA_HAS_CUDA=1)
+  target_link_libraries(seppia_moe PUBLIC
+    seppia_moe_plan
+    seppia_cuda
+    seppia_weights_gpu
+    seppia_kernels_moe
+  )
+
   seppia_static_library(seppia_nn
     src/nn/attn.cpp
     src/nn/embedding.cpp
+    src/nn/gdn.cpp
     src/nn/head.cpp
     src/nn/linear.cpp
     src/nn/logprob.cpp
@@ -834,13 +848,16 @@ if(SEPPIA_ENABLE_CUDA)
   )
   target_link_libraries(seppia_nn PUBLIC
     seppia_nn_dispatch
+    seppia_moe
     seppia_kernels_norm
     seppia_kernels_rope
     seppia_kernels_dense
     seppia_kernels_blas
     seppia_kernels_attn
+    seppia_kernels_gdn
     seppia_kernels_moe
     seppia_kernels_head
+    seppia_kernels_control
     seppia_cuda
   )
 
@@ -854,18 +871,6 @@ if(SEPPIA_ENABLE_CUDA)
     seppia_cuda
     seppia_weights_gpu
     seppia_nn
-  )
-
-  seppia_static_library(seppia_moe
-    src/moe/cache.cpp
-    src/moe/spill.cpp
-  )
-  target_compile_definitions(seppia_moe PUBLIC SEPPIA_HAS_CUDA=1)
-  target_link_libraries(seppia_moe PUBLIC
-    seppia_moe_plan
-    seppia_cuda
-    seppia_weights_gpu
-    seppia_kernels_moe
   )
 
   seppia_static_library(seppia_spec_gpu
@@ -898,8 +903,11 @@ if(SEPPIA_ENABLE_CUDA)
     src/models/common/kv_lifecycle.cpp
     src/models/common/kv_resident.cpp
     src/models/common/loader.cpp
+    src/models/common/model.cpp
+    src/models/common/prefill_stage.cpp
     src/models/common/reclaim.cpp
-    src/models/common/step_graph.cpp
+    src/models/common/step.cpp
+    src/models/common/warm.cpp
   )
   target_compile_definitions(seppia_models_common PUBLIC SEPPIA_HAS_CUDA=1)
   target_link_libraries(seppia_models_common PUBLIC

@@ -714,7 +714,7 @@ void run_vision_rope_delta_tests(const GpuContext& ctx, const std::filesystem::p
             rt.prefill(make_prefill_req(slot_id, pages, all_tokens, start_pos, count, nullptr, true));
         SEPPIA_TEST_CHECK(res.last_logits_dev != nullptr);
         std::vector<float> logits(static_cast<std::size_t>(m.vocab_size));
-        rt.copy_logits_to_host(res.last_logits_dev, logits);
+        rt.download_logits(res.last_logits_dev, logits);
         return logits;
     };
 
@@ -831,12 +831,13 @@ void run_vision_rope_delta_tests(const GpuContext& ctx, const std::filesystem::p
         make_prefill_req(0, pages_s0, prompt_256, 96, 20, nullptr, true),
         make_prefill_req(1, pages_s1, prompt_wide, 208, 20, nullptr, true),
     }};
-    const std::vector<models::PrefillOut> packed_res = rt.prefill_batch(packed_reqs);
+    std::array<models::PrefillOut, 2> packed_res{};
+    rt.prefill(packed_reqs, packed_res);
     SEPPIA_TEST_EQ(packed_res.size(), std::size_t{2});
     std::vector<float> logits_pack0_got(static_cast<std::size_t>(m.vocab_size));
     std::vector<float> logits_pack1_got(static_cast<std::size_t>(m.vocab_size));
-    rt.copy_logits_to_host(packed_res[0].last_logits_dev, logits_pack0_got);
-    rt.copy_logits_to_host(packed_res[1].last_logits_dev, logits_pack1_got);
+    rt.download_logits(packed_res[0].last_logits_dev, logits_pack0_got);
+    rt.download_logits(packed_res[1].last_logits_dev, logits_pack1_got);
     SEPPIA_TEST_CHECK(max_abs_diff_f32(logits_pack0_ref, logits_pack0_got) < 5e-2f);
     SEPPIA_TEST_CHECK(max_abs_diff_f32(logits_pack1_ref, logits_pack1_got) < 5e-2f);
 
@@ -973,7 +974,7 @@ void run_r6b_qwen4_parity_contracts(const GpuContext& ctx, const std::filesystem
             pr.record_taps = true;
             const auto res = rt.prefill(pr, mtp.get());
             solo_logits[static_cast<std::size_t>(s)].resize(static_cast<std::size_t>(m.vocab_size));
-            rt.copy_logits_to_host(res.last_logits_dev, solo_logits[static_cast<std::size_t>(s)]);
+            rt.download_logits(res.last_logits_dev, solo_logits[static_cast<std::size_t>(s)]);
         }
 
         for (int s = 0; s < 4; ++s) {
@@ -988,11 +989,12 @@ void run_r6b_qwen4_parity_contracts(const GpuContext& ctx, const std::filesystem
             breqs[static_cast<std::size_t>(s)].wants_logits = true;
             breqs[static_cast<std::size_t>(s)].record_taps = true;
         }
-        const auto bres = rt.prefill_batch(breqs, mtp.get());
+        std::array<models::PrefillOut, 4> bres{};
+        rt.prefill(breqs, bres, mtp.get());
         SEPPIA_TEST_EQ(bres.size(), std::size_t{4});
         for (int s = 0; s < 4; ++s) {
             std::vector<float> got(static_cast<std::size_t>(m.vocab_size));
-            rt.copy_logits_to_host(bres[static_cast<std::size_t>(s)].last_logits_dev, got);
+            rt.download_logits(bres[static_cast<std::size_t>(s)].last_logits_dev, got);
             const float diff = max_abs_diff_f32(solo_logits[static_cast<std::size_t>(s)], got);
             if (diff >= 5e-2f) {
                 std::fprintf(stderr, "FAIL qwen4 4-slot packed prefill slot=%d len=%d diff=%.6f\n",

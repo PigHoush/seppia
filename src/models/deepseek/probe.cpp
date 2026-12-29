@@ -832,7 +832,7 @@ mem::ModelFootprint probe_deepseek_footprint(const FootprintProbeInput& in) {
         mem::sat_add(std::size_t{64} << 20, mem::sat_add(ws.engram_stage_bytes, nvme_idx_pinned)));
     const std::size_t ckpt_logits_bytes =
         static_cast<std::size_t>(std::max(1, cfg.vocab_size)) * sizeof(float);
-    const std::size_t sampler_slot = sampler_per_slot_state_bytes(cfg.vocab_size);
+    const std::size_t sampler_slot = nn::sampler_per_slot_state_bytes(cfg.vocab_size);
     const std::size_t comp_state_bytes =
         static_cast<std::size_t>(num_kv_sources) *
         (2u * static_cast<std::size_t>(std::max(1, cfg.head_dim)) * sizeof(float) +

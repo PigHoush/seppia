@@ -663,7 +663,7 @@ Loader::Loader(const weights::checkpoint::Bundle& bundle, cuda::Uploader& upload
       allow_nvfp4_lt_(allow_nvfp4_lt),
       retain_quantized_folds_(retain_quantized_folds),
       is_gguf_(bundle.container() == weights::Container::gguf),
-      hf_prefix_(is_gguf_ ? std::string{} : probe_hf_prefix(bundle)),
+      hf_prefix_(is_gguf_ ? std::string{} : weights::probe_hf_prefix(bundle)),
       lora_stack_(lora_stack) {}
 
 Loader::~Loader() noexcept {

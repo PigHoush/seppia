@@ -1,6 +1,7 @@
 #pragma once
 
-#include "cuda/dma.h"
+#include "core/dma_wave.h"
+#include "core/math.h"
 #include "core/perf.h"
 #include "lora/lora.h"
 #include "mem/plan.h"
@@ -18,31 +19,49 @@
 #include "seppia/weights_policy.h"
 #include "vision/layout.h"
 
+#include <algorithm>
 #include <array>
-#include <chrono>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <initializer_list>
+#include <memory>
+#include <mutex>
 #include <optional>
-#include <random>
 #include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 #include <type_traits>
 #include <utility>
+#include <variant>
 #include <vector>
+
+namespace seppia::cuda {
+class Arena;
+class Heap;
+template <class Key, class Payload>
+struct GraphCache;
+}  // namespace seppia::cuda
+
+namespace seppia::nn {
+class SlotSampler;
+}
 
 namespace seppia::spec {
 struct RoundSink;
-class SpecGate;
 }  // namespace seppia::spec
 
 namespace seppia::moe {
 struct MoeCache;
-}
+class SpillMoe;
+}  // namespace seppia::moe
 
 namespace seppia::models {
+
+struct PagedKv;
+class KvResident;
 
 enum class ArchFamily : uint8_t {
     unknown = 0,
@@ -211,6 +230,54 @@ struct PrefillOut {
     bool cancelled = false;
 };
 
+struct SampleRequest {
+    int32_t slot_id = 0;
+    const float* logits_dev = nullptr;
+    int64_t logits_stride_elems = 0;
+    int row_idx = -1;
+    nn::SlotSampling sampling{};
+    const uint32_t* bitmask_host = nullptr;
+    int bitmask_stride_words = 0;
+};
+
+struct SpecRequest {
+    const float* first_logits_dev = nullptr;
+    int start_pos = 0;
+    int max_new_tokens = 0;
+    Sampling sampling{};
+    std::span<const int32_t> stop_ids{};
+    spec::Drafter* drafter = nullptr;
+    CancelToken cancel{};
+    std::span<const int32_t> prompt_ids{};
+    spec::RoundSink* sink = nullptr;
+};
+
+enum class KvResizeMode : uint8_t {
+    grow = 0,
+    shrink = 1,
+    clamp_ctx = 2,
+};
+
+struct KvResizeRequest {
+    KvResizeMode mode = KvResizeMode::grow;
+    int target = 0;
+    int min_or_tail = 0;
+    bool release_to_driver = false;
+};
+
+enum class KvPageOpKind : uint8_t {
+    set_slot = 0,
+    copy = 1,
+    invalidate = 2,
+};
+
+struct KvPageOp {
+    KvPageOpKind kind = KvPageOpKind::set_slot;
+    int32_t slot_id = 0;
+    std::span<const int32_t> pages{};
+    std::span<const int32_t> src_pages{};
+};
+
 struct KvMemoryStats {
     std::size_t committed_bytes = 0;
     std::size_t reserved_bytes = 0;
@@ -219,7 +286,7 @@ struct KvMemoryStats {
 static_assert(std::is_trivially_copyable_v<KvMemoryStats>);
 
 struct StateBundle {
-    cuda::PackPlan vram_segments;
+    core::PackPlan vram_segments;
     std::size_t host_mirror_bytes = 0;
     bool requires_host_visible_sync = false;
     uint32_t family_magic = 0;
@@ -230,6 +297,71 @@ struct StateBundle {
         return vram_segments.total_bytes + host_mirror_bytes;
     }
     bool empty() const noexcept { return total_bytes() == 0; }
+};
+
+struct ModelInfo {
+    const ModelConfig* config = nullptr;
+    gpu::Facts facts{};
+    gpu::Paths paths{};
+    Stream stream = nullptr;
+    const weights::edit::Plan* edit_plan = nullptr;
+    const weights::Policy* resolved_policy = nullptr;
+    uint64_t model_hash = 0;
+    std::string_view family_name{};
+    std::string_view default_model_id{};
+    FamilyCaps caps{};
+    int vocab_size = 0;
+    int logits_row_stride = 0;
+    int max_ctx_tokens = 0;
+    kv::Format kv_format = kv::Format::bf16;
+    std::size_t kv_bytes_per_page = 0;
+    std::size_t kv_fixed_bytes = 0;
+    int kv_page_tokens = 16;
+    bool has_vision = false;
+    vision::GridSpec vision_grid{};
+    bool supports_sliced_vision = false;
+    tier::RecurrentStateDtype recurrent_state_dtype = tier::RecurrentStateDtype::fp32;
+    bool has_drafter = false;
+    bool has_native_mtp = false;
+    bool pruned_unembed_active = false;
+    bool supports_paged_solo_spec = false;
+    bool kv_resident_active = false;
+    std::span<const int> verify_widths{};
+    spec::SharedWeights shared_weights{};
+    nn::BatchSpec batch_spec{};
+};
+
+struct MoeTier {
+    moe::MoeCache* cache = nullptr;
+    moe::SpillMoe* spill = nullptr;
+    const mem::MemoryPlan* plan = nullptr;
+    cuda::GraphCache<nn::StepKey, std::monostate>* graphs = nullptr;
+    Stream stream = nullptr;
+    bool direct_experts = false;
+
+    SpillStats spill_stats() const noexcept {
+        std::lock_guard<std::mutex> lock(stats_mu_);
+        return cached_spill_;
+    }
+
+    moe::CacheSummary cache_summary() const noexcept {
+        std::lock_guard<std::mutex> lock(stats_mu_);
+        return cached_summary_;
+    }
+
+    void set_cached_stats(const moe::CacheSummary& summary, const SpillStats& spill_st) noexcept {
+        std::lock_guard<std::mutex> lock(stats_mu_);
+        cached_summary_ = summary;
+        cached_spill_ = spill_st;
+    }
+
+    void refresh_stats() noexcept;
+    void bind_expert_dispatch(bool direct, bool trim_inactive = false);
+
+  private:
+    mutable std::mutex stats_mu_;
+    moe::CacheSummary cached_summary_{};
+    SpillStats cached_spill_{};
 };
 
 inline void init_perf_gates(const gpu::Facts& facts, const gpu::Paths& paths, bool graphs_enabled,
@@ -280,168 +412,213 @@ inline void validate_mlp_steer_only(const weights::edit::Plan& edit_plan,
     }
 }
 
-inline std::vector<mem::Backing> arena_backings(const auto&... arenas) {
-    return {{arenas.data(), arenas.capacity_bytes()}...};
-}
-
 class Model {
   public:
+    static constexpr int32_t k_all_slots = -1;
+
     virtual ~Model() = default;
 
-    virtual const ModelConfig& config() const noexcept = 0;
-    virtual const gpu::Facts& facts() const noexcept = 0;
-    virtual const gpu::Paths& paths() const noexcept = 0;
-    virtual Stream stream() const noexcept = 0;
-    virtual void sync_pending_draft_prompt() noexcept {}
-    virtual void recover() {}
-    virtual const weights::edit::Plan& edit_plan() const noexcept = 0;
-    virtual const weights::Policy& resolved_policy() const noexcept = 0;
-    virtual uint64_t model_hash() const noexcept = 0;
-    virtual std::string_view family_name() const noexcept = 0;
-    virtual std::string_view default_model_id() const noexcept = 0;
-    virtual FamilyCaps family_caps() const noexcept { return {}; }
-    spec::Kind default_drafter_kind() const noexcept {
-        const FamilyCaps caps = family_caps();
-        if (caps.default_drafter == spec::Kind::none) return spec::Kind::none;
-        if (caps.default_drafter_requires_mtp && !has_native_mtp()) return spec::Kind::none;
-        return caps.default_drafter;
+    virtual void prefill(std::span<const PrefillRequest> reqs, std::span<PrefillOut> out,
+                         spec::Drafter* drafter = nullptr) = 0;
+    virtual nn::BatchOut step_batch(const nn::BatchRequest& req) = 0;
+    virtual const float* step_logits(std::span<const int32_t> tokens, int pos) = 0;
+    virtual nn::SlotSample sample_logits(const SampleRequest& req) = 0;
+    virtual void set_slot_modifiers(int32_t slot_id, const Sampling& sampling,
+                                    std::span<const int32_t> history_tokens) {
+        (void)slot_id;
+        (void)sampling;
+        (void)history_tokens;
     }
-    virtual int vocab_size() const noexcept = 0;
-    virtual int logits_row_stride() const noexcept { return vocab_size(); }
-    virtual int max_ctx_tokens() const noexcept = 0;
-    virtual void clamp_max_ctx_tokens(int new_max_ctx_tokens, int checkpoint_tail_pages = 0) = 0;
-    virtual kv::Format kv_format() const noexcept = 0;
-    virtual std::size_t kv_bytes_for(int ctx_tokens) const noexcept {
-        return kv::total_bytes(kv_format(), ctx_tokens, config());
-    }
-    virtual bool has_vision() const noexcept = 0;
-    virtual vision::GridSpec vision_grid() const noexcept { return vision::GridSpec{}; }
-    virtual bool supports_sliced_vision() const noexcept { return false; }
-    virtual int vision_tile_px() const noexcept { return vision_grid().tile_px; }
-    virtual std::size_t vision_encode_scratch_bytes(
-        std::span<const PromptImage> images) const {
-        if (images.empty() || !has_vision()) return 0;
-        throw std::logic_error("vision: missing image memory layout provider");
-    }
-    virtual tier::RecurrentStateDtype recurrent_state_dtype() const noexcept {
-        return tier::RecurrentStateDtype::fp32;
-    }
-    virtual bool has_drafter() const noexcept = 0;
-    virtual bool has_native_mtp() const noexcept { return false; }
-    virtual bool pruned_unembed_active() const noexcept { return false; }
-    virtual bool has_width(int m) const noexcept = 0;
-    virtual std::span<const int> verify_widths() const noexcept = 0;
 
-    virtual spec::SharedWeights shared_drafter_weights() const noexcept = 0;
-    virtual std::unique_ptr<spec::Drafter> make_native_drafter(
-        spec::Kind, const spec::Settings&, int) {
+    virtual spec::Stats run_spec_decode(const SpecRequest& req,
+                                        FunctionRef<bool(std::span<const int32_t>)> on_tokens) = 0;
+    virtual std::unique_ptr<spec::Drafter> make_native_drafter(spec::Kind, const spec::Settings&,
+                                                               int) {
         return nullptr;
     }
-    virtual void bind_drafter(spec::Drafter* drafter) = 0;
-    virtual nn::BatchSpec batch_spec() const noexcept = 0;
-    virtual std::vector<mem::Backing> working_arenas() const { return {}; }
+    virtual void bind_drafter(spec::Drafter* drafter) {
+        info_.has_drafter = (drafter != nullptr);
+    }
+
     virtual void init_batch_pool(const mem::PoolConfig& cfg) = 0;
-    virtual void warm_batch_graphs(std::span<const int> slot_buckets,
-                                   std::span<const int> verify_row_buckets,
-                                   std::size_t vram_floor_bytes = 0) = 0;
-    virtual int grow_kv_pages(int target_pages, int min_target_pages = 0) {
-        (void)target_pages;
-        (void)min_target_pages;
-        return batch_spec().mapped_kv_pages;
+    virtual void warm_graphs(std::span<const int> slot_buckets,
+                             std::span<const int> verify_row_buckets,
+                             std::size_t vram_floor_bytes = 0) = 0;
+    virtual void clear_caches(bool graphs_only = false) = 0;
+    virtual void recover() {}
+    virtual std::size_t vision_encode_scratch_bytes(std::span<const PromptImage> images) const {
+        if (images.empty() || !info_.has_vision) return 0;
+        throw std::logic_error("vision: missing image memory layout provider");
     }
-    virtual int shrink_kv_pages(int target_pages, bool release_to_driver = false) {
-        (void)target_pages;
-        (void)release_to_driver;
-        return batch_spec().mapped_kv_pages;
+
+    virtual int resize_kv(const KvResizeRequest& req) {
+        (void)req;
+        return info_.batch_spec.mapped_kv_pages;
     }
-    virtual void reset_state() = 0;
     virtual void reset_slot(int32_t slot_id) = 0;
-    virtual void set_slot_pages(int32_t /*slot_id*/, std::span<const int32_t> /*page_ids*/) {}
-    virtual void set_slot_modifiers(int32_t slot_id, const Sampling& sampling,
-                                    std::span<const int32_t> history_tokens) = 0;
-    virtual bool slot_has_modifiers(int32_t /*slot_id*/) const noexcept { return false; }
-    virtual void commit_slot_tokens(int32_t /*slot_id*/,
-                                    std::span<const int32_t> /*tokens*/) {}
     virtual void copy_slot(nn::SlotRef dst, nn::SlotRef src) = 0;
-    virtual void copy_kv_pages(std::span<const int32_t> /*dst_pages*/,
-                               std::span<const int32_t> /*src_pages*/) {}
-    virtual void invalidate_kv_pages(std::span<const int32_t> /*page_ids*/) {}
-    virtual std::size_t host_kv_pages_bytes(std::span<const int32_t> /*page_ids*/) const {
-        return 0;
-    }
-    virtual void pack_host_kv_pages(std::span<const int32_t> /*page_ids*/,
-                                    std::size_t /*offset_bytes*/, std::size_t /*len_bytes*/,
-                                    std::byte* /*dst*/) const {}
-    virtual void unpack_host_kv_pages(std::span<const int32_t> /*page_ids*/,
-                                      std::size_t /*offset_bytes*/, std::size_t /*len_bytes*/,
-                                      const std::byte* /*src*/) {}
-    virtual KvResidentStats kv_resident_stats() const noexcept { return {}; }
-    virtual nn::SlotSample sample_slot_logits(int32_t slot_id, const nn::SlotSampling& sampling,
-                                              const uint32_t* bitmask_host = nullptr,
-                                              int bitmask_stride_words = 0) = 0;
-    virtual nn::SlotSample sample_logits_row(int32_t /*slot_id*/, const float* /*logits_dev*/,
-                                             int64_t /*logits_stride_elems*/, int /*row_idx*/,
-                                             const nn::SlotSampling& /*sampling*/,
-                                             const uint32_t* /*bitmask_host*/ = nullptr,
-                                             int /*bitmask_stride_words*/ = 0) {
-        return {};
-    }
-    virtual nn::BatchOut step_batch(const nn::BatchRequest& req) = 0;
-    virtual void prepare_transfer(Stream /*stream*/, std::optional<nn::SlotRef> /*state_slot*/) {}
-    virtual bool describe_state_bundle(std::span<const int32_t> /*page_ids*/,
-                                       std::optional<nn::SlotRef> /*state_slot*/,
-                                       StateBundle& out_bundle) const {
+    virtual void update_kv_pages(const KvPageOp& op) { (void)op; }
+    virtual bool describe_state_bundle(std::span<const int32_t> page_ids,
+                                       std::optional<nn::SlotRef> state_slot,
+                                       StateBundle& out_bundle,
+                                       Stream prepare_stream = nullptr) {
+        (void)page_ids;
+        (void)state_slot;
+        (void)prepare_stream;
         out_bundle = StateBundle{};
         return false;
     }
-    virtual void finalize_unpack(Stream /*stream*/, std::optional<nn::SlotRef> /*state_slot*/) {}
-    virtual bool apply_slot_metadata(nn::SlotRef /*state_slot*/,
-                                     std::span<const int32_t> metadata) {
+    virtual bool restore_slot_state(nn::SlotRef state_slot, std::span<const int32_t> metadata,
+                                    Stream unpack_stream = nullptr) {
+        (void)state_slot;
+        (void)unpack_stream;
         return metadata.empty();
     }
 
-    virtual void set_inputs(std::span<const int32_t> tokens, int position) = 0;
-    virtual const float* run_step(int m) = 0;
-    virtual const float* run_step_eager(int m) = 0;
-    virtual void run_greedy_step1() = 0;
-    virtual const float* decode_logits(int32_t token, int position) = 0;
+    const ModelInfo& info() const noexcept { return info_; }
+    PagedKv* kv_pool() noexcept { return kv_pool_; }
+    const PagedKv* kv_pool() const noexcept { return kv_pool_; }
+    MoeTier* moe() noexcept { return moe_; }
+    const MoeTier* moe() const noexcept { return moe_; }
+    nn::SlotSampler* sampler() noexcept { return slot_sampler_; }
+    const nn::SlotSampler* sampler() const noexcept { return slot_sampler_; }
 
-    virtual PrefillOut prefill(const PrefillRequest& req, spec::Drafter* drafter = nullptr) = 0;
-    virtual std::vector<PrefillOut> prefill_batch(std::span<const PrefillRequest> reqs,
-                                                     spec::Drafter* drafter = nullptr) {
-        std::vector<PrefillOut> out;
-        out.reserve(reqs.size());
-        for (const PrefillRequest& req : reqs) {
-            out.push_back(prefill(req, drafter));
+    const ModelConfig& config() const noexcept { return *info_.config; }
+    const gpu::Facts& facts() const noexcept { return info_.facts; }
+    const gpu::Paths& paths() const noexcept { return info_.paths; }
+    Stream stream() const noexcept { return info_.stream; }
+    const weights::edit::Plan& edit_plan() const noexcept { return *info_.edit_plan; }
+    const weights::Policy& resolved_policy() const noexcept { return *info_.resolved_policy; }
+    uint64_t model_hash() const noexcept { return info_.model_hash; }
+    std::string_view family_name() const noexcept { return info_.family_name; }
+    std::string_view default_model_id() const noexcept { return info_.default_model_id; }
+    FamilyCaps family_caps() const noexcept { return info_.caps; }
+    int vocab_size() const noexcept { return info_.vocab_size; }
+    int logits_row_stride() const noexcept {
+        return info_.logits_row_stride > 0 ? info_.logits_row_stride : info_.vocab_size;
+    }
+    int max_ctx_tokens() const noexcept { return info_.max_ctx_tokens; }
+    kv::Format kv_format() const noexcept { return info_.kv_format; }
+    std::size_t kv_bytes_for(int ctx_tokens) const noexcept {
+        if (ctx_tokens <= 0) return 0;
+        if (info_.kv_bytes_per_page > 0 && info_.kv_page_tokens > 0) {
+            const std::size_t pages =
+                static_cast<std::size_t>(math::ceil_div(ctx_tokens, info_.kv_page_tokens));
+            return pages * info_.kv_bytes_per_page + info_.kv_fixed_bytes;
         }
+        return info_.config ? kv::total_bytes(info_.kv_format, ctx_tokens, *info_.config) : 0u;
+    }
+    bool has_vision() const noexcept { return info_.has_vision; }
+    vision::GridSpec vision_grid() const noexcept { return info_.vision_grid; }
+    bool supports_sliced_vision() const noexcept { return info_.supports_sliced_vision; }
+    tier::RecurrentStateDtype recurrent_state_dtype() const noexcept {
+        return info_.recurrent_state_dtype;
+    }
+    bool has_drafter() const noexcept { return info_.has_drafter; }
+    bool has_native_mtp() const noexcept { return info_.has_native_mtp; }
+    bool pruned_unembed_active() const noexcept { return info_.pruned_unembed_active; }
+    bool has_width(int m) const noexcept {
+        return m == 1 || std::ranges::find(info_.verify_widths, m) != info_.verify_widths.end();
+    }
+    std::span<const int> verify_widths() const noexcept { return info_.verify_widths; }
+    spec::SharedWeights shared_weights() const noexcept { return info_.shared_weights; }
+    nn::BatchSpec batch_spec() const noexcept { return info_.batch_spec; }
+    std::vector<mem::Backing> working_arenas() const;
+    bool supports_logprobs() const noexcept { return info_.caps.supports_logprobs; }
+    bool supports_paged_solo_spec() const noexcept { return info_.supports_paged_solo_spec; }
+    bool kv_resident_active() const noexcept { return info_.kv_resident_active; }
+    int effective_prefill_chunk_tokens() const noexcept {
+        return effective_prefill_chunk_tokens_.load(std::memory_order_acquire);
+    }
+
+    PrefillOut prefill(const PrefillRequest& req, spec::Drafter* drafter = nullptr) {
+        PrefillOut out{};
+        prefill(std::span<const PrefillRequest>(&req, 1), std::span<PrefillOut>(&out, 1), drafter);
         return out;
     }
-    bool supports_logprobs() const noexcept { return family_caps().supports_logprobs; }
-    virtual bool supports_paged_solo_spec() const noexcept { return false; }
 
-    virtual spec::Stats run_spec_decode(const float* first_logits_dev, int start_pos,
-                                        int max_new_tokens, const Sampling& sampling,
-                                        std::span<const int32_t> stop_ids, spec::Drafter& drafter,
-                                        FunctionRef<bool(std::span<const int32_t>)> on_tokens,
-                                        CancelToken cancel,
-                                        std::span<const int32_t> prompt_ids = {},
-                                        spec::RoundSink* sink = nullptr) = 0;
+    void invalidate_graphs() { clear_caches(true); }
+    void reset_state() { reset_slot(k_all_slots); }
 
-    virtual void copy_logits_to_host(const float* logits_dev, std::span<float> out_host) const = 0;
-
-    virtual bool can_sleep_to_ram() const noexcept { return false; }
-    virtual bool sleep_to_ram(std::size_t /*ram_floor_bytes*/) { return false; }
-    virtual bool wake_from_ram() { return false; }
-    virtual void clear_caches() = 0;
-    virtual void invalidate_graphs() {}
-    virtual KvMemoryStats kv_memory_stats() const noexcept = 0;
-    virtual SpillStats spill_stats() const noexcept { return {}; }
-    virtual moe::MoeCache* expert_cache() noexcept { return nullptr; }
-    virtual void bind_expert_dispatch(bool /*direct*/, bool /*trim_inactive*/ = false) {
-        throw std::logic_error("no expert cache");
+    int grow_kv_pages(int target_pages, int min_target_pages = 0) {
+        return resize_kv({KvResizeMode::grow, target_pages, min_target_pages, false});
     }
-    virtual moe::CacheSummary cache_summary() const noexcept { return {}; }
-    virtual int effective_prefill_chunk_tokens() const noexcept { return 0; }
+    int shrink_kv_pages(int target_pages, bool release_to_driver = false) {
+        return resize_kv({KvResizeMode::shrink, target_pages, 0, release_to_driver});
+    }
+    void clamp_max_ctx_tokens(int new_max_ctx_tokens, int checkpoint_tail_pages = 0) {
+        (void)resize_kv(
+            {KvResizeMode::clamp_ctx, new_max_ctx_tokens, checkpoint_tail_pages, false});
+    }
+
+    void set_slot_pages(int32_t slot_id, std::span<const int32_t> page_ids) {
+        update_kv_pages({KvPageOpKind::set_slot, slot_id, page_ids, {}});
+    }
+    void copy_kv_pages(std::span<const int32_t> dst_pages, std::span<const int32_t> src_pages) {
+        update_kv_pages({KvPageOpKind::copy, 0, dst_pages, src_pages});
+    }
+    void invalidate_kv_pages(std::span<const int32_t> page_ids) {
+        update_kv_pages({KvPageOpKind::invalidate, 0, page_ids, {}});
+    }
+
+    KvMemoryStats kv_memory_stats() const noexcept {
+        return KvMemoryStats{
+            kv_committed_bytes_.load(std::memory_order_acquire),
+            kv_reserved_bytes_.load(std::memory_order_acquire),
+        };
+    }
+
+    SpillStats spill_stats() const noexcept {
+        return moe_ != nullptr ? moe_->spill_stats() : SpillStats{};
+    }
+    moe::MoeCache* expert_cache() noexcept {
+        return moe_ != nullptr ? moe_->cache : nullptr;
+    }
+    moe::CacheSummary cache_summary() const noexcept {
+        return moe_ != nullptr ? moe_->cache_summary() : moe::CacheSummary{};
+    }
+
+    void download_logits(const float* logits_dev, std::span<float> out_host) const;
+    bool can_sleep_to_ram() const noexcept;
+    bool sleep_to_ram(std::size_t ram_floor_bytes);
+    bool wake_from_ram();
+    std::size_t host_kv_pages_bytes(std::span<const int32_t> page_ids) const;
+    void pack_host_kv_pages(std::span<const int32_t> page_ids, std::size_t offset_bytes,
+                            std::size_t len_bytes, std::byte* dst) const;
+    void unpack_host_kv_pages(std::span<const int32_t> page_ids, std::size_t offset_bytes,
+                              std::size_t len_bytes, const std::byte* src);
+    KvResidentStats kv_resident_stats() const noexcept;
+
+  protected:
+    void set_kv_memory_stats(KvMemoryStats stats) noexcept {
+        kv_committed_bytes_.store(stats.committed_bytes, std::memory_order_release);
+        kv_reserved_bytes_.store(stats.reserved_bytes, std::memory_order_release);
+    }
+
+    void set_effective_prefill_chunk_tokens(int tokens) noexcept {
+        effective_prefill_chunk_tokens_.store(tokens, std::memory_order_release);
+    }
+
+    void register_working_arenas(std::initializer_list<const cuda::Arena*> arenas) noexcept {
+        working_arena_count_ = 0;
+        for (const cuda::Arena* a : arenas) {
+            if (a != nullptr && working_arena_count_ < working_arenas_.size()) {
+                working_arenas_[working_arena_count_++] = a;
+            }
+        }
+    }
+
+    ModelInfo info_{};
+    std::array<const cuda::Arena*, 4> working_arenas_{};
+    uint8_t working_arena_count_ = 0;
+    std::atomic<int> effective_prefill_chunk_tokens_{0};
+    std::atomic<std::size_t> kv_committed_bytes_{0};
+    std::atomic<std::size_t> kv_reserved_bytes_{0};
+    PagedKv* kv_pool_ = nullptr;
+    KvResident* kv_resident_ = nullptr;
+    MoeTier* moe_ = nullptr;
+    nn::SlotSampler* slot_sampler_ = nullptr;
+    cuda::Heap* weight_heap_ = nullptr;
 };
 
-}
+}  // namespace seppia::models

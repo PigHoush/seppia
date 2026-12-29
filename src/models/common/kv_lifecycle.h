@@ -1,19 +1,21 @@
 #pragma once
 
+#include "cuda/arena.h"
 #include "cuda/buffer.h"
 #include "cuda/dma.h"
 #include "cuda/heap.h"
 #include "cuda/stream.h"
 #include "cuda/vmm.h"
 #include "kernels/attn/attn.h"
+#include "kernels/attn/gqa_qsa.h"
 #include "models/common/elastic.h"
 #include "models/common/kv_resident.h"
 #include "models/common/model.h"
 #include "moe/spill.h"
-#include "nn/sampler.h"
 #include "seppia/spec.h"
 #include "seppia/kv.h"
 #include "seppia/types.h"
+#include "spec/verify.h"
 
 #include <array>
 #include <cstddef>
@@ -91,7 +93,12 @@ struct PagedKv {
     void copy_kv_pages(std::span<const std::int32_t> dst_pages,
                        std::span<const std::int32_t> src_pages, Stream stream);
     void describe_kv_segments(std::span<const std::int32_t> page_ids,
-                              std::optional<int> phys_seal_slot, cuda::PackPlan& plan) const;
+                              std::optional<int> phys_seal_slot, core::PackPlan& plan) const;
+    void init_seal_buffers(int total_slots, int kv_heads, int head_dim, int stash_max_rows,
+                           cuda::Arena& seal_arena, cuda::Arena& seal_stash_arena,
+                           std::span<void*> seal_kv_stash, Stream stream);
+    spec::GqaCommitTarget gqa_commit_target(std::span<void* const> seal_stash,
+                                            kernels::attn::GqaShape shape) const noexcept;
     void reset_seal_slot(int phys_slot_id, Stream stream) const;
     void copy_seal_slot(int dst_phys_slot, int src_phys_slot, Stream stream) const;
     KvMemoryStats kv_memory_stats(std::size_t extra_committed_bytes = 0,
@@ -142,26 +149,10 @@ struct KvSlots {
     std::array<bool, 2> h2d_in_flight_{false, false};
 };
 
-bool wake_heap_from_ram(cuda::Heap& weight_heap, Stream stream);
+void apply_paged_kv_op(PagedKv& kv, KvSlots& slots, Stream stream, const KvPageOp& op);
 
-nn::SlotSample sample_slot_logits(nn::SlotSampler& sampler, std::int32_t slot_id, int max_slots,
-                                  const float* batch_logits_dev, int batch_logits_rows,
-                                  const float* fallback_logits_dev, int vocab_size,
-                                  const nn::SlotSampling& sampling,
-                                  const std::uint32_t* bitmask_host, int bitmask_stride_words,
-                                  Stream stream);
-
-nn::SlotSample sample_logits_row(nn::SlotSampler& sampler, std::int32_t slot_id, int max_slots,
-                                 const float* logits_dev, const float* fallback_logits_dev,
-                                 std::int64_t logits_stride_elems, int vocab_size, int row_idx,
-                                 const nn::SlotSampling& sampling,
-                                 const std::uint32_t* bitmask_host, int bitmask_stride_words,
-                                 Stream stream);
-
-void set_slot_modifiers(nn::SlotSampler& sampler, std::int32_t slot_id, const Sampling& sampling,
-                        std::span<const std::int32_t> history_tokens, Stream stream);
-
-void copy_logits_to_host(const float* logits_dev, std::span<float> out_host, int min_vocab_size,
-                         Stream stream);
+void patch_batch_page_updates(KvSlots& slots, const nn::BatchRequest& req,
+                              std::int32_t* dev_block_tables, std::int32_t* host_page_updates,
+                              Stream stream);
 
 }  // namespace seppia::models

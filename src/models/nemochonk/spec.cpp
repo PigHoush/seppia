@@ -389,6 +389,7 @@ void Model::bind_drafter(spec::Drafter* drafter) {
         ensure_taps_buffers();
         measure_and_alloc_decode_scratch();
     }
+    sync_model_info();
 }
 
 int Model::ensure_wide_verify_ready(int want_tokens) {
@@ -415,11 +416,10 @@ int Model::ensure_wide_verify_ready(int want_tokens) {
     return state_->wide_verify_rows;
 }
 
-spec::Stats Model::run_spec_decode(
-    const float* first_logits_dev, int start_pos, int max_new_tokens, const Sampling& sampling,
-    std::span<const int32_t> stop_ids, spec::Drafter& drafter,
-    FunctionRef<bool(std::span<const int32_t>)> on_tokens, CancelToken cancel,
-    std::span<const int32_t> prompt_ids, spec::RoundSink* sink) {
+spec::Stats Model::run_spec_decode(const SpecRequest& req,
+                                   FunctionRef<bool(std::span<const int32_t>)> on_tokens) {
+    SEPPIA_CHECK(req.drafter != nullptr, "nemochonk::run_spec_decode: null drafter");
+    spec::Drafter& drafter = *req.drafter;
     sampler_.ensure_spec_rows(model_.vocab_size, std::max(1, slots_.max_slots),
                               std::max(k_max_decode_m, state_->batch_logits_rows), stream_.get(),
                               0.0f, seppia::kernels::head::pruned::k_max_top_k,
@@ -456,9 +456,11 @@ spec::Stats Model::run_spec_decode(
         .use_spec_gate = true,
     };
     NemochonkVerify vm(*this, slot0_pages);
-    return spec::run_verify(vm, cfg, first_logits_dev, start_pos, max_new_tokens, sampling,
-                            stop_ids, drafter, on_tokens, cancel, prompt_ids, sink,
-                            &draft_host_io_);
+    const spec::Stats stats = spec::run_verify(
+        vm, cfg, req.first_logits_dev, req.start_pos, req.max_new_tokens, req.sampling,
+        req.stop_ids, drafter, on_tokens, req.cancel, req.prompt_ids, req.sink, &draft_host_io_);
+    moe_tier_.refresh_stats();
+    return stats;
 }
 
 }  // namespace seppia::models::nemochonk

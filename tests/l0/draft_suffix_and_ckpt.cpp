@@ -3,7 +3,8 @@
 #include "cuda/check.h"
 #include "models/common/kv_lifecycle.h"
 #include "models/common/model.h"
-#include "models/common/step_graph.h"
+#include "models/common/step.h"
+#include "models/common/warm.h"
 #include "nn/sampler.h"
 #include "seppia/spec.h"
 #include "spec/pending_commits.h"
@@ -388,9 +389,12 @@ void test_issue_696_verify_slot0_pages_live_and_self_aliasing(const GpuContext& 
     struct CapturePrefillModel final : public test::ContractRuntime {
         std::vector<int32_t> captured_pages;
         CapturePrefillModel() : test::ContractRuntime(test::ContractConfig{.max_ctx_tokens = 1024}) {}
-        models::PrefillOut prefill(const models::PrefillRequest& req, spec::Drafter*) override {
-            captured_pages.assign(req.page_ids.begin(), req.page_ids.end());
-            return models::PrefillOut{};
+        void prefill(std::span<const models::PrefillRequest> reqs,
+                     std::span<models::PrefillOut> out, spec::Drafter*) override {
+            for (std::size_t i = 0; i < reqs.size(); ++i) {
+                captured_pages.assign(reqs[i].page_ids.begin(), reqs[i].page_ids.end());
+                out[i] = models::PrefillOut{};
+            }
         }
     };
 

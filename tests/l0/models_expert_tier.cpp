@@ -6,7 +6,8 @@
 #include "core/os.h"
 #include "core/perf.h"
 #include "moe/cache.h"
-#include "nn/step_graph_cache.h"
+#include "cuda/graph_cache.h"
+#include "nn/batch.h"
 
 #include <cuda_runtime.h>
 

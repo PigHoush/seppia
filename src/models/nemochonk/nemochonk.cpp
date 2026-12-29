@@ -91,6 +91,82 @@ Model::Model(const RuntimeConfig& cfg, weights::edit::Plan edit_plan)
                    lw.moe.experts.w2_layout == weights::ExpertLayout::s8tc_16x256;
         });
     init_perf_gates(cfg_.facts, cfg_.profile.precision.paths, graphs_enabled_, has_s8tc_moe, true);
+
+    kv_pool_ = &kv_;
+    kv_resident_ = &kv_.resident;
+    slot_sampler_ = &sampler_;
+    weight_heap_ = &weights_->heap;
+    moe_tier_.cache = &weights_->moe_cache;
+    moe_tier_.spill = weights_->spill_moe.get();
+    moe_tier_.plan = &cfg_.memory_plan;
+    moe_tier_.graphs = &step_graphs_;
+    moe_tier_.stream = stream_.get();
+    moe_ = &moe_tier_;
+
+    const ArchConfig& arch = weights_->arch;
+    const KvLayerBytes page_b = single_layer_kv_bytes(kv_.format, pt, model_);
+    std::size_t fixed_b = slot_gdp_bytes(arch);
+    if (kv::is_sealed(kv_.format)) {
+        fixed_b += static_cast<std::size_t>(arch.schedule.num_dsa) *
+                   (2u * seppia::kernels::attn::gqa_seal_sink_bytes(model_.kv_heads, model_.head_dim) +
+                    2u * seppia::kernels::attn::gqa_seal_win_bytes(model_.kv_heads, model_.head_dim));
+    }
+
+    info_.config = &model_;
+    info_.facts = cfg_.facts;
+    info_.paths = cfg_.profile.precision.paths;
+    info_.stream = stream_.get();
+    info_.edit_plan = &edit_plan_;
+    info_.resolved_policy = &weights_->resolved_policy;
+    info_.model_hash = weights_->hash;
+    info_.family_name = "nemochonk";
+    info_.default_model_id =
+        model_.hidden >= 5000 ? "nemochonk-flash-422b-a24b" : "nemochonk-nano-95b-a7b";
+    info_.caps = family().caps;
+    info_.vocab_size = model_.vocab_size;
+    info_.logits_row_stride = model_.vocab_size;
+    info_.kv_format = kv_.format;
+    info_.kv_page_tokens = pt;
+    info_.kv_bytes_per_page = static_cast<std::size_t>(arch.schedule.num_dsa) * page_b.sum();
+    info_.kv_fixed_bytes = fixed_b;
+    info_.has_vision = (vision_ != nullptr);
+    info_.vision_grid =
+        vision_grid_spec(vision_ != nullptr ? vision_->config() : weights_->arch.vision);
+    info_.supports_sliced_vision = true;
+    info_.has_native_mtp = weights_->has_embedded_mtp;
+    info_.verify_widths = verify_widths_;
+    info_.shared_weights = spec::SharedWeights{
+        .embed = weights_->embed,
+        .embed_norm_dev = nullptr,
+        .unembed = weights_->lm_head,
+        .valid_vocab_size = model_.vocab_size,
+        .image_placeholder_token_id = weights_->arch.vision.image_token_id,
+        .embed_on_host = weights_->embed_on_host,
+        .q8_workspace_dev = state_ ? state_->q8_workspace.data() : nullptr,
+        .q8_workspace_bytes = state_ ? state_->q8_workspace.bytes() : 0,
+    };
+    sync_model_info();
+}
+
+void Model::sync_model_info() noexcept {
+    info_.max_ctx_tokens = kv_.max_ctx;
+    info_.pruned_unembed_active = pruned_head_.ready;
+    info_.has_drafter = (drafter_ != nullptr);
+    info_.kv_resident_active = kv_.resident.is_active();
+    info_.supports_paged_solo_spec = !info_.kv_resident_active;
+    info_.batch_spec = build_batch_spec();
+    if (state_) {
+        register_working_arenas({&state_->decode_scratch, &state_->prefill_scratch,
+                                 &state_->prefill_io_arena, &state_->prefill_taps_arena});
+        const int base = std::max(1, cfg_.profile.prefill_chunk_tokens);
+        const int ceil = state_->prefill_chunk_ceiling.load(std::memory_order_acquire);
+        set_effective_prefill_chunk_tokens(ceil > 0 ? std::min(base, ceil) : base);
+    } else {
+        register_working_arenas({});
+        set_effective_prefill_chunk_tokens(std::max(1, cfg_.profile.prefill_chunk_tokens));
+    }
+    set_kv_memory_stats(kv_.kv_memory_stats());
+    moe_tier_.refresh_stats();
 }
 
 Model::~Model() noexcept {
@@ -118,38 +194,6 @@ Model::~Model() noexcept {
     }
     slots_.drain_uploads();
     kv_.resident.release();
-}
-
-std::size_t Model::kv_bytes_for(int ctx_tokens) const noexcept {
-    const ArchConfig& arch = weights_->arch;
-    const KvLayerBytes lb = single_layer_kv_bytes(kv_.format, ctx_tokens, model_);
-    std::size_t total = static_cast<std::size_t>(arch.schedule.num_dsa) * lb.sum();
-    if (kv::is_sealed(kv_.format)) {
-        total += static_cast<std::size_t>(arch.schedule.num_dsa) *
-                 (2u * seppia::kernels::attn::gqa_seal_sink_bytes(model_.kv_heads, model_.head_dim) +
-                  2u * seppia::kernels::attn::gqa_seal_win_bytes(model_.kv_heads, model_.head_dim));
-    }
-    total += slot_gdp_bytes(arch);
-    return total;
-}
-
-spec::SharedWeights Model::shared_drafter_weights() const noexcept {
-    return spec::SharedWeights{
-        .embed = weights_->embed,
-        .embed_norm_dev = nullptr,
-        .unembed = weights_->lm_head,
-        .valid_vocab_size = model_.vocab_size,
-        .image_placeholder_token_id = weights_->arch.vision.image_token_id,
-        .embed_on_host = weights_->embed_on_host,
-        .q8_workspace_dev = state_ ? state_->q8_workspace.data() : nullptr,
-        .q8_workspace_bytes = state_ ? state_->q8_workspace.bytes() : 0,
-    };
-}
-
-SpillStats Model::spill_stats() const noexcept {
-    if (weights_ == nullptr) return {};
-    return moe::summarize_spill_stats(weights_->moe_cache, weights_->spill_moe.get(),
-                                      cfg_.memory_plan);
 }
 
 }  // namespace seppia::models::nemochonk

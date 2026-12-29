@@ -1,7 +1,10 @@
+#include "nn/batch.h"
 #include "nn/ctx.h"
 #include "test_support.h"
 
 #ifdef SEPPIA_HAS_CUDA
+#include "nn/attn.h"
+#include "nn/gdn.h"
 #include "nn/head.h"
 #include "nn/linear.h"
 #include "nn/mlp.h"
@@ -14,6 +17,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <stdexcept>
 #include <vector>
 
@@ -49,6 +53,79 @@ void test_prefill_measure_grid_host_invariants() {
     const auto g2048 = nn::prefill_measure_grid(2048);
     SEPPIA_TEST_CHECK(std::find(g2048.begin(), g2048.end(), 2047) != g2048.end());
     SEPPIA_TEST_CHECK(std::find(g2048.begin(), g2048.end(), 2033) != g2048.end());
+}
+
+void test_step_key_bit_flip_mutation() {
+    alignas(nn::StepKey) std::byte raw_a[sizeof(nn::StepKey)];
+    alignas(nn::StepKey) std::byte raw_b[sizeof(nn::StepKey)];
+    std::memset(raw_a, 0x5A, sizeof(raw_a));
+    std::memset(raw_b, 0xA5, sizeof(raw_b));
+
+    auto* ka = new (raw_a) nn::StepKey{
+        .bucket_rows = 8,
+        .bucket_slots = 4,
+        .head_kind = static_cast<uint8_t>(nn::StepHeadKind::pruned_topk),
+        .step_kind = static_cast<uint8_t>(nn::StepKind::batch_verify),
+        .kv_format = static_cast<uint8_t>(kv::Format::fp8),
+        .flags = 0x15u,
+        .kv_generation = 7u,
+        .device_index = 1,
+        .active_lora_hash = 0x123456789ABCDEF0ULL,
+        .edit_plan_hash = 0x0FEDCBA987654321ULL,
+        .family_bits = 0x3ULL,
+        .direct_experts = true,
+    };
+    auto* kb = new (raw_b) nn::StepKey(*ka);
+    SEPPIA_TEST_CHECK(*ka == *kb);
+
+    const auto check_flip = [&](auto mutator) {
+        nn::StepKey mutated = *ka;
+        mutator(mutated);
+        SEPPIA_TEST_CHECK(!(mutated == *ka));
+        SEPPIA_TEST_CHECK(mutated != *ka);
+    };
+
+    check_flip([](nn::StepKey& k) { k.bucket_rows ^= 1u; });
+    check_flip([](nn::StepKey& k) { k.bucket_slots ^= 1u; });
+    check_flip([](nn::StepKey& k) { k.head_kind ^= 1u; });
+    check_flip([](nn::StepKey& k) { k.step_kind ^= 1u; });
+    check_flip([](nn::StepKey& k) { k.kv_format ^= 1u; });
+    check_flip([](nn::StepKey& k) { k.flags ^= 1u; });
+    check_flip([](nn::StepKey& k) { k.kv_generation ^= 1u; });
+    check_flip([](nn::StepKey& k) { k.device_index ^= 1; });
+    check_flip([](nn::StepKey& k) { k.active_lora_hash ^= 1ULL; });
+    check_flip([](nn::StepKey& k) { k.edit_plan_hash ^= 1ULL; });
+    check_flip([](nn::StepKey& k) { k.family_bits ^= 1ULL; });
+    check_flip([](nn::StepKey& k) { k.direct_experts = !k.direct_experts; });
+}
+
+void test_ctx_measure_equals_execute_exact_scratch() {
+    auto emit_nested = [](nn::Ctx& c) {
+        auto outer = c.scope();
+        (void)c.alloc<Bf16>(8, 256);
+        {
+            auto s1 = c.scope();
+            (void)c.alloc<float>(8, 512);
+            (void)c.alloc_ws(1536);
+        }
+        {
+            auto s2 = c.scope();
+            (void)c.alloc<int32_t>(16, 64);
+        }
+    };
+
+    nn::Ctx meas = nn::Ctx::measure();
+    emit_nested(meas);
+    const std::size_t need = meas.total_bytes();
+    SEPPIA_TEST_CHECK(need > 0);
+
+    std::vector<std::byte> storage(need + 512);
+    void* aligned_ptr = reinterpret_cast<void*>(
+        math::align_up(reinterpret_cast<std::uintptr_t>(storage.data()), std::size_t{256}));
+    nn::Ctx exec = nn::Ctx::over(aligned_ptr, need, nullptr);
+    emit_nested(exec);
+    SEPPIA_TEST_EQ(exec.peak_bytes, meas.peak_bytes);
+    SEPPIA_TEST_EQ(exec.total_bytes(), meas.total_bytes());
 }
 
 #ifdef SEPPIA_HAS_CUDA
@@ -482,6 +559,8 @@ void test_packed_swiglu_mlp_measure_parity() {
 int main() {
     return seppia::test::run("nn_ctx_exactness_invariants", [] {
         test_prefill_measure_grid_host_invariants();
+        test_step_key_bit_flip_mutation();
+        test_ctx_measure_equals_execute_exact_scratch();
 #ifdef SEPPIA_HAS_CUDA
         test_issue433_2047_spike_covered_by_grid();
         test_exhaustive_m_sweep_linear_moe_head();

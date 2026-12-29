@@ -1,10 +1,13 @@
 #include "models/common/kv_lifecycle.h"
 
+#include "core/bump.h"
 #include "core/check.h"
 #include "core/math.h"
 #include "core/perf.h"
 #include "cuda/check.h"
+#include "seppia/mem.h"
 #include "seppia/spec.h"
+#include "weights/layout.h"
 
 #include <cuda_runtime.h>
 
@@ -211,26 +214,26 @@ void PagedKv::copy_kv_pages(std::span<const std::int32_t> dst_pages,
 }
 
 void PagedKv::describe_kv_segments(std::span<const std::int32_t> page_ids,
-                                   std::optional<int> phys_seal_slot, cuda::PackPlan& plan) const {
+                                   std::optional<int> phys_seal_slot, core::PackPlan& plan) const {
     const bool kv_res = resident.is_active();
     for (int f = 0; f < num_layers; ++f) {
         const auto fi = static_cast<std::size_t>(f);
         if (!kv_res) {
             if (k_page_bytes > 0 && fi < k_ptrs.size() && k_ptrs[fi] != nullptr) {
-                cuda::append_coalesced_plane_segments(plan, k_ptrs[fi], k_page_bytes, page_ids,
+                core::append_coalesced_plane_segments(plan, k_ptrs[fi], k_page_bytes, page_ids,
                                                       mapped_pages);
             }
             if (v_page_bytes > 0 && fi < v_ptrs.size() && v_ptrs[fi] != nullptr) {
-                cuda::append_coalesced_plane_segments(plan, v_ptrs[fi], v_page_bytes, page_ids,
+                core::append_coalesced_plane_segments(plan, v_ptrs[fi], v_page_bytes, page_ids,
                                                       mapped_pages);
             }
             if (aux_page_bytes > 0 && fi < aux_ptrs.size() && aux_ptrs[fi] != nullptr) {
-                cuda::append_coalesced_plane_segments(plan, aux_ptrs[fi], aux_page_bytes, page_ids,
+                core::append_coalesced_plane_segments(plan, aux_ptrs[fi], aux_page_bytes, page_ids,
                                                       mapped_pages);
             }
         }
         if (index_page_bytes > 0 && fi < index_ptrs.size() && index_ptrs[fi] != nullptr) {
-            cuda::append_coalesced_plane_segments(plan, index_ptrs[fi], index_page_bytes, page_ids,
+            core::append_coalesced_plane_segments(plan, index_ptrs[fi], index_page_bytes, page_ids,
                                                   mapped_pages);
         }
     }
@@ -253,6 +256,92 @@ void PagedKv::describe_kv_segments(std::span<const std::int32_t> page_ids,
             }
         }
     }
+}
+
+void PagedKv::init_seal_buffers(int total_slots, int kv_heads, int head_dim, int stash_max_rows,
+                                cuda::Arena& seal_arena, cuda::Arena& seal_stash_arena,
+                                std::span<void*> seal_kv_stash, Stream stream) {
+    const auto nf = static_cast<std::size_t>(std::max(0, num_layers));
+    k_sink_ptrs.assign(nf, nullptr);
+    v_sink_ptrs.assign(nf, nullptr);
+    k_win_ptrs.assign(nf, nullptr);
+    v_win_ptrs.assign(nf, nullptr);
+    sink_slot_stride_bytes = 0;
+    win_slot_stride_bytes = 0;
+    std::ranges::fill(seal_kv_stash, nullptr);
+
+    if (!kv::is_sealed(format) || nf == 0) {
+        seal_arena = cuda::Arena{};
+        seal_stash_arena = cuda::Arena{};
+        return;
+    }
+
+    constexpr std::size_t k_align = weights::k_align_bytes;
+    const std::size_t sink_b =
+        math::align_up(kernels::attn::gqa_seal_sink_bytes(kv_heads, head_dim), k_align);
+    const std::size_t win_b =
+        math::align_up(kernels::attn::gqa_seal_win_bytes(kv_heads, head_dim), k_align);
+    sink_slot_stride_bytes = sink_b;
+    win_slot_stride_bytes = win_b;
+
+    const std::size_t slots_u = static_cast<std::size_t>(std::max(1, total_slots));
+    Bump sb = Bump::measure();
+    std::vector<std::size_t> ks_off(nf), vs_off(nf), kw_off(nf), vw_off(nf);
+    for (std::size_t f = 0; f < nf; ++f) {
+        ks_off[f] = weights::bump_offset(sb, slots_u * sink_b, k_align);
+        vs_off[f] = weights::bump_offset(sb, slots_u * sink_b, k_align);
+        kw_off[f] = weights::bump_offset(sb, slots_u * win_b, k_align);
+        vw_off[f] = weights::bump_offset(sb, slots_u * win_b, k_align);
+    }
+    seal_arena.resize(sb.used_bytes(k_align), stream);
+    CUDA_CHECK(cudaMemsetAsync(seal_arena.data(), 0, seal_arena.capacity_bytes(), stream));
+    auto* base = static_cast<std::byte*>(seal_arena.data());
+    for (std::size_t f = 0; f < nf; ++f) {
+        k_sink_ptrs[f] = base + ks_off[f];
+        v_sink_ptrs[f] = base + vs_off[f];
+        k_win_ptrs[f] = base + kw_off[f];
+        v_win_ptrs[f] = base + vw_off[f];
+    }
+
+    if (stash_max_rows > 0 && !seal_kv_stash.empty()) {
+        const std::size_t row_b =
+            std::size_t{2} * static_cast<std::size_t>(kv_heads) *
+            static_cast<std::size_t>(head_dim) * sizeof(std::uint16_t);
+        const std::size_t layer_b =
+            math::align_up(static_cast<std::size_t>(stash_max_rows) * row_b, k_align);
+        seal_stash_arena.resize(nf * layer_b, stream);
+        CUDA_CHECK(
+            cudaMemsetAsync(seal_stash_arena.data(), 0, seal_stash_arena.capacity_bytes(), stream));
+        auto* sbase = static_cast<std::byte*>(seal_stash_arena.data());
+        const std::size_t count = std::min(nf, seal_kv_stash.size());
+        for (std::size_t f = 0; f < count; ++f) {
+            seal_kv_stash[f] = sbase + f * layer_b;
+        }
+    } else {
+        seal_stash_arena = cuda::Arena{};
+    }
+}
+
+spec::GqaCommitTarget PagedKv::gqa_commit_target(std::span<void* const> seal_stash,
+                                                 kernels::attn::GqaShape shape) const noexcept {
+    return spec::GqaCommitTarget{
+        .format = format,
+        .num_full_layers = num_layers,
+        .shape = shape,
+        .kv_k = k_ptrs.data(),
+        .kv_v = v_ptrs.data(),
+        .kv_aux = aux_ptrs.data(),
+        .kv_k_sink = k_sink_ptrs.data(),
+        .kv_v_sink = v_sink_ptrs.data(),
+        .kv_k_win = k_win_ptrs.data(),
+        .kv_v_win = v_win_ptrs.data(),
+        .seal_kv_stash = (kv::is_sealed(format) && !seal_stash.empty()) ? seal_stash.data() : nullptr,
+        .k_page_stride_bytes = static_cast<std::int64_t>(k_page_bytes),
+        .v_page_stride_bytes = static_cast<std::int64_t>(v_page_bytes),
+        .aux_page_stride_bytes = static_cast<std::int64_t>(aux_page_bytes),
+        .sink_slot_stride_bytes = static_cast<std::int64_t>(sink_slot_stride_bytes),
+        .win_slot_stride_bytes = static_cast<std::int64_t>(win_slot_stride_bytes),
+    };
 }
 
 void PagedKv::reset_seal_slot(int phys_slot_id, Stream stream) const {
@@ -503,63 +592,30 @@ int KvSlots::resolve_phys_slot(nn::SlotRef ref) const {
     return ref.id;
 }
 
-bool wake_heap_from_ram(cuda::Heap& weight_heap, Stream stream) {
-    if (!weight_heap.is_parked()) return true;
-    return weight_heap.restore_from_host(stream);
+void apply_paged_kv_op(PagedKv& kv, KvSlots& slots, Stream stream, const KvPageOp& op) {
+    switch (op.kind) {
+        case KvPageOpKind::set_slot: slots.set_slot_pages(op.slot_id, op.pages, stream); return;
+        case KvPageOpKind::copy: kv.copy_kv_pages(op.pages, op.src_pages, stream); return;
+        case KvPageOpKind::invalidate: kv.invalidate_kv_pages(op.pages, stream); return;
+    }
 }
 
-nn::SlotSample sample_slot_logits(nn::SlotSampler& sampler, std::int32_t slot_id, int max_slots,
-                                  const float* batch_logits_dev, int batch_logits_rows,
-                                  const float* fallback_logits_dev, int vocab_size,
-                                  const nn::SlotSampling& sampling,
-                                  const std::uint32_t* bitmask_host, int bitmask_stride_words,
-                                  Stream stream) {
-    SEPPIA_CHECK(slot_id >= 0 && slot_id < max_slots,
-                 "models::sample_slot_logits: slot_id out of range");
-    const float* const logits_ptr =
-        (batch_logits_dev != nullptr && slot_id < batch_logits_rows)
-            ? (batch_logits_dev +
-               static_cast<std::size_t>(slot_id) * static_cast<std::size_t>(vocab_size))
-            : fallback_logits_dev;
-    SEPPIA_CHECK(logits_ptr != nullptr, "models::sample_slot_logits: null logits pointer");
-    return sampler.sample_single_logits(slot_id, logits_ptr, vocab_size, sampling, bitmask_host,
-                                        bitmask_stride_words, stream);
-}
-
-nn::SlotSample sample_logits_row(nn::SlotSampler& sampler, std::int32_t slot_id, int max_slots,
-                                 const float* logits_dev, const float* fallback_logits_dev,
-                                 std::int64_t logits_stride_elems, int vocab_size, int row_idx,
-                                 const nn::SlotSampling& sampling,
-                                 const std::uint32_t* bitmask_host, int bitmask_stride_words,
-                                 Stream stream) {
-    SEPPIA_CHECK(slot_id >= 0 && slot_id < max_slots,
-                 "models::sample_logits_row: slot_id out of range");
-    const float* const base = logits_dev != nullptr ? logits_dev : fallback_logits_dev;
-    const std::int64_t stride =
-        logits_stride_elems > 0 ? logits_stride_elems : static_cast<std::int64_t>(vocab_size);
-    SEPPIA_CHECK(base != nullptr && row_idx >= 0 && stride > 0,
-                 "models::sample_logits_row: invalid logits");
-    const float* const logits_ptr =
-        base + static_cast<std::size_t>(row_idx) * static_cast<std::size_t>(stride);
-    return sampler.sample_single_logits(slot_id, logits_ptr, static_cast<int>(stride), sampling,
-                                        bitmask_host, bitmask_stride_words, stream);
-}
-
-void set_slot_modifiers(nn::SlotSampler& sampler, std::int32_t slot_id, const Sampling& sampling,
-                        std::span<const std::int32_t> history_tokens, Stream stream) {
-    if (!sampler.is_initialized()) return;
-    sampler.set_slot_modifiers(slot_id, sampling, history_tokens, stream);
-}
-
-void copy_logits_to_host(const float* logits_dev, std::span<float> out_host, int min_vocab_size,
-                         Stream stream) {
-    if (out_host.empty()) return;
-    SEPPIA_CHECK(logits_dev != nullptr &&
-                     out_host.size() >= static_cast<std::size_t>(std::max(0, min_vocab_size)),
-                 "models::copy_logits_to_host: invalid logits buffer");
-    CUDA_CHECK(cudaMemcpyAsync(out_host.data(), logits_dev, out_host.size() * sizeof(float),
-                               cudaMemcpyDeviceToHost, stream));
-    cuda::sync_download(stream);
+void patch_batch_page_updates(KvSlots& slots, const nn::BatchRequest& req,
+                              std::int32_t* dev_block_tables, std::int32_t* host_page_updates,
+                              Stream stream) {
+    for (int i = 0; i < req.active_slots; ++i) {
+        const nn::SlotInput& slot = req.slots[static_cast<std::size_t>(i)];
+        if (slot.slot_id >= 0 && slot.slot_id < slots.max_slots && slot.new_page_id >= 0 &&
+            slot.new_logical_page >= 0 && slot.new_logical_page < slots.max_pages_per_slot) {
+            slots.record_page(slot.slot_id, slot.new_logical_page, slot.new_page_id);
+            host_page_updates[i] = slot.new_page_id;
+            CUDA_CHECK(cudaMemcpyAsync(
+                dev_block_tables +
+                    static_cast<std::size_t>(slot.slot_id) * slots.max_pages_per_slot +
+                    slot.new_logical_page,
+                host_page_updates + i, sizeof(std::int32_t), cudaMemcpyHostToDevice, stream));
+        }
+    }
 }
 
 }  // namespace seppia::models

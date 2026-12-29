@@ -60,11 +60,12 @@ void VramLoan::release() noexcept {
         } else if (moe_cache_ != nullptr) {
             if (moe_cache_->lent_bytes() > prev_lent_bytes_) {
                 const auto bind_dispatch = [m = model_](bool direct, bool trim_inactive) {
-                    if (m != nullptr) m->bind_expert_dispatch(direct, trim_inactive);
+                    if (m != nullptr && m->moe() != nullptr) m->moe()->bind_expert_dispatch(direct, trim_inactive);
                 };
                 moe_cache_->restore_vram(prev_lent_bytes_, stream_, bind_dispatch);
             }
         }
+        if (model_ != nullptr && model_->moe() != nullptr) model_->moe()->refresh_stats();
     } catch (...) {
         (void)cudaGetLastError();
     }
@@ -173,7 +174,7 @@ VramLoan reclaim_vram(const ReclaimTargets& targets, std::size_t need_bytes) {
                     }
                 } else if (cache != nullptr) {
                     const auto bind_dispatch = [m = targets.model](bool direct, bool trim_inactive) {
-                        if (m != nullptr) m->bind_expert_dispatch(direct, trim_inactive);
+                        if (m != nullptr && m->moe() != nullptr) m->moe()->bind_expert_dispatch(direct, trim_inactive);
                     };
                     actual = cache->lend_vram(step.target_lent_bytes, targets.stream,
                                               targets.reservoir, bind_dispatch);
@@ -187,6 +188,9 @@ VramLoan reclaim_vram(const ReclaimTargets& targets, std::size_t need_bytes) {
                         loan.armed_ = true;
                         loan.did_reclaim_ = true;
                     }
+                }
+                if (targets.model != nullptr && targets.model->moe() != nullptr) {
+                    targets.model->moe()->refresh_stats();
                 }
                 if (targets.reservoir != nullptr && targets.reservoir->cached_bytes() > 0) {
                     targets.reservoir->clear();

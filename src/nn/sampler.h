@@ -12,7 +12,6 @@
 #include "nn/batch.h"
 #include "nn/dispatch.h"
 #include "nn/logprob.h"
-#include "nn/step_key.h"
 #include "seppia/sampling.h"
 #include "seppia/types.h"
 
@@ -174,6 +173,22 @@ class SlotSampler {
                                     int64_t logits_stride_elems, const SlotSampling& sampling,
                                     const uint32_t* bitmask_host, int bitmask_stride_words,
                                     Stream stream);
+
+    struct SampleRowArgs {
+        int32_t slot_id = 0;
+        int max_slots = 0;
+        const float* logits_dev = nullptr;
+        const float* fallback_logits_dev = nullptr;
+        int64_t logits_stride_elems = 0;
+        int row_idx = -1;
+        int batch_rows = 0;
+        SlotSampling sampling{};
+        const uint32_t* bitmask_host = nullptr;
+        int bitmask_stride_words = 0;
+        Stream stream = nullptr;
+    };
+
+    SlotSample sample_row(const SampleRowArgs& args);
 
     void commit_slot_tokens(int slot_id, std::span<const int32_t> tokens, Stream stream);
 

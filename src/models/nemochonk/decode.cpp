@@ -14,7 +14,8 @@
 #include "kernels/head/head.h"
 #include "kernels/head/pruned_unembed.h"
 #include "kernels/norm/norm.h"
-#include "nn/step_graph_cache.h"
+#include "cuda/graph_cache.h"
+#include "nn/batch.h"
 #include "models/nemochonk/kernels.h"
 
 #include <cuda_bf16.h>
@@ -1698,73 +1699,14 @@ const float* Model::run_step(int m) {
     return state_->dev_logits;
 }
 
-const float* Model::run_step_eager(int m) {
-    const core::ScopedRestore<bool> guard(graphs_enabled_, false);
-    return run_step(m);
-}
-
-void Model::run_greedy_step1() {
-    Stream s = stream_.get();
-    flush_pending_gdp_if_needed(s);
-    ensure_mapped_ctx(state_->cur_pos + 1, s);
-
-    if (weights_->embed_on_host) {
-        nn::Ctx c = nn::Ctx::over(state_->decode_scratch.data(),
-                                  state_->decode_scratch.capacity_bytes(), s);
-        nn::Embedding emb{weights_->embed, nullptr, &paths(), model_.rms_norm_eps};
-        emb.forward_host(
-            c, std::span<const int32_t>(state_->last_set_tokens.data(), 1),
-            nn::Tensor<__nv_bfloat16>{state_->dev_embed_stage, 1, model_.hidden});
+const float* Model::step_logits(std::span<const int32_t> tokens, int pos) {
+    set_inputs(tokens, pos);
+    const float* logits = run_step(static_cast<int>(tokens.size()));
+    if (tokens.size() == 1) {
+        state_->cur_pos = pos + 1;
+        if (!slots_.host_slot_pos.empty()) slots_.host_slot_pos[0] = state_->cur_pos;
     }
-
-    const int32_t* const bt = slot0_block_table_of(*state_, slots_);
-    const bool sparse = wants_sparse_dsa(state_->cur_pos + 1, model_);
-    const nn::HeadSamplePath head_path = nn::pick_head_path(nn::HeadSampleQuery{
-        .m = 1,
-        .top_k = 1,
-        .pruned_max_m = seppia::kernels::head::pruned::k_max_rows,
-        .pruned_max_k = seppia::kernels::head::pruned::k_max_top_k,
-        .has_pruned = pruned_head_.ready,
-    });
-    const bool fast_greedy = (head_path == nn::HeadSamplePath::pruned_argmax);
-    const uint8_t flags =
-        (bt != nullptr ? static_cast<uint8_t>(k_step_paged_kv) : uint8_t{0}) |
-        (sparse ? static_cast<uint8_t>(k_step_sparse_dsa) : uint8_t{0}) |
-        (edit_plan_.is_active() ? static_cast<uint8_t>(k_step_has_edit) : uint8_t{0});
-    const nn::StepKey key = make_step_key(
-        1, 1, static_cast<uint8_t>(head_path),
-        static_cast<uint8_t>(nn::StepKind::linear_decode), flags);
-
-    const auto emit_step = [&](nn::Ctx& c) {
-        emit_step_body(c, key, 1, state_->cur_pos, state_->step_in_dev->pos,
-                       state_->step_in_dev->tokens,
-                       weights_->embed_on_host ? state_->dev_embed_stage : nullptr, nullptr, 1,
-                       false, false, bt, bt != nullptr ? slots_.max_pages_per_slot : 0,
-                       state_->dev_logits, state_->dev_y_final, 0);
-    };
-    run_or_replay_step(key, true, emit_step);
-    if (!fast_greedy) {
-        nn::Ctx c = nn::Ctx::over(state_->decode_scratch.data(),
-                                  state_->decode_scratch.capacity_bytes(), s);
-        nn::Sampler sampler{};
-        const seppia::kernels::head::Workspace hws{state_->head_scratch, state_->head_scratch_bytes,
-                                           state_->head_counters, state_->head_counter_bytes};
-        sampler.argmax(c, {state_->dev_logits, 1, model_.vocab_size}, state_->dev_argmax,
-                       model_.vocab_size, hws);
-    }
-}
-
-const float* Model::decode_logits(int32_t token, int position) {
-    const std::array<int32_t, 1> tok{token};
-    set_inputs(tok, position);
-    const float* logits = run_step(1);
-    state_->cur_pos = position + 1;
-    if (!slots_.host_slot_pos.empty()) slots_.host_slot_pos[0] = state_->cur_pos;
     return logits;
-}
-
-void Model::copy_logits_to_host(const float* logits_dev, std::span<float> out_host) const {
-    models::copy_logits_to_host(logits_dev, out_host, 0, stream_.get());
 }
 
 }  // namespace seppia::models::nemochonk
