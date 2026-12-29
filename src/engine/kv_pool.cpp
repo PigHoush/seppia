@@ -161,7 +161,7 @@ KvPool::KvPool(const KvPoolConfig& config) : cfg_(config) {
     require_arg(cfg_.min_prefix_align_tokens >= cfg_.page_tokens &&
                     (cfg_.min_prefix_align_tokens % cfg_.page_tokens) == 0,
                 "KvPool: min_prefix_align_tokens must be a positive multiple of page_tokens");
-    require_arg(cfg_.max_slots > 0 && cfg_.max_slots <= models::k_max_active_slots,
+    require_arg(cfg_.max_slots > 0 && cfg_.max_slots <= nn::k_max_active_slots,
                 "KvPool: max_slots must be in [1, 64]");
     require_arg(cfg_.reserved_max_pages >= 0 && cfg_.mapped_pages >= 0 &&
                     cfg_.mapped_pages <= cfg_.reserved_max_pages,
@@ -478,7 +478,7 @@ int KvPool::evict_one_checkpoint_leaf_locked(int need_pages, bool skip_active_pi
     if (victim_node == k_invalid_node) return 0;
     const int node_pages = static_cast<int>(nodes_[static_cast<std::size_t>(victim_node)].pages.size());
     const int reclaimed_before = free_page_count_ + retiring_page_count_;
-    if (cfg_.branch_mode == models::BranchMode::any_page && need_pages < node_pages) {
+    if (cfg_.branch_mode == nn::BranchMode::any_page && need_pages < node_pages) {
         trim_leaf_tail_locked(victim_node, need_pages);
     } else {
         evict_leaf_node_locked(victim_node);
@@ -902,7 +902,7 @@ int KvPool::evict_pages_locked(int need_pages, int32_t protected_ckpt, KvEvictMo
             const int remaining = need_pages - reclaimed;
             const int node_pages = static_cast<int>(node.pages.size());
             const int pool_before = free_page_count_ + retiring_page_count_;
-            if (cfg_.branch_mode == models::BranchMode::any_page && remaining < node_pages) {
+            if (cfg_.branch_mode == nn::BranchMode::any_page && remaining < node_pages) {
                 trim_leaf_tail_locked(top.node_id, remaining, out_evicted);
             } else {
                 evict_leaf_node_locked(top.node_id, out_evicted);
@@ -990,7 +990,7 @@ PrefixMatch KvPool::match_prefix(std::span<const int32_t> prompt,
         path_node_end_pages.push_back(matched_pages);
 
         const bool full_edge = (edge_matched == child_pages);
-        if (cfg_.branch_mode == models::BranchMode::any_page) {
+        if (cfg_.branch_mode == nn::BranchMode::any_page) {
             const int32_t aligned = align_down_pages(matched_pages);
             if (aligned > best_pages) {
                 best_pages = aligned;
@@ -1066,7 +1066,7 @@ PrefixMatch KvPool::match_prefix(std::span<const int32_t> prompt,
         return PrefixMatch{reused_tokens, best_seal_ckpt, 0, std::move(sealed_pages),
                              ckpt.tail_pages, page_epoch_};
     }
-    if (cfg_.branch_mode == models::BranchMode::checkpointed && best_ckpt_slot < 0 &&
+    if (cfg_.branch_mode == nn::BranchMode::checkpointed && best_ckpt_slot < 0 &&
         tier_handle.valid() && tier_pages == best_pages) {
         return PrefixMatch{reused_tokens, -1, tier_handle.store_id, {}, {}};
     }

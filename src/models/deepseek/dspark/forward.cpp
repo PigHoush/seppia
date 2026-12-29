@@ -83,9 +83,9 @@ void Dspark::upload_step_meta(const DSparkStepMeta& meta, Stream stream) {
     }
 }
 
-draft::Proposal Dspark::proposal_buffers() const noexcept {
-    return draft::Proposal{
-        .mode = draft::Mode::distribution,
+spec::Proposal Dspark::proposal_buffers() const noexcept {
+    return spec::Proposal{
+        .mode = spec::Mode::distribution,
         .tokens_dev = static_cast<const int32_t*>(prop_tokens_dev_.data()),
         .logits_dev = static_cast<const float*>(logits_dev_.data()),
         .confidences_dev = static_cast<const float*>(prop_conf_dev_.data()),
@@ -454,7 +454,7 @@ void Dspark::run_block_head(int pos_base, int n_out, float temperature, uint64_t
         stream));
 }
 
-draft::Proposal Dspark::propose(int32_t anchor_token, int token_pos, float temperature,
+spec::Proposal Dspark::propose(int32_t anchor_token, int token_pos, float temperature,
                                         uint64_t seed, Stream stream) {
     const DSparkStepMeta meta{
         .anchor_token = anchor_token,
@@ -484,7 +484,7 @@ void Dspark::commit_verified_kv(std::span<const int32_t> verified_tokens,
     ctx_tokens_.insert(ctx_tokens_.end(), verified_tokens.begin(), verified_tokens.end());
 }
 
-draft::Proposal Dspark::advance(std::span<const int32_t> verified_tokens,
+spec::Proposal Dspark::advance(std::span<const int32_t> verified_tokens,
                                         const int32_t* /*verified_tokens_dev*/,
                                         const uint16_t* verified_taps_bf16_dev,
                                         int first_verified_pos, float temperature, uint64_t seed,
@@ -568,7 +568,7 @@ bool Dspark::adopt_checkpoint(std::span<const int32_t> ctx_tokens, Stream /*stre
     return true;
 }
 
-draft::Proposal Dspark::override_proposal(std::span<const int32_t> tokens, Stream stream) {
+spec::Proposal Dspark::override_proposal(std::span<const int32_t> tokens, Stream stream) {
     const int count = std::clamp(static_cast<int>(tokens.size()), 0, max_draft_tokens_);
     DSparkStepMeta meta{};
     meta.n_out = count;
@@ -586,8 +586,8 @@ draft::Proposal Dspark::override_proposal(std::span<const int32_t> tokens, Strea
     }
     CUDA_CHECK(cudaMemcpyAsync(prop_count_dev_.data(), &meta_dev_ptr->n_out, sizeof(int32_t),
                                cudaMemcpyDeviceToDevice, stream));
-    return draft::Proposal{
-        .mode = draft::Mode::greedy_only,
+    return spec::Proposal{
+        .mode = spec::Mode::greedy_only,
         .tokens_dev = static_cast<const int32_t*>(prop_tokens_dev_.data()),
         .logits_dev = nullptr,
         .confidences_dev = nullptr,
@@ -598,9 +598,9 @@ draft::Proposal Dspark::override_proposal(std::span<const int32_t> tokens, Strea
     };
 }
 
-std::unique_ptr<draft::Drafter> make_hybrid_dspark(std::unique_ptr<DSparkWeights> weights,
-                                                   const draft::SharedWeights& shared,
-                                                   const draft::Settings& settings,
+std::unique_ptr<spec::Drafter> make_hybrid_dspark(std::unique_ptr<DSparkWeights> weights,
+                                                   const spec::SharedWeights& shared,
+                                                   const spec::Settings& settings,
                                                    const gpu::Facts& facts,
                                                    const gpu::Paths& paths, int max_ctx_tokens,
                                                    Stream stream) {

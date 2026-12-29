@@ -2,8 +2,8 @@
 
 #include "cuda/buffer.h"
 #include "cuda/graph.h"
+#include "cuda/graph_cache.h"
 #include "cuda/stream.h"
-#include "models/common/graph.h"
 #include "nn/linear.h"
 #include "nn/mlp.h"
 #include "nn/norm.h"
@@ -72,7 +72,7 @@ struct DeviceParams {
     int32_t draft_count;
     seppia::kernels::TreeSpec tree_spec;
     seppia::kernels::TreeSpec tree_spec_evict;
-    draft::TreeDraftMeta tree_meta;
+    spec::TreeDraftMeta tree_meta;
     SuffixHint suffix_hint;
     float tree_temp;
     float tree_depth_decay;
@@ -170,17 +170,17 @@ std::size_t measure_commit_scratch_bytes(const Config& cfg, weights::QuantFormat
                                          int max_chunk_rows = k_ctx_chunk_rows,
                                          const WeightFormatSpec* format_spec = nullptr);
 
-class DFlash2 final : public draft::Drafter {
+class DFlash2 final : public spec::Drafter {
   public:
-    DFlash2(const draft::Settings& settings, const gpu::Facts& facts, bool use_cuda_graphs,
-            const std::filesystem::path& model_path, const draft::SharedWeights& shared_weights,
+    DFlash2(const spec::Settings& settings, const gpu::Facts& facts, bool use_cuda_graphs,
+            const std::filesystem::path& model_path, const spec::SharedWeights& shared_weights,
             int max_ctx_tokens, Stream stream);
     ~DFlash2() noexcept override;
 
     DFlash2(const DFlash2&) = delete;
     DFlash2& operator=(const DFlash2&) = delete;
 
-    draft::Kind kind() const noexcept override { return draft::Kind::dflash2; }
+    spec::Kind kind() const noexcept override { return spec::Kind::dflash2; }
     bool has_taps() const noexcept override { return true; }
     std::span<const int> requested_tap_layers() const noexcept override {
         return cfg_.target_layer_ids;
@@ -190,20 +190,20 @@ class DFlash2 final : public draft::Drafter {
     void emit_graph_context_proj(const uint16_t* taps_dev, int rows, Stream bg_stream) override;
     void note_context_preprojected(const uint16_t* taps_dev, int rows,
                                    std::span<const int16_t> row_indices = {}) noexcept override;
-    bool emit_graph_draft_step(const draft::GraphStepIo& io, Stream stream) override;
+    bool emit_graph_draft_step(const spec::GraphStepIo& io, Stream stream) override;
     int max_tokens() const noexcept override { return max_tokens_; }
     int max_verify_nodes() const noexcept override {
         return max_verify_nodes_ > 0 ? max_verify_nodes_ : (max_tokens_ + 1);
     }
     uint64_t fingerprint_hash() const noexcept override { return fingerprint_hash_; }
-    draft::Proposal proposal_buffers() const noexcept override;
+    spec::Proposal proposal_buffers() const noexcept override;
 
     void reset(Stream stream) override;
     void note_prompt(std::span<const int32_t> tokens, const uint16_t* taps_bf16_dev,
                      int start_token_pos, Stream stream) override;
-    draft::Proposal propose(int32_t anchor_token, int token_pos, float temperature, uint64_t seed,
+    spec::Proposal propose(int32_t anchor_token, int token_pos, float temperature, uint64_t seed,
                             Stream stream) override;
-    draft::Proposal advance(std::span<const int32_t> verified_tokens,
+    spec::Proposal advance(std::span<const int32_t> verified_tokens,
                             const int32_t* verified_tokens_dev,
                             const uint16_t* verified_taps_bf16_dev, int first_verified_pos,
                             float temperature, uint64_t seed, Stream stream) override;
@@ -234,20 +234,20 @@ class DFlash2 final : public draft::Drafter {
 
     void commit_taps_only(const uint16_t* taps_bf16_dev, int rows, int start_pos,
                           Stream stream) override;
-    draft::Proposal override_proposal(std::span<const int32_t> tokens, Stream stream) override;
+    spec::Proposal override_proposal(std::span<const int32_t> tokens, Stream stream) override;
     void set_sampling(int32_t top_k, float top_p) noexcept override;
     bool supports_tree_mode() const noexcept override {
         return cfg_.block_size >= 4 && cfg_.selector_rank > 0 &&
                cfg_.selector_top_k <= k_max_top_k;
     }
-    void set_tree_config(const draft::TreeConfig& cfg) noexcept override;
+    void set_tree_config(const spec::TreeConfig& cfg) noexcept override;
     void set_max_verify_nodes(int max_nodes) noexcept override;
     void set_suffix_hint(int match_len, std::span<const int32_t> tokens) noexcept override;
     int cascade_draft_tokens(int32_t anchor_token, int base_pos, int rope_offset, float temperature,
                              uint64_t seed, std::span<int32_t> out_tokens,
                              std::span<float> out_confs, Stream stream) override;
 
-    draft::SlotCaps slot_caps() const noexcept override;
+    spec::SlotCaps slot_caps() const noexcept override;
     void init_slots(int neural_slots, int suffix_slots, Stream stream) override;
     void warm_slots(std::span<const int> slot_counts, int verify_row_cap, Stream stream,
                     std::size_t vram_floor_bytes = 0) override;
@@ -255,17 +255,17 @@ class DFlash2 final : public draft::Drafter {
     void retain_slot_prefix(int32_t slot_id, int prefix_tokens, Stream stream) override;
     void observe_slot(int32_t slot_id, int start_token_pos, std::span<const int32_t> tokens,
                       const uint16_t* taps_bf16_dev, Stream stream) override;
-    void observe_slots(std::span<const draft::ObserveSlot> slots,
+    void observe_slots(std::span<const spec::ObserveSlot> slots,
                        std::span<const int32_t> accepted_token_ids,
                        const uint16_t* taps_bf16_dev, int tap_row_stride_elems,
                        Stream stream) override;
-    draft::BatchProposeHandle propose_slots_begin(draft::Source source,
-                                                  std::span<const draft::ProposeSlot> slots,
+    spec::BatchProposeHandle propose_slots_begin(spec::Source source,
+                                                  std::span<const spec::ProposeSlot> slots,
                                                   int verify_row_cap, Stream stream) override;
-    void propose_slots_end(const draft::BatchProposeHandle& handle, std::span<int32_t> out_tokens,
+    void propose_slots_end(const spec::BatchProposeHandle& handle, std::span<int32_t> out_tokens,
                            std::span<float> out_confs, std::span<int32_t> out_counts,
                            int slot_stride_tokens, Stream stream) override;
-    void consume_pending_device_draft(const draft::BatchProposeHandle& handle,
+    void consume_pending_device_draft(const spec::BatchProposeHandle& handle,
                                       Stream stream) override;
     void clear_caches() override;
 
@@ -298,7 +298,7 @@ class DFlash2 final : public draft::Drafter {
     std::byte* slot_ring_base(int32_t slot_id) const noexcept;
     __nv_bfloat16* slot_layer_k_ring(int32_t slot_id, int layer) const noexcept;
     __nv_bfloat16* slot_layer_v_ring(int32_t slot_id, int layer) const noexcept;
-    draft::Proposal make_proposal(bool stochastic) const noexcept;
+    spec::Proposal make_proposal(bool stochastic) const noexcept;
     int resolved_tree_target_nodes() const noexcept;
     int resolved_tree_evict_nodes(int target_nodes) const noexcept;
     void launch_draft(int32_t anchor_token, const int32_t* anchor_dev, int token_pos,
@@ -343,7 +343,7 @@ class DFlash2 final : public draft::Drafter {
     cuda::PinnedHost codebooks_host_{};
     bool codebooks_on_host_ = false;
     std::size_t codebook_bytes_ = 0;
-    draft::SharedWeights shared_{};
+    spec::SharedWeights shared_{};
     WeightSet w_{};
     weights::Dense pred_codebook_{};
     weights::Dense succ_codebook_{};
@@ -401,7 +401,7 @@ class DFlash2 final : public draft::Drafter {
     ShortlistState ckpt_shortlist_{};
     std::vector<int32_t> ckpt_ctx_meta_;
 
-    models::GraphCache<DFlashGraphKey, std::monostate, k_max_dflash_graphs> graphs_;
+    cuda::GraphCache<DFlashGraphKey> graphs_{k_max_dflash_graphs};
     bool graph_ready_ = false;
     bool solo_graphs_armed_ = false;
     std::array<bool, 2> tree_graph_ready_{};
@@ -438,16 +438,16 @@ class DFlash2 final : public draft::Drafter {
     int preprojected_row_index_count_ = 0;
 };
 
-std::unique_ptr<draft::Drafter> make_dflash2(const draft::Settings& settings,
+std::unique_ptr<spec::Drafter> make_dflash2(const spec::Settings& settings,
                                              const gpu::Facts& facts, bool use_cuda_graphs,
                                              const std::filesystem::path& model_path,
-                                             const draft::SharedWeights& shared_weights,
+                                             const spec::SharedWeights& shared_weights,
                                              int max_ctx_tokens, Stream stream);
 
-std::unique_ptr<draft::Drafter> make_hybrid_dflash2(const draft::Settings& settings,
+std::unique_ptr<spec::Drafter> make_hybrid_dflash2(const spec::Settings& settings,
                                                     const gpu::Facts& facts, bool use_cuda_graphs,
                                                     const std::filesystem::path& model_path,
-                                                    const draft::SharedWeights& shared_weights,
+                                                    const spec::SharedWeights& shared_weights,
                                                     int max_ctx_tokens, Stream stream);
 
 }  // namespace seppia::spec::dflash2

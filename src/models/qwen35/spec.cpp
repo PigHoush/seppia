@@ -16,7 +16,7 @@
 namespace seppia::models::qwen35 {
 
 spec::VerifyStepOutcome Model::spec_verify_step(const spec::VerifyStepRequest& req,
-                                                draft::Drafter&) {
+                                                spec::Drafter&) {
     Stream stream = stream_.get();
     spec_last_step_committed_modifiers_ = false;
     spec_last_used_deferred_ = false;
@@ -67,26 +67,26 @@ spec::VerifyStepOutcome Model::spec_verify_step(const spec::VerifyStepRequest& r
         CUDA_CHECK(cudaMemcpyAsync(dev_tree_spec_, req.tree_spec_dev, sizeof(kernels::TreeSpec),
                                    cudaMemcpyDeviceToDevice, stream));
 
-        const models::StepHeadKind tree_head =
+        const nn::StepHeadKind tree_head =
             (req.head_path == nn::HeadSamplePath::pruned_argmax)
-                ? models::StepHeadKind::pruned_argmax
+                ? nn::StepHeadKind::pruned_argmax
                 : (req.head_path == nn::HeadSamplePath::pruned_topk
-                       ? models::StepHeadKind::pruned_topk
-                       : models::StepHeadKind::dense_logits);
-        const bool run_mega = is_mega && (tree_head != models::StepHeadKind::dense_logits);
+                       ? nn::StepHeadKind::pruned_topk
+                       : nn::StepHeadKind::dense_logits);
+        const bool run_mega = is_mega && (tree_head != nn::StepHeadKind::dense_logits);
         const bool overlap_ctx_proj =
             req.allow_bg_ctx_proj && num_taps_ > 0 && can_overlap_draft_ctx_proj(req.m);
         const uint8_t tree_flags = static_cast<uint8_t>(
             current_step_flags(true, overlap_ctx_proj) | k_step_flag_solo_tree);
-        const models::StepKey key = make_step_key(
+        const nn::StepKey key = make_step_key(
             static_cast<uint16_t>(req.m), 1u, tree_head,
-            run_mega ? models::StepKind::solo_drafter_mega : models::StepKind::solo_verify_only,
+            run_mega ? nn::StepKind::solo_drafter_mega : nn::StepKind::solo_verify_only,
             tree_flags);
 
-        const models::GraphCaptureResult replay =
+        const cuda::GraphOutcome replay =
             run_step_graph(key, graphs_enabled_, nullptr, nullptr);
         if (!run_mega) {
-            if (tree_head == models::StepHeadKind::dense_logits) {
+            if (tree_head == nn::StepHeadKind::dense_logits) {
                 kernels::head::SamplerRng rng = req.rng;
                 kernels::head::sample(dev_batch_logits_, req.m, model_.vocab_size,
                                       model_.vocab_size, req.sampling, rng,
@@ -95,7 +95,7 @@ spec::VerifyStepOutcome Model::spec_verify_step(const spec::VerifyStepRequest& r
                 kernels::head::verify_accept_tree_greedy(
                     dev_step_out_->argmax_tokens, dev_tree_spec_, &dev_step_out_->solo_out.accept,
                     &dev_step_out_->tree_commit, dev_step_out_->solo_out.emitted, stream);
-            } else if (tree_head == models::StepHeadKind::pruned_argmax) {
+            } else if (tree_head == nn::StepHeadKind::pruned_argmax) {
                 kernels::head::verify_accept_tree_greedy(
                     dev_step_out_->argmax_tokens, dev_tree_spec_, &dev_step_out_->solo_out.accept,
                     &dev_step_out_->tree_commit, dev_step_out_->solo_out.emitted, stream);
@@ -131,7 +131,7 @@ spec::VerifyStepOutcome Model::spec_verify_step(const spec::VerifyStepRequest& r
         outcome.emitted[static_cast<std::size_t>(accepted)] = outcome.next_token;
         outcome.commit = sout.tree_commit;
         outcome.is_tree_actual = true;
-        outcome.was_graph_capture = (replay.status == models::GraphReplay::captured);
+        outcome.was_graph_capture = (replay.status == cuda::GraphReplay::captured);
         outcome.rng_counter_after =
             req.rng.counter +
             (req.sampling.temperature > 0.0f ? static_cast<uint64_t>(accepted + 1) : 0ULL);
@@ -179,26 +179,26 @@ spec::VerifyStepOutcome Model::spec_verify_step(const spec::VerifyStepRequest& r
 
         const bool overlap_ctx_proj =
             req.allow_bg_ctx_proj && num_taps_ > 0 && can_overlap_draft_ctx_proj(exec_rows);
-        const models::StepHeadKind head =
-            fast_greedy ? models::StepHeadKind::pruned_argmax
-                        : (fast_topk ? models::StepHeadKind::pruned_topk
-                                     : models::StepHeadKind::dense_logits);
-        const models::StepKey key = make_step_key(bucket_rows, 1u, head,
-                                                  models::StepKind::solo_verify_only,
+        const nn::StepHeadKind head =
+            fast_greedy ? nn::StepHeadKind::pruned_argmax
+                        : (fast_topk ? nn::StepHeadKind::pruned_topk
+                                     : nn::StepHeadKind::dense_logits);
+        const nn::StepKey key = make_step_key(bucket_rows, 1u, head,
+                                                  nn::StepKind::solo_verify_only,
                                                   current_step_flags(true, overlap_ctx_proj));
-        const models::GraphCaptureResult replay =
+        const cuda::GraphOutcome replay =
             run_step_graph(key, graphs_enabled_, nullptr, nullptr);
-        if (head == models::StepHeadKind::pruned_topk) {
+        if (head == nn::StepHeadKind::pruned_topk) {
             kernels::head::SamplerRng rng = req.rng;
             kernels::head::sample_topk(dev_topk_ids_, dev_topk_vals_, req.m, k_graph_top_k,
                                        req.sampling, rng, dev_step_out_->argmax_tokens, stream);
-        } else if (head == models::StepHeadKind::dense_logits) {
+        } else if (head == nn::StepHeadKind::dense_logits) {
             kernels::head::SamplerRng rng = req.rng;
             kernels::head::sample(dev_batch_logits_, req.m, model_.vocab_size, model_.vocab_size,
                                   req.sampling, rng, dev_step_out_->argmax_tokens,
                                   sampler_.head_workspace(), stream);
         }
-        if (head != models::StepHeadKind::pruned_argmax) {
+        if (head != nn::StepHeadKind::pruned_argmax) {
             CUDA_CHECK(cudaMemcpyAsync(step_io_.out_host()->argmax_tokens,
                                        dev_step_out_->argmax_tokens,
                                        static_cast<std::size_t>(req.m) * sizeof(int32_t),
@@ -216,7 +216,7 @@ spec::VerifyStepOutcome Model::spec_verify_step(const spec::VerifyStepRequest& r
             next_tok);
         outcome.accepted = accepted;
         outcome.next_token = next_tok;
-        outcome.was_graph_capture = (replay.status == models::GraphReplay::captured);
+        outcome.was_graph_capture = (replay.status == cuda::GraphReplay::captured);
         outcome.rng_counter_after =
             req.rng.counter +
             (req.sampling.temperature > 0.0f ? static_cast<uint64_t>(accepted + 1) : 0ULL);
@@ -240,7 +240,7 @@ spec::VerifyStepOutcome Model::spec_verify_step(const spec::VerifyStepRequest& r
     const bool masked = req.constraint != nullptr && req.constraint->is_active() &&
                         req.constraint->fill_bitmask(host_spec_bitmask_.data(), bm_words);
     const int k_draft = std::max(0, req.m - 1);
-    const SlotInput slot{
+    const nn::SlotInput slot{
         .slot_id = 0,
         .token_id = req.tokens[0],
         .seq_tokens = req.pos,
@@ -249,7 +249,7 @@ spec::VerifyStepOutcome Model::spec_verify_step(const spec::VerifyStepRequest& r
         .draft_tokens = k_draft,
         .offset_rows = 0,
     };
-    SlotSampling ss{};
+    nn::SlotSampling ss{};
     ss.params = req.sampling;
     ss.rng_seed = req.rng.seed;
     ss.rng_counter = req.rng.counter;
@@ -262,13 +262,13 @@ spec::VerifyStepOutcome Model::spec_verify_step(const spec::VerifyStepRequest& r
     ss.has_modifiers = req.has_modifiers;
     ss.has_gumbel_coupling = (ss.params.temperature > 0.0f);
 
-    const BatchRequest breq{
+    const nn::BatchRequest breq{
         .bucket_slots = 1,
         .verify_bucket_rows = k_draft > 0 ? static_cast<int>(step_row_bucket_for(req.m)) : 0,
         .active_slots = 1,
         .total_rows = req.m,
-        .slots = std::span<const SlotInput>(&slot, 1),
-        .sampling = std::span<const SlotSampling>(&ss, 1),
+        .slots = std::span<const nn::SlotInput>(&slot, 1),
+        .sampling = std::span<const nn::SlotSampling>(&ss, 1),
         .draft_token_ids =
             k_draft > 0 ? req.tokens.subspan(1, static_cast<std::size_t>(k_draft))
                         : std::span<const int32_t>{},
@@ -277,7 +277,7 @@ spec::VerifyStepOutcome Model::spec_verify_step(const spec::VerifyStepRequest& r
         .record_taps = req.record_taps,
         .allow_graph = graphs_enabled_,
     };
-    const BatchResult br = step_batch(breq);
+    const nn::BatchOut br = step_batch(breq);
     spec_last_step_committed_modifiers_ = true;
     spec_last_batch_armed_rows_ =
         !br.slot_accepted_tokens.empty() ? std::clamp(br.slot_accepted_tokens[0], 1, req.m) : 1;
@@ -372,7 +372,7 @@ spec::VerifyCaps Model::spec_verify_caps(const Sampling& s, bool has_modifiers) 
     return caps;
 }
 
-void Model::reset_spec_session_state(draft::Drafter* d) noexcept {
+void Model::reset_spec_session_state(spec::Drafter* d) noexcept {
     active_spec_drafter_ = d;
     spec_last_step_committed_modifiers_ = false;
     spec_last_used_deferred_ = false;
@@ -383,26 +383,29 @@ void Model::reset_spec_session_state(draft::Drafter* d) noexcept {
     if (d == nullptr) spec_has_before_round_sink_ = false;
 }
 
-SpecStats Model::run_spec_decode(const float* first_logits_dev, int start_pos, int max_new_tokens,
+spec::Stats Model::run_spec_decode(const float* first_logits_dev, int start_pos, int max_new_tokens,
                                  const Sampling& sampling, std::span<const int32_t> stop_ids,
-                                 draft::Drafter& drafter,
-                                 const std::function<bool(std::span<const int32_t>)>& on_tokens,
+                                 spec::Drafter& drafter,
+                                 FunctionRef<bool(std::span<const int32_t>)> on_tokens,
                                  CancelToken cancel, std::span<const int32_t> prompt_ids,
-                                 SpecRoundSink* sink) {
+                                 spec::RoundSink* sink) {
     ensure_pool_initialized();
     spec_has_before_round_sink_ = (sink != nullptr);
 
-    class Qwen35Verify final : public spec::VerifyModel {
+    class Qwen35Verify final : public models::ModelVerify {
       public:
-        explicit Qwen35Verify(Model& self) noexcept : self_(self) {}
+        Qwen35Verify(Model& self, const std::vector<int32_t>* slot0_pages,
+                     models::SpillMoe* spill_moe, int* pending_spill_settle_rows) noexcept
+            : models::ModelVerify(self, slot0_pages, spill_moe, pending_spill_settle_rows),
+              self_(self) {}
 
-        spec::VerifyMode mode(const Sampling& s, bool has_modifiers, const draft::Drafter&, int,
+        spec::VerifyMode mode(const Sampling& s, bool has_modifiers, const spec::Drafter&, int,
                               int) override {
             return {.caps = self_.spec_verify_caps(s, has_modifiers)};
         }
 
         spec::VerifyStepOutcome verify_step(const spec::VerifyStepRequest& req,
-                                            draft::Drafter& d) override {
+                                            spec::Drafter& d) override {
             return self_.spec_verify_step(req, d);
         }
 
@@ -416,7 +419,7 @@ SpecStats Model::run_spec_decode(const float* first_logits_dev, int start_pos, i
 
     struct SessionScope {
         Model& self;
-        SessionScope(Model& m, draft::Drafter& d) : self(m) {
+        SessionScope(Model& m, spec::Drafter& d) : self(m) {
             self.flush_pending_gdn_if_needed(self.stream_.get());
             const int need_rows = std::max(k_max_decode_m, self.gdn_stash_max_rows_);
             (void)self.sampler_.ensure_spec_rows(
@@ -444,13 +447,9 @@ SpecStats Model::run_spec_decode(const float* first_logits_dev, int start_pos, i
         !slots_.host_slot_pages.empty() ? &slots_.host_slot_pages[0] : nullptr;
 
     const spec::VerifyConfig cfg{
-        .model = this,
         .sampler = &sampler_,
         .solo_draft_cost = &solo_draft_cost_,
-        .spill_moe = weights_->spill_moe.get(),
-        .pending_spill_settle_rows = &pending_spill_settle_rows_,
         .taps_dev = taps_ptr,
-        .slot0_pages = slot0_pages,
         .stream = stream_.get(),
         .vocab_size = model_.vocab_size,
         .max_ctx_tokens = kv_.max_ctx,
@@ -467,7 +466,7 @@ SpecStats Model::run_spec_decode(const float* first_logits_dev, int start_pos, i
         .has_offloaded_experts = batch_spec().has_offloaded_experts,
     };
 
-    Qwen35Verify vm(*this);
+    Qwen35Verify vm(*this, slot0_pages, weights_->spill_moe.get(), &pending_spill_settle_rows_);
     return spec::run_verify(vm, cfg, first_logits_dev, start_pos, max_new_tokens, sampling,
                             stop_ids, drafter, on_tokens, cancel, prompt_ids, sink,
                             &draft_host_io_);

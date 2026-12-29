@@ -7,7 +7,6 @@
 #include "cuda/graph.h"
 #include "cuda/probe.h"
 #include "mem/admission.h"
-#include "models/common/graph_key.h"
 #include "seppia/types.h"
 
 #include <algorithm>
@@ -20,7 +19,30 @@
 #include <variant>
 #include <vector>
 
-namespace seppia::models {
+namespace seppia::cuda {
+
+inline constexpr std::size_t k_default_graph_cache_entries = 4;
+
+enum class GraphReplay : std::uint8_t { hit, captured, fallback, executed_uncached };
+
+struct GraphOutcome {
+    GraphReplay status = GraphReplay::fallback;
+    const char* error = nullptr;
+};
+
+inline void record_graph_outcome(perf::GraphStats& stats, const GraphOutcome& r,
+                                 const char* fallback_reason = "capture_fallback") {
+    if (r.status == GraphReplay::fallback) {
+        stats.record_off(r.error ? r.error : fallback_reason, true);
+        return;
+    }
+    if (r.status == GraphReplay::executed_uncached) {
+        stats.record_off(r.error ? r.error : "vram_pressure", true);
+        return;
+    }
+    if (r.status == GraphReplay::captured) stats.record_capture();
+    stats.record_replay();
+}
 
 namespace detail {
 
@@ -33,33 +55,31 @@ template <class Key, class Payload = std::monostate>
 struct GraphCacheEntry {
     Key key{};
     Payload payload{};
-    cuda::Graph graph;
+    Graph graph;
     std::size_t last_use = 0;
     bool is_required = false;
-    bool direct_experts = false;
 };
 
-template <class Key, class Payload = std::monostate, std::size_t MaxEntries = k_max_graph_entries,
-          bool EnforceStepKey = false>
+template <class Key, class Payload = std::monostate>
 struct GraphCache {
     using Entry = GraphCacheEntry<Key, Payload>;
-    static_assert(MaxEntries > 0);
-    static_assert(!EnforceStepKey || StepKeyLike<Key>,
-                  "StepGraphCache key must satisfy StepKeyLike");
     static_assert(std::is_nothrow_move_constructible_v<Entry> &&
                   std::is_nothrow_move_assignable_v<Entry>);
 
     std::vector<Entry> entries;
-    bool direct_experts = false;
     bool preparing = false;
 
-    GraphCache() { entries.reserve(MaxEntries); }
+    explicit GraphCache(std::size_t max_entries = k_default_graph_cache_entries)
+        : max_entries_(max_entries > 0 ? max_entries : 1) {
+        entries.reserve(max_entries_);
+    }
     ~GraphCache() noexcept {
         if (!entries.empty()) release_all_noexcept();
     }
     GraphCache(const GraphCache&) = delete;
     GraphCache& operator=(const GraphCache&) = delete;
 
+    std::size_t max_entries() const noexcept { return max_entries_; }
     void seal() noexcept { sealed_ = true; }
     bool is_sealed() const noexcept { return sealed_; }
 
@@ -67,19 +87,17 @@ struct GraphCache {
     void prepare(std::size_t floor_bytes, Fn&& dispatch) {
         if (preparing) throw std::logic_error("recursive graph preparation");
         const int device = detail::current_graph_device();
-        auto& ledger = cuda::memory_ledger();
+        auto& ledger = memory_ledger();
         const mem::Resource target{mem::ResourceKind::device, device};
         const mem::Budget budget(ledger, {{target, floor_bytes, {}}});
-        ledger.refresh(cuda::observe_memory, false, {&target, 1});
+        ledger.refresh(observe_memory, false, {&target, 1});
         ledger.verify({&target, 1});
         core::ScopedRestore restore_preparing(preparing, true);
         dispatch();
     }
 
     bool contains(const Key& key) const {
-        return std::ranges::any_of(entries, [&](const Entry& entry) {
-            return entry.direct_experts == direct_experts && entry.key == key;
-        });
+        return std::ranges::any_of(entries, [&](const Entry& entry) { return entry.key == key; });
     }
 
     template <class Pred>
@@ -92,35 +110,28 @@ struct GraphCache {
             }
         }
         if (!any) return;
-        cuda::release_graphs_and_trim(stream, [&] {
+        const auto close_matching = [&] {
             for (auto& entry : entries) {
                 if (pred(entry)) entry.graph.close();
             }
-        });
+        };
+        release_graphs_and_trim(stream, close_matching);
         std::erase_if(entries, pred);
     }
 
-    void bind_experts(bool direct, Stream stream, bool trim_inactive = false) {
-        if (direct_experts != direct) direct_experts = direct;
-        if (trim_inactive) {
-            trim_where([direct](const Entry& entry) { return entry.direct_experts != direct; },
-                       stream);
-        }
-    }
-
     void clear(Stream stream) noexcept {
-        cuda::release_graphs_and_trim(stream, [&] {
+        const auto close_all = [&] {
             for (auto& entry : entries) entry.graph.close();
-        });
+        };
+        release_graphs_and_trim(stream, close_all);
         entries.clear();
         clock_ = 0;
         sealed_ = false;
     }
 
     Entry* find(const Key& key) {
-        const auto it = std::ranges::find_if(entries, [&](const Entry& entry) {
-            return entry.direct_experts == direct_experts && entry.key == key;
-        });
+        const auto it =
+            std::ranges::find_if(entries, [&](const Entry& entry) { return entry.key == key; });
         return it == entries.end() ? nullptr : &*it;
     }
 
@@ -136,7 +147,7 @@ struct GraphCache {
     }
 
     Entry* vacancy() {
-        if (entries.size() < MaxEntries) return nullptr;
+        if (entries.size() < max_entries_) return nullptr;
         Entry* victim = nullptr;
         for (auto& entry : entries) {
             if (entry.is_required) continue;
@@ -144,7 +155,7 @@ struct GraphCache {
         }
         if (!victim) {
             throw mem::Exhausted({mem::ResourceKind::graph_keys},
-                                       "required graph keys exceed cache capacity");
+                                 "required graph keys exceed cache capacity");
         }
         return victim;
     }
@@ -156,21 +167,18 @@ struct GraphCache {
         clock_ = 0;
     }
 
+    std::size_t max_entries_ = k_default_graph_cache_entries;
     std::size_t clock_ = 0;
     bool sealed_ = false;
 };
 
-template <class Payload = std::monostate, std::size_t MaxEntries = k_max_graph_entries>
-using StepGraphCache = GraphCache<StepKey, Payload, MaxEntries, true>;
-
 enum class GraphUse { replay, prepare };
 
-template <GraphUse mode = GraphUse::prepare, class Key, class Payload, std::size_t MaxEntries,
-          bool EnforceStepKey, class RunFn, class MakePayload = std::nullptr_t>
-GraphCaptureResult prepare_graph(GraphCache<Key, Payload, MaxEntries, EnforceStepKey>& cache,
-                                 const Key& key, Stream stream, RunFn&& run_capture,
-                                 MakePayload&& make_payload = nullptr,
-                                 GraphCacheEntry<Key, Payload>** out_entry = nullptr) {
+template <GraphUse mode = GraphUse::prepare, class Key, class Payload, class RunFn,
+          class MakePayload = std::nullptr_t>
+GraphOutcome prepare_graph(GraphCache<Key, Payload>& cache, const Key& key, Stream stream,
+                           RunFn&& run_capture, MakePayload&& make_payload = nullptr,
+                           GraphCacheEntry<Key, Payload>** out_entry = nullptr) {
     if (out_entry) *out_entry = nullptr;
     if constexpr (mode == GraphUse::prepare) {
         if (auto* hit = cache.find(key)) {
@@ -190,11 +198,11 @@ GraphCaptureResult prepare_graph(GraphCache<Key, Payload, MaxEntries, EnforceSte
         .key = key,
         .graph = {},
         .is_required = mode != GraphUse::replay,
-        .direct_experts = cache.direct_experts,
     };
     try {
         slot = cache.vacancy();
-        next.graph.capture(stream, std::forward<RunFn>(run_capture));
+        auto capture_body = [&] { run_capture(); };
+        next.graph.capture(stream, capture_body);
         if constexpr (!std::is_same_v<MakePayload, std::nullptr_t>) next.payload = make_payload();
         next.graph.instantiate(stream);
         if constexpr (mode == GraphUse::replay) {
@@ -207,7 +215,8 @@ GraphCaptureResult prepare_graph(GraphCache<Key, Payload, MaxEntries, EnforceSte
         } else {
             if (cache.preparing) throw;
             const bool already_executed = next.graph.has_replayed();
-            cuda::release_graphs_and_trim(stream, [&] { next.graph.close(); });
+            const auto close_next = [&] { next.graph.close(); };
+            release_graphs_and_trim(stream, close_next);
             const char* const reason = error.resource.kind == mem::ResourceKind::graph_keys
                                            ? "graph_cache_full"
                                            : "vram_pressure";
@@ -225,7 +234,7 @@ GraphCaptureResult prepare_graph(GraphCache<Key, Payload, MaxEntries, EnforceSte
             const char* capture_err = detail::capture_unsupported_reason(error);
             if (cache.preparing || capture_err == nullptr) throw;
             next.graph.reset();
-            cuda::trim_device_mem_pools(stream);
+            trim_device_mem_pools(stream);
             return {GraphReplay::fallback, capture_err};
         }
     }
@@ -234,7 +243,8 @@ GraphCaptureResult prepare_graph(GraphCache<Key, Payload, MaxEntries, EnforceSte
     if (slot) {
         perf::state().note("step_graph_lru_evict",
                            "step graph cache full; evicting least-recently-used graph");
-        cuda::release_graphs_and_trim(stream, [&] { slot->graph.close(); });
+        const auto close_slot = [&] { slot->graph.close(); };
+        release_graphs_and_trim(stream, close_slot);
         *slot = std::move(next);
     } else {
         slot = &cache.entries.emplace_back(std::move(next));
@@ -243,12 +253,10 @@ GraphCaptureResult prepare_graph(GraphCache<Key, Payload, MaxEntries, EnforceSte
     return {GraphReplay::captured, nullptr};
 }
 
-template <class Key, class Payload, std::size_t MaxEntries, bool EnforceStepKey, class RunFn,
-          class MakePayload = std::nullptr_t>
-GraphCaptureResult capture_or_replay(GraphCache<Key, Payload, MaxEntries, EnforceStepKey>& cache,
-                                     const Key& key, Stream stream, RunFn&& run_capture,
-                                     MakePayload&& make_payload = nullptr,
-                                     GraphCacheEntry<Key, Payload>** out_entry = nullptr) {
+template <class Key, class Payload, class RunFn, class MakePayload = std::nullptr_t>
+GraphOutcome capture_or_replay(GraphCache<Key, Payload>& cache, const Key& key, Stream stream,
+                               RunFn&& run_capture, MakePayload&& make_payload = nullptr,
+                               GraphCacheEntry<Key, Payload>** out_entry = nullptr) {
     if (auto* hit = cache.find(key)) {
         hit->graph.launch(stream);
         cache.touch(*hit);
@@ -259,19 +267,18 @@ GraphCaptureResult capture_or_replay(GraphCache<Key, Payload, MaxEntries, Enforc
                                            std::forward<MakePayload>(make_payload), out_entry);
 }
 
-template <class Key, class Payload, std::size_t MaxEntries, bool EnforceStepKey, class RunFn>
-GraphCaptureResult replay_or_emit(GraphCache<Key, Payload, MaxEntries, EnforceStepKey>& cache,
-                                  const Key& key, Stream stream, perf::GraphStats& metric,
-                                  const char* fallback_note_tag, const char* fallback_reason,
-                                  RunFn&& emit_body) {
-    const GraphCaptureResult replay = capture_or_replay(cache, key, stream, emit_body);
+template <class Key, class Payload, class RunFn>
+GraphOutcome replay_or_emit(GraphCache<Key, Payload>& cache, const Key& key, Stream stream,
+                            perf::GraphStats& metric, const char* fallback_note_tag,
+                            const char* fallback_reason, RunFn&& emit_body) {
+    const GraphOutcome replay = capture_or_replay(cache, key, stream, emit_body);
     const char* const reason = replay.error ? replay.error : fallback_reason;
     if (replay.status == GraphReplay::fallback) {
         perf::state().note(fallback_note_tag, reason);
         emit_body();
     }
-    record_graph_result(metric, replay, reason);
+    record_graph_outcome(metric, replay, reason);
     return replay;
 }
 
-}  // namespace seppia::models
+}  // namespace seppia::cuda

@@ -124,6 +124,8 @@ inline constexpr std::uint64_t k_max_logits_header_bytes = std::uint64_t{64} << 
 inline constexpr std::size_t k_max_logits_vocab_size = std::size_t{16} << 20;
 
 using StageMetrics = logits::StageMetrics;
+using logits::argmax_logit_gap;
+using logits::argmax_token;
 
 struct LogitsBinaryHeader {
     std::size_t vocab_size = 0;
@@ -131,10 +133,7 @@ struct LogitsBinaryHeader {
 };
 
 Options make_phase2_logits_options(const Options& base);
-gpu::CtxLimit plan_path_ctx(const Options& opt, std::size_t longest_prompt, int path_tokens);
-int32_t argmax_token(std::span<const float> logits);
-double argmax_logit_gap(std::span<const float> logits, int32_t token_id);
-StageMetrics compare_golden_logits(const nlohmann::json& golden, std::span<const float> logits);
+mem::CtxLimit plan_path_ctx(const Options& opt, std::size_t longest_prompt, int path_tokens);
 LogitsBinaryHeader read_logits_binary_header(std::istream& in);
 
 }  // namespace seppia::cli

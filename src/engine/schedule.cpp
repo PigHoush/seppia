@@ -27,10 +27,10 @@ constexpr int k_wddm_deep_seal_chunk_256k = 1024;
 
 }  // namespace
 
-models::PoolConfig target_pool(const models::BatchSpec& limits, const draft::SlotCaps& caps,
+mem::PoolConfig target_pool(const nn::BatchSpec& limits, const spec::SlotCaps& caps,
                                const mem::MemoryPlan& layout, const Options& options,
                                int prefill_chunk_tokens,
-                               const std::function<bool(const models::PoolConfig&)>& accepts,
+                               FunctionRef<bool(const mem::PoolConfig&)> accepts,
                                bool prepare_only) {
     if (options.max_batch_slots < 0) {
         throw std::invalid_argument("invalid target pool dimensions");
@@ -52,10 +52,10 @@ models::PoolConfig target_pool(const models::BatchSpec& limits, const draft::Slo
     return mem::pick_pool(pool_limits, layout, prefill_chunk_tokens, accepts, prepare_only);
 }
 
-void validate_bound_pool(const models::Model& runtime, const draft::Drafter* drafter,
-                         const models::PoolConfig& pool) {
+void validate_bound_pool(const models::Model& runtime, const spec::Drafter* drafter,
+                         const mem::PoolConfig& pool) {
     const auto bound = runtime.batch_spec();
-    const auto draft = drafter ? drafter->slot_caps() : draft::SlotCaps{};
+    const auto draft = drafter ? drafter->slot_caps() : spec::SlotCaps{};
     const int chunk = runtime.effective_prefill_chunk_tokens();
     if (bound.max_slots != pool.max_slots || bound.max_kv_pages != pool.reserved_kv_pages ||
         bound.mapped_kv_pages != pool.initial_kv_pages ||
@@ -82,12 +82,12 @@ void validate_bound_pool(const models::Model& runtime, const draft::Drafter* dra
     }
 }
 
-void bind_pool(models::Model& runtime, draft::Drafter* drafter, const models::PoolConfig& pool) {
+void bind_pool(models::Model& runtime, spec::Drafter* drafter, const mem::PoolConfig& pool) {
     const auto limits = runtime.batch_spec();
-    if (const char* reason = models::validate_batch_spec(limits)) {
+    if (const char* reason = nn::validate_batch_spec(limits)) {
         throw std::invalid_argument(reason);
     }
-    const auto draft = drafter ? drafter->slot_caps() : draft::SlotCaps{};
+    const auto draft = drafter ? drafter->slot_caps() : spec::SlotCaps{};
     const int base_pages = math::ceil_div(pool.ctx_tokens, limits.page_tokens);
     const int tail_pages =
         kv::checkpoint_tail_pages(runtime.kv_format(), pool.checkpoint_slots > 0, limits.page_tokens);

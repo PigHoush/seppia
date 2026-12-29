@@ -4,7 +4,7 @@
 #include "core/parse.h"
 #include "serve/media.h"
 #include "serve/protocol.h"
-#include "seppia/draft.h"
+#include "seppia/spec.h"
 #include "seppia/edit.h"
 #include "seppia/kv.h"
 #include "text/pyjson.h"

@@ -18,11 +18,12 @@
 
 namespace seppia::models::deepseek {
 
-class DeepseekVerify final : public spec::VerifyModel {
+class DeepseekVerify final : public models::ModelVerify {
   public:
-    explicit DeepseekVerify(Model& model) noexcept : m_(model) {}
+    DeepseekVerify(Model& model, const std::vector<int32_t>* slot0_pages) noexcept
+        : models::ModelVerify(model, slot0_pages), m_(model) {}
 
-    spec::VerifyMode mode(const Sampling&, bool, const draft::Drafter&, int, int) override {
+    spec::VerifyMode mode(const Sampling&, bool, const spec::Drafter&, int, int) override {
         return spec::VerifyMode{
             .caps = spec::VerifyCaps::none,
             .allow_branching_tree = false,
@@ -31,7 +32,7 @@ class DeepseekVerify final : public spec::VerifyModel {
     }
 
     spec::VerifyStepOutcome verify_step(const spec::VerifyStepRequest& req,
-                                        draft::Drafter&) override {
+                                        spec::Drafter&) override {
         return m_.spec_verify_step(req);
     }
 
@@ -53,13 +54,13 @@ class DeepseekVerify final : public spec::VerifyModel {
     Model& m_;
 };
 
-std::unique_ptr<draft::Drafter> Model::make_native_drafter(draft::Kind kind,
-                                                           const draft::Settings& settings,
+std::unique_ptr<spec::Drafter> Model::make_native_drafter(spec::Kind kind,
+                                                           const spec::Settings& settings,
                                                            int max_ctx_tokens) {
-    if (kind != draft::Kind::dspark && kind != draft::Kind::hybrid) return nullptr;
+    if (kind != spec::Kind::dspark && kind != spec::Kind::hybrid) return nullptr;
     const auto path = settings.weights_path.value_or(cfg_.model_path);
     auto dw = load_dspark_weights(path, weights_->cfg, settings, cfg_.facts, stream_.get());
-    if (kind == draft::Kind::hybrid) {
+    if (kind == spec::Kind::hybrid) {
         return make_hybrid_dspark(std::move(dw), shared_drafter_weights(), settings, cfg_.facts,
                                   cfg_.profile.precision.paths, max_ctx_tokens, stream_.get());
     }
@@ -92,7 +93,7 @@ void Model::ensure_spec_buffers() {
     const std::size_t h_bm = add_h(bm_bytes);
     const std::size_t h_out_toks = add_h(static_cast<std::size_t>(k_max_rows) * sizeof(int32_t));
     const std::size_t h_out_acc = add_h(sizeof(int32_t));
-    const std::size_t h_out_err = add_h(sizeof(SlotError));
+    const std::size_t h_out_err = add_h(sizeof(nn::SlotError));
 
     std::byte* hbase = nullptr;
     if (auto pinned = cuda::try_pin(hb, os::host_pin_headroom_bytes(), nullptr,
@@ -108,7 +109,7 @@ void Model::ensure_spec_buffers() {
     bitmask_buf_.host_words = reinterpret_cast<uint32_t*>(hbase + h_bm);
     spec_out_tokens_host_ = reinterpret_cast<int32_t*>(hbase + h_out_toks);
     spec_out_accepted_host_ = reinterpret_cast<int32_t*>(hbase + h_out_acc);
-    spec_out_error_host_ = reinterpret_cast<SlotError*>(hbase + h_out_err);
+    spec_out_error_host_ = reinterpret_cast<nn::SlotError*>(hbase + h_out_err);
 }
 
 spec::VerifyStepOutcome Model::spec_verify_step(const spec::VerifyStepRequest& req) {
@@ -129,27 +130,27 @@ spec::VerifyStepOutcome Model::spec_verify_step(const spec::VerifyStepRequest& r
     sampler_.ensure_spec_rows(vocab, std::max(1, state_->max_slots), m, s, 0.0f, 0,
                               [this] { step_graphs_.clear(stream_.get()); });
 
-    const SlotInput si{
+    const nn::SlotInput si{
         .slot_id = 0,
         .token_id = req.tokens[0],
         .seq_tokens = req.pos,
         .draft_tokens = n_draft,
         .offset_rows = 0,
     };
-    const SlotSampling ss{
+    const nn::SlotSampling ss{
         .params = req.sampling,
         .rng_seed = req.rng.seed,
         .rng_counter = req.rng.counter,
         .has_bitmask = false,
         .has_modifiers = req.has_modifiers,
     };
-    BatchRequest breq{};
+    nn::BatchRequest breq{};
     breq.bucket_slots = 1;
     breq.active_slots = 1;
     breq.total_rows = m;
     breq.verify_bucket_rows = m;
-    breq.slots = std::span<const SlotInput>(&si, 1);
-    breq.sampling = std::span<const SlotSampling>(&ss, 1);
+    breq.slots = std::span<const nn::SlotInput>(&si, 1);
+    breq.sampling = std::span<const nn::SlotSampling>(&ss, 1);
     if (n_draft > 0) breq.draft_token_ids = req.tokens.subspan(1);
 
     sampler_.stage_request(breq, s);
@@ -161,9 +162,9 @@ spec::VerifyStepOutcome Model::spec_verify_step(const spec::VerifyStepRequest& r
     CUDA_CHECK(cudaMemcpyAsync(spec_out_accepted_host_, sampler_.slot_accepted_tokens_dev(),
                                sizeof(int32_t), cudaMemcpyDeviceToHost, s));
     CUDA_CHECK(cudaMemcpyAsync(spec_out_error_host_, sampler_.slot_errors_dev(),
-                               sizeof(SlotError), cudaMemcpyDeviceToHost, s));
+                               sizeof(nn::SlotError), cudaMemcpyDeviceToHost, s));
     cuda::sync_download(s);
-    if (*spec_out_error_host_ != SlotError::none) throw std::runtime_error("invalid_logits");
+    if (*spec_out_error_host_ != nn::SlotError::none) throw std::runtime_error("invalid_logits");
 
     const int emitted_cnt = std::clamp(*spec_out_accepted_host_, 1, m);
     spec::VerifyStepOutcome out{};
@@ -190,13 +191,13 @@ spec::VerifyStepOutcome Model::spec_verify_step(const spec::VerifyStepRequest& r
     return out;
 }
 
-SpecStats Model::run_spec_decode(
+spec::Stats Model::run_spec_decode(
     const float* first_logits_dev, int start_pos, int max_new_tokens, const Sampling& sampling,
-    std::span<const int32_t> stop_ids, draft::Drafter& drafter,
-    const std::function<bool(std::span<const int32_t>)>& on_tokens, CancelToken cancel,
-    std::span<const int32_t> prompt_ids, SpecRoundSink* sink) {
+    std::span<const int32_t> stop_ids, spec::Drafter& drafter,
+    FunctionRef<bool(std::span<const int32_t>)> on_tokens, CancelToken cancel,
+    std::span<const int32_t> prompt_ids, spec::RoundSink* sink) {
     if (max_new_tokens <= 0 || first_logits_dev == nullptr) {
-        return SpecStats{.finish = FinishReason::length};
+        return spec::Stats{.finish = FinishReason::length};
     }
     ensure_state();
     ensure_spec_buffers();
@@ -204,14 +205,13 @@ SpecStats Model::run_spec_decode(
                               k_step_batch_tokens, stream_.get(), 0.0f, 0,
                               [this] { step_graphs_.clear(stream_.get()); });
 
+    const std::vector<int32_t>* slot0_pages =
+        (state_ && !state_->slots.host_slot_pages.empty()) ? &state_->slots.host_slot_pages[0]
+                                                           : nullptr;
     const spec::VerifyConfig cfg{
-        .model = this,
         .sampler = &sampler_,
         .solo_draft_cost = &solo_draft_cost_,
         .taps_dev = state_ ? reinterpret_cast<const uint16_t*>(state_->taps_dev.data()) : nullptr,
-        .slot0_pages =
-            (state_ && !state_->slots.host_slot_pages.empty()) ? &state_->slots.host_slot_pages[0]
-                                                               : nullptr,
         .stream = stream_.get(),
         .vocab_size = weights_->cfg.vocab_size,
         .max_ctx_tokens = max_ctx_,
@@ -221,7 +221,7 @@ SpecStats Model::run_spec_decode(
         .has_offloaded_experts = weights_->has_offloaded_experts,
         .use_decode_logits_for_m1 = true,
     };
-    DeepseekVerify vm(*this);
+    DeepseekVerify vm(*this, slot0_pages);
     return spec::run_verify(vm, cfg, first_logits_dev, start_pos, max_new_tokens, sampling,
                             stop_ids, drafter, on_tokens, cancel, prompt_ids, sink,
                             &draft_host_io_);

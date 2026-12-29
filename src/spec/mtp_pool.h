@@ -4,11 +4,11 @@
 #include "cuda/check.h"
 #include "cuda/buffer.h"
 #include "core/perf.h"
+#include "cuda/graph_cache.h"
 #include "cuda/stream.h"
 #include "kernels/common/slot_input.h"
-#include "models/common/graph.h"
 #include "spec/window.h"
-#include "seppia/draft.h"
+#include "seppia/spec.h"
 
 #include <algorithm>
 #include <array>
@@ -51,7 +51,7 @@ class MtpSlotPool {
 
     bool initialized() const noexcept { return initialized_; }
     int slot_count() const noexcept { return slot_count_; }
-    draft::SlotCaps slot_caps() const noexcept { return caps_; }
+    spec::SlotCaps slot_caps() const noexcept { return caps_; }
     const MtpSlotPoolSpec& spec() const noexcept { return spec_; }
     MtpSlotView& slot(int32_t slot_id) noexcept {
         return slots_[static_cast<std::size_t>(slot_id)];
@@ -82,7 +82,7 @@ class MtpSlotPool {
 
   private:
     MtpSlotPoolSpec spec_{};
-    draft::SlotCaps caps_{};
+    spec::SlotCaps caps_{};
     bool initialized_ = false;
     int slot_count_ = 0;
     int slot0_pages_ = 0;
@@ -161,9 +161,9 @@ class MtpBatchStaging {
     };
     static_assert(std::is_trivially_copyable_v<ObservePlan>);
 
-    FilteredBatch filter_slots(std::span<const draft::ProposeSlot> slots, const MtpSlotPool& pool,
+    FilteredBatch filter_slots(std::span<const spec::ProposeSlot> slots, const MtpSlotPool& pool,
                                int max_steps) const noexcept;
-    ObservePlan analyze_observe_slots(std::span<const draft::ObserveSlot> slots,
+    ObservePlan analyze_observe_slots(std::span<const spec::ObserveSlot> slots,
                                       std::span<const int32_t> accepted_token_ids,
                                       const MtpSlotPool& pool, int tap_row_stride_elems,
                                       int row_elems, bool extra_can_batch) const noexcept;
@@ -199,7 +199,7 @@ class MtpBatchStaging {
                         run_pass();
                         cuda::sync_setup(stream);
                     }
-                    (void)models::prepare_graph(cache, key, stream, run_pass);
+                    (void)cuda::prepare_graph(cache, key, stream, run_pass);
                 }
             } catch (...) {
                 clear_warm_inputs(pool, touched_slots, stream);
@@ -209,10 +209,10 @@ class MtpBatchStaging {
         });
     }
 
-    int stage_propose_inputs(std::span<const draft::ProposeSlot> slots, const FilteredBatch& batch,
+    int stage_propose_inputs(std::span<const spec::ProposeSlot> slots, const FilteredBatch& batch,
                              const MtpSlotPool& pool, std::span<const int64_t> rope_pos_deltas,
                              int32_t sanitize_placeholder_id, Stream stream);
-    int stage_observe_batch(std::span<const draft::ObserveSlot> slots,
+    int stage_observe_batch(std::span<const spec::ObserveSlot> slots,
                             std::span<const int32_t> accepted_token_ids,
                             const uint16_t* taps_bf16_dev, int row_elems, MtpSlotPool& pool,
                             std::span<const int64_t> rope_pos_deltas,
@@ -235,16 +235,16 @@ class MtpBatchStaging {
     int32_t* step_tokens_dev() const noexcept { return dev_step_tokens_; }
 
     void upload_inputs(Stream stream);
-    draft::BatchProposeHandle launch_d2h_and_build_handle(const FilteredBatch& batch,
+    spec::BatchProposeHandle launch_d2h_and_build_handle(const FilteredBatch& batch,
                                                           Stream stream);
-    void finish_outputs(const draft::BatchProposeHandle& handle, std::span<int32_t> out_tokens,
+    void finish_outputs(const spec::BatchProposeHandle& handle, std::span<int32_t> out_tokens,
                         std::span<float> out_confidences, std::span<int32_t> out_counts,
                         int slot_stride_tokens, float default_confidence = 0.75f);
-    void consume_device_draft(const draft::BatchProposeHandle& handle) noexcept;
+    void consume_device_draft(const spec::BatchProposeHandle& handle) noexcept;
     std::size_t workspace_bytes() const noexcept { return dev_arena_.capacity_bytes(); }
 
     template <class BeginFn, class EndFn>
-    static void run_chunked_propose(std::span<const draft::ProposeSlot> slots,
+    static void run_chunked_propose(std::span<const spec::ProposeSlot> slots,
                                     std::span<int32_t> out_tokens, std::span<float> out_confidences,
                                     std::span<int32_t> out_counts, int slot_stride_tokens,
                                     BeginFn&& begin_fn, EndFn&& end_fn) {
@@ -252,7 +252,7 @@ class MtpBatchStaging {
         if (slots.empty() || slot_stride_tokens <= 0) return;
         for (std::size_t off = 0; off < slots.size(); off += k_max_batch_slots) {
             const std::size_t n = std::min<std::size_t>(k_max_batch_slots, slots.size() - off);
-            const draft::BatchProposeHandle h = begin_fn(slots.subspan(off, n));
+            const spec::BatchProposeHandle h = begin_fn(slots.subspan(off, n));
             if (!h.pending) continue;
             const std::size_t tok_off = off * static_cast<std::size_t>(slot_stride_tokens);
             const std::size_t tok_n = n * static_cast<std::size_t>(slot_stride_tokens);
@@ -272,8 +272,8 @@ class MtpBatchStaging {
     }
 
     template <class BeginFn, class EndFn>
-    static void dispatch_propose_slots(draft::Source source,
-                                       std::span<const draft::ProposeSlot> slots,
+    static void dispatch_propose_slots(spec::Source source,
+                                       std::span<const spec::ProposeSlot> slots,
                                        std::span<int32_t> out_tokens,
                                        std::span<float> out_confidences,
                                        std::span<int32_t> out_counts, int slot_stride_tokens,
@@ -282,7 +282,7 @@ class MtpBatchStaging {
         if (slots.size() > k_max_batch_slots) {
             perf::state().note("mtp_batch_slot_chunk_fallback", chunk_note_msg);
         }
-        if (source != draft::Source::neural) {
+        if (source != spec::Source::neural) {
             std::fill(out_counts.begin(), out_counts.end(), 0);
             return;
         }

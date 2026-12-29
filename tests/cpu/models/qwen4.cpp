@@ -285,7 +285,7 @@ void test_memory_math_and_profiles() {
     f3090.vram_bytes = std::size_t{24} << 30;
     f3090.l2_bytes = std::size_t{6} << 20;
     f3090.has_fp8 = false;
-    const gpu::Profile p3090 = gpu::pick(f3090, gpu::Preset::auto_pick, {}, cfg);
+    const mem::Profile p3090 = mem::pick(f3090, mem::Preset::auto_pick, {}, cfg);
     SEPPIA_TEST_CHECK(p3090.precision.dense == weights::QuantFormat::int8);
 
     models::DetectedModel det_q4{};
@@ -307,7 +307,7 @@ void test_memory_math_and_profiles() {
     f5090.vram_bytes = std::size_t{32} << 30;
     f5090.has_fp8 = true;
     q4_fp_in.facts = f5090;
-    q4_fp_in.profile = gpu::pick(f5090, gpu::Preset::auto_pick, {}, cfg);
+    q4_fp_in.profile = mem::pick(f5090, mem::Preset::auto_pick, {}, cfg);
     const mem::ModelFootprint fp_q4_sm120 = models::probe_footprint(det_q4, q4_fp_in);
     SEPPIA_TEST_EQ(fp_q4_sm120.default_kv_format, kv::Format::fp8);
     SEPPIA_TEST_EQ(fp_q4_sm120.kv_fallback[static_cast<std::size_t>(kv::Format::k8v4)],
@@ -319,7 +319,7 @@ void test_memory_math_and_profiles() {
     f4090.sms = 128;
     f4090.has_fp8 = true;
     q4_fp_in.facts = f4090;
-    q4_fp_in.profile = gpu::pick(f4090, gpu::Preset::auto_pick, {}, cfg);
+    q4_fp_in.profile = mem::pick(f4090, mem::Preset::auto_pick, {}, cfg);
     const mem::ModelFootprint fp_q4_sm89 = models::probe_footprint(det_q4, q4_fp_in);
     SEPPIA_TEST_EQ(fp_q4_sm89.default_kv_format, kv::Format::fp8);
 
@@ -1243,7 +1243,7 @@ void test_ple_path_override_duplicate_tensor() {
     models::FootprintProbeInput in{};
     in.model_path = base_gguf;
     in.config = det.config;
-    in.profile = gpu::pick(gpu::Facts{}, gpu::Preset::auto_pick, {}, det.config);
+    in.profile = mem::pick(gpu::Facts{}, mem::Preset::auto_pick, {}, det.config);
     in.host_table_path = ple_gguf;
     const mem::ModelFootprint fp = models::probe_footprint(det, in);
     SEPPIA_TEST_EQ(fp.aux_mmap_bytes, ext_ple_vals.size() * sizeof(float));
@@ -1652,7 +1652,7 @@ void test_modelopt_nvfp4_radixark_qwen4_bundle() {
     fp_in.model_path = dir;
     fp_in.config = det.config;
     fp_in.facts = facts;
-    fp_in.profile = gpu::pick(facts, gpu::Preset::auto_pick, {}, det.config);
+    fp_in.profile = mem::pick(facts, mem::Preset::auto_pick, {}, det.config);
     const mem::ModelFootprint fp = models::probe_footprint(det, fp_in);
     SEPPIA_TEST_CHECK(!fp.moe_layers.empty());
     SEPPIA_TEST_CHECK(fp.moe_layers[0].expert_slab_bytes > 0);
@@ -1706,7 +1706,7 @@ void test_qwen4_probe_mega_rollback_and_sampler_parity() {
         in.model_path = gguf_path;
         in.config = cfg;
         in.facts = facts;
-        in.profile = gpu::pick(facts, gpu::Preset::auto_pick, {}, cfg);
+        in.profile = mem::pick(facts, mem::Preset::auto_pick, {}, cfg);
         in.profile.precision.kv = fmt;
         return models::probe_footprint(det, in);
     };

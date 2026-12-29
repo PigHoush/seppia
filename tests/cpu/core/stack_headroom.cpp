@@ -92,7 +92,7 @@ void exercise_hot_stack_paths() {
         facts.has_l2_evict_first = true;
         facts.has_coop_launch = true;
 
-        const gpu::Profile prof = gpu::pick(facts, gpu::Preset::auto_pick);
+        const mem::Profile prof = mem::pick(facts, mem::Preset::auto_pick);
         SEPPIA_TEST_CHECK(prof.prefill_chunk_tokens > 0);
 
         const auto parsed_tier = engine::parse_ctx_limit("auto:131072");
@@ -202,7 +202,7 @@ void exercise_hot_stack_paths() {
 
         mem::PlanRequest req{};
         req.kv_format = kv::Format::fp8;
-        req.ctx = gpu::CtxLimit{gpu::CtxMode::fixed, 65536};
+        req.ctx = mem::CtxLimit{mem::CtxMode::fixed, 65536};
         req.kv_grow = true;
         req.max_decode_m = 4;
         const std::array<mem::DeviceSnapshot, 1> devs{dev};

@@ -80,11 +80,11 @@ Options parse_engine_args(const std::vector<const char*>& args) {
 }
 
 void test_ctx_and_budget_parsers() {
-    SEPPIA_TEST_CHECK(parse_ctx_limit("auto") == gpu::CtxLimit::auto_uncapped());
+    SEPPIA_TEST_CHECK(parse_ctx_limit("auto") == mem::CtxLimit::auto_uncapped());
     SEPPIA_TEST_CHECK(parse_ctx_limit("auto").is_uncapped_auto());
-    struct CtxCase { const char* s; gpu::CtxMode mode; int tokens; };
-    for (const CtxCase& tc : {CtxCase{"auto:131072", gpu::CtxMode::auto_fit, 131072},
-                              {"65536", gpu::CtxMode::fixed, 65536}}) {
+    struct CtxCase { const char* s; mem::CtxMode mode; int tokens; };
+    for (const CtxCase& tc : {CtxCase{"auto:131072", mem::CtxMode::auto_fit, 131072},
+                              {"65536", mem::CtxMode::fixed, 65536}}) {
         const auto c = parse_ctx_limit(tc.s);
         SEPPIA_TEST_CHECK(c.mode == tc.mode);
         SEPPIA_TEST_CHECK(!c.is_uncapped_auto());
@@ -95,13 +95,13 @@ void test_ctx_and_budget_parsers() {
     }
     {
         Options bad_opt{};
-        bad_opt.overrides.ctx = gpu::CtxLimit{gpu::CtxMode::fixed, 0};
+        bad_opt.overrides.ctx = mem::CtxLimit{mem::CtxMode::fixed, 0};
         SEPPIA_TEST_THROWS(validate_options(bad_opt), std::invalid_argument);
-        bad_opt.overrides.ctx = gpu::CtxLimit{gpu::CtxMode::fixed, 15};
+        bad_opt.overrides.ctx = mem::CtxLimit{mem::CtxMode::fixed, 15};
         SEPPIA_TEST_THROWS(validate_options(bad_opt), std::invalid_argument);
-        bad_opt.overrides.ctx = gpu::CtxLimit{gpu::CtxMode::auto_fit, 0};
+        bad_opt.overrides.ctx = mem::CtxLimit{mem::CtxMode::auto_fit, 0};
         SEPPIA_TEST_THROWS(validate_options(bad_opt), std::invalid_argument);
-        bad_opt.overrides.ctx = gpu::CtxLimit::auto_uncapped();
+        bad_opt.overrides.ctx = mem::CtxLimit::auto_uncapped();
         validate_options(bad_opt);
     }
 
@@ -153,13 +153,13 @@ void test_env_parsing() {
     SEPPIA_TEST_EQ(opt.model_path.string(), std::string("/tmp/inkling-test"));
     SEPPIA_TEST_CHECK(opt.vision_path == std::filesystem::path("/tmp/mmproj.gguf"));
     SEPPIA_TEST_EQ(opt.device_index, 1);
-    SEPPIA_TEST_CHECK(opt.preset == gpu::Preset::rtx_4090);
+    SEPPIA_TEST_CHECK(opt.preset == mem::Preset::rtx_4090);
     SEPPIA_TEST_CHECK(opt.overrides.dense == weights::QuantFormat::int8);
     SEPPIA_TEST_CHECK(opt.overrides.kv == kv::Format::k8v4);
-    SEPPIA_TEST_CHECK(opt.overrides.ctx.has_value() && opt.overrides.ctx->mode == gpu::CtxMode::auto_fit);
+    SEPPIA_TEST_CHECK(opt.overrides.ctx.has_value() && opt.overrides.ctx->mode == mem::CtxMode::auto_fit);
     SEPPIA_TEST_EQ(opt.overrides.ctx->tokens, 262144);
     SEPPIA_TEST_EQ(opt.overrides.prefill_chunk_tokens.value_or(0), 1024);
-    SEPPIA_TEST_CHECK(opt.overrides.drafter == draft::Kind::dspark);
+    SEPPIA_TEST_CHECK(opt.overrides.drafter == spec::Kind::dspark);
     SEPPIA_TEST_NEAR(opt.drafter.min_confidence, 0.75, 1e-6);
     SEPPIA_TEST_CHECK(opt.overrides.is_embed_host == true &&
                       opt.overrides.vision_preference == gpu::VisionPreference::off);
@@ -211,7 +211,7 @@ void test_validation_and_resolve() {
 
     {
         Options opt;
-        opt.preset = gpu::Preset::none;
+        opt.preset = mem::Preset::none;
         const ResolvedOptions res = resolve_options(opt, f4090);
         SEPPIA_TEST_CHECK(res.profile.vision_mode == gpu::VisionMode::resident &&
                           res.profile.precision.dense == weights::QuantFormat::bf16 &&
@@ -219,7 +219,7 @@ void test_validation_and_resolve() {
     }
     {
         Options opt;
-        opt.preset = gpu::Preset::none;
+        opt.preset = mem::Preset::none;
         opt.overrides.vision_preference = gpu::VisionPreference::off;
         const ResolvedOptions res = resolve_options(opt, f3090);
         SEPPIA_TEST_CHECK(res.profile.vision_mode == gpu::VisionMode::off &&
@@ -227,7 +227,7 @@ void test_validation_and_resolve() {
     }
     {
         Options opt;
-        opt.preset = gpu::Preset::auto_pick;
+        opt.preset = mem::Preset::auto_pick;
         const ResolvedOptions res = resolve_options(opt, f5090);
         SEPPIA_TEST_CHECK(res.profile.vision_mode == gpu::VisionMode::resident &&
                           res.profile.precision.dense == weights::QuantFormat::fp8 &&
@@ -247,7 +247,7 @@ void test_cli_quant_flags() {
     {
         const Options opt = parse_engine_args({"seppia", "model", "--quant=dense=bf16,kv=fp8,vision=bf16"});
         SEPPIA_TEST_CHECK(opt.overrides.dense == weights::QuantFormat::bf16 &&
-                          opt.overrides.dense_repack == gpu::DenseRepackMode::native &&
+                          opt.overrides.dense_repack == mem::DenseRepackMode::native &&
                           opt.overrides.kv == kv::Format::fp8 &&
                           opt.overrides.vision == weights::QuantFormat::bf16);
     }
@@ -267,28 +267,28 @@ void test_cli_quant_flags() {
     {
         const Options opt_def = parse_engine_args({"seppia", "model"});
         SEPPIA_TEST_CHECK(!opt_def.overrides.dense.has_value() &&
-                          opt_def.overrides.dense_repack == gpu::DenseRepackMode::auto_pick);
+                          opt_def.overrides.dense_repack == mem::DenseRepackMode::auto_pick);
 
         const Options opt_native = parse_engine_args({"seppia", "model", "--quant", "dense=native"});
         SEPPIA_TEST_CHECK(!opt_native.overrides.dense.has_value() &&
-                          opt_native.overrides.dense_repack == gpu::DenseRepackMode::native);
+                          opt_native.overrides.dense_repack == mem::DenseRepackMode::native);
 
         const Options opt_fp8 = parse_engine_args({"seppia", "model", "--quant", "dense=fp8"});
         SEPPIA_TEST_CHECK(opt_fp8.overrides.dense == weights::QuantFormat::fp8 &&
-                          opt_fp8.overrides.dense_repack == gpu::DenseRepackMode::fp8);
+                          opt_fp8.overrides.dense_repack == mem::DenseRepackMode::fp8);
 
         const Options opt_auto =
             parse_engine_args({"seppia", "model", "--quant", "dense=fp8", "--quant", "dense=auto"});
         SEPPIA_TEST_CHECK(!opt_auto.overrides.dense.has_value() &&
-                          opt_auto.overrides.dense_repack == gpu::DenseRepackMode::auto_pick);
+                          opt_auto.overrides.dense_repack == mem::DenseRepackMode::auto_pick);
 
         const gpu::Facts f5090 = make_5090_facts();
         SEPPIA_TEST_CHECK(make_plan_request(resolve_options(opt_native, f5090), false).dense_repack ==
-                          gpu::DenseRepackMode::native);
+                          mem::DenseRepackMode::native);
         SEPPIA_TEST_CHECK(make_plan_request(resolve_options(opt_fp8, f5090), false).dense_repack ==
-                          gpu::DenseRepackMode::fp8);
+                          mem::DenseRepackMode::fp8);
         SEPPIA_TEST_CHECK(make_plan_request(resolve_options(opt_auto, f5090), false).dense_repack ==
-                          gpu::DenseRepackMode::auto_pick);
+                          mem::DenseRepackMode::auto_pick);
     }
     {
         SEPPIA_TEST_CHECK(parse_engine_args({"seppia", "model", "--quant", "kv=tq4"}).overrides.kv == kv::Format::tq4);
@@ -310,19 +310,19 @@ void test_cli_quant_flags() {
             SEPPIA_TEST_CHECK(!resolve_options(o, f4090).profile.precision.vision.has_value());
             SEPPIA_TEST_CHECK(!resolve_options(o, f3090).profile.precision.vision.has_value());
         }
-        SEPPIA_TEST_CHECK(!gpu::pick(f4090, gpu::Preset::auto_pick).precision.vision.has_value());
+        SEPPIA_TEST_CHECK(!mem::pick(f4090, mem::Preset::auto_pick).precision.vision.has_value());
         SEPPIA_TEST_THROWS((void)resolve_options(parse_engine_args({"seppia", "model", "--quant", "vision=fp8"}), f3090),
                            std::invalid_argument);
     }
     {
         const Options opt_mtp = parse_engine_args({"seppia", "model", "--drafter", "mtp"});
-        SEPPIA_TEST_CHECK(opt_mtp.overrides.drafter == draft::Kind::mtp);
+        SEPPIA_TEST_CHECK(opt_mtp.overrides.drafter == spec::Kind::mtp);
         validate_options(opt_mtp);
         test::TempDir df_tmp("seppia_test_dflash2_path");
         const std::string df_dir = df_tmp.path().string();
         const Options opt_df =
             parse_engine_args({"seppia", "model", "--drafter", "dflash2", "--drafter-path", df_dir.c_str()});
-        SEPPIA_TEST_CHECK(opt_df.overrides.drafter == draft::Kind::dflash2 &&
+        SEPPIA_TEST_CHECK(opt_df.overrides.drafter == spec::Kind::dflash2 &&
                           opt_df.drafter.weights_path == df_tmp.path() &&
                           !opt_df.drafter.min_confidence_explicit && !opt_df.drafter.max_tokens_explicit &&
                           opt_df.drafter.max_tokens == 7);
@@ -339,11 +339,11 @@ void test_cli_quant_flags() {
 
         const Options opt_suf =
             parse_engine_args({"seppia", "model", "--drafter", "suffix", "--suffix-corpus", "/tmp/corpus.bin"});
-        SEPPIA_TEST_CHECK(opt_suf.overrides.drafter == draft::Kind::suffix &&
+        SEPPIA_TEST_CHECK(opt_suf.overrides.drafter == spec::Kind::suffix &&
                           opt_suf.drafter.suffix_corpus_path == std::filesystem::path("/tmp/corpus.bin"));
         const Options opt_hyb = parse_engine_args({"seppia", "model", "--drafter", "hybrid",
                                                    "--suffix-corpus", "/tmp/c2.bin", "--draft-shortlist", "/tmp/sl.bin"});
-        SEPPIA_TEST_CHECK(opt_hyb.overrides.drafter == draft::Kind::hybrid &&
+        SEPPIA_TEST_CHECK(opt_hyb.overrides.drafter == spec::Kind::hybrid &&
                           opt_hyb.drafter.suffix_corpus_path == std::filesystem::path("/tmp/c2.bin") &&
                           opt_hyb.drafter.shortlist_path == std::filesystem::path("/tmp/sl.bin"));
     }
@@ -532,7 +532,7 @@ void test_arg_parser() {
         SEPPIA_TEST_CHECK(error_of({"seppia", "model", "--drafter", "none", "--suffix-corpus", "/tmp/c.bin"})
                               .find("--suffix-corpus needs a drafter") != std::string::npos);
         const Options df = parse({"seppia", "model", "--drafter", "dflash2", "--suffix-corpus", "/tmp/c.bin"});
-        SEPPIA_TEST_CHECK(df.overrides.drafter == draft::Kind::dflash2 &&
+        SEPPIA_TEST_CHECK(df.overrides.drafter == spec::Kind::dflash2 &&
                           df.drafter.suffix_corpus_path == std::filesystem::path("/tmp/c.bin"));
     }
     {
@@ -997,12 +997,12 @@ void test_cli_flag_fixes_and_subcommands() {
             (void)parse_engine_args({"seppia", "model", "--profile", "none", "--suffix-corpus", "/tmp/c.bin"}),
             std::invalid_argument);
         Options prog;
-        prog.preset = gpu::Preset::none;
+        prog.preset = mem::Preset::none;
         prog.drafter.suffix_corpus_path = "/tmp/c.bin";
         SEPPIA_TEST_THROWS((void)resolve_options(prog, f4090), std::invalid_argument);
         const Options ok = parse_engine_args(
             {"seppia", "model", "--profile", "none", "--drafter", "suffix", "--suffix-corpus", "/tmp/c.bin"});
-        SEPPIA_TEST_CHECK(resolve_options(ok, f4090).profile.drafter == draft::Kind::suffix);
+        SEPPIA_TEST_CHECK(resolve_options(ok, f4090).profile.drafter == spec::Kind::suffix);
     }
     {
         test::ScopedEnv e_q6("SEPPIA_LM_HEAD_Q6", "");
@@ -1949,11 +1949,11 @@ void test_auto_batch_kv_budget_and_elastic_spec_parity() {
     host.pin_headroom_bytes = 1 * k_gib;
 
     Options opts{};
-    opts.overrides.ctx = gpu::CtxLimit{gpu::CtxMode::fixed, 32768};
+    opts.overrides.ctx = mem::CtxLimit{mem::CtxMode::fixed, 32768};
     opts.kv_grow = true;
     opts.max_batch_slots = 0;
     opts.overrides.kv = kv::Format::int8;
-    opts.overrides.drafter = draft::Kind::hybrid;
+    opts.overrides.drafter = spec::Kind::hybrid;
     const ResolvedOptions resolved = resolve_options(opts, dev.facts);
 
     const std::array<mem::DeviceSnapshot, 1> devs{dev};
@@ -1991,7 +1991,7 @@ void test_auto_batch_kv_budget_and_elastic_spec_parity() {
     auto frozen = exp_resolved;
     frozen.options.drafter.weight_format = weights::QuantFormat::int8;
     const auto elastic_spec =
-        plan_auto_spec(frozen, {.config = mcfg}, {draft::Kind::hybrid, {}}, 8);
+        plan_auto_spec(frozen, {.config = mcfg}, {spec::Kind::hybrid, {}}, 8);
     SEPPIA_TEST_EQ(elastic_spec.drafter_format, weights::QuantFormat::int8);
     SEPPIA_TEST_EQ(elastic_spec.max_verify_nodes, 8);
 }
@@ -2169,7 +2169,7 @@ void test_sidecar_mtp_auto_discovery_and_off_reasons() {
             SEPPIA_TEST_CHECK(automatic.plan.is_feasible && !automatic.has_drafter());
             SEPPIA_TEST_EQ(automatic.footprint.drafter.storage.minimum_bytes, 0u);
             SEPPIA_TEST_CHECK(!plan_runtime_config(automatic, false).drafter_path);
-            for (const auto kind : {draft::Kind::mtp, draft::Kind::hybrid}) {
+            for (const auto kind : {spec::Kind::mtp, spec::Kind::hybrid}) {
                 auto requested = options;
                 requested.drafter.weights_path = mtp;
                 requested.overrides.drafter = kind;
@@ -2194,7 +2194,7 @@ void test_sidecar_mtp_auto_discovery_and_off_reasons() {
         const auto selected = plan_model_memory(options, det, hardware);
         SEPPIA_TEST_CHECK(selected.plan.is_feasible);
         SEPPIA_TEST_CHECK(selected.has_drafter() && !selected.has_dflash2_path);
-        SEPPIA_TEST_EQ(selected.plan.spec_plan.value().kind, draft::Kind::hybrid);
+        SEPPIA_TEST_EQ(selected.plan.spec_plan.value().kind, spec::Kind::hybrid);
         SEPPIA_TEST_EQ(selected.resolved.options.drafter.weights_path.value(), mtp);
         SEPPIA_TEST_CHECK(!options.drafter.weights_path.has_value());
         const auto replacement = tmp.child("mtp-BF16.gguf");
@@ -2203,14 +2203,14 @@ void test_sidecar_mtp_auto_discovery_and_off_reasons() {
                                             true, false).value(), replacement);
         const auto cfg = plan_runtime_config(selected, false);
         SEPPIA_TEST_EQ(cfg.drafter_path.value(), mtp);
-        SEPPIA_TEST_EQ(validate_runtime_drafter(selected, false, true).kind, draft::Kind::hybrid);
-        SEPPIA_TEST_EQ(validate_runtime_drafter(selected, true, true).kind, draft::Kind::hybrid);
+        SEPPIA_TEST_EQ(validate_runtime_drafter(selected, false, true).kind, spec::Kind::hybrid);
+        SEPPIA_TEST_EQ(validate_runtime_drafter(selected, true, true).kind, spec::Kind::hybrid);
         const auto missing = validate_runtime_drafter(selected, true, false);
-        SEPPIA_TEST_EQ(missing.kind, draft::Kind::none);
+        SEPPIA_TEST_EQ(missing.kind, spec::Kind::none);
         SEPPIA_TEST_EQ(missing.off_reason, std::string("no shared embeddings"));
-        options.overrides.drafter = draft::Kind::mtp;
+        options.overrides.drafter = spec::Kind::mtp;
         const auto forced = plan_model_memory(options, det, hardware);
-        SEPPIA_TEST_EQ(validate_runtime_drafter(forced, false, true).kind, draft::Kind::mtp);
+        SEPPIA_TEST_EQ(validate_runtime_drafter(forced, false, true).kind, spec::Kind::mtp);
         SEPPIA_TEST_THROWS((void)validate_runtime_drafter(forced, false, false), std::runtime_error);
         const auto validation = plan_model_memory(options, det, hardware, false);
         SEPPIA_TEST_CHECK(validation.plan.is_feasible && !validation.has_drafter());
@@ -2267,21 +2267,21 @@ void test_sidecar_mtp_auto_discovery_and_off_reasons() {
         SEPPIA_TEST_EQ(std::filesystem::weakly_canonical(*pin.drafter_path),
                        std::filesystem::weakly_canonical(mtp_gguf));
 
-        draft::Settings ds = res_auto.options.drafter;
+        spec::Settings ds = res_auto.options.drafter;
         ds.weights_path = pin.drafter_path;
         const DrafterResolution dres = resolve_drafter(res_auto, det, ds, false, false, true);
-        SEPPIA_TEST_EQ(dres.kind, draft::Kind::hybrid);
+        SEPPIA_TEST_EQ(dres.kind, spec::Kind::hybrid);
         SEPPIA_TEST_CHECK(dres.off_reason.empty());
 
         Options opt_none = opt_auto;
-        opt_none.overrides.drafter = draft::Kind::none;
+        opt_none.overrides.drafter = spec::Kind::none;
         const ResolvedOptions res_none = resolve_options(opt_none, f4090, det.config);
         const models::FootprintProbeInput pin_none =
             make_footprint_probe_input(res_none, det, true);
         SEPPIA_TEST_CHECK(!pin_none.drafter_path.has_value());
         const DrafterResolution dres_none =
             resolve_drafter(res_none, det, res_none.options.drafter, false, false, true);
-        SEPPIA_TEST_EQ(dres_none.kind, draft::Kind::none);
+        SEPPIA_TEST_EQ(dres_none.kind, spec::Kind::none);
         SEPPIA_TEST_CHECK(dres_none.off_reason.empty());
 
         Options opt_explicit_path = opt_auto;
@@ -2294,7 +2294,7 @@ void test_sidecar_mtp_auto_discovery_and_off_reasons() {
         SEPPIA_TEST_EQ(*found_exp, ext_mtp);
         const DrafterResolution dres_exp =
             resolve_drafter(res_exp, det, res_exp.options.drafter, false, false, true);
-        SEPPIA_TEST_EQ(dres_exp.kind, draft::Kind::hybrid);
+        SEPPIA_TEST_EQ(dres_exp.kind, spec::Kind::hybrid);
         SEPPIA_TEST_CHECK(dres_exp.off_reason.empty());
     }
 
@@ -2349,27 +2349,27 @@ void test_sidecar_mtp_auto_discovery_and_off_reasons() {
 
         const DrafterResolution no_found =
             resolve_drafter(res, det, res.options.drafter, false, false, true, false);
-        SEPPIA_TEST_EQ(no_found.kind, draft::Kind::none);
+        SEPPIA_TEST_EQ(no_found.kind, spec::Kind::none);
         SEPPIA_TEST_EQ(no_found.off_reason, std::string("no drafter found"));
 
         const DrafterResolution no_vram =
             resolve_drafter(res, det, res.options.drafter, false, false, true, true);
-        SEPPIA_TEST_EQ(no_vram.kind, draft::Kind::none);
+        SEPPIA_TEST_EQ(no_vram.kind, spec::Kind::none);
         SEPPIA_TEST_EQ(no_vram.off_reason, std::string("insufficient VRAM"));
 
-        draft::Settings bogus_ds = res.options.drafter;
+        spec::Settings bogus_ds = res.options.drafter;
         bogus_ds.weights_path = bogus_path;
         const DrafterResolution unsupported =
             resolve_drafter(res, det, bogus_ds, false, false, true, false);
-        SEPPIA_TEST_EQ(unsupported.kind, draft::Kind::none);
+        SEPPIA_TEST_EQ(unsupported.kind, spec::Kind::none);
         SEPPIA_TEST_EQ(unsupported.off_reason, std::string("unsupported drafter"));
 
         Options opt_prof_none = opt;
-        opt_prof_none.preset = gpu::Preset::none;
+        opt_prof_none.preset = mem::Preset::none;
         const ResolvedOptions res_prof_none = resolve_options(opt_prof_none, f4090, det.config);
         const DrafterResolution prof_none = resolve_drafter(
             res_prof_none, det, res_prof_none.options.drafter, false, false, true, false);
-        SEPPIA_TEST_EQ(prof_none.kind, draft::Kind::none);
+        SEPPIA_TEST_EQ(prof_none.kind, spec::Kind::none);
         SEPPIA_TEST_EQ(prof_none.off_reason, std::string("profile none"));
     }
 
@@ -2384,69 +2384,69 @@ void test_sidecar_mtp_auto_discovery_and_off_reasons() {
 
             const DrafterResolution with_mtp =
                 resolve_drafter(res, det, res.options.drafter, false, true, true, false);
-            if (fam.caps.default_drafter != draft::Kind::none) {
+            if (fam.caps.default_drafter != spec::Kind::none) {
                 SEPPIA_TEST_EQ(with_mtp.kind, fam.caps.default_drafter);
                 SEPPIA_TEST_CHECK(with_mtp.off_reason.empty());
             } else {
-                SEPPIA_TEST_EQ(with_mtp.kind, draft::Kind::none);
+                SEPPIA_TEST_EQ(with_mtp.kind, spec::Kind::none);
                 SEPPIA_TEST_EQ(with_mtp.off_reason, std::string("no drafter found"));
             }
 
             const DrafterResolution without_mtp =
                 resolve_drafter(res, det, res.options.drafter, false, false, true, false);
-            if (fam.caps.default_drafter != draft::Kind::none &&
+            if (fam.caps.default_drafter != spec::Kind::none &&
                 !fam.caps.default_drafter_requires_mtp) {
                 SEPPIA_TEST_EQ(without_mtp.kind, fam.caps.default_drafter);
                 SEPPIA_TEST_CHECK(without_mtp.off_reason.empty());
             } else {
-                SEPPIA_TEST_EQ(without_mtp.kind, draft::Kind::none);
+                SEPPIA_TEST_EQ(without_mtp.kind, spec::Kind::none);
                 SEPPIA_TEST_EQ(without_mtp.off_reason, std::string("no drafter found"));
             }
 
             const DrafterResolution with_dflash =
                 resolve_drafter(res, det, res.options.drafter, true, false, true, false);
-            SEPPIA_TEST_EQ(with_dflash.kind, draft::Kind::hybrid);
+            SEPPIA_TEST_EQ(with_dflash.kind, spec::Kind::hybrid);
             SEPPIA_TEST_CHECK(with_dflash.off_reason.empty());
 
             const DrafterResolution vram_drop =
                 resolve_drafter(res, det, res.options.drafter, true, true, true, true);
-            SEPPIA_TEST_EQ(vram_drop.kind, draft::Kind::none);
+            SEPPIA_TEST_EQ(vram_drop.kind, spec::Kind::none);
             SEPPIA_TEST_EQ(vram_drop.off_reason, std::string("insufficient VRAM"));
 
             const DrafterResolution no_embed =
                 resolve_drafter(res, det, res.options.drafter, true, true, false, false);
-            SEPPIA_TEST_EQ(no_embed.kind, draft::Kind::none);
+            SEPPIA_TEST_EQ(no_embed.kind, spec::Kind::none);
             SEPPIA_TEST_EQ(no_embed.off_reason, std::string("no shared embeddings"));
 
             Options opt_off = opt;
-            opt_off.overrides.drafter = draft::Kind::none;
+            opt_off.overrides.drafter = spec::Kind::none;
             const ResolvedOptions res_off = resolve_options(opt_off, f4090, det.config);
             const DrafterResolution user_off =
                 resolve_drafter(res_off, det, res_off.options.drafter, true, true, true, false);
-            SEPPIA_TEST_EQ(user_off.kind, draft::Kind::none);
+            SEPPIA_TEST_EQ(user_off.kind, spec::Kind::none);
             SEPPIA_TEST_CHECK(user_off.off_reason.empty());
 
             Options opt_df = opt;
-            opt_df.overrides.drafter = draft::Kind::dflash2;
+            opt_df.overrides.drafter = spec::Kind::dflash2;
             const ResolvedOptions res_df = resolve_options(opt_df, f4090, det.config);
 
-            draft::Settings df_suf = res_df.options.drafter;
+            spec::Settings df_suf = res_df.options.drafter;
             df_suf.has_dflash2_suffix = true;
             const DrafterResolution exp_df_hybrid =
                 resolve_drafter(res_df, det, df_suf, true, false, true, false);
-            SEPPIA_TEST_EQ(exp_df_hybrid.kind, draft::Kind::hybrid);
+            SEPPIA_TEST_EQ(exp_df_hybrid.kind, spec::Kind::hybrid);
             SEPPIA_TEST_CHECK(exp_df_hybrid.off_reason.empty());
 
-            draft::Settings df_no_suf = res_df.options.drafter;
+            spec::Settings df_no_suf = res_df.options.drafter;
             df_no_suf.has_dflash2_suffix = false;
             const DrafterResolution exp_df_plain =
                 resolve_drafter(res_df, det, df_no_suf, true, false, true, false);
-            SEPPIA_TEST_EQ(exp_df_plain.kind, draft::Kind::dflash2);
+            SEPPIA_TEST_EQ(exp_df_plain.kind, spec::Kind::dflash2);
             SEPPIA_TEST_CHECK(exp_df_plain.off_reason.empty());
 
             const DrafterResolution exp_df_no_path =
                 resolve_drafter(res_df, det, df_suf, false, false, true, false);
-            SEPPIA_TEST_EQ(exp_df_no_path.kind, draft::Kind::dflash2);
+            SEPPIA_TEST_EQ(exp_df_no_path.kind, spec::Kind::dflash2);
             SEPPIA_TEST_CHECK(exp_df_no_path.off_reason.empty());
         }
     }
@@ -2537,7 +2537,7 @@ void test_dense_native_policy_resolution() {
         const ResolvedOptions r_native = resolve_options(opt_native, facts);
         SEPPIA_TEST_CHECK(r_native.profile.precision.dense == weights::QuantFormat::bf16);
         SEPPIA_TEST_CHECK(make_plan_request(r_native, false).dense_repack ==
-                          gpu::DenseRepackMode::native);
+                          mem::DenseRepackMode::native);
 
         const weights::Policy wp = weights::resolve(r_native.profile.precision.dense, false, {},
                                                     ModelConfig::inkling2_mini());
@@ -2551,12 +2551,12 @@ void test_dense_native_policy_resolution() {
         const ResolvedOptions r_override_back = resolve_options(opt_int8_then_native, facts);
         SEPPIA_TEST_CHECK(r_override_back.profile.precision.dense == weights::QuantFormat::bf16);
         SEPPIA_TEST_CHECK(make_plan_request(r_override_back, false).dense_repack ==
-                          gpu::DenseRepackMode::native);
+                          mem::DenseRepackMode::native);
 
         const ResolvedOptions r_override_int8 = resolve_options(opt_native_then_int8, facts);
         SEPPIA_TEST_CHECK(r_override_int8.profile.precision.dense == weights::QuantFormat::int8);
         SEPPIA_TEST_CHECK(make_plan_request(r_override_int8, false).dense_repack ==
-                          gpu::DenseRepackMode::native);
+                          mem::DenseRepackMode::native);
     }
 
     {
@@ -2576,7 +2576,7 @@ void test_dense_native_policy_resolution() {
             EnvGuard g("SEPPIA_DENSE", "native");
             const Options opt = options_from_env();
             SEPPIA_TEST_CHECK(!opt.overrides.dense.has_value() &&
-                              opt.overrides.dense_repack == gpu::DenseRepackMode::native);
+                              opt.overrides.dense_repack == mem::DenseRepackMode::native);
             SEPPIA_TEST_CHECK(resolve_options(opt, f4060ti).profile.precision.dense ==
                               weights::QuantFormat::bf16);
         }
@@ -2584,14 +2584,14 @@ void test_dense_native_policy_resolution() {
             EnvGuard g("SEPPIA_QUANT", "dense=native");
             const Options opt = options_from_env();
             SEPPIA_TEST_CHECK(!opt.overrides.dense.has_value() &&
-                              opt.overrides.dense_repack == gpu::DenseRepackMode::native);
+                              opt.overrides.dense_repack == mem::DenseRepackMode::native);
             SEPPIA_TEST_CHECK(resolve_options(opt, f4060ti).profile.precision.dense ==
                               weights::QuantFormat::bf16);
         }
     }
 }
 
-std::vector<draft::Placement> measure_fixture_drafter(const spec::dflash2::PlacementInput& in) {
+std::vector<spec::Placement> measure_fixture_drafter(const spec::dflash2::PlacementInput& in) {
     using weights::QuantFormat;
     const std::size_t base_mib = in.format == QuantFormat::bf16 ? 384u :
                                  in.format == QuantFormat::int8 ? 192u : 96u;
@@ -2612,7 +2612,7 @@ std::vector<draft::Placement> measure_fixture_drafter(const spec::dflash2::Place
                           static_cast<uint64_t>(in.vocab_override) * 32u}};
 }
 
-std::vector<draft::Placement> measure_compact_drafter(const spec::dflash2::PlacementInput& in) {
+std::vector<spec::Placement> measure_compact_drafter(const spec::dflash2::PlacementInput& in) {
     auto choices = measure_fixture_drafter(in);
     auto& compact = choices.front();
     compact.compact_tier = 1;
@@ -2734,13 +2734,13 @@ void test_planned_drafter_runtime_contract() {
             SEPPIA_TEST_EQ(planned.plan.spec_plan.value().kind, kind);
             SEPPIA_TEST_EQ(validate_runtime_drafter(planned, true, true).kind, kind);
             const auto missing = validate_runtime_drafter(planned, false, true);
-            SEPPIA_TEST_EQ(missing.kind, draft::Kind::none);
-            SEPPIA_TEST_EQ(!missing.off_reason.empty(), kind != draft::Kind::none);
-            for (const auto fixed : {draft::Kind::none, draft::Kind::suffix, draft::Kind::mtp}) {
+            SEPPIA_TEST_EQ(missing.kind, spec::Kind::none);
+            SEPPIA_TEST_EQ(!missing.off_reason.empty(), kind != spec::Kind::none);
+            for (const auto fixed : {spec::Kind::none, spec::Kind::suffix, spec::Kind::mtp}) {
                 opts.overrides.drafter = fixed;
                 const auto chosen = plan_model_memory(opts, detected, hw);
                 SEPPIA_TEST_EQ(chosen.plan.spec_plan.value().kind, fixed);
-                if (fixed == draft::Kind::mtp) {
+                if (fixed == spec::Kind::mtp) {
                     SEPPIA_TEST_THROWS((void)validate_runtime_drafter(chosen, false, true),
                                        std::runtime_error);
                 } else {
@@ -2762,8 +2762,8 @@ void test_planned_drafter_runtime_contract() {
                     const auto cfg = plan_runtime_config(selected, false);
                     const auto& spec = cfg.memory_plan.spec_plan.value();
                     const auto& settings = selected.resolved.options.drafter;
-                    const auto expected = opts.drafter.has_dflash2_suffix ? draft::Kind::hybrid
-                                                                        : draft::Kind::dflash2;
+                    const auto expected = opts.drafter.has_dflash2_suffix ? spec::Kind::hybrid
+                                                                        : spec::Kind::dflash2;
                     SEPPIA_TEST_EQ(spec.kind, expected);
                     SEPPIA_TEST_EQ(cfg.profile.drafter, expected);
                     SEPPIA_TEST_EQ(validate_runtime_drafter(selected, false, true).kind, expected);
@@ -2803,7 +2803,7 @@ void test_planned_drafter_runtime_contract() {
                     SEPPIA_TEST_EQ(preview.at("shape").at("prefill_chunk_tokens"),
                                    cfg.profile.prefill_chunk_tokens);
                     const auto& printed = json.at("spec");
-                    SEPPIA_TEST_EQ(printed.at("kind").get<std::string>(), draft::name_of(expected));
+                    SEPPIA_TEST_EQ(printed.at("kind").get<std::string>(), spec::name_of(expected));
                     SEPPIA_TEST_EQ(printed.at("drafter_format").get<std::string>(),
                                    weights::name_of(fmt));
                     SEPPIA_TEST_EQ(printed.at("max_verify_nodes"), settings.max_verify_nodes);
@@ -2845,7 +2845,7 @@ void test_embedded_drafter_discovery() {
         w.write_to(opts.model_path);
         const auto automatic = plan_model_memory(opts, detected, hw);
         auto off = opts;
-        off.overrides.drafter = draft::Kind::none;
+        off.overrides.drafter = spec::Kind::none;
         const auto disabled = plan_model_memory(off, detected, hw);
         SEPPIA_TEST_CHECK(automatic.plan.is_feasible && disabled.plan.is_feasible);
         SEPPIA_TEST_EQ(automatic.has_drafter(), embedded);
@@ -2854,13 +2854,13 @@ void test_embedded_drafter_discovery() {
         for (const bool with_suffix : {false, true}) {
             auto requested = opts;
             if (with_suffix) requested.drafter.suffix_corpus_path = corpus;
-            requested.overrides.drafter = draft::Kind::dspark;
+            requested.overrides.drafter = spec::Kind::dspark;
             SEPPIA_TEST_THROWS((void)plan_model_memory(requested, detected, hw), std::invalid_argument);
-            requested.overrides.drafter = draft::Kind::mtp;
+            requested.overrides.drafter = spec::Kind::mtp;
             if (embedded) {
                 const auto selected = plan_model_memory(requested, detected, hw);
                 SEPPIA_TEST_EQ(selected.resolved.profile.drafter,
-                               with_suffix ? draft::Kind::hybrid : draft::Kind::mtp);
+                               with_suffix ? spec::Kind::hybrid : spec::Kind::mtp);
             } else {
                 SEPPIA_TEST_THROWS((void)plan_model_memory(requested, detected, hw), std::invalid_argument);
             }
@@ -2971,7 +2971,7 @@ void test_drafter_candidate_boundaries() {
         for (int tokens = first; tokens < first + 33; ++tokens) {
             Options fixed = opts;
             fixed.overrides.draft = QuantFormat::int8;
-            fixed.overrides.ctx = gpu::CtxLimit{gpu::CtxMode::fixed, tokens};
+            fixed.overrides.ctx = mem::CtxLimit{mem::CtxMode::fixed, tokens};
             fixed.vram_budget_bytes = minimum_budget(fixed, hw.devices.front().cuda_free_bytes);
             const auto exact = plan(fixed);
             SEPPIA_TEST_CHECK(exact.plan.is_feasible);
@@ -2979,7 +2979,7 @@ void test_drafter_candidate_boundaries() {
             const auto rows = static_cast<std::size_t>(std::min(4096, tokens));
             SEPPIA_TEST_EQ(placement.neural_slot_bytes, rows * 1024u);
             SEPPIA_TEST_EQ(placement.device_bytes, 192u * test_fixtures::k_mib + rows * 2048u);
-            fixed.overrides.ctx = gpu::CtxLimit{gpu::CtxMode::auto_fit, tokens + 1};
+            fixed.overrides.ctx = mem::CtxLimit{mem::CtxMode::auto_fit, tokens + 1};
             const auto fitted = plan(fixed);
             SEPPIA_TEST_CHECK(fitted.plan.is_feasible);
             const bool same_page = tokens % 16 != 0;
@@ -3047,7 +3047,7 @@ void test_drafter_candidate_boundaries() {
     SEPPIA_TEST_THROWS((void)plan_runtime_config(deferred, false), std::runtime_error);
     PlanHardware unavailable = hw;
     unavailable.measure_drafter = [](const spec::dflash2::PlacementInput&) {
-        return std::vector<draft::Placement>{};
+        return std::vector<spec::Placement>{};
     };
     const auto rejected = plan_model_memory(opts, detected, unavailable);
     SEPPIA_TEST_CHECK(!rejected.plan.is_feasible && !rejected.drafter_dropped_for_vram);
@@ -3074,13 +3074,13 @@ void test_drafter_candidate_boundaries() {
         SEPPIA_TEST_EQ(unsupported.plan.spec_plan.value().label,
                        std::string("off (unsupported drafter layout)"));
         for (const auto& force : std::array<void (*)(Options&), 9>{
-                 [](Options& o) { o.overrides.drafter = draft::Kind::dflash2; },
+                 [](Options& o) { o.overrides.drafter = spec::Kind::dflash2; },
                  [](Options& o) { o.overrides.draft = QuantFormat::int4; },
                  [](Options& o) { o.drafter.weight_format_explicit = true; },
                  [](Options& o) { o.drafter.host_codebooks = false; },
                  [](Options& o) { o.drafter.max_tokens_explicit = true; },
                  [](Options& o) { o.drafter.min_confidence_explicit = true; },
-                 [](Options& o) { o.drafter.tree_mode = draft::TreeMode::off; },
+                 [](Options& o) { o.drafter.tree_mode = spec::TreeMode::off; },
                  [](Options& o) { o.drafter.tree_nodes = 4; },
                  [](Options& o) { o.drafter.vocab_override = 1024; },
              }) {
@@ -3252,7 +3252,7 @@ void test_safetensors_drafter_diagnostics() {
         SEPPIA_TEST_CHECK(resolved == valid_dir);
         const weights::checkpoint::Bundle bundle(resolved);
         SEPPIA_TEST_CHECK(bundle.find("fc.weight") != nullptr);
-        for (const auto mode : {draft::Kind::hybrid, draft::Kind::dflash2}) {
+        for (const auto mode : {spec::Kind::hybrid, spec::Kind::dflash2}) {
             Options opts = make_base_opts(renamed);
             opts.overrides.drafter = mode;
             const auto planned = plan_model_memory(opts, detected, hw);
@@ -3270,15 +3270,15 @@ void test_safetensors_drafter_diagnostics() {
         write_dummy_safetensors(upper);
         SEPPIA_TEST_CHECK(!spec::dflash2::is_dflash2_checkpoint(standalone));
         SEPPIA_TEST_CHECK(!weights::checkpoint::try_read_meta(standalone).has_value());
-        for (const std::optional<draft::Kind> mode :
-             {std::optional<draft::Kind>{draft::Kind::hybrid},
-              std::optional<draft::Kind>{draft::Kind::dflash2}, std::optional<draft::Kind>{}}) {
+        for (const std::optional<spec::Kind> mode :
+             {std::optional<spec::Kind>{spec::Kind::hybrid},
+              std::optional<spec::Kind>{spec::Kind::dflash2}, std::optional<spec::Kind>{}}) {
             Options opts = make_base_opts(standalone);
             opts.overrides.drafter = mode;
             expect_error_contains(opts, {"sibling config.json", ".gguf"});
         }
         Options upper_opts = make_base_opts(upper);
-        upper_opts.overrides.drafter = draft::Kind::hybrid;
+        upper_opts.overrides.drafter = spec::Kind::hybrid;
         expect_error_contains(upper_opts, {"sibling config.json", ".gguf"});
     }
 
@@ -3291,9 +3291,9 @@ void test_safetensors_drafter_diagnostics() {
         const auto st = non_dflash_dir / "Qwen4-35B-A3B-Dflash2.safetensors";
         write_dummy_safetensors(st);
         SEPPIA_TEST_CHECK(!spec::dflash2::is_dflash2_checkpoint(st));
-        for (const std::optional<draft::Kind> mode :
-             {std::optional<draft::Kind>{draft::Kind::hybrid},
-              std::optional<draft::Kind>{draft::Kind::dflash2}, std::optional<draft::Kind>{}}) {
+        for (const std::optional<spec::Kind> mode :
+             {std::optional<spec::Kind>{spec::Kind::hybrid},
+              std::optional<spec::Kind>{spec::Kind::dflash2}, std::optional<spec::Kind>{}}) {
             Options opts = make_base_opts(st);
             opts.overrides.drafter = mode;
             expect_error_contains(opts, {"not a DFlash2 config", "config.json", ".gguf"});

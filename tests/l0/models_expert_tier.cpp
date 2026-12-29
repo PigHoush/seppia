@@ -6,7 +6,7 @@
 #include "core/os.h"
 #include "core/perf.h"
 #include "models/common/expert_tier.h"
-#include "models/common/graph.h"
+#include "nn/step_graph_cache.h"
 
 #include <cuda_runtime.h>
 
@@ -196,7 +196,7 @@ void run_expert_tier_lifecycle(GpuContext& ctx, bool fast) {
         uva_tier.init(0, uva_descs, std::size_t{4} << 20, 0x9999ULL, ctx.stream.get());
         SEPPIA_TEST_CHECK(uva_tier.supports_in_graph_fill());
 
-        models::GraphCache<int, std::monostate, 2> gcache;
+        cuda::GraphCache<int, std::monostate> gcache(2);
         DeviceArray<int32_t> d_idx(std::vector<int32_t>{1, 5, 9, 13});
         DeviceArray<int32_t> d_out(4);
         auto run_wave = [&] {
@@ -204,9 +204,9 @@ void run_expert_tier_lifecycle(GpuContext& ctx, bool fast) {
                                        ctx.stream.get());
             kernels::moe::cache::fill(uva_tier.table(0), ctx.facts.sms, ctx.stream.get());
         };
-        const auto r1 = models::capture_or_replay(gcache, 1, ctx.stream.get(), run_wave);
+        const auto r1 = cuda::capture_or_replay(gcache, 1, ctx.stream.get(), run_wave);
         ctx.sync();
-        SEPPIA_TEST_CHECK(r1.status == models::GraphReplay::captured);
+        SEPPIA_TEST_CHECK(r1.status == cuda::GraphReplay::captured);
         gcache.clear(ctx.stream.get());
 
         const ExpertSwapJob uva_job{.layer = 0, .plane = 0, .promote_expert = 14,

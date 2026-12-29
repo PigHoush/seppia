@@ -1878,7 +1878,7 @@ def find_model_fastpath_hazards(
                     )
                 )
 
-    if norm_rel.startswith("src/models/") and norm_rel != "src/models/common/graph.h":
+    if norm_rel.startswith("src/models/"):
         for m in GRAPH_FALLBACK_CHECK_RE.finditer(masked):
             ln = masked.count("\n", 0, m.start()) + 1
             if is_allowed(raw_lines, ln - 1):
@@ -2683,7 +2683,7 @@ def find_graph_clear_hazards(
 
     findings: list[Finding] = []
     for rel, mk in sorted(masked_by_file.items()):
-        if not rel.startswith("src/models/") or rel == "src/models/common/graph_host.h":
+        if not rel.startswith("src/models/"):
             continue
         raw = raw_lines_by_file[rel]
         if cache_clear_re is not None:
@@ -3271,7 +3271,8 @@ C1A_CACHE_PREPARE_RE = re.compile(
     r"\b(?:step_graphs_|batch_graphs_|draft_graphs_|batch_draft_graphs_|batch_commit_graphs_|cache)\s*\.\s*prepare\s*\("
 )
 C1A_PREPARE_ALLOWED_FILES: frozenset[str] = frozenset({
-    "src/models/common/graph.h",
+    "src/cuda/graph_cache.h",
+    "src/nn/step_graph_cache.h",
     "src/models/common/step_graph.h",
     "src/models/common/step_graph.cpp",
     "src/spec/dflash2/slots.cpp",
@@ -3315,7 +3316,7 @@ def find_c1a_family_collapse_hazards(
     if is_family_file and not is_drafter_file:
         for m in C1A_GRAPH_CACHE_TEMPLATE_RE.finditer(masked):
             key_ty = m.group(1).strip()
-            if key_ty not in ("StepKey", "model::StepKey", "seppia::model::StepKey"):
+            if key_ty not in ("StepKey", "nn::StepKey", "seppia::nn::StepKey"):
                 ln = masked.count("\n", 0, m.start()) + 1
                 if not is_allowed(raw_lines, ln - 1):
                     findings.append(
@@ -3323,7 +3324,7 @@ def find_c1a_family_collapse_hazards(
                             rel,
                             ln,
                             "step-key-incomplete",
-                            f"GraphCache key '{key_ty}' bypasses canonical model::StepKey / model::StepGraphCache",
+                            f"GraphCache key '{key_ty}' bypasses canonical nn::StepKey / nn::StepGraphCache",
                         )
                     )
 

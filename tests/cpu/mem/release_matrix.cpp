@@ -3,11 +3,11 @@
 #include "engine/kv_pool.h"
 #include "engine/schedule.h"
 #include "pool_case.h"
-#include "models/common/batch.h"
+#include "nn/batch.h"
 #include "spec/dflash2/config.h"
 #include "models/common/footprint.h"
 #include "models/common/registry.h"
-#include "seppia/draft.h"
+#include "seppia/spec.h"
 #include "seppia/gpu.h"
 #include "seppia/kv.h"
 #include "mem/plan.h"
@@ -412,7 +412,7 @@ BuiltFixture build_fixture_for_device(const CheckpointSpec& spec,
     }
     in.config = cfg;
     in.facts = dev.facts;
-    in.profile = gpu::pick(dev.facts, gpu::Preset::auto_pick, {}, cfg);
+    in.profile = mem::pick(dev.facts, mem::Preset::auto_pick, {}, cfg);
     in.use_pruned_unembed = false;
 
     mem::ModelFootprint fp = models::probe_footprint(det, in);
@@ -472,7 +472,7 @@ const BuiltFixture& find_fixture(const std::vector<BuiltFixture>& fixtures, std:
 mem::PlanRequest make_plan_req(int ctx, kv::Format fmt, bool drafter = false, int batch = 1,
                                SpillMode spill = SpillMode::auto_pick, int max_decode_m = 8) {
     mem::PlanRequest req{};
-    req.ctx = gpu::CtxLimit{gpu::CtxMode::fixed, ctx};
+    req.ctx = mem::CtxLimit{mem::CtxMode::fixed, ctx};
     req.kv_format = fmt;
     req.is_kv_format_explicit = true;
     req.kv_grow = true;
@@ -483,7 +483,7 @@ mem::PlanRequest make_plan_req(int ctx, kv::Format fmt, bool drafter = false, in
     return req;
 }
 
-engine::KvPoolConfig make_kv_pool_cfg(kv::Format fmt, models::BranchMode bmode, int max_slots, int pages,
+engine::KvPoolConfig make_kv_pool_cfg(kv::Format fmt, nn::BranchMode bmode, int max_slots, int pages,
                               int grow_step, int ckpt_slots) noexcept {
     engine::KvPoolConfig cfg{};
     cfg.page_tokens = 16;
@@ -615,7 +615,7 @@ void test_invariant1_combinatorial_conservation(CheckLog& log,
             const bool supported =
                 fx.footprint.kv_by_format[static_cast<std::size_t>(fmt)].bytes_per_page() > 0;
             mem::PlanRequest req_exp{};
-            req_exp.ctx = gpu::CtxLimit{gpu::CtxMode::fixed, 65536};
+            req_exp.ctx = mem::CtxLimit{mem::CtxMode::fixed, 65536};
             req_exp.kv_format = fmt;
             req_exp.is_kv_format_explicit = true;
             req_exp.kv_grow = true;
@@ -676,7 +676,7 @@ void test_invariant1_combinatorial_conservation(CheckLog& log,
                                                 k_batches.size()];
                     for (bool kv_grow : {true, false}) {
                         mem::PlanRequest req{};
-                        req.ctx = gpu::CtxLimit{kv_grow ? gpu::CtxMode::fixed : gpu::CtxMode::auto_fit,
+                        req.ctx = mem::CtxLimit{kv_grow ? mem::CtxMode::fixed : mem::CtxMode::auto_fit,
                                                 ctx};
                         req.kv_format = fmt;
                         req.is_kv_format_explicit = true;
@@ -711,7 +711,7 @@ void test_invariant1_combinatorial_conservation(CheckLog& log,
             h.supports_avx2 = has_avx2;
             for (SpillMode sm : {SpillMode::auto_pick, SpillMode::hybrid, SpillMode::gpu}) {
                 mem::PlanRequest req{};
-                req.ctx = gpu::CtxLimit{gpu::CtxMode::fixed, 65536};
+                req.ctx = mem::CtxLimit{mem::CtxMode::fixed, 65536};
                 req.kv_format = kv::Format::fp8;
                 req.is_kv_format_explicit = true;
                 req.kv_grow = true;
@@ -750,8 +750,8 @@ void test_ampere_seal3_host_ple(CheckLog& log, const std::vector<BuiltFixture>& 
     models::FootprintProbeInput in{};
     in.config = detected.config;
     in.facts = devs[0].facts;
-    in.profile = gpu::pick(in.facts, gpu::Preset::auto_pick, {}, in.config);
-    in.profile.drafter = draft::Kind::dflash2;
+    in.profile = mem::pick(in.facts, mem::Preset::auto_pick, {}, in.config);
+    in.profile.drafter = spec::Kind::dflash2;
     in.profile.precision.draft = weights::QuantFormat::int8;
     in.profile.precision.kv = kv::Format::seal3;
     in.has_drafter = true;
@@ -764,7 +764,7 @@ void test_ampere_seal3_host_ple(CheckLog& log, const std::vector<BuiltFixture>& 
     log.check(fp.drafter.storage.minimum_bytes > base && fp.default_kv_format == kv::Format::int8,
               k_case, "sm86 probe lost DFlash2 runtime or selected FP8");
     auto req = make_plan_req(512000, kv::Format::seal3, true, 1);
-    req.ctx.mode = gpu::CtxMode::auto_fit;
+    req.ctx.mode = mem::CtxMode::auto_fit;
     req.is_embed_host = true;
     req.vision_preference = gpu::VisionPreference::dynamic;
     const auto plain = mem::plan(devs, host, fp, req);
@@ -910,7 +910,7 @@ void test_invariant2_feasibility_contract(CheckLog& log,
         ple_fp.aux_mmap_bytes = 6 * k_gib;
         ple_fp.moe_layers.clear();
         mem::PlanRequest req{};
-        req.ctx = gpu::CtxLimit{gpu::CtxMode::fixed, 65536};
+        req.ctx = mem::CtxLimit{mem::CtxMode::fixed, 65536};
         req.kv_format = kv::Format::int8;
         req.is_kv_format_explicit = true;
         req.kv_grow = true;
@@ -936,7 +936,7 @@ void test_invariant2_feasibility_contract(CheckLog& log,
         const std::array<mem::DeviceSnapshot, 1> d12{make_device(find_vram("12g_4070"))};
         const mem::HostSnapshot h64 = make_host(find_host("linux_64g"));
         mem::PlanRequest req{};
-        req.ctx = gpu::CtxLimit{gpu::CtxMode::fixed, 65536};
+        req.ctx = mem::CtxLimit{mem::CtxMode::fixed, 65536};
         req.kv_format = kv::Format::int8;
         req.is_kv_format_explicit = true;
         req.kv_grow = true;
@@ -998,7 +998,7 @@ void test_invariant3_resident_moe_slot_floors(CheckLog& log,
         const std::array<mem::DeviceSnapshot, 1> devs{make_device(find_vram(vram_name))};
         const BuiltFixture tier_q4 = build_fixture_for_device(q4.spec, devs[0], {});
         mem::PlanRequest req{};
-        req.ctx = gpu::CtxLimit{gpu::CtxMode::fixed, ctx};
+        req.ctx = mem::CtxLimit{mem::CtxMode::fixed, ctx};
         req.kv_format = fmt;
         req.is_kv_format_explicit = true;
         req.kv_grow = true;
@@ -1053,7 +1053,7 @@ void test_invariant3_resident_moe_slot_floors(CheckLog& log,
             d.is_wddm = false;
             const std::array<mem::DeviceSnapshot, 1> devs{d};
             mem::PlanRequest req{};
-            req.ctx = gpu::CtxLimit{gpu::CtxMode::fixed, 65536};
+            req.ctx = mem::CtxLimit{mem::CtxMode::fixed, 65536};
             req.kv_format = fx.footprint.default_kv_format;
             req.is_kv_format_explicit = false;
             req.kv_grow = true;
@@ -1082,7 +1082,7 @@ void test_invariant3_resident_moe_slot_floors(CheckLog& log,
         const BuiltFixture& nc = find_fixture(fixtures, "nc_mxfp4");
         const std::array<mem::DeviceSnapshot, 1> d24{make_device(find_vram("24g_4090_sm89"))};
         mem::PlanRequest r_hyb{};
-        r_hyb.ctx = gpu::CtxLimit{gpu::CtxMode::fixed, 65536};
+        r_hyb.ctx = mem::CtxLimit{mem::CtxMode::fixed, 65536};
         r_hyb.kv_format = kv::Format::fp8;
         r_hyb.is_kv_format_explicit = true;
         r_hyb.kv_grow = true;
@@ -1365,9 +1365,9 @@ void test_invariant4_dflash2_workspace_cap(CheckLog& log) {
 #endif
 }
 
-models::BatchSpec make_qwen4_batch_spec() noexcept {
-    models::BatchSpec sp{};
-    sp.branch_mode = models::BranchMode::checkpointed;
+nn::BatchSpec make_qwen4_batch_spec() noexcept {
+    nn::BatchSpec sp{};
+    sp.branch_mode = nn::BranchMode::checkpointed;
     sp.page_tokens = 16;
     sp.min_prefix_align_tokens = 16;
     sp.max_slots = 64;
@@ -1385,9 +1385,9 @@ models::BatchSpec make_qwen4_batch_spec() noexcept {
     return sp;
 }
 
-models::BatchSpec make_muse_glimmer_batch_spec() noexcept {
-    models::BatchSpec sp{};
-    sp.branch_mode = models::BranchMode::checkpointed;
+nn::BatchSpec make_muse_glimmer_batch_spec() noexcept {
+    nn::BatchSpec sp{};
+    sp.branch_mode = nn::BranchMode::checkpointed;
     sp.page_tokens = 16;
     sp.min_prefix_align_tokens = 16;
     sp.max_slots = 32;
@@ -1406,9 +1406,9 @@ models::BatchSpec make_muse_glimmer_batch_spec() noexcept {
 }
 
 void test_invariant5_plan_pool_slots_and_checkpoints(CheckLog& log) {
-    const models::BatchSpec q4_spec = make_qwen4_batch_spec();
-    const models::BatchSpec mg_spec = make_muse_glimmer_batch_spec();
-    const draft::SlotCaps dflash2_caps{8, 0, 10 * k_mib};
+    const nn::BatchSpec q4_spec = make_qwen4_batch_spec();
+    const nn::BatchSpec mg_spec = make_muse_glimmer_batch_spec();
+    const spec::SlotCaps dflash2_caps{8, 0, 10 * k_mib};
     constexpr std::size_t k_vram_reserve = (550 + 384) * k_mib;
 
     {
@@ -1593,12 +1593,12 @@ void test_invariant6_kvpool_all12_lifecycle(CheckLog& log) {
 
     for (const auto& [fmt_name, fmt] : kv::k_format_names) {
         const bool sealed = kv::is_sealed(fmt);
-        for (models::BranchMode bmode :
-             {models::BranchMode::any_page, models::BranchMode::checkpointed}) {
+        for (nn::BranchMode bmode :
+             {nn::BranchMode::any_page, nn::BranchMode::checkpointed}) {
             for (int max_slots : {1, 4}) {
                 const std::string tag =
                     "kv=" + std::string(fmt_name) + "/branch=" +
-                    std::string(bmode == models::BranchMode::any_page ? "any" : "ckpt") +
+                    std::string(bmode == nn::BranchMode::any_page ? "any" : "ckpt") +
                     "/slots=" + std::to_string(max_slots);
 
                 {
@@ -1809,7 +1809,7 @@ void test_invariant6_kvpool_all12_lifecycle(CheckLog& log) {
 
         testing::PoolCase solo_in{};
         solo_in.spec = make_qwen4_batch_spec();
-        solo_in.draft_caps = draft::SlotCaps{8, 0, 10 * k_mib};
+        solo_in.draft_caps = spec::SlotCaps{8, 0, 10 * k_mib};
         solo_in.requested_max_batch_slots = 1;
         solo_in.target_ctx_tokens = 65536;
         solo_in.free_vram_bytes = 3584 * k_mib;
@@ -1818,7 +1818,7 @@ void test_invariant6_kvpool_all12_lifecycle(CheckLog& log) {
         solo_in.kv_grow = true;
         const auto solo_plan = testing::resolve(solo_in);
 
-        engine::KvPool coupled_pool(make_kv_pool_cfg(fmt, models::BranchMode::checkpointed,
+        engine::KvPool coupled_pool(make_kv_pool_cfg(fmt, nn::BranchMode::checkpointed,
                                              solo_plan.max_slots, 1024, 64,
                                              solo_plan.checkpoint_slots));
 

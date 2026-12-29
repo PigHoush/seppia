@@ -1,7 +1,7 @@
 #include "core/math.h"
 #include "engine/kv_pool.h"
 #include "engine/schedule.h"
-#include "models/common/batch.h"
+#include "nn/batch.h"
 #include "models/common/model.h"
 #include "test_support.h"
 
@@ -114,10 +114,10 @@ void test_sha256_nist_vectors() {
 }
 
 void test_batch_contracts_and_defaults() {
-    models::BatchSpec spec{};
+    nn::BatchSpec spec{};
     SEPPIA_TEST_CHECK(!spec.supports_batching());
     SEPPIA_TEST_CHECK(!spec.supports_spec_verify());
-    SEPPIA_TEST_CHECK(spec.branch_mode == models::BranchMode::any_page);
+    SEPPIA_TEST_CHECK(spec.branch_mode == nn::BranchMode::any_page);
     SEPPIA_TEST_EQ(spec.page_tokens, 16);
     SEPPIA_TEST_EQ(spec.max_slots, 1);
 
@@ -128,9 +128,9 @@ void test_batch_contracts_and_defaults() {
     SEPPIA_TEST_CHECK(spec.supports_batching());
     SEPPIA_TEST_CHECK(spec.supports_spec_verify());
 
-    models::PageKey a{};
+    nn::PageKey a{};
     a.tokens = {1, 2, 3};
-    models::PageKey b = a;
+    nn::PageKey b = a;
     SEPPIA_TEST_CHECK(a == b);
     b.tenant_ns = 1;
     SEPPIA_TEST_CHECK(!(a == b));
@@ -344,7 +344,7 @@ void test_leave_one_token_and_checkpointed_branch_mode() {
     cfg.mapped_pages = 128;
     cfg.grow_step_pages = 16;
     cfg.checkpoint_slots = 2;
-    cfg.branch_mode = models::BranchMode::checkpointed;
+    cfg.branch_mode = nn::BranchMode::checkpointed;
     KvPool pool(cfg);
 
     const auto p64 = make_tokens(64, 10);
@@ -453,7 +453,7 @@ void test_64_active_slots_and_preferred_slot() {
     KvPoolConfig cfg{};
     cfg.page_tokens = 16;
     cfg.min_prefix_align_tokens = 16;
-    cfg.max_slots = models::k_max_active_slots;
+    cfg.max_slots = nn::k_max_active_slots;
     cfg.reserved_max_pages = 512;
     cfg.mapped_pages = 512;
     cfg.grow_step_pages = 64;
@@ -463,8 +463,8 @@ void test_64_active_slots_and_preferred_slot() {
     insert_prompt(pool, 1, shared);
 
     std::vector<int32_t> slots;
-    slots.reserve(static_cast<std::size_t>(models::k_max_active_slots));
-    for (int i = 0; i < models::k_max_active_slots; ++i) {
+    slots.reserve(static_cast<std::size_t>(nn::k_max_active_slots));
+    for (int i = 0; i < nn::k_max_active_slots; ++i) {
         auto prompt = shared;
         prompt.push_back(10000 + i);
         const PrefixMatch m = pool.match_prefix(prompt);
@@ -476,11 +476,11 @@ void test_64_active_slots_and_preferred_slot() {
         slots.push_back(sid);
     }
 
-    SEPPIA_TEST_EQ(pool.stats().active_slots, models::k_max_active_slots);
+    SEPPIA_TEST_EQ(pool.stats().active_slots, nn::k_max_active_slots);
     SEPPIA_TEST_EQ(pool.admit_slot(999, {}, 1, 0), -1);
 
     const auto snaps = pool.active_slot_snapshots();
-    SEPPIA_TEST_EQ(static_cast<int>(snaps.size()), models::k_max_active_slots);
+    SEPPIA_TEST_EQ(static_cast<int>(snaps.size()), nn::k_max_active_slots);
     const int32_t vid = engine::pick_victim(snaps);
     SEPPIA_TEST_EQ(vid, slots.back());
     const auto preempted = pool.preempt_slot(vid);
@@ -502,7 +502,7 @@ void test_50k_op_fuzz_cow_lifo_preempt_and_monotonic_shrink() {
     cfg.mapped_pages = 64;
     cfg.grow_step_pages = 16;
     cfg.checkpoint_slots = 4;
-    cfg.branch_mode = models::BranchMode::any_page;
+    cfg.branch_mode = nn::BranchMode::any_page;
     KvPool pool(cfg);
 
     struct LiveReq {
@@ -745,7 +745,7 @@ void test_cold_tier_radix_index_and_recent_branches() {
     cfg.mapped_pages = 32;
     cfg.grow_step_pages = 16;
     cfg.checkpoint_slots = 2;
-    cfg.branch_mode = models::BranchMode::checkpointed;
+    cfg.branch_mode = nn::BranchMode::checkpointed;
     cfg.isolation = tier::CacheIsolation::tenant;
     KvPool pool(cfg);
 
@@ -807,7 +807,7 @@ void test_tier_index_longest_prefix_isolation_and_tsan_hammer() {
         cfg.reserved_max_pages = 64;
         cfg.mapped_pages = 64;
         cfg.grow_step_pages = 16;
-        cfg.branch_mode = models::BranchMode::any_page;
+        cfg.branch_mode = nn::BranchMode::any_page;
         cfg.isolation = tier::CacheIsolation::tenant;
         KvPool pool(cfg);
 
@@ -870,7 +870,7 @@ void test_tier_index_longest_prefix_isolation_and_tsan_hammer() {
         cfg.mapped_pages = 128;
         cfg.grow_step_pages = 32;
         cfg.checkpoint_slots = 4;
-        cfg.branch_mode = models::BranchMode::checkpointed;
+        cfg.branch_mode = nn::BranchMode::checkpointed;
         cfg.isolation = tier::CacheIsolation::tenant;
         KvPool pool(cfg);
 
@@ -942,7 +942,7 @@ void test_checkpoint_lifecycle_all_kv_formats() {
         cfg.mapped_pages = 512;
         cfg.grow_step_pages = 64;
         cfg.checkpoint_slots = 2;
-        cfg.branch_mode = models::BranchMode::checkpointed;
+        cfg.branch_mode = nn::BranchMode::checkpointed;
         cfg.kv_format = fmt;
         KvPool pool(cfg);
 
@@ -1049,7 +1049,7 @@ void test_checkpoint_ancestry_ladder_and_evict_queue_skip() {
             cfg.mapped_pages = 512;
             cfg.grow_step_pages = 64;
             cfg.checkpoint_slots = 2;
-            cfg.branch_mode = models::BranchMode::checkpointed;
+            cfg.branch_mode = nn::BranchMode::checkpointed;
             cfg.kv_format = fmt;
             KvPool pool(cfg);
 
@@ -1089,7 +1089,7 @@ void test_checkpoint_ancestry_ladder_and_evict_queue_skip() {
             cfg.mapped_pages = 512;
             cfg.grow_step_pages = 64;
             cfg.checkpoint_slots = 3;
-            cfg.branch_mode = models::BranchMode::checkpointed;
+            cfg.branch_mode = nn::BranchMode::checkpointed;
             cfg.kv_format = fmt;
             KvPool pool(cfg);
 
@@ -1130,7 +1130,7 @@ void test_checkpoint_ancestry_ladder_and_evict_queue_skip() {
             cfg.mapped_pages = 512;
             cfg.grow_step_pages = 64;
             cfg.checkpoint_slots = 3;
-            cfg.branch_mode = models::BranchMode::checkpointed;
+            cfg.branch_mode = nn::BranchMode::checkpointed;
             cfg.kv_format = fmt;
             KvPool pool(cfg);
 
@@ -1163,7 +1163,7 @@ void test_checkpoint_ancestry_ladder_and_evict_queue_skip() {
         cfg.mapped_pages = 10;
         cfg.grow_step_pages = 4;
         cfg.checkpoint_slots = 2;
-        cfg.branch_mode = models::BranchMode::checkpointed;
+        cfg.branch_mode = nn::BranchMode::checkpointed;
         cfg.kv_format = kv::Format::fp8;
         KvPool pool(cfg);
 
@@ -1198,7 +1198,7 @@ void test_checkpoint_ancestry_ladder_and_evict_queue_skip() {
         cfg.mapped_pages = 512;
         cfg.grow_step_pages = 64;
         cfg.checkpoint_slots = 3;
-        cfg.branch_mode = models::BranchMode::checkpointed;
+        cfg.branch_mode = nn::BranchMode::checkpointed;
         cfg.kv_format = kv::Format::seal4;
         KvPool pool(cfg);
 
@@ -1248,7 +1248,7 @@ void test_checkpoint_ancestry_ladder_and_evict_queue_skip() {
         cfg.reserved_max_pages = 512;
         cfg.mapped_pages = 512;
         cfg.checkpoint_slots = 2;
-        cfg.branch_mode = models::BranchMode::checkpointed;
+        cfg.branch_mode = nn::BranchMode::checkpointed;
         cfg.kv_format = fmt;
         KvPool pool(cfg);
 
@@ -1317,7 +1317,7 @@ void test_wave_r2_tier_node_leak_bound_and_atomic_cow() {
         cfg.reserved_max_pages = 8;
         cfg.mapped_pages = 8;
         cfg.grow_step_pages = 4;
-        cfg.branch_mode = models::BranchMode::any_page;
+        cfg.branch_mode = nn::BranchMode::any_page;
         cfg.kv_format = kv::Format::fp8;
         KvPool pool(cfg);
 
@@ -1386,7 +1386,7 @@ void test_admit_slot_rejects_stale_match_aba_and_allows_radix_split() {
         cfg.reserved_max_pages = prompt_pages;
         cfg.mapped_pages = prompt_pages;
         cfg.grow_step_pages = prompt_pages;
-        cfg.branch_mode = models::BranchMode::any_page;
+        cfg.branch_mode = nn::BranchMode::any_page;
         cfg.kv_format = fmt;
         KvPool pool(cfg);
 
@@ -1421,7 +1421,7 @@ void test_admit_slot_rejects_stale_match_aba_and_allows_radix_split() {
         cfg.mapped_pages = 80;
         cfg.grow_step_pages = 32;
         cfg.checkpoint_slots = 1;
-        cfg.branch_mode = models::BranchMode::checkpointed;
+        cfg.branch_mode = nn::BranchMode::checkpointed;
         cfg.kv_format = kv::Format::seal4;
         KvPool pool(cfg);
 
@@ -1462,7 +1462,7 @@ void test_admit_slot_rejects_stale_match_aba_and_allows_radix_split() {
         cfg.mapped_pages = 32;
         cfg.grow_step_pages = 16;
         cfg.checkpoint_slots = 1;
-        cfg.branch_mode = models::BranchMode::checkpointed;
+        cfg.branch_mode = nn::BranchMode::checkpointed;
         cfg.kv_format = kv::Format::fp8;
         KvPool pool(cfg);
 
@@ -1501,7 +1501,7 @@ void test_admit_slot_rejects_stale_match_aba_and_allows_radix_split() {
         cfg.reserved_max_pages = 32;
         cfg.mapped_pages = 32;
         cfg.grow_step_pages = 16;
-        cfg.branch_mode = models::BranchMode::any_page;
+        cfg.branch_mode = nn::BranchMode::any_page;
         cfg.kv_format = kv::Format::fp8;
         KvPool pool(cfg);
 
@@ -1568,7 +1568,7 @@ void test_checkpointed_multiturn_cow_shrink_tier_and_12thread_tsan() {
         cfg.mapped_pages = 32;
         cfg.grow_step_pages = 16;
         cfg.checkpoint_slots = 8;
-        cfg.branch_mode = models::BranchMode::checkpointed;
+        cfg.branch_mode = nn::BranchMode::checkpointed;
         cfg.kv_format = kv::Format::fp8;
         KvPool pool(cfg);
 
@@ -1628,7 +1628,7 @@ void test_checkpointed_multiturn_cow_shrink_tier_and_12thread_tsan() {
         cfg.mapped_pages = 192;
         cfg.grow_step_pages = 32;
         cfg.checkpoint_slots = 8;
-        cfg.branch_mode = models::BranchMode::checkpointed;
+        cfg.branch_mode = nn::BranchMode::checkpointed;
         cfg.kv_format = kv::Format::fp8;
         KvPool pool(cfg);
 
@@ -1697,7 +1697,7 @@ void test_issue647_alternating_ab_ckpt2_and_c3_state_invariants() {
         cfg.mapped_pages = 1024;
         cfg.grow_step_pages = 64;
         cfg.checkpoint_slots = 2;
-        cfg.branch_mode = models::BranchMode::checkpointed;
+        cfg.branch_mode = nn::BranchMode::checkpointed;
         cfg.kv_format = fmt;
         KvPool pool(cfg);
 

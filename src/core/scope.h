@@ -30,27 +30,36 @@ template <class T>
 ScopedRestore(T&) -> ScopedRestore<T>;
 
 template <class Fn>
-class ScopeRollback {
+class [[nodiscard]] ScopeExit {
   public:
-    explicit ScopeRollback(Fn&& fn) noexcept : fn_(std::move(fn)) {}
+    explicit ScopeExit(Fn&& fn, bool active = true) noexcept(
+        std::is_nothrow_move_constructible_v<Fn>)
+        : fn_(std::move(fn)), active_(active) {}
 
-    ScopeRollback(const ScopeRollback&) = delete;
-    ScopeRollback& operator=(const ScopeRollback&) = delete;
-    ScopeRollback(ScopeRollback&&) = delete;
-    ScopeRollback& operator=(ScopeRollback&&) = delete;
+    ScopeExit(const ScopeExit&) = delete;
+    ScopeExit& operator=(const ScopeExit&) = delete;
+    ScopeExit(ScopeExit&& other) noexcept(std::is_nothrow_move_constructible_v<Fn>)
+        : fn_(std::move(other.fn_)), active_(std::exchange(other.active_, false)) {}
+    ScopeExit& operator=(ScopeExit&&) = delete;
 
-    ~ScopeRollback() noexcept {
+    ~ScopeExit() noexcept {
+        if (!active_) return;
         try {
             fn_();
         } catch (...) {
         }
     }
 
+    void arm() noexcept { active_ = true; }
+    void dismiss() noexcept { active_ = false; }
+    bool is_active() const noexcept { return active_; }
+
   private:
     Fn fn_;
+    bool active_ = true;
 };
 
 template <class Fn>
-ScopeRollback(Fn&&) -> ScopeRollback<std::decay_t<Fn>>;
+ScopeExit(Fn&&, bool = true) -> ScopeExit<std::decay_t<Fn>>;
 
 }  // namespace seppia::core

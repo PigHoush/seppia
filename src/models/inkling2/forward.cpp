@@ -224,7 +224,7 @@ const float* Model::run_step(int m) {
     const std::uint8_t flags = static_cast<std::uint8_t>(
         (step_has_history_[su] ? k_step_flag_history : 0u) |
         (record_taps ? k_step_flag_record_taps : 0u));
-    const models::StepKey key =
+    const nn::StepKey key =
         make_step_key(k_step_solo_decode, nn::HeadSamplePath::dense_logits, 1, m, flags);
     (void)dispatch_step_graph(key, true, false);
     return scratch_->out(m).logits;
@@ -246,7 +246,7 @@ void Model::run_greedy_step1() {
     const bool record_taps = (drafter_ != nullptr && drafter_->has_taps());
     const std::uint8_t flags =
         static_cast<std::uint8_t>(record_taps ? k_step_flag_record_taps : 0u);
-    const models::StepKey key =
+    const nn::StepKey key =
         make_step_key(k_step_solo_decode, nn::HeadSamplePath::pruned_argmax, 1, 1, flags);
     (void)dispatch_step_graph(key, cfg_.use_cuda_graphs && pruned_head_.ready, false);
 }
@@ -273,7 +273,7 @@ void Model::run_topk_step1(int top_k, bool use_pruned, const head::SamplingParam
     const bool record_taps = (drafter_ != nullptr && drafter_->has_taps());
     const std::uint8_t flags =
         static_cast<std::uint8_t>(record_taps ? k_step_flag_record_taps : 0u);
-    const models::StepKey key = make_step_key(
+    const nn::StepKey key = make_step_key(
         k_step_solo_decode, use_pruned ? nn::HeadSamplePath::pruned_topk : nn::HeadSamplePath::gemv_topk, 1, 1, flags,
         top_k);
     (void)dispatch_step_graph(key, cfg_.use_cuda_graphs, false, nullptr, nullptr,
@@ -877,8 +877,8 @@ void Model::decode_pass(nn::Ctx& c, int m, const DecodeOut* out, const BlockTabl
     }
 }
 
-void Model::emit_batch_head_and_commit(nn::Ctx& c, const BatchRequest& req,
-                                       const models::StepKey& key, const uint16_t* xf_dev) {
+void Model::emit_batch_head_and_commit(nn::Ctx& c, const nn::BatchRequest& req,
+                                       const nn::StepKey& key, const uint16_t* xf_dev) {
     const int B = static_cast<int>(key.bucket_slots);
     const int R = static_cast<int>(key.bucket_rows);
     const bool is_spec = (key.flags & k_step_flag_is_spec) != 0u;
@@ -908,7 +908,7 @@ void Model::emit_batch_head_and_commit(nn::Ctx& c, const BatchRequest& req,
 
     if (c.is_measuring()) return;
 
-    const SlotInput* const slots_dev = sampler_.slot_inputs_dev();
+    const nn::SlotInput* const slots_dev = sampler_.slot_inputs_dev();
     const int32_t* const accepted_dev = sampler_.slot_accepted_tokens_dev();
     if (is_spec) {
         for (int v = 0; v < arch_.visits; ++v) {
@@ -1038,7 +1038,7 @@ void Model::emit_batch_head_and_commit(nn::Ctx& c, const BatchRequest& req,
     }
 }
 
-void Model::emit_batch_multi(nn::Ctx& c, const BatchRequest& req, const models::StepKey& key) {
+void Model::emit_batch_multi(nn::Ctx& c, const nn::BatchRequest& req, const nn::StepKey& key) {
     const int B = static_cast<int>(key.bucket_slots);
     const int R = static_cast<int>(key.bucket_rows);
     const bool is_spec = (key.flags & k_step_flag_is_spec) != 0u;
@@ -1049,7 +1049,7 @@ void Model::emit_batch_multi(nn::Ctx& c, const BatchRequest& req, const models::
     const int blk = std::max(1, arch_.block_layers);
     const auto wproj_parts = make_wproj_parts(arch_);
     const int max_rows = std::max(state_->slots.max_slots, state_->fitted_spec_verify_rows);
-    const SlotInput* const slots_dev = sampler_.slot_inputs_dev();
+    const nn::SlotInput* const slots_dev = sampler_.slot_inputs_dev();
     const BlockTables* const bt = c.is_measuring() ? nullptr : &state_->batch_tables;
     const gpu::Paths& paths = cfg_.profile.precision.paths;
     gpu::Paths no_pdl_paths = paths;
@@ -1435,7 +1435,7 @@ void Model::emit_batch_multi(nn::Ctx& c, const BatchRequest& req, const models::
     emit_batch_head_and_commit(c, req, key, xf.data);
 }
 
-void Model::forward_step(nn::Ctx& c, const models::StepKey& key, const BatchRequest* batch_req,
+void Model::forward_step(nn::Ctx& c, const nn::StepKey& key, const nn::BatchRequest* batch_req,
                          const seppia::kernels::TreeSpec* tree_spec_dev) {
     const nn::HeadSamplePath head_path = static_cast<nn::HeadSamplePath>(key.head_kind);
     const bool history = (key.flags & k_step_flag_history) != 0u;
@@ -1551,9 +1551,9 @@ void Model::forward_step(nn::Ctx& c, const models::StepKey& key, const BatchRequ
     emit_batch_multi(c, *batch_req, key);
 }
 
-models::GraphCaptureResult Model::dispatch_step_graph(const models::StepKey& key, bool allow_graph,
+cuda::GraphOutcome Model::dispatch_step_graph(const nn::StepKey& key, bool allow_graph,
                                                      bool is_spec_metric,
-                                                     const BatchRequest* batch_req,
+                                                     const nn::BatchRequest* batch_req,
                                                      const seppia::kernels::TreeSpec* tree_spec_dev,
                                                      const char* fallback_note) {
     const Stream s = stream_.get();
@@ -1610,7 +1610,7 @@ std::size_t Model::measure_decode_scratch(int max_m) {
         hws.counters = measure_counter_sentinel();
         hws.counter_bytes = 256;
         head::SamplerRng rng{};
-        draft::Proposal prop{};
+        spec::Proposal prop{};
         sampler.verify(m, {nullptr, max_m, arch_.vocab_unpadded}, prop, rng, nullptr,
                        arch_.logits_stride, {}, hws);
         peak = std::max(peak, m.total_bytes());
@@ -1624,9 +1624,9 @@ std::size_t Model::measure_decode_scratch(int max_m) {
     return peak;
 }
 
-PrefillResult Model::prefill(const PrefillRequest& req, draft::Drafter* drafter) {
+PrefillOut Model::prefill(const PrefillRequest& req, spec::Drafter* drafter) {
     if (state_->kv.mapped_ctx == 0) bind_single_stream(cfg_.max_ctx_tokens, cfg_.max_ctx_tokens);
-    draft::Drafter* active_drafter = drafter;
+    spec::Drafter* active_drafter = drafter;
     const int total = static_cast<int>(req.tokens.size());
     const int slot_id = req.slot_id;
     SEPPIA_CHECK(slot_id >= 0 && slot_id < state_->slots.max_slots,
@@ -1636,7 +1636,7 @@ PrefillResult Model::prefill(const PrefillRequest& req, draft::Drafter* drafter)
             ? (state_->dev_batch_logits +
                static_cast<std::size_t>(slot_id) * static_cast<std::size_t>(arch_.logits_stride))
             : scratch_->last_logits_dev;
-    if (total == 0) return PrefillResult{req.wants_logits ? logits_dst : nullptr, 0, false};
+    if (total == 0) return PrefillOut{req.wants_logits ? logits_dst : nullptr, 0, false};
 
     const bool paged = !req.page_ids.empty();
     if (!paged) {
@@ -1669,7 +1669,7 @@ PrefillResult Model::prefill(const PrefillRequest& req, draft::Drafter* drafter)
     log::progress("prefill", "done=0 total=" + std::to_string(total));
     while (processed < total) {
         if (req.cancel.is_requested()) {
-            return PrefillResult{nullptr, processed, true};
+            return PrefillOut{nullptr, processed, true};
         }
         const int pos0 = req.start_pos + processed;
         const int max_end = pos0 + std::min(scratch_->max_prefill_chunk, total - processed);
@@ -1688,7 +1688,7 @@ PrefillResult Model::prefill(const PrefillRequest& req, draft::Drafter* drafter)
         if (!prefill_chunk(c, scratch_->max_prefill_chunk, t_len, pos0, record_taps, chunk_imgs,
                            chunk_tokens, active_drafter, is_last, slot_id, block_table, logits_dst,
                            req.cancel)) {
-            return PrefillResult{nullptr, processed, true};
+            return PrefillOut{nullptr, processed, true};
         }
 
         processed += t_len;
@@ -1697,7 +1697,7 @@ PrefillResult Model::prefill(const PrefillRequest& req, draft::Drafter* drafter)
                       "done=" + std::to_string(processed) + " total=" + std::to_string(total));
     }
 
-    return PrefillResult{req.wants_logits ? logits_dst : nullptr, processed, false};
+    return PrefillOut{req.wants_logits ? logits_dst : nullptr, processed, false};
 }
 
 void Model::run_dense_prefill(nn::Ctx& c, const weights::Dense& w, const uint16_t* x_bf16,
@@ -2604,7 +2604,7 @@ bool Model::run_chunk_pass(nn::Ctx& c, int max_chunk, int t_len, int pos0,
 
 bool Model::prefill_chunk(nn::Ctx& c, int max_chunk, int t_len, int pos0,
                                     bool record_taps, const std::vector<ChunkImageSpan>& chunk_imgs,
-                                    std::span<const int32_t> chunk_tokens, draft::Drafter* drafter,
+                                    std::span<const int32_t> chunk_tokens, spec::Drafter* drafter,
                                     bool emit_last_logits, int slot_id, const int32_t* block_table,
                                     float* logits_dst, CancelToken cancel) {
     const BlockTables* bt = c.is_measuring() ? nullptr : &scratch_->prefill_tables;

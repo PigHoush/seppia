@@ -22,7 +22,7 @@
 #include "nn/head.h"
 #include "nn/linear.h"
 #include "nn/moe.h"
-#include "seppia/draft.h"
+#include "seppia/spec.h"
 #include "seppia/gpu.h"
 #include "seppia/kv.h"
 #include "seppia/weights.h"
@@ -472,9 +472,9 @@ void test_dense_matrix(const GpuContext& ctx, weights::Q8WorkspaceView q8_ws, Ma
         const bool expected = expect_quant_supported(ctx.facts, fmt, weights::Role::dense);
         SEPPIA_TEST_EQ(gpu::is_supported(fmt, weights::Role::dense, ctx.facts), expected);
         if (!expected) {
-            gpu::Overrides ov{};
+            mem::Overrides ov{};
             ov.dense = fmt;
-            SEPPIA_TEST_THROWS((void)gpu::pick(ctx.facts, gpu::Preset::auto_pick, ov),
+            SEPPIA_TEST_THROWS((void)mem::pick(ctx.facts, mem::Preset::auto_pick, ov),
                                std::invalid_argument);
             ledger.record_negative("M2", "dense_kernel", std::string(name) + "_unsupported_sm",
                                    "exception", 2);
@@ -688,9 +688,9 @@ void test_dense_matrix(const GpuContext& ctx, weights::Q8WorkspaceView q8_ws, Ma
     ledger.record_positive("M2", "dense_unaligned_and_zero", "n37_k256_m3_zero", "fp64_oracle", 12);
 
     const auto profiles = make_gpu_profiles();
-    gpu::Overrides ov_fp8{};
+    mem::Overrides ov_fp8{};
     ov_fp8.dense = weights::QuantFormat::fp8;
-    SEPPIA_TEST_THROWS((void)gpu::pick(profiles[0].facts, gpu::Preset::auto_pick, ov_fp8),
+    SEPPIA_TEST_THROWS((void)mem::pick(profiles[0].facts, mem::Preset::auto_pick, ov_fp8),
                        std::invalid_argument);
     weights::Dense bad_w{};
     bad_w.rows = -1;
@@ -1037,9 +1037,9 @@ void test_kv_all12_matrix(const GpuContext& ctx, MatrixLedger& ledger) {
         SEPPIA_TEST_EQ(supported, expected);
         if (!expected) {
             SEPPIA_TEST_CHECK(!supported);
-            gpu::Overrides ov{};
+            mem::Overrides ov{};
             ov.kv = fmt;
-            SEPPIA_TEST_THROWS((void)gpu::pick(ctx.facts, gpu::Preset::auto_pick, ov),
+            SEPPIA_TEST_THROWS((void)mem::pick(ctx.facts, mem::Preset::auto_pick, ov),
                                std::invalid_argument);
             ledger.record_negative("M2", "kv_kernel", std::string(name) + "_unsupported_sm",
                                    "exception", 2);

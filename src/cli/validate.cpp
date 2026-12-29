@@ -92,7 +92,7 @@ void run_pieces(const Options& opt, const std::vector<nlohmann::json>& cases, To
         const std::string name = c.at("name").get<std::string>();
         const std::vector<int32_t> ids = c.at("prompt_ids").get<std::vector<int32_t>>();
         const std::vector<float> pre_logits = session.prefill_logits(ids);
-        const StageMetrics pre = compare_golden_logits(c.at("prefill"), pre_logits);
+        const StageMetrics pre = logits::compare_logits(c.at("prefill"), pre_logits);
         tot.add(pre);
         std::printf("%-22s prefill (%5zu tokens): KL %.3e  top1 %s  max|dlogit| %.4f\n",
                     name.c_str(), ids.size(), pre.kl, pre.top1 ? "ok" : "MISS", pre.max_diff);
@@ -105,7 +105,7 @@ void run_pieces(const Options& opt, const std::vector<nlohmann::json>& cases, To
         for (const auto& step : c.at("decode")) {
             const std::vector<float> dec_logits = session.decode_logits(
                 step.at("input_token").get<int32_t>(), step.at("pos").get<int>());
-            const StageMetrics s = compare_golden_logits(step, dec_logits);
+            const StageMetrics s = logits::compare_logits(step, dec_logits);
             tot.add(s);
             sum_kl += s.kl;
             max_kl = std::max(max_kl, s.kl);
@@ -804,13 +804,13 @@ int cmd_validate(int argc, char** argv) {
         Gaps gaps;
         const bool with_spec =
             f.engine.spec ||
-            (base.overrides.drafter.has_value() && *base.overrides.drafter != draft::Kind::none) ||
+            (base.overrides.drafter.has_value() && *base.overrides.drafter != spec::Kind::none) ||
             (ap.given("--drafter") && f.engine.drafter == "auto") ||
             base.drafter.weights_path.has_value();
         for (const auto& [key, cases] : groups) {
             Options opt = base;
-            if (!ap.given("--profile") && base.preset == gpu::Preset::auto_pick) {
-                opt.preset = gpu::Preset::none;
+            if (!ap.given("--profile") && base.preset == mem::Preset::auto_pick) {
+                opt.preset = mem::Preset::none;
             }
             if (!key.first) opt.edit.ablation_path.reset();
             if (!base.overrides.kv.has_value()) {
@@ -829,14 +829,14 @@ int cmd_validate(int argc, char** argv) {
                 }
             }
             if (!ap.given("--ctx")) {
-                opt.overrides.ctx = gpu::CtxLimit{gpu::CtxMode::fixed, manifest.value("max_ctx", 8192)};
+                opt.overrides.ctx = mem::CtxLimit{mem::CtxMode::fixed, manifest.value("max_ctx", 8192)};
             }
             if (!ap.given("--prefill-chunk")) {
                 opt.overrides.prefill_chunk_tokens = manifest.value("prefill_chunk", 2048);
             }
             opt.overrides.vision_preference = gpu::VisionPreference::off;
             if (!(f.generate_mode || f.path_tokens > 0) || !with_spec) {
-                opt.overrides.drafter = draft::Kind::none;
+                opt.overrides.drafter = spec::Kind::none;
             }
 
             const std::string_view active_kv = kv::name_of(*opt.overrides.kv);

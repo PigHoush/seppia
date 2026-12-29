@@ -11,8 +11,8 @@
 namespace seppia::testing {
 
 struct PoolCase {
-    models::BatchSpec spec{};
-    draft::SlotCaps draft_caps{};
+    nn::BatchSpec spec{};
+    spec::SlotCaps draft_caps{};
     int requested_max_batch_slots = 0;
     int target_ctx_tokens = 0;
     std::size_t free_vram_bytes = 0;
@@ -27,7 +27,7 @@ struct PoolCase {
     mem::KvFormatFootprint kv_layout{};
 };
 
-inline models::PoolConfig resolve(const PoolCase& in) {
+inline mem::PoolConfig resolve(const PoolCase& in) {
     const auto& spec = in.spec;
     if (in.target_ctx_tokens <= 0) return {.max_slots = 0};
     mem::MemoryPlan plan{};
@@ -57,7 +57,7 @@ inline models::PoolConfig resolve(const PoolCase& in) {
         mem::KvFormatFootprint{spec.page_tokens, spec.kv_page_bytes};
     const auto initial = kv.mapped_bytes(plan.kv_initial_mapped_pages);
     const auto reserved = kv.mapped_bytes(plan.kv_reserved_pages);
-    const auto accepts = [&](const models::PoolConfig& c) {
+    const auto accepts = [&](const mem::PoolConfig& c) {
         const bool extra = c.checkpoint_slots > 1 || (!options.max_batch_slots && c.max_slots > 2);
         const auto returns = extra ? 0 : std::min(reserved - initial, in.returned_at_growth);
         const std::array costs{

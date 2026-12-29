@@ -19,7 +19,6 @@
 namespace {
 
 using namespace seppia;
-using namespace seppia::models;
 using namespace seppia::spec;
 
 void test_paged_pool_and_gather(cudaStream_t s) {
@@ -167,7 +166,7 @@ void test_nonpaged_pool_and_budget(cudaStream_t s) {
 
     MtpBatchStaging staging;
     staging.init(s);
-    models::GraphCache<int> cache;
+    cuda::GraphCache<int> cache;
     const std::array<int, 2> buckets{2, 4};
     cuda::DeviceBuffer marker(sizeof(int32_t));
     auto prepare = [&](std::size_t floor) {
@@ -229,9 +228,9 @@ void test_batch_staging_ragged_and_chunked(cudaStream_t s) {
     cuda::Arena step_tok_src(static_cast<std::size_t>(MtpBatchStaging::k_max_batch_slots) *
                              sizeof(int32_t));
     for (int b_req : {1, 2, 4, 8, 16, 20}) {
-        std::vector<draft::ProposeSlot> reqs(static_cast<std::size_t>(b_req));
+        std::vector<spec::ProposeSlot> reqs(static_cast<std::size_t>(b_req));
         for (int i = 0; i < b_req; ++i) {
-            reqs[static_cast<std::size_t>(i)] = draft::ProposeSlot{
+            reqs[static_cast<std::size_t>(i)] = spec::ProposeSlot{
                 .slot_id = i,
                 .anchor_token_id = 1000 + i,
                 .token_pos = 11 + i,
@@ -244,9 +243,9 @@ void test_batch_staging_ragged_and_chunked(cudaStream_t s) {
         std::vector<int32_t> out_counts(static_cast<std::size_t>(b_req), -1);
 
         MtpBatchStaging::dispatch_propose_slots(
-            draft::Source::neural, reqs, out_toks, out_confs, out_counts, stride,
+            spec::Source::neural, reqs, out_toks, out_confs, out_counts, stride,
             "test: chunking",
-            [&](std::span<const draft::ProposeSlot> chunk) -> draft::BatchProposeHandle {
+            [&](std::span<const spec::ProposeSlot> chunk) -> spec::BatchProposeHandle {
                 moved.drain_in_flight();
                 const auto fb = moved.filter_slots(chunk, pool, 3);
                 if (fb.active_count == 0) return {};
@@ -270,7 +269,7 @@ void test_batch_staging_ragged_and_chunked(cudaStream_t s) {
                 }
                 return moved.launch_d2h_and_build_handle(fb, s);
             },
-            [&](const draft::BatchProposeHandle& h, std::span<int32_t> tok, std::span<float> conf,
+            [&](const spec::BatchProposeHandle& h, std::span<int32_t> tok, std::span<float> conf,
                 std::span<int32_t> cnt) {
                 moved.finish_outputs(h, tok, conf, cnt, stride, 0.8f);
             });
@@ -296,9 +295,9 @@ void test_batch_staging_ragged_and_chunked(cudaStream_t s) {
                      warm_buckets[2] == 8 && warm_buckets[3] == 12,
                  "collect_warm_buckets deduplication");
 
-    const std::array<draft::ObserveSlot, 2> obs_slots{
-        draft::ObserveSlot{.slot_id = 0, .start_pos = 5, .offset_rows = 0, .accepted_tokens = 2},
-        draft::ObserveSlot{.slot_id = 1, .start_pos = 7, .offset_rows = 2, .accepted_tokens = 1},
+    const std::array<spec::ObserveSlot, 2> obs_slots{
+        spec::ObserveSlot{.slot_id = 0, .start_pos = 5, .offset_rows = 0, .accepted_tokens = 2},
+        spec::ObserveSlot{.slot_id = 1, .start_pos = 7, .offset_rows = 2, .accepted_tokens = 1},
     };
     const std::array<int32_t, 3> obs_toks{11, 12, 13};
     const auto obs_plan = moved.analyze_observe_slots(obs_slots, obs_toks, pool, 32, 32, true);
@@ -315,7 +314,7 @@ void test_batch_staging_ragged_and_chunked(cudaStream_t s) {
                      pool.slot(0).pending_h_pos == 5 && pool.slot(1).pending_h_pos == 6,
                  "stage_observe_batch");
 
-    const std::array<draft::ProposeSlot, 1> one{draft::ProposeSlot{
+    const std::array<spec::ProposeSlot, 1> one{spec::ProposeSlot{
         .slot_id = 0, .anchor_token_id = 42, .token_pos = 6, .max_draft_tokens = 2}};
     const auto fb = moved.filter_slots(one, pool, 2);
     const auto handle = moved.launch_d2h_and_build_handle(fb, s);

@@ -4,7 +4,7 @@
 #include "core/math.h"
 #include "core/perf.h"
 #include "cuda/check.h"
-#include "seppia/draft.h"
+#include "seppia/spec.h"
 
 #include <cuda_runtime.h>
 
@@ -492,8 +492,8 @@ void KvSlots::copy_slot_meta(int dst_slot, int src_slot) noexcept {
     }
 }
 
-int KvSlots::resolve_phys_slot(SlotRef ref) const {
-    if (ref.kind == SlotKind::checkpoint) {
+int KvSlots::resolve_phys_slot(nn::SlotRef ref) const {
+    if (ref.kind == nn::SlotKind::checkpoint) {
         SEPPIA_CHECK(ref.id >= 0 && ref.id < checkpoint_slots,
                      "KvSlots::resolve_phys_slot: checkpoint slot out of range");
         return max_slots + ref.id;
@@ -508,12 +508,12 @@ bool wake_heap_from_ram(cuda::Heap& weight_heap, Stream stream) {
     return weight_heap.restore_from_host(stream);
 }
 
-SlotSampleResult sample_slot_logits(Sampler& sampler, std::int32_t slot_id, int max_slots,
-                                    const float* batch_logits_dev, int batch_logits_rows,
-                                    const float* fallback_logits_dev, int vocab_size,
-                                    const SlotSampling& sampling,
-                                    const std::uint32_t* bitmask_host, int bitmask_stride_words,
-                                    Stream stream) {
+nn::SlotSample sample_slot_logits(nn::SlotSampler& sampler, std::int32_t slot_id, int max_slots,
+                                  const float* batch_logits_dev, int batch_logits_rows,
+                                  const float* fallback_logits_dev, int vocab_size,
+                                  const nn::SlotSampling& sampling,
+                                  const std::uint32_t* bitmask_host, int bitmask_stride_words,
+                                  Stream stream) {
     SEPPIA_CHECK(slot_id >= 0 && slot_id < max_slots,
                  "models::sample_slot_logits: slot_id out of range");
     const float* const logits_ptr =
@@ -526,12 +526,12 @@ SlotSampleResult sample_slot_logits(Sampler& sampler, std::int32_t slot_id, int 
                                         bitmask_stride_words, stream);
 }
 
-SlotSampleResult sample_logits_row(Sampler& sampler, std::int32_t slot_id, int max_slots,
-                                   const float* logits_dev, const float* fallback_logits_dev,
-                                   std::int64_t logits_stride_elems, int vocab_size, int row_idx,
-                                   const SlotSampling& sampling,
-                                   const std::uint32_t* bitmask_host, int bitmask_stride_words,
-                                   Stream stream) {
+nn::SlotSample sample_logits_row(nn::SlotSampler& sampler, std::int32_t slot_id, int max_slots,
+                                 const float* logits_dev, const float* fallback_logits_dev,
+                                 std::int64_t logits_stride_elems, int vocab_size, int row_idx,
+                                 const nn::SlotSampling& sampling,
+                                 const std::uint32_t* bitmask_host, int bitmask_stride_words,
+                                 Stream stream) {
     SEPPIA_CHECK(slot_id >= 0 && slot_id < max_slots,
                  "models::sample_logits_row: slot_id out of range");
     const float* const base = logits_dev != nullptr ? logits_dev : fallback_logits_dev;
@@ -545,7 +545,7 @@ SlotSampleResult sample_logits_row(Sampler& sampler, std::int32_t slot_id, int m
                                         bitmask_host, bitmask_stride_words, stream);
 }
 
-void set_slot_modifiers(Sampler& sampler, std::int32_t slot_id, const Sampling& sampling,
+void set_slot_modifiers(nn::SlotSampler& sampler, std::int32_t slot_id, const Sampling& sampling,
                         std::span<const std::int32_t> history_tokens, Stream stream) {
     if (!sampler.is_initialized()) return;
     sampler.set_slot_modifiers(slot_id, sampling, history_tokens, stream);

@@ -12,7 +12,7 @@
 #include "kernels/dense/dense.h"
 #include "kernels/head/head.h"
 #include "kernels/head/pruned_unembed.h"
-#include "models/common/graph.h"
+#include "nn/step_graph_cache.h"
 #include "kernels/attn/qsa_prep.h"
 #include "kernels/norm/norm.h"
 #include "models/common/reclaim.h"
@@ -904,14 +904,14 @@ void Model::ensure_prefill_scratch(int chunk_tokens) {
     prefill_chunk_cap_ = target;
 }
 
-models::GraphCaptureResult Model::run_or_replay_step(const models::StepKey& key, bool allow_graph,
-                                                     bool emit_step_io,
-                                                     const std::function<void(nn::Ctx&)>& emit) {
+cuda::GraphOutcome Model::run_or_replay_step(const nn::StepKey& key, bool allow_graph,
+                                             bool emit_step_io,
+                                             FunctionRef<void(nn::Ctx&)> emit) {
     const models::StepRunConfig run_cfg{
         .stream = stream_.get(),
         .allow_graph = allow_graph,
         .graphs_enabled = graphs_enabled_,
-        .is_spec_metric = (key.step_kind == static_cast<uint8_t>(models::StepKind::wide_verify)),
+        .is_spec_metric = (key.step_kind == static_cast<uint8_t>(nn::StepKind::wide_verify)),
         .is_mega_graph = false,
         .is_batch_tree = (key.flags & k_step_batch_tree) != 0,
         .q8_workspace = q8_workspace_.data(),
@@ -923,24 +923,25 @@ models::GraphCaptureResult Model::run_or_replay_step(const models::StepKey& key,
         .fallback_note_tag = "decode_graph_fallback",
         .fallback_reason = "muse_glimmer: step graph capture failed",
     };
-    const models::GraphCaptureResult res =
+    const auto emit_with_io = [&] {
+        step_io_.emit_mapped_in(step_in_dev_, run_cfg.stream);
+        nn::Ctx c = nn::Ctx::over(decode_scratch_.data(), decode_scratch_.capacity_bytes(),
+                                  run_cfg.stream, {},
+                                  {q8_workspace_.data(), q8_workspace_.bytes()});
+        emit(c);
+    };
+    const auto emit_plain = [&] {
+        nn::Ctx c = nn::Ctx::over(decode_scratch_.data(), decode_scratch_.capacity_bytes(),
+                                  run_cfg.stream, {},
+                                  {q8_workspace_.data(), q8_workspace_.bytes()});
+        emit(c);
+    };
+    const cuda::GraphOutcome res =
         emit_step_io
-            ? models::run_step_graph(
-                  step_graphs_, key, run_cfg, step_io_, step_in_dev_,
-                  static_cast<const StepOutDev*>(nullptr), [&] {
-                      step_io_.emit_mapped_in(step_in_dev_, run_cfg.stream);
-                      nn::Ctx c = nn::Ctx::over(decode_scratch_.data(),
-                                                decode_scratch_.capacity_bytes(), run_cfg.stream,
-                                                {}, {q8_workspace_.data(), q8_workspace_.bytes()});
-                      emit(c);
-                  })
-            : models::run_step_graph(step_graphs_, key, run_cfg, [&] {
-                  nn::Ctx c = nn::Ctx::over(decode_scratch_.data(),
-                                            decode_scratch_.capacity_bytes(), run_cfg.stream, {},
-                                            {q8_workspace_.data(), q8_workspace_.bytes()});
-                  emit(c);
-              });
-    if (res.status == models::GraphReplay::captured) ++step_graph_captures_;
+            ? models::run_step_graph(step_graphs_, key, run_cfg, step_io_, step_in_dev_,
+                                     static_cast<const StepOutDev*>(nullptr), emit_with_io)
+            : models::run_step_graph(step_graphs_, key, run_cfg, emit_plain);
+    if (res.status == cuda::GraphReplay::captured) ++step_graph_captures_;
     return res;
 }
 
@@ -983,20 +984,21 @@ const float* Model::run_step(int m) {
         (bt != nullptr ? static_cast<uint8_t>(k_step_paged_kv) : uint8_t{0}) |
         (edit_plan_.is_active() ? static_cast<uint8_t>(k_step_has_edit) : uint8_t{0}) |
         (m > 1 ? static_cast<uint8_t>(k_step_swa_staged) : uint8_t{0});
-    const models::StepKey key = make_step_key(
+    const nn::StepKey key = make_step_key(
         m, 1, nn::HeadSamplePath::dense_logits,
-        m > 1 ? models::StepKind::wide_verify : models::StepKind::linear_decode, flags);
+        m > 1 ? nn::StepKind::wide_verify : nn::StepKind::linear_decode, flags);
     const LmHeadEmitArgs head_args{
         .path = nn::HeadSamplePath::dense_logits,
         .logits_dev = dev_logits_,
     };
 
-    (void)run_or_replay_step(key, true, true, [&](nn::Ctx& c) {
+    const auto emit_step = [&](nn::Ctx& c) {
         forward_step(c, flags, m, cur_pos_, step_in_dev_->pos, step_in_dev_->tokens,
                      embed_on_host_ ? dev_embed_stage_ : nullptr, nullptr, 1, false, false, bt,
                      bt != nullptr ? slots_.max_pages_per_slot : 0, false, false, head_args,
                      dev_y_final_, 0);
-    });
+    };
+    (void)run_or_replay_step(key, true, true, emit_step);
     return dev_logits_;
 }
 
@@ -1023,8 +1025,8 @@ void Model::run_greedy_step1() {
     const uint8_t flags =
         (bt != nullptr ? static_cast<uint8_t>(k_step_paged_kv) : uint8_t{0}) |
         (edit_plan_.is_active() ? static_cast<uint8_t>(k_step_has_edit) : uint8_t{0});
-    const models::StepKey key =
-        make_step_key(1, 1, head_path, models::StepKind::linear_decode, flags);
+    const nn::StepKey key =
+        make_step_key(1, 1, head_path, nn::StepKind::linear_decode, flags);
     const LmHeadEmitArgs head_args{
         .path = head_path,
         .top_k = 1,
@@ -1033,12 +1035,13 @@ void Model::run_greedy_step1() {
         .solo_ids_out = dev_argmax_,
     };
 
-    (void)run_or_replay_step(key, true, true, [&](nn::Ctx& c) {
+    const auto emit_step = [&](nn::Ctx& c) {
         forward_step(c, flags, 1, cur_pos_, step_in_dev_->pos, step_in_dev_->tokens,
                      embed_on_host_ ? dev_embed_stage_ : nullptr, nullptr, 1, false, false, bt,
                      bt != nullptr ? slots_.max_pages_per_slot : 0, false, false, head_args,
                      dev_y_final_, 0);
-    });
+    };
+    (void)run_or_replay_step(key, true, true, emit_step);
     if (head_path == nn::HeadSamplePath::dense_logits) {
         nn::Ctx c = nn::Ctx::over(decode_scratch_.data(), decode_scratch_.capacity_bytes(), s);
         nn::Sampler sampler{};
@@ -1057,8 +1060,8 @@ const float* Model::decode_logits(int32_t token, int position) {
     return logits;
 }
 
-PrefillResult Model::prefill(const PrefillRequest& req, draft::Drafter* drafter) {
-    PrefillResult out{};
+PrefillOut Model::prefill(const PrefillRequest& req, spec::Drafter* drafter) {
+    PrefillOut out{};
     const int n_tok = static_cast<int>(req.tokens.size());
     if (n_tok <= 0) return out;
 
@@ -1308,9 +1311,9 @@ void Model::warm_batch_graphs(std::span<const int> slot_buckets,
                 if (taps) flags |= k_step_record_taps;
                 if (tree) flags |= k_step_tree_verify;
                 if (device_handoff) flags |= k_step_device_handoff;
-                const models::StepKey key = make_step_key(
+                const nn::StepKey key = make_step_key(
                     rows, 1, head_path,
-                    rows > 1 ? models::StepKind::wide_verify : models::StepKind::linear_decode,
+                    rows > 1 ? nn::StepKind::wide_verify : nn::StepKind::linear_decode,
                     flags);
                 const LmHeadEmitArgs head_args{
                     .path = head_path,
@@ -1319,7 +1322,7 @@ void Model::warm_batch_graphs(std::span<const int> slot_buckets,
                     .logits_dev = dev_logits_,
                     .solo_ids_out = dev_argmax_,
                 };
-                prepare_solo(*this, rows, [&](std::span<const int32_t> tokens) {
+                const auto run_solo = [&](std::span<const int32_t> tokens) {
                     set_inputs(tokens, 0);
                     if (device_handoff) stage_step_in(stream);
                     if (embed_on_host_) {
@@ -1335,15 +1338,17 @@ void Model::warm_batch_graphs(std::span<const int> slot_buckets,
                     }
                     const int32_t* const tok_dev =
                         tree ? dev_tree_spec_->tokens : step_in_dev_->tokens;
-                    (void)run_or_replay_step(key, true, !device_handoff, [&](nn::Ctx& c) {
+                    const auto emit_solo = [&](nn::Ctx& c) {
                         forward_step(c, flags, rows, 0, step_in_dev_->pos, tok_dev,
                                      embed_on_host_ ? dev_embed_stage_ : nullptr, nullptr, 1, false,
                                      rows > 1, slots_.dev_block_tables, slots_.max_pages_per_slot,
                                      false, false, head_args, dev_y_final_, 0,
                                      taps ? dev_taps_ : nullptr, tree ? dev_tree_spec_ : nullptr);
-                    });
+                    };
+                    (void)run_or_replay_step(key, true, !device_handoff, emit_solo);
                     cuda::sync_setup(stream);
-                });
+                };
+                prepare_solo(*this, rows, run_solo);
             };
             const nn::HeadSamplePath fast_path = fast ? nn::HeadSamplePath::pruned_argmax : nn::HeadSamplePath::dense_logits;
             for (int rows : verify_widths_) {

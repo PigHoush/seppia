@@ -17,7 +17,7 @@ namespace {
 
 using namespace seppia;
 using namespace seppia::spec;
-using namespace seppia::draft;
+using namespace seppia::spec;
 
 constexpr std::array formats{weights::QuantFormat::bf16, weights::QuantFormat::int8,
                              weights::QuantFormat::int4};

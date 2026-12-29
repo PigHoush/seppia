@@ -225,9 +225,9 @@ void run_family_caps_contract(MatrixLedger& ledger) {
         ++checks;
         SEPPIA_TEST_CHECK(fam.caps.supported_drafter_mask != 0);
         ++checks;
-        SEPPIA_TEST_CHECK(fam.caps.supports_drafter(draft::Kind::none));
+        SEPPIA_TEST_CHECK(fam.caps.supports_drafter(spec::Kind::none));
         ++checks;
-        if (fam.caps.default_drafter != draft::Kind::none) {
+        if (fam.caps.default_drafter != spec::Kind::none) {
             SEPPIA_TEST_CHECK(fam.caps.supports_drafter(fam.caps.default_drafter));
             ++checks;
         }
@@ -262,7 +262,7 @@ void run_family_caps_contract(MatrixLedger& ledger) {
         }
 
         int neg_draft = 0;
-        for (draft::Kind bad_draft : synthetic::unsupported_drafters(fam.caps)) {
+        for (spec::Kind bad_draft : synthetic::unsupported_drafters(fam.caps)) {
             mem::MemoryPlan plan{};
             plan.resolved_kv_format = synthetic::supported_kv_formats(fam.caps).front();
             plan.spec_plan = mem::SpecPlanSummary{.kind = bad_draft};

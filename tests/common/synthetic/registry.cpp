@@ -43,18 +43,18 @@ std::vector<kv::Format> unsupported_kv_formats(const models::FamilyCaps& caps) {
     return out;
 }
 
-std::vector<draft::Kind> supported_drafters(const models::FamilyCaps& caps) {
-    std::vector<draft::Kind> out;
-    for (const auto& [name, kind] : draft::k_kind_names) {
+std::vector<spec::Kind> supported_drafters(const models::FamilyCaps& caps) {
+    std::vector<spec::Kind> out;
+    for (const auto& [name, kind] : spec::k_kind_names) {
         (void)name;
         if (caps.supports_drafter(kind)) out.push_back(kind);
     }
     return out;
 }
 
-std::vector<draft::Kind> unsupported_drafters(const models::FamilyCaps& caps) {
-    std::vector<draft::Kind> out;
-    for (const auto& [name, kind] : draft::k_kind_names) {
+std::vector<spec::Kind> unsupported_drafters(const models::FamilyCaps& caps) {
+    std::vector<spec::Kind> out;
+    for (const auto& [name, kind] : spec::k_kind_names) {
         (void)name;
         if (!caps.supports_drafter(kind)) out.push_back(kind);
     }

@@ -104,11 +104,11 @@ bool ContractRuntime::wait_cancellable(double delay_s, CancelToken cancel) {
     return !cancel.is_requested() && !stopping_.load(std::memory_order_acquire);
 }
 
-models::SlotSampleResult ContractRuntime::make_sample(const models::SlotSampling& s) {
-    models::SlotSampleResult out{};
+nn::SlotSample ContractRuntime::make_sample(const nn::SlotSampling& s) {
+    nn::SlotSample out{};
     out.token_id = s.forced_token_id >= 0 ? s.forced_token_id
                                           : (opt_.default_tokens.empty() ? 1 : opt_.default_tokens.front());
-    if (models::wants_logprobs(s)) {
+    if (nn::wants_logprobs(s)) {
         if (opt_.logprob_fn) out.logprob = opt_.logprob_fn(out.token_id, s.logprobs_top_k);
         else {
             TokenLogprob lp{};
@@ -122,12 +122,12 @@ models::SlotSampleResult ContractRuntime::make_sample(const models::SlotSampling
     return out;
 }
 
-models::PrefillResult ContractRuntime::prefill(const models::PrefillRequest& req, draft::Drafter*) {
+models::PrefillOut ContractRuntime::prefill(const models::PrefillRequest& req, spec::Drafter*) {
     in_prefill_.store(true, std::memory_order_release);
     struct ClearGuard { std::atomic<bool>& f; ~ClearGuard() noexcept { f.store(false, std::memory_order_release); } } g{in_prefill_};
     if (opt_.on_prefill_start) opt_.on_prefill_start();
     const bool ok = wait_cancellable(opt_.prefill_delay_s, req.cancel);
-    return models::PrefillResult{&dummy_logit_, ok ? static_cast<int>(req.tokens.size()) : 0, !ok};
+    return models::PrefillOut{&dummy_logit_, ok ? static_cast<int>(req.tokens.size()) : 0, !ok};
 }
 
 bool ContractRuntime::wait_decode_delay() {
@@ -153,19 +153,19 @@ bool ContractRuntime::wait_decode_delay() {
     return !stopping_.load(std::memory_order_acquire) && !any_cancel();
 }
 
-models::SlotSampleResult ContractRuntime::sample_slot_logits(int32_t, const models::SlotSampling& s, const uint32_t*, int) {
+nn::SlotSample ContractRuntime::sample_slot_logits(int32_t, const nn::SlotSampling& s, const uint32_t*, int) {
     (void)wait_decode_delay();
     return make_sample(s);
 }
 
-models::BatchResult ContractRuntime::step_batch(const models::BatchRequest& req) {
+nn::BatchOut ContractRuntime::step_batch(const nn::BatchRequest& req) {
     (void)wait_decode_delay();
     batch_tokens_.clear();
     batch_errors_.clear();
     batch_logprobs_.clear();
     bool any_lp = false;
     for (std::size_t i = 0; i < req.slots.size(); ++i) {
-        const models::SlotSampling sp = i < req.sampling.size() ? req.sampling[i] : models::SlotSampling{};
+        const nn::SlotSampling sp = i < req.sampling.size() ? req.sampling[i] : nn::SlotSampling{};
         const auto s = make_sample(sp);
         batch_tokens_.push_back(s.token_id);
         batch_errors_.push_back(s.error);
@@ -176,7 +176,7 @@ models::BatchResult ContractRuntime::step_batch(const models::BatchRequest& req)
             batch_logprobs_.push_back(TokenLogprob{s.token_id, 0.0f, {}});
         }
     }
-    models::BatchResult res{};
+    nn::BatchOut res{};
     res.sampled_tokens = batch_tokens_;
     res.slot_errors = batch_errors_;
     if (any_lp) res.logprobs = batch_logprobs_;

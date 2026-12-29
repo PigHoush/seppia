@@ -58,27 +58,7 @@ cublasLtHandle_t handle(int device_id) {
     std::lock_guard lock(handles.mu);
     if (auto it = handles.map.find(device_id); it != handles.map.end()) return it->second;
     cuda::DeviceScope guard(device_id);
-    struct CaptureRelaxedGuard {
-        cudaStreamCaptureMode prev = cudaStreamCaptureModeRelaxed;
-        bool active = false;
-        CaptureRelaxedGuard() noexcept {
-            cudaStreamCaptureMode mode = cudaStreamCaptureModeRelaxed;
-            if (cudaThreadExchangeStreamCaptureMode(&mode) == cudaSuccess) {
-                prev = mode;
-                active = true;
-            } else {
-                (void)cudaGetLastError();
-            }
-        }
-        ~CaptureRelaxedGuard() noexcept {
-            if (active) {
-                cudaStreamCaptureMode mode = prev;
-                if (cudaThreadExchangeStreamCaptureMode(&mode) != cudaSuccess) {
-                    (void)cudaGetLastError();
-                }
-            }
-        }
-    } capture_guard;
+    const cuda::CaptureModeScope capture_scope(cudaStreamCaptureModeRelaxed);
     cublasLtHandle_t created = nullptr;
     const mem::Resource target{mem::ResourceKind::device, device_id};
     auto scope = cuda::memory_ledger().lock_scope(target);

@@ -318,7 +318,7 @@ std::filesystem::path cache_dir(const std::filesystem::path& explicit_dir) {
 }
 
 std::filesystem::path ensure_suite(const std::filesystem::path& explicit_dir, const SuiteMask& mask,
-                                   const DownloadFn& downloader) {
+                                   DownloadFn downloader) {
     const std::vector<std::string_view> files = required_files(mask);
     std::filesystem::path dir = cache_dir(explicit_dir);
     if (files.empty()) return dir;
@@ -329,7 +329,7 @@ std::filesystem::path ensure_suite(const std::filesystem::path& explicit_dir, co
     }
 
     std::filesystem::create_directories(dir);
-    const DownloadFn& fetch = downloader ? downloader : DownloadFn(download_curl);
+    const DownloadFn fetch = downloader ? downloader : DownloadFn(&download_curl);
 
     for (const std::string_view name : files) {
         const std::filesystem::path dst = dir / name;

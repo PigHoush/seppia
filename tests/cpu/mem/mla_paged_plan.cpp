@@ -60,7 +60,7 @@ mem::ModelFootprint probe_deepseek(const std::filesystem::path& dir, const Model
     models::FootprintProbeInput in{};
     in.model_path = dir;
     in.config = cfg;
-    in.profile = gpu::pick(make_dev(0, 96, 94).facts, gpu::Preset::auto_pick, {}, cfg);
+    in.profile = mem::pick(make_dev(0, 96, 94).facts, mem::Preset::auto_pick, {}, cfg);
     return models::probe_footprint(det, in);
 }
 
@@ -89,9 +89,9 @@ void test_vmm_option_a_footprint_and_m2_fields() {
     const models::Family* fam = models::find_family(models::ArchFamily::deepseek);
     SEPPIA_TEST_CHECK(fam != nullptr);
     SEPPIA_TEST_CHECK(fam->caps.supports_tier_parking);
-    SEPPIA_TEST_EQ(fam->caps.batch.max_slots, models::k_max_active_slots);
+    SEPPIA_TEST_EQ(fam->caps.batch.max_slots, nn::k_max_active_slots);
     SEPPIA_TEST_EQ(fam->caps.batch.recommended_max_slots, 8);
-    SEPPIA_TEST_EQ(fam->caps.batch.checkpoint_slots, models::k_max_checkpoint_slots);
+    SEPPIA_TEST_EQ(fam->caps.batch.checkpoint_slots, nn::k_max_checkpoint_slots);
 
     const ModelConfig cfg = default_config();
     const mem::ModelFootprint fp = probe_deepseek(tmp.path(), cfg);
@@ -169,7 +169,7 @@ void test_bounded_score_scratch_and_1m_elastic_and_kv_resident_plan() {
         mem::PlanRequest req{};
         req.kv_format = kv::Format::fp8;
         req.is_kv_format_explicit = true;
-        req.ctx = gpu::CtxLimit{gpu::CtxMode::fixed, 1048576};
+        req.ctx = mem::CtxLimit{mem::CtxMode::fixed, 1048576};
         req.max_batch_slots = 8;
         req.max_decode_m = 8;
         req.kv_grow = true;
@@ -193,7 +193,7 @@ void test_bounded_score_scratch_and_1m_elastic_and_kv_resident_plan() {
         mem::PlanRequest req{};
         req.kv_format = kv::Format::bf16;
         req.is_kv_format_explicit = true;
-        req.ctx = gpu::CtxLimit{gpu::CtxMode::fixed, 1048576};
+        req.ctx = mem::CtxLimit{mem::CtxMode::fixed, 1048576};
         req.max_batch_slots = 4;
         req.max_decode_m = 8;
         req.kv_grow = true;
@@ -209,7 +209,7 @@ void test_bounded_score_scratch_and_1m_elastic_and_kv_resident_plan() {
         mem::PlanRequest req{};
         req.kv_format = kv::Format::bf16;
         req.is_kv_format_explicit = true;
-        req.ctx = gpu::CtxLimit{gpu::CtxMode::fixed, 1048576};
+        req.ctx = mem::CtxLimit{mem::CtxMode::fixed, 1048576};
         req.max_batch_slots = 4;
         req.max_decode_m = 8;
         req.kv_grow = true;
@@ -267,7 +267,7 @@ void test_schedule_page_tokens_and_generalized_rollback_math() {
         for (int start_pos : {0, 1, 2, 3, 14, 15, 16, 17, 31}) {
             for (int n_acc = 1; n_acc <= 5; ++n_acc) {
                 const int prev_comp = start_pos / ratio;
-                const RollbackCompressResult r =
+                const CompressCursor r =
                     compute_rollback_compress_state(start_pos, prev_comp, n_acc, ratio);
                 const int end_pos = start_pos + n_acc;
                 SEPPIA_TEST_EQ(r.compress_len, end_pos / ratio);

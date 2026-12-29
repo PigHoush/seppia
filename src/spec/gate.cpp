@@ -156,7 +156,7 @@ BatchWindowPlan plan_batch_window_online(std::span<const SlotDraftCandidate> slo
     }
 
     const int max_needed_bucket =
-        std::min(row_cap, models::pick_verify_bucket_rows(active_slots + max_draft_rows));
+        std::min(row_cap, nn::pick_verify_bucket_rows(active_slots + max_draft_rows));
     const double avg_exp_drafts =
         prefix_exp[static_cast<std::size_t>(max_draft_rows)] / static_cast<double>(active_slots);
     const int floor_bucket =
@@ -164,15 +164,15 @@ BatchWindowPlan plan_batch_window_online(std::span<const SlotDraftCandidate> slo
             ? min_bucket_rows
             : ((active_slots >= 5)
                    ? std::min(max_needed_bucket,
-                              models::pick_verify_bucket_rows(
+                              nn::pick_verify_bucket_rows(
                                   std::min(row_cap, active_slots * (1 + floor_steps))))
                    : ((active_slots == 4 && row_cap >= 20 && avg_exp_drafts >= 0.8)
                           ? std::min(max_needed_bucket, 20)
                           : min_bucket_rows));
     const int min_eval_bucket = std::max(min_bucket_rows, floor_bucket);
-    std::array<int, models::k_verify_bucket_rows.size()> eval_buckets{};
+    std::array<int, nn::k_verify_bucket_rows.size()> eval_buckets{};
     int eval_count = 0;
-    for (int bucket_rows : models::k_verify_bucket_rows) {
+    for (int bucket_rows : nn::k_verify_bucket_rows) {
         if (bucket_rows < min_eval_bucket || bucket_rows > max_needed_bucket) continue;
         eval_buckets[static_cast<std::size_t>(eval_count++)] = bucket_rows;
     }
@@ -234,7 +234,7 @@ BatchWindowPlan plan_batch_window_online(std::span<const SlotDraftCandidate> slo
 
     out.total_rows = active_slots + selected_rows;
     out.verify_bucket_rows =
-        models::pick_verify_bucket_rows(std::max(out.total_rows, min_bucket_rows));
+        nn::pick_verify_bucket_rows(std::max(out.total_rows, min_bucket_rows));
     out.use_spec = true;
     return out;
 }
@@ -693,13 +693,13 @@ BatchWindowPlan plan_batch_window(std::span<const SlotDraftCandidate> slots, int
                                   bool has_offloaded_experts, float min_cum_prob, int max_slots,
                                   const DraftCostModel* policy) noexcept {
     BatchWindowPlan out{};
-    const int active_slots = std::min(static_cast<int>(slots.size()), models::k_max_active_slots);
+    const int active_slots = std::min(static_cast<int>(slots.size()), nn::k_max_active_slots);
     out.total_rows = active_slots;
     if (active_slots <= 0) return out;
 
     const int row_cap =
         effective_verify_row_cap(active_slots, max_verify_rows, has_offloaded_experts);
-    const int min_bucket_rows = models::pick_slot_bucket(active_slots, max_slots);
+    const int min_bucket_rows = nn::pick_slot_bucket(active_slots, max_slots);
     if (row_cap <= active_slots || min_bucket_rows > row_cap) return out;
 
     if (policy != nullptr) {
@@ -773,7 +773,7 @@ BatchWindowPlan plan_batch_window(std::span<const SlotDraftCandidate> slots, int
 
     out.total_rows = active_slots + selected_draft_rows;
     out.verify_bucket_rows =
-        models::pick_verify_bucket_rows(std::max(out.total_rows, min_bucket_rows));
+        nn::pick_verify_bucket_rows(std::max(out.total_rows, min_bucket_rows));
     out.use_spec = true;
     return out;
 }
@@ -1031,7 +1031,7 @@ int SpecGate::pick_draft_depth(int max_draft_tokens, bool max_tokens_explicit) c
 BatchSpecGate::BatchSpecGate(SpecGateConfig cfg) noexcept { configure(cfg); }
 
 std::size_t BatchSpecGate::slot_index(int32_t slot_id) noexcept {
-    return static_cast<std::size_t>(std::clamp(slot_id, 0, models::k_max_active_slots - 1));
+    return static_cast<std::size_t>(std::clamp(slot_id, 0, nn::k_max_active_slots - 1));
 }
 
 void BatchSpecGate::configure(SpecGateConfig cfg) noexcept {
@@ -1051,7 +1051,7 @@ void BatchSpecGate::reset_all() noexcept {
 }
 
 void BatchSpecGate::capture_lone_anchor(int32_t slot_id) noexcept {
-    if (slot_id < 0 || slot_id >= models::k_max_active_slots) return;
+    if (slot_id < 0 || slot_id >= nn::k_max_active_slots) return;
     const std::size_t idx = static_cast<std::size_t>(slot_id);
     if (slot_id == lone_slot_id_ && slot_req_ids_[idx] == lone_req_id_) {
         const double measured = slots_[idx].plain_tok_s();
@@ -1062,7 +1062,7 @@ void BatchSpecGate::capture_lone_anchor(int32_t slot_id) noexcept {
 }
 
 void BatchSpecGate::bind_slot(int32_t slot_id, uint64_t request_id) noexcept {
-    if (slot_id < 0 || slot_id >= models::k_max_active_slots) return;
+    if (slot_id < 0 || slot_id >= nn::k_max_active_slots) return;
     const std::size_t idx = static_cast<std::size_t>(slot_id);
     if (slot_req_ids_[idx] == request_id && request_id != 0) return;
     capture_lone_anchor(slot_id);
@@ -1072,7 +1072,7 @@ void BatchSpecGate::bind_slot(int32_t slot_id, uint64_t request_id) noexcept {
 }
 
 void BatchSpecGate::release_slot(int32_t slot_id) noexcept {
-    if (slot_id < 0 || slot_id >= models::k_max_active_slots) return;
+    if (slot_id < 0 || slot_id >= nn::k_max_active_slots) return;
     const std::size_t idx = static_cast<std::size_t>(slot_id);
     capture_lone_anchor(slot_id);
     if (slot_id == lone_slot_id_) lone_slot_id_ = -1;
@@ -1144,16 +1144,16 @@ std::span<const weights::QuantFormat> dflash2_formats(weights::QuantFormat prefe
 
 std::string format_auto_spec_summary(const AutoSpecInput& in, const AutoSpecPlan& plan) {
     const char* const mode_tag = plan.is_auto ? "auto" : "user";
-    if (in.drafter_kind == draft::Kind::none) {
+    if (in.drafter_kind == spec::Kind::none) {
         if (!in.off_reason.empty()) return "off (" + in.off_reason + ")";
         return {};
     }
-    if (in.drafter_kind == draft::Kind::suffix) {
+    if (in.drafter_kind == spec::Kind::suffix) {
         return std::string("Suffix (") + mode_tag + ")";
     }
     const bool is_dflash2 =
-        in.drafter_kind == draft::Kind::dflash2 ||
-        (in.drafter_kind == draft::Kind::hybrid && in.has_dflash2_checkpoint);
+        in.drafter_kind == spec::Kind::dflash2 ||
+        (in.drafter_kind == spec::Kind::hybrid && in.has_dflash2_checkpoint);
     if (is_dflash2) {
         const bool tree = (in.checkpoint_block_size >= 8 && plan.max_verify_nodes >= 8);
         std::string out = tree ? "Tree-DFlash2 (" : "DFlash2 (";
@@ -1163,22 +1163,22 @@ std::string format_auto_spec_summary(const AutoSpecInput& in, const AutoSpecPlan
         out.push_back(' ');
         out.append(mode_tag);
         out.push_back(')');
-        if (in.drafter_kind == draft::Kind::hybrid) out.append(" + Suffix");
+        if (in.drafter_kind == spec::Kind::hybrid) out.append(" + Suffix");
         return out;
     }
-    if (in.drafter_kind == draft::Kind::mtp ||
-        (in.drafter_kind == draft::Kind::hybrid && !in.has_dflash2_checkpoint)) {
-        std::string out = (in.drafter_kind == draft::Kind::hybrid) ? "Adaptive MTP-" : "MTP-";
+    if (in.drafter_kind == spec::Kind::mtp ||
+        (in.drafter_kind == spec::Kind::hybrid && !in.has_dflash2_checkpoint)) {
+        std::string out = (in.drafter_kind == spec::Kind::hybrid) ? "Adaptive MTP-" : "MTP-";
         out.append(std::to_string(std::max(1, plan.initial_mtp_depth)));
         out.append(" (");
         out.append(short_format_name(plan.drafter_format, true));
         out.append(" · ");
         out.append(mode_tag);
         out.push_back(')');
-        if (in.drafter_kind == draft::Kind::hybrid) out.append(" + Suffix");
+        if (in.drafter_kind == spec::Kind::hybrid) out.append(" + Suffix");
         return out;
     }
-    std::string out(draft::name_of(in.drafter_kind));
+    std::string out(spec::name_of(in.drafter_kind));
     out.append(" (");
     out.append(mode_tag);
     out.push_back(')');
@@ -1191,7 +1191,7 @@ AutoSpecPlan plan_auto_spec_budget(const AutoSpecInput& in) {
         !in.drafter_kind_explicit && !in.weight_format_explicit && !in.max_tokens_explicit;
     plan.drafter_format = in.drafter_format;
 
-    if (in.drafter_kind == draft::Kind::none) {
+    if (in.drafter_kind == spec::Kind::none) {
         plan.max_verify_nodes = 1;
         plan.initial_mtp_depth = 0;
         plan.summary_label = format_auto_spec_summary(in, plan);
@@ -1204,11 +1204,11 @@ AutoSpecPlan plan_auto_spec_budget(const AutoSpecInput& in) {
         std::clamp(in.model_max_mtp_depth > 0 ? in.model_max_mtp_depth : 3, 1, model_cap - 1);
 
     const bool is_dflash2 =
-        in.drafter_kind == draft::Kind::dflash2 ||
-        (in.drafter_kind == draft::Kind::hybrid && in.has_dflash2_checkpoint);
+        in.drafter_kind == spec::Kind::dflash2 ||
+        (in.drafter_kind == spec::Kind::hybrid && in.has_dflash2_checkpoint);
     const bool is_mtp =
-        in.drafter_kind == draft::Kind::mtp ||
-        (in.drafter_kind == draft::Kind::hybrid && !in.has_dflash2_checkpoint);
+        in.drafter_kind == spec::Kind::mtp ||
+        (in.drafter_kind == spec::Kind::hybrid && !in.has_dflash2_checkpoint);
 
     if (is_dflash2) {
         const int blk =

@@ -126,7 +126,7 @@ void test_startup_and_steady_floor_matrix() {
     host.is_wddm_host = true;
 
     mem::PlanRequest req{};
-    req.ctx = gpu::CtxLimit{gpu::CtxMode::fixed, 4096};
+    req.ctx = mem::CtxLimit{mem::CtxMode::fixed, 4096};
     req.kv_format = kv::Format::fp8;
     req.is_kv_format_explicit = true;
     req.kv_grow = true;
@@ -238,7 +238,7 @@ void test_orthogonal_host_pin_limit_and_tier_parity() {
         host.platform_pin_budget_bytes = tc.platform_budget;
 
         mem::PlanRequest req{};
-        req.ctx = gpu::CtxLimit{gpu::CtxMode::fixed, 4096};
+        req.ctx = mem::CtxLimit{mem::CtxMode::fixed, 4096};
         req.kv_format = kv::Format::fp8;
         req.is_kv_format_explicit = true;
         req.kv_grow = true;

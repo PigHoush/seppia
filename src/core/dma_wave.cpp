@@ -1,6 +1,6 @@
 #include "core/dma_wave.h"
 
-namespace seppia::dma {
+namespace seppia::core {
 
 void append_coalesced_plane_segments(PackPlan& plan, void* base_ptr, std::size_t page_stride_bytes,
                                      std::span<const int32_t> page_ids, int mapped_kv_pages,
@@ -8,11 +8,11 @@ void append_coalesced_plane_segments(PackPlan& plan, void* base_ptr, std::size_t
     if (page_ids.empty() || page_stride_bytes == 0) return;
     const std::size_t page_copy_bytes = copy_bytes > 0 ? copy_bytes : page_stride_bytes;
     if (base_ptr == nullptr) {
-        throw std::invalid_argument("dma::append_coalesced_plane_segments: null base_ptr");
+        throw std::invalid_argument("core::append_coalesced_plane_segments: null base_ptr");
     }
     if (page_copy_bytes > page_stride_bytes) {
         throw std::invalid_argument(
-            "dma::append_coalesced_plane_segments: copy_bytes exceeds page_stride_bytes");
+            "core::append_coalesced_plane_segments: copy_bytes exceeds page_stride_bytes");
     }
     auto* const base = static_cast<std::byte*>(base_ptr);
     const bool can_coalesce = (page_copy_bytes == page_stride_bytes);
@@ -20,7 +20,7 @@ void append_coalesced_plane_segments(PackPlan& plan, void* base_ptr, std::size_t
     while (idx < page_ids.size()) {
         const int32_t run_start = page_ids[idx];
         if (run_start < 0 || run_start >= mapped_kv_pages) {
-            throw std::out_of_range("dma::append_coalesced_plane_segments: page_id out of range");
+            throw std::out_of_range("core::append_coalesced_plane_segments: page_id out of range");
         }
         std::size_t run_len = 1;
         if (can_coalesce) {
@@ -28,7 +28,7 @@ void append_coalesced_plane_segments(PackPlan& plan, void* base_ptr, std::size_t
                 const int32_t next_pid = page_ids[idx + run_len];
                 if (next_pid < 0 || next_pid >= mapped_kv_pages) {
                     throw std::out_of_range(
-                        "dma::append_coalesced_plane_segments: page_id out of range");
+                        "core::append_coalesced_plane_segments: page_id out of range");
                 }
                 if (static_cast<int64_t>(next_pid) !=
                     static_cast<int64_t>(run_start) + static_cast<int64_t>(run_len)) {
@@ -87,4 +87,4 @@ Wave plan_wave(std::span<const Copy> ops, std::span<const CopyAttrs> attrs,
         });
 }
 
-}  // namespace seppia::dma
+}  // namespace seppia::core

@@ -223,28 +223,28 @@ void test_compress_rollback_and_tap_ring(GpuContext& ctx) {
 }
 
 void test_r6b_graph_key_source_mask() {
-    models::StepKey a{};
+    nn::StepKey a{};
     a.bucket_rows = 4;
     a.bucket_slots = 1;
     a.kv_format = static_cast<uint8_t>(kv::Format::fp8);
     a.flags = 1u;
     a.family_bits = 0x155u | (uint64_t{1} << 32u);
 
-    models::StepKey b = a;
+    nn::StepKey b = a;
     b.flags |= 2u;
     SEPPIA_TEST_CHECK(!(a == b));
 
-    models::StepKey c = a;
+    nn::StepKey c = a;
     c.family_bits = 0x154u | (uint64_t{1} << 32u);
     SEPPIA_TEST_CHECK(!(a == c));
 
-    models::StepGraphCache<int, 4> cache;
-    cache.entries.emplace_back().key = a;
-    cache.entries.emplace_back().key = b;
-    cache.entries.emplace_back().key = c;
-    SEPPIA_TEST_EQ(cache.find(a), &cache.entries[0]);
-    SEPPIA_TEST_EQ(cache.find(b), &cache.entries[1]);
-    SEPPIA_TEST_EQ(cache.find(c), &cache.entries[2]);
+    nn::StepGraphCache<int> cache(4);
+    cache.cache.entries.emplace_back().key = a;
+    cache.cache.entries.emplace_back().key = b;
+    cache.cache.entries.emplace_back().key = c;
+    SEPPIA_TEST_EQ(cache.find(a), &cache.cache.entries[0]);
+    SEPPIA_TEST_EQ(cache.find(b), &cache.cache.entries[1]);
+    SEPPIA_TEST_EQ(cache.find(c), &cache.cache.entries[2]);
 }
 
 }  // namespace

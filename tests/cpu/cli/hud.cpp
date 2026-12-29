@@ -2,7 +2,7 @@
 #include "cli/hud.h"
 #include "cli/sfumato_ui.h"
 #include "core/log.h"
-#include "seppia/draft.h"
+#include "seppia/spec.h"
 #include "test_support.h"
 
 #include <string>
@@ -43,7 +43,7 @@ cli::HudSnapshot make_state() {
     st.stats.max_ctx_tokens = 196608;
     st.stats.kv_format = kv::Format::seal2;
     st.stats.precision_name = "int8 / iq4_xs";
-    st.stats.drafter = draft::Kind::dflash2;
+    st.stats.drafter = spec::Kind::dflash2;
     st.stats.ready_s = 12.4;
     st.tel.gpu.util_pct = 62;
     st.tel.gpu.power_w = 287.0;
@@ -128,7 +128,7 @@ void test_plain_output_is_pure_ascii() {
     stats.max_ctx_tokens = 196608;
     stats.kv_format = kv::Format::seal2;
     stats.dense_summary = "int8 / iq4_xs";
-    stats.drafter = draft::Kind::dflash2;
+    stats.drafter = spec::Kind::dflash2;
     SEPPIA_TEST_CHECK(is_pure_ascii(cli::format_banner(stats, "http://127.0.0.1:8080", false)));
     SEPPIA_TEST_CHECK(is_pure_ascii(cli::format_hud(make_state(), false, 4)));
 }
@@ -167,7 +167,7 @@ void test_format_banner() {
     stats.max_ctx_tokens = 196608;
     stats.kv_format = kv::Format::seal2;
     stats.dense_summary = "int8 / iq4_xs";
-    stats.drafter = draft::Kind::dflash2;
+    stats.drafter = spec::Kind::dflash2;
     stats.ready_s = 2.6;
 
     const std::string col = cli::format_banner(stats, "http://127.0.0.1:8080", true);

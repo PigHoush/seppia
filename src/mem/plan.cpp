@@ -23,9 +23,9 @@ namespace seppia::mem {
 
 namespace {
 
-using gpu::CtxLimit;
-using gpu::CtxMode;
-using gpu::DenseRepackMode;
+using mem::CtxLimit;
+using mem::CtxMode;
+using mem::DenseRepackMode;
 using gpu::KvResidentMode;
 using gpu::VisionMode;
 using gpu::VisionPreference;
@@ -625,10 +625,11 @@ ExpertPlacement place_experts(const Snapshot& snapshot, std::span<const DeviceSn
             };
             if (ram_need_bytes(layer_plan.ram_slots) > available_pin_bytes && placement.uses_tier) {
                 const Interval span{0, layer.experts, true};
+                const auto fits_ram = [&](int count) {
+                    return ram_need_bytes(count) <= available_pin_bytes;
+                };
                 layer_plan.ram_slots =
-                    largest_fitting({&span, 1}, [&](int count) {
-                        return ram_need_bytes(count) <= available_pin_bytes;
-                    }).value_or(0);
+                    largest_fitting({&span, 1}, fits_ram).value_or(0);
                 layer_plan.nvme_slots = layer.experts - layer_plan.ram_slots;
             }
             const std::size_t pin_charge_bytes = ram_need_bytes(layer_plan.ram_slots);
@@ -804,9 +805,10 @@ PoolConfig fit_pool_config(const PoolLimits& limits, const MemoryPlan& plan,
             return next;
         };
         const Interval span{pool.*field + 1, cap, true};
-        const auto best = largest_fitting({&span, 1}, [&](int count) {
+        const auto fits_cand = [&](int count) {
             return accepts(build_candidate(count));
-        });
+        };
+        const auto best = largest_fitting({&span, 1}, fits_cand);
         if (best) pool = build_candidate(*best);
     };
 
@@ -856,9 +858,10 @@ PoolConfig fit_pool_config(const PoolLimits& limits, const MemoryPlan& plan,
                 return next;
             };
             const Interval span{pool.max_slots + 1, draft_paired_slots, true};
-            const auto best = largest_fitting({&span, 1}, [&](int count) {
+            const auto fits_paired = [&](int count) {
                 return accepts(build_paired(count));
-            });
+            };
+            const auto best = largest_fitting({&span, 1}, fits_paired);
             if (best) pool = build_paired(*best);
         }
         maximize(&PoolConfig::max_slots, target_slots);
@@ -871,7 +874,7 @@ PoolConfig fit_pool_config(const PoolLimits& limits, const MemoryPlan& plan,
 }
 
 struct PolicyVariant {
-    const draft::Placement* drafter = nullptr;
+    const spec::Placement* drafter = nullptr;
     VisionMode vision = VisionMode::off;
     PleIoPreference ple_io = PleIoPreference::auto_pick;
     bool is_embed_host = false;
@@ -987,7 +990,7 @@ struct PlannerState {
                             PoolConfig* chosen_pool_out = nullptr, int resident_pages = 0) {
         const DeviceSnapshot& primary_device = devices.front();
         const Resource primary_resource = observed.limits.front().resource;
-        const draft::Placement* draft = policy.drafter;
+        const spec::Placement* draft = policy.drafter;
 
         MemoryPlan plan;
         plan.fitted_ctx_tokens = ctx_tokens;
@@ -1578,13 +1581,14 @@ struct PlannerState {
         if (extra_slots > 0) {
             if (spec.is_coupled_hybrid) {
                 const Interval prefix_range{0, extra_slots, false};
+                const auto fits_prefix = [&](int prefix) {
+                    return evaluate_candidate(spec.variant, spec.placement, build_inv(prefix),
+                                              spec.format, spec.format_rank, *fitted_ctx,
+                                              prefix, true, false, true, nullptr, nullptr,
+                                              spec.probe_res_pages);
+                };
                 const auto winning_prefix =
-                    largest_fitting({&prefix_range, 1}, [&](int prefix) {
-                        return evaluate_candidate(spec.variant, spec.placement, build_inv(prefix),
-                                                  spec.format, spec.format_rank, *fitted_ctx,
-                                                  prefix, true, false, true, nullptr, nullptr,
-                                                  spec.probe_res_pages);
-                    });
+                    largest_fitting({&prefix_range, 1}, fits_prefix);
                 if (!winning_prefix) return;
                 chosen_prefix = *winning_prefix;
             } else {
@@ -1595,13 +1599,14 @@ struct PlannerState {
                 }
                 has_protected_pool = true;
                 const Interval prefix_range{1, extra_slots, true};
+                const auto fits_prefix = [&](int prefix) {
+                    return evaluate_candidate(spec.variant, spec.placement, build_inv(prefix),
+                                              spec.format, spec.format_rank, *fitted_ctx,
+                                              prefix, false, false, true, &protected_pool,
+                                              nullptr, spec.probe_res_pages);
+                };
                 const auto winning_prefix =
-                    largest_fitting({&prefix_range, 1}, [&](int prefix) {
-                        return evaluate_candidate(spec.variant, spec.placement, build_inv(prefix),
-                                                  spec.format, spec.format_rank, *fitted_ctx,
-                                                  prefix, false, false, true, &protected_pool,
-                                                  nullptr, spec.probe_res_pages);
-                    });
+                    largest_fitting({&prefix_range, 1}, fits_prefix);
                 chosen_prefix = winning_prefix.value_or(0);
             }
         }
@@ -1611,13 +1616,14 @@ struct PlannerState {
         if (is_resident && request.kv_resident_mode == KvResidentMode::auto_pick &&
             fitted_pages - 1 > spec.probe_res_pages) {
             const Interval win_range{spec.probe_res_pages, fitted_pages - 1, true};
-            const auto fitted_win = largest_fitting({&win_range, 1}, [&](int cand_pages) {
+            const auto fits_win = [&](int cand_pages) {
                 return evaluate_candidate(spec.variant, spec.placement, chosen_inv, spec.format,
                                           spec.format_rank, *fitted_ctx, chosen_prefix, false,
                                           false, true,
                                           has_protected_pool ? &protected_pool : nullptr, nullptr,
                                           cand_pages);
-            });
+            };
+            const auto fitted_win = largest_fitting({&win_range, 1}, fits_win);
             if (fitted_win) chosen_res_pages = *fitted_win;
         }
 
@@ -1916,9 +1922,9 @@ struct PlannerState {
                 ple_modes.insert(ple_modes.begin(), PleIoPreference::ram);
             }
         }
-        std::vector<const draft::Placement*> drafter_choices;
+        std::vector<const spec::Placement*> drafter_choices;
         if (request.has_drafter) {
-            for (const draft::Placement& draft : footprint.drafter.choices) {
+            for (const spec::Placement& draft : footprint.drafter.choices) {
                 if (draft.device_bytes == 0 || draft.load_peak_bytes < draft.device_bytes ||
                     draft.max_neural_slots < 0) {
                     best.reject_reason = "invalid drafter placement";
@@ -1952,7 +1958,7 @@ struct PlannerState {
             const bool has_resident_vision = vision_modes.front() == VisionMode::resident;
             const bool has_enabled_vision = vision_modes.front() != VisionMode::off;
             std::vector<weights::QuantFormat> drafter_formats;
-            for (const draft::Placement* draft : drafter_choices) {
+            for (const spec::Placement* draft : drafter_choices) {
                 if (draft == nullptr) continue;
                 if (std::ranges::find(drafter_formats, draft->format) == drafter_formats.end()) {
                     drafter_formats.push_back(draft->format);
@@ -1964,7 +1970,7 @@ struct PlannerState {
             const std::size_t profile_order_stride =
                 mul(has_enabled_vision ? std::size_t{2} : std::size_t{1}, drafter_profile_stride);
             const auto eval_policy = [&](bool repack, bool embed_host, PleIoPreference ple_mode,
-                                         const draft::Placement* draft, VisionMode vision_mode,
+                                         const spec::Placement* draft, VisionMode vision_mode,
                                          std::size_t profile_order, std::size_t working_set_order,
                                          std::size_t vision_order, std::size_t& upgrade_idx) {
                 const PolicyVariant policy{draft,
@@ -2002,7 +2008,7 @@ struct PlannerState {
                 const std::size_t vision_ws_order =
                     (vision_mode == VisionMode::dynamic && has_resident_vision) ? 1u : 0u;
                 std::vector<std::size_t> format_ws_counts(drafter_profile_stride, 0);
-                for (const draft::Placement* draft : drafter_choices) {
+                for (const spec::Placement* draft : drafter_choices) {
                     std::size_t drafter_fmt_rank = 0;
                     std::size_t host_cb_order = 0;
                     if (draft != nullptr) {
@@ -2369,7 +2375,7 @@ std::size_t elastic_fill_headroom_bytes(
 }
 
 PoolConfig pick_pool(const PoolLimits& limits, const MemoryPlan& plan, int prefill_chunk_tokens,
-                     const std::function<bool(const PoolConfig&)>& accepts, bool prepare_only) {
+                     FunctionRef<bool(const PoolConfig&)> accepts, bool prepare_only) {
     const int page_tokens = plan.kv_layout.page_tokens > 0 ? plan.kv_layout.page_tokens : 16;
     const int existing_tail = std::max(0, plan.pool.checkpoint_tail_pages);
     const int base_pages =

@@ -35,8 +35,8 @@ constexpr uint32_t k_qwen35_state_magic = 0x51573335u;
 constexpr uint32_t k_qwen35_state_schema_version = 1u;
 constexpr std::size_t k_qwen35_slot_meta_words = 4u;
 
-int try_resolve_phys_slot(const models::KvSlots& slots, SlotRef ref) noexcept {
-    if (ref.kind == SlotKind::active) {
+int try_resolve_phys_slot(const models::KvSlots& slots, nn::SlotRef ref) noexcept {
+    if (ref.kind == nn::SlotKind::active) {
         return (ref.id >= 0 && ref.id < slots.max_slots) ? ref.id : -1;
     }
     if (ref.id < 0 || ref.id >= slots.checkpoint_slots) return -1;
@@ -87,38 +87,38 @@ std::size_t Model::kv_page_bytes_total() const noexcept {
 
 std::size_t Model::measure_slot_state_bytes() const noexcept {
     return estimate_slot_state_bytes(model_, kv_.format, slots_.max_pages_per_slot) +
-           models::Sampler::per_slot_state_bytes(model_.vocab_size);
+           nn::SlotSampler::per_slot_state_bytes(model_.vocab_size);
 }
 
 std::size_t Model::measure_spec_verify_row_bytes() const noexcept {
     return estimate_spec_verify_row_bytes(model_, kv_.format, num_taps_) +
-           models::Sampler::per_verify_row_bytes(model_.vocab_size);
+           nn::SlotSampler::per_verify_row_bytes(model_.vocab_size);
 }
 
-BatchSpec Model::batch_spec() const noexcept {
-    BatchSpec s{};
+nn::BatchSpec Model::batch_spec() const noexcept {
+    nn::BatchSpec s{};
     const bool has_rec = num_gdn_ > 0 || kv::is_sealed(kv_.format);
-    s.branch_mode = has_rec ? BranchMode::checkpointed : BranchMode::any_page;
+    s.branch_mode = has_rec ? nn::BranchMode::checkpointed : nn::BranchMode::any_page;
     s.page_tokens = kernels::attn::k_kv_page_tokens;
     s.min_prefix_align_tokens = kernels::attn::k_kv_page_tokens;
-    s.max_slots = batch_pool_initialized_ ? slots_.max_slots : k_max_active_slots;
+    s.max_slots = batch_pool_initialized_ ? slots_.max_slots : nn::k_max_active_slots;
     s.recommended_max_slots = 32;
     s.max_kv_pages = kv_.max_pages;
     s.mapped_kv_pages = kv_.mapped_pages;
     s.checkpoint_slots = batch_pool_initialized_ ? slots_.checkpoint_slots
-                                                 : (has_rec ? k_max_checkpoint_slots : 0);
+                                                 : (has_rec ? nn::k_max_checkpoint_slots : 0);
     s.kv_page_bytes = kv_page_bytes_total();
     s.slot_state_bytes = measure_slot_state_bytes();
-    const std::size_t sampler_b = models::Sampler::per_slot_state_bytes(model_.vocab_size);
+    const std::size_t sampler_b = nn::SlotSampler::per_slot_state_bytes(model_.vocab_size);
     const std::size_t bt_b =
         static_cast<std::size_t>(std::max(1, slots_.max_pages_per_slot)) * sizeof(int32_t);
     s.checkpoint_bytes =
         s.slot_state_bytes > (sampler_b + bt_b) ? (s.slot_state_bytes - sampler_b - bt_b) : 0;
     s.max_neural_spec_slots =
         (drafter_ != nullptr) ? std::min(s.max_slots, drafter_->slot_caps().max_neural_slots) : 0;
-    s.max_suffix_spec_slots = k_max_active_slots;
+    s.max_suffix_spec_slots = nn::k_max_active_slots;
     s.max_spec_verify_rows =
-        batch_pool_initialized_ ? fitted_spec_verify_rows_ : k_max_spec_verify_rows;
+        batch_pool_initialized_ ? fitted_spec_verify_rows_ : nn::k_max_spec_verify_rows;
     if (weights_ != nullptr && weights_->spill_moe != nullptr) {
         s.max_neural_spec_slots = std::min(s.max_neural_spec_slots, s.max_slots);
     }
@@ -369,8 +369,8 @@ void Model::reset_gdn_slot(int32_t slot_id, Stream stream) {
     }
 }
 
-void Model::init_batch_pool(const PoolConfig& cfg) {
-    SEPPIA_CHECK(cfg.max_slots >= 1 && cfg.max_slots <= k_max_active_slots,
+void Model::init_batch_pool(const mem::PoolConfig& cfg) {
+    SEPPIA_CHECK(cfg.max_slots >= 1 && cfg.max_slots <= nn::k_max_active_slots,
                  "qwen35::init_batch_pool: max_slots out of range");
     SEPPIA_CHECK(cfg.reserved_kv_pages >= 1,
                  "qwen35::init_batch_pool: reserved_kv_pages must be >= 1");
@@ -384,12 +384,12 @@ void Model::init_batch_pool(const PoolConfig& cfg) {
                                 "qwen35: pruned unembed skipped (VRAM headroom)");
 
     const int page_tokens = kernels::attn::k_kv_page_tokens;
-    const ElasticCtxBounds bounds = resolve_elastic_ctx_bounds(cfg, page_tokens);
+    const nn::ElasticCtxBounds bounds = nn::resolve_elastic_ctx_bounds(cfg, page_tokens);
     const int reserved_pages = bounds.reserved_kv_pages;
     const int initial_pages = bounds.initial_kv_pages;
     const int max_ctx = bounds.reserved_ctx_tokens;
 
-    const int checkpoint_slots = std::clamp(cfg.checkpoint_slots, 0, k_max_checkpoint_slots);
+    const int checkpoint_slots = std::clamp(cfg.checkpoint_slots, 0, nn::k_max_checkpoint_slots);
     total_slots_ = cfg.max_slots + checkpoint_slots;
     kv_vmm_ = cfg_.kv_grow && cuda::vmm_supported();
 
@@ -616,9 +616,9 @@ void Model::init_batch_pool(const PoolConfig& cfg) {
     }
 
     const std::size_t sp_trees_b = math::align_up(
-        static_cast<std::size_t>(k_max_active_slots) * sizeof(kernels::TreeSpec), k_align);
+        static_cast<std::size_t>(nn::k_max_active_slots) * sizeof(kernels::TreeSpec), k_align);
     const std::size_t sp_page_upd_b =
-        math::align_up(static_cast<std::size_t>(k_max_active_slots) * sizeof(int32_t), k_align);
+        math::align_up(static_cast<std::size_t>(nn::k_max_active_slots) * sizeof(int32_t), k_align);
     const std::size_t spec_io_bytes = sp_trees_b + sp_page_upd_b;
     if (auto sp = cuda::try_pin(spec_io_bytes)) {
         spec_io_pinned_ = std::move(*sp);
@@ -725,7 +725,7 @@ void Model::set_slot_modifiers(int32_t slot_id, const Sampling& sampling,
     models::set_slot_modifiers(sampler_, slot_id, sampling, history_tokens, stream_.get());
 }
 
-void Model::copy_slot(SlotRef dst, SlotRef src) {
+void Model::copy_slot(nn::SlotRef dst, nn::SlotRef src) {
     SEPPIA_CHECK(batch_pool_initialized_, "qwen35::copy_slot: pool not initialized");
     const int d_phys = slots_.resolve_phys_slot(dst);
     const int s_phys = slots_.resolve_phys_slot(src);
@@ -737,7 +737,7 @@ void Model::copy_slot(SlotRef dst, SlotRef src) {
     const std::size_t conv_b = gdn_conv_elems(model_) * sizeof(float);
     const std::size_t rec_b = gdn_rec_elems(model_) * sizeof(float);
 
-    std::vector<dma::Copy> ops;
+    std::vector<core::Copy> ops;
     ops.reserve(static_cast<std::size_t>(num_gdn_) * 3u);
     for (int g = 0; g < num_gdn_; ++g) {
         const auto gi = static_cast<std::size_t>(g);
@@ -746,18 +746,18 @@ void Model::copy_slot(SlotRef dst, SlotRef src) {
         for (int b = 0; b < 2; ++b) {
             float* dc = gdn_conv_[static_cast<std::size_t>(b)][gi] +
                         static_cast<std::size_t>(d_phys) * gdn_conv_slot_stride_elems_;
-            ops.push_back(dma::Copy{dc, sc, conv_b});
+            ops.push_back(core::Copy{dc, sc, conv_b});
         }
         const float* sr =
             gdn_rec_[gi] + static_cast<std::size_t>(s_phys) * gdn_rec_slot_stride_elems_;
         float* dr = gdn_rec_[gi] + static_cast<std::size_t>(d_phys) * gdn_rec_slot_stride_elems_;
-        ops.push_back(dma::Copy{dr, sr, rec_b});
+        ops.push_back(core::Copy{dr, sr, rec_b});
     }
     if (!ops.empty()) dma_batch_.copy_async(ops, stream);
     kv_.copy_seal_slot(d_phys, s_phys, stream);
     rope_pos_delta_[static_cast<std::size_t>(d_phys)] =
         rope_pos_delta_[static_cast<std::size_t>(s_phys)];
-    if (dst.kind == SlotKind::active && src.kind == SlotKind::active) {
+    if (dst.kind == nn::SlotKind::active && src.kind == nn::SlotKind::active) {
         slots_.copy_slot_meta(dst.id, src.id);
         sampler_.copy_slot(dst.id, src.id, stream);
     }
@@ -768,12 +768,12 @@ void Model::copy_kv_pages(std::span<const int32_t> dst_pages, std::span<const in
     kv_.copy_kv_pages(dst_pages, src_pages, stream_.get());
 }
 
-void Model::prepare_transfer(Stream stream, std::optional<SlotRef>) {
+void Model::prepare_transfer(Stream stream, std::optional<nn::SlotRef>) {
     flush_pending_gdn_if_needed(stream);
 }
 
 bool Model::describe_state_bundle(std::span<const int32_t> page_ids,
-                                  std::optional<SlotRef> state_slot,
+                                  std::optional<nn::SlotRef> state_slot,
                                   StateBundle& out_bundle) const {
     out_bundle = StateBundle{};
     SEPPIA_CHECK(batch_pool_initialized_, "qwen35::describe_state_bundle: pool not initialized");
@@ -815,18 +815,18 @@ bool Model::describe_state_bundle(std::span<const int32_t> page_ids,
     return !out_bundle.empty();
 }
 
-void Model::finalize_unpack(Stream stream, std::optional<SlotRef> state_slot) {
+void Model::finalize_unpack(Stream stream, std::optional<nn::SlotRef> state_slot) {
     if (!state_slot.has_value() || num_gdn_ <= 0) return;
     const int phys = slots_.resolve_phys_slot(*state_slot);
     const auto src_bank = static_cast<std::size_t>(pending_gdn_.cur_bank() & 1);
     const auto dst_bank = src_bank ^ 1u;
     const std::size_t conv_b = gdn_conv_elems(model_) * sizeof(float);
     const std::size_t slot_off = static_cast<std::size_t>(phys) * gdn_conv_slot_stride_elems_;
-    std::vector<dma::Copy> ops;
+    std::vector<core::Copy> ops;
     ops.reserve(static_cast<std::size_t>(num_gdn_));
     for (int g = 0; g < num_gdn_; ++g) {
         const auto gi = static_cast<std::size_t>(g);
-        ops.push_back(dma::Copy{
+        ops.push_back(core::Copy{
             gdn_conv_[dst_bank][gi] + slot_off,
             gdn_conv_[src_bank][gi] + slot_off,
             conv_b,
@@ -835,7 +835,7 @@ void Model::finalize_unpack(Stream stream, std::optional<SlotRef> state_slot) {
     dma_batch_.copy_async(ops, stream);
 }
 
-bool Model::apply_slot_metadata(SlotRef state_slot, std::span<const int32_t> metadata) {
+bool Model::apply_slot_metadata(nn::SlotRef state_slot, std::span<const int32_t> metadata) {
     if (!batch_pool_initialized_) return false;
     const int phys = try_resolve_phys_slot(slots_, state_slot);
     if (phys < 0) return false;

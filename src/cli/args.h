@@ -5,7 +5,6 @@
 #include "text/grammar.h"
 
 #include <cstdint>
-#include <functional>
 #include <memory>
 #include <optional>
 #include <span>
@@ -32,7 +31,7 @@ struct HelpRequested : std::exception {
 class ArgParser {
   public:
     using Target = std::variant<bool*, std::string*, std::vector<std::string>*, int*, double*>;
-    using Accepts = std::function<bool(std::string_view)>;
+    using Accepts = bool (*)(std::string_view);
 
     enum class ValueKind : uint8_t {
         flag = 0,

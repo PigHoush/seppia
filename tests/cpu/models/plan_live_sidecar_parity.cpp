@@ -1,4 +1,4 @@
-#include "cli/plan_run.h"
+#include "cli/plan_format.h"
 #include "weights/io/checkpoint.h"
 #include "weights/io/gguf.h"
 #include "weights/io/pack_v3.h"
@@ -32,11 +32,12 @@ namespace {
 
 namespace fs = std::filesystem;
 using namespace seppia;
+using namespace seppia::engine;
 
 constexpr uint32_t k_ggml_bf16 = 30u;
 
-cli::PlanHardware make_hw_24g() {
-    return cli::PlanHardware{{test_fixtures::make_gpu_by_vram(24)}, test_fixtures::make_host(),
+engine::PlanHardware make_hw_24g() {
+    return engine::PlanHardware{{test_fixtures::make_gpu_by_vram(24)}, test_fixtures::make_host(),
                              true};
 }
 
@@ -203,8 +204,7 @@ void test_inkling2_dspark_auto_degrade_and_sidecar_parity() {
         opts.model_path = model_gguf;
         std::ostringstream out;
         std::ostringstream err;
-        const int rc = cli::run_plan_options(
-            opts, true, [](const Options&) { return make_hw_24g(); }, out, err);
+        const int rc = cli::run_plan_options(opts, true, make_hw_24g(), out, err);
         SEPPIA_TEST_EQ(rc, 0);
         const auto j = nlohmann::json::parse(out.str());
         SEPPIA_TEST_EQ(j.at("spec").at("kind").get<std::string>(), std::string("none"));
@@ -229,7 +229,7 @@ void test_inkling2_dspark_auto_degrade_and_sidecar_parity() {
 
     const models::Family* fam = models::find_family(models::ArchFamily::inkling2);
     SEPPIA_TEST_CHECK(fam != nullptr && fam->drafter_for_path != nullptr);
-    SEPPIA_TEST_CHECK(fam->drafter_for_path(dspark_path) == draft::Kind::dspark);
+    SEPPIA_TEST_CHECK(fam->drafter_for_path(dspark_path) == spec::Kind::dspark);
     const auto sidecar = models::discover_sidecar_drafter(models::ArchFamily::inkling2, model_gguf);
     SEPPIA_TEST_CHECK(sidecar.has_value() && *sidecar == dspark_path);
 
@@ -238,8 +238,7 @@ void test_inkling2_dspark_auto_degrade_and_sidecar_parity() {
         opts.model_path = model_gguf;
         std::ostringstream out;
         std::ostringstream err;
-        const int rc = cli::run_plan_options(
-            opts, true, [](const Options&) { return make_hw_24g(); }, out, err);
+        const int rc = cli::run_plan_options(opts, true, make_hw_24g(), out, err);
         SEPPIA_TEST_EQ(rc, 0);
         const auto j = nlohmann::json::parse(out.str());
         SEPPIA_TEST_CHECK(j.at("spec").at("kind").get<std::string>() != std::string("none"));
@@ -303,8 +302,8 @@ void check_deepseek_sidecar(const fs::path& model, const models::DetectedModel& 
         Options opts{};
         opts.model_path = model;
         opts.overrides.vision_preference = gpu::VisionPreference::off;
-        opts.overrides.ctx = gpu::CtxLimit{gpu::CtxMode::fixed, 1024};
-        opts.overrides.drafter = draft::Kind::dspark;
+        opts.overrides.ctx = mem::CtxLimit{mem::CtxMode::fixed, 1024};
+        opts.overrides.drafter = spec::Kind::dspark;
         opts.drafter.weights_path = path;
         for (const bool declared : {false, true}) {
             auto target = detected;
@@ -313,9 +312,9 @@ void check_deepseek_sidecar(const fs::path& model, const models::DetectedModel& 
             if (mask == 3u) {
                 const auto plan = select();
                 SEPPIA_TEST_CHECK(plan.plan.is_feasible && plan.has_drafter());
-                SEPPIA_TEST_EQ(plan.resolved.profile.drafter, draft::Kind::dspark);
+                SEPPIA_TEST_EQ(plan.resolved.profile.drafter, spec::Kind::dspark);
                 SEPPIA_TEST_EQ(plan_runtime_config(plan, false).drafter_path.value(), path);
-                SEPPIA_TEST_EQ(validate_runtime_drafter(plan, false, true).kind, draft::Kind::dspark);
+                SEPPIA_TEST_EQ(validate_runtime_drafter(plan, false, true).kind, spec::Kind::dspark);
             } else {
                 SEPPIA_TEST_THROWS((void)select(), std::invalid_argument);
             }
@@ -403,7 +402,7 @@ void test_deepseek_probe_gguf_vision_ple_override_and_embed_host_ssot() {
     const auto hw = make_hw_24g();
     mem::PlanRequest req{};
     req.kv_format = kv::Format::fp8;
-    req.ctx = gpu::CtxLimit{gpu::CtxMode::fixed, 4096};
+    req.ctx = mem::CtxLimit{mem::CtxMode::fixed, 4096};
     req.vram_budget_bytes = std::size_t{16} << 30;
     const mem::MemoryPlan plan = mem::plan(hw.devices, hw.host, tight_fp, req);
     SEPPIA_TEST_CHECK(!plan.is_embed_host);
@@ -451,7 +450,7 @@ void test_deepseek_probe_gguf_vision_ple_override_and_embed_host_ssot() {
 }
 
 void test_native_source_requirements() {
-    using draft::Kind;
+    using spec::Kind;
     test::TempDir tmp("native_sources");
     const std::array<float, 4> weights{1, 2, 3, 4};
     const auto check = [&](auto identify, Kind expected, bool gguf,

@@ -192,10 +192,9 @@ struct ParsedPair {
 ParsedPair parse_both_modes(const ChatFormat& fmt, std::span<const int32_t> ids,
                             std::span<const int32_t> prefill_ids = {},
                             StreamOptions base_opts = {}) {
-    int acc_counter = 0;
     StreamOptions acc_opts = base_opts;
     acc_opts.accumulate = true;
-    acc_opts.next_call_id = [&acc_counter] { return "call_" + std::to_string(acc_counter++); };
+    acc_opts.call_id = CallIdGen{.mode = CallIdGen::Mode::sequence};
     StreamParser p_acc = fmt.parser(prefill_ids, std::move(acc_opts));
     std::vector<Delta> acc_deltas;
     for (const int32_t id : ids) {
@@ -204,10 +203,9 @@ ParsedPair parse_both_modes(const ChatFormat& fmt, std::span<const int32_t> ids,
     }
     p_acc.finish(acc_deltas);
 
-    int str_counter = 0;
     StreamOptions str_opts = std::move(base_opts);
     str_opts.accumulate = false;
-    str_opts.next_call_id = [&str_counter] { return "call_" + std::to_string(str_counter++); };
+    str_opts.call_id = CallIdGen{.mode = CallIdGen::Mode::sequence};
     StreamParser p_str = fmt.parser(prefill_ids, std::move(str_opts));
     std::vector<Delta> str_deltas;
     for (const int32_t id : ids) {
@@ -2429,10 +2427,9 @@ void test_exhaustive_combinatorial_delimiter_fuzzer() {
     const auto verify_stream_bounds = [](const ChatFormat& fmt, std::span<const int32_t> ids,
                                          std::span<const int32_t> prefill,
                                          const StreamOptions& opts) -> Completion {
-        int acc_counter = 0;
         StreamOptions acc_opts = opts;
         acc_opts.accumulate = true;
-        acc_opts.next_call_id = [&acc_counter] { return "call_" + std::to_string(acc_counter++); };
+        acc_opts.call_id = CallIdGen{.mode = CallIdGen::Mode::sequence};
         StreamParser p_acc = fmt.parser(prefill, std::move(acc_opts));
         std::vector<Delta> acc_deltas;
         for (const int32_t id : ids) {
@@ -2443,10 +2440,9 @@ void test_exhaustive_combinatorial_delimiter_fuzzer() {
         p_acc.finish(acc_deltas);
         SEPPIA_TEST_EQ(p_acc.pending_tag_bytes(), std::size_t{0});
 
-        int str_counter = 0;
         StreamOptions str_opts = opts;
         str_opts.accumulate = false;
-        str_opts.next_call_id = [&str_counter] { return "call_" + std::to_string(str_counter++); };
+        str_opts.call_id = CallIdGen{.mode = CallIdGen::Mode::sequence};
         StreamParser p_str = fmt.parser(prefill, std::move(str_opts));
         std::vector<Delta> str_deltas;
         for (const int32_t id : ids) {

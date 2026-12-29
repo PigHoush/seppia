@@ -1,9 +1,7 @@
 #pragma once
 
-#include "seppia/draft.h"
 #include "seppia/gpu_facts.h"
 #include "seppia/kv.h"
-#include "seppia/model_config.h"
 #include "seppia/types.h"
 #include "seppia/weights.h"
 
@@ -19,34 +17,14 @@
 
 namespace seppia::gpu {
 
-enum class Support : uint8_t {
-    tested,
-    untested,
-};
-
-enum class Preset : uint8_t {
-    auto_pick,
-    rtx_3090,
-    rtx_4090,
-    rtx_5090,
-    none,
-};
-
-inline constexpr auto k_preset_names = std::to_array<std::pair<std::string_view, Preset>>({
-    {"auto", Preset::auto_pick},
-    {"3090", Preset::rtx_3090},
-    {"4090", Preset::rtx_4090},
-    {"5090", Preset::rtx_5090},
-    {"none", Preset::none},
-});
-static_assert(k_preset_names.size() == static_cast<std::size_t>(Preset::none) + 1);
-
 inline constexpr auto k_vision_mode_names =
     std::to_array<std::pair<std::string_view, VisionMode>>({
         {"off", VisionMode::off},
         {"resident", VisionMode::resident},
         {"dynamic", VisionMode::dynamic},
     });
+static_assert(k_vision_mode_names.size() == 3);
+static_assert(static_cast<std::size_t>(VisionMode::dynamic) + 1 == k_vision_mode_names.size());
 
 inline constexpr auto k_vision_preference_names =
     std::to_array<std::pair<std::string_view, VisionPreference>>({
@@ -56,101 +34,76 @@ inline constexpr auto k_vision_preference_names =
         {"dynamic", VisionPreference::dynamic},
         {"off", VisionPreference::off},
     });
+static_assert(k_vision_preference_names.size() == 5);
+static_assert(static_cast<std::size_t>(VisionPreference::off) + 1 ==
+              k_vision_preference_names.size());
 
-enum class CtxMode : uint8_t {
-    fixed,
-    auto_fit,
-    auto_uncapped,
-};
-
-struct CtxLimit {
-    CtxMode mode = CtxMode::fixed;
-    int tokens = 65536;
-
-    static constexpr CtxLimit auto_uncapped() noexcept {
-        return CtxLimit{CtxMode::auto_uncapped, 0};
-    }
-
-    constexpr bool is_uncapped_auto() const noexcept {
-        return mode == CtxMode::auto_uncapped;
-    }
-
-    constexpr bool is_auto() const noexcept {
-        return mode == CtxMode::auto_fit || mode == CtxMode::auto_uncapped;
-    }
-
-    constexpr bool operator==(const CtxLimit&) const noexcept = default;
-};
-
-struct PathOverrides {
-    std::optional<AttnPath> attn;
-    std::optional<DenseM1Path> dense_m1;
-    std::optional<DenseMmaPath> dense_mma;
-    std::optional<MoeDownPath> moe_down;
-    std::optional<MoeMmaPath> moe_mma;
-    std::optional<PrefillGemmPath> prefill_gemm;
-    std::optional<SlidingPrefillPath> sliding_prefill;
-    std::optional<GatesRouterPath> gates_router;
-    std::optional<bool> l2_evict_first;
-    std::optional<bool> pdl;
-};
-
-struct Precision {
-    weights::QuantFormat dense = weights::QuantFormat::bf16;
-    weights::QuantFormat w13_expert = weights::QuantFormat::nvfp4;
-    weights::QuantFormat w2_expert = weights::QuantFormat::nvfp4;
-    kv::Format kv = kv::Format::int8;
-    std::optional<weights::QuantFormat> vision;
-    weights::Exl3DenseMode exl3_dense = weights::Exl3DenseMode::native;
-    std::optional<weights::QuantFormat> draft;
-    Paths paths{};
-
-    constexpr bool operator==(const Precision&) const noexcept = default;
-};
-
-enum class DenseRepackMode : uint8_t {
-    auto_pick = 0,
-    native = 1,
-    fp8 = 2,
-};
-
-struct Overrides {
-    std::optional<weights::QuantFormat> dense;
-    DenseRepackMode dense_repack = DenseRepackMode::auto_pick;
-    std::optional<weights::QuantFormat> draft;
-    std::optional<kv::Format> kv;
-    std::optional<weights::QuantFormat> vision;
-    std::optional<weights::Exl3DenseMode> exl3_dense;
-    std::optional<CtxLimit> ctx;
-    std::optional<int> prefill_chunk_tokens;
-    std::optional<draft::Kind> drafter;
-    std::optional<bool> is_embed_host;
-    VisionPreference vision_preference = VisionPreference::auto_pick;
-    PathOverrides paths{};
-};
-
-struct Profile {
-    Support support = Support::untested;
-    Precision precision{};
-    CtxLimit ctx{};
-    int prefill_chunk_tokens = 2048;
-    draft::Kind drafter = draft::Kind::none;
-    bool is_embed_host = false;
-    VisionMode vision_mode = VisionMode::resident;
-};
-
-#if defined(SEPPIA_HAS_CUDA)
 Facts read(int device_index = 0);
 std::vector<std::string> device_pci_bus_ids();
-#endif
 
-bool is_supported(kv::Format fmt, const Facts& facts) noexcept;
-bool is_supported(weights::QuantFormat fmt, weights::Role role, const Facts& facts) noexcept;
-bool is_supported(const Paths& paths, const Facts& facts) noexcept;
+constexpr bool supports_l2_persist(const Facts& facts) noexcept {
+    constexpr std::size_t k_min_l2_persist_cache_bytes = std::size_t{32} << 20;
+    constexpr std::size_t k_min_l2_persist_max_bytes = std::size_t{16} << 20;
+    return facts.l2_bytes >= k_min_l2_persist_cache_bytes &&
+           facts.persisting_l2_max_bytes >= k_min_l2_persist_max_bytes;
+}
 
-Profile pick(const Facts& facts, Preset preset, const Overrides& overrides = {},
-             const ModelConfig& model = {});
-std::string format_cuda_version(int version);
+constexpr const char* unsupported_path_reason(const Paths& paths, const Facts& facts) noexcept {
+    if (paths.attn == AttnPath::cluster_reduce && !facts.has_clusters) {
+        return "mem::pick: cluster_reduce attention requires multi-CTA clusters";
+    }
+    if (paths.gates_router == GatesRouterPath::cluster_reduce && !facts.has_clusters) {
+        return "mem::pick: cluster_reduce gates_router requires multi-CTA clusters";
+    }
+    if (paths.gates_router == GatesRouterPath::coop_grid && !facts.has_coop_launch) {
+        return "mem::pick: coop_grid gates_router requires cooperative launch";
+    }
+    if (paths.dense_mma == DenseMmaPath::block_scaled_120a && !facts.has_block_scaled_mma) {
+        return "mem::pick: dense_mma=block_scaled_120a requires sm_120a";
+    }
+    if (paths.moe_mma == MoeMmaPath::block_scaled_120a && !facts.has_block_scaled_mma) {
+        return "mem::pick: block_scaled_120a requires sm_120a";
+    }
+    if (paths.l2_evict_first && !facts.has_l2_evict_first) {
+        return "mem::pick: l2_hints=evict_first is unsupported on this GPU/driver";
+    }
+    if (paths.l2_persist_state && !supports_l2_persist(facts)) {
+        return "mem::pick: l2_persist=active_state requires >= 32 MiB L2 and >= 16 MiB persisting L2";
+    }
+    if (paths.pdl && !facts.has_pdl) {
+        return "mem::pick: pdl=on requires sm_90+";
+    }
+    return nullptr;
+}
+
+constexpr bool is_supported(kv::Format fmt, const Facts& facts) noexcept {
+    return !kv::spec(fmt).is_hw_fp8_required || facts.has_fp8;
+}
+
+constexpr bool is_supported(weights::QuantFormat fmt, weights::Role role,
+                            const Facts& facts) noexcept {
+    switch (role) {
+        case weights::Role::dense:
+            if (!weights::has_cap(fmt, weights::QuantCap::dense)) return false;
+            return fmt != weights::QuantFormat::fp8 || facts.has_fp8;
+        case weights::Role::expert:
+            return weights::has_cap(fmt, weights::QuantCap::expert);
+        case weights::Role::vision:
+            if (!weights::has_cap(fmt, weights::QuantCap::vision)) return false;
+            return fmt != weights::QuantFormat::fp8 || facts.has_fp8;
+    }
+    return false;
+}
+
+constexpr bool is_supported(const Paths& paths, const Facts& facts) noexcept {
+    return unsupported_path_reason(paths, facts) == nullptr;
+}
+
+inline std::string format_cuda_version(int version) {
+    if (version <= 0) return {};
+    return std::to_string(version / 1000) + "." + std::to_string((version % 1000) / 10);
+}
+
 inline std::string format_bandwidth(std::size_t mem_bw_gbps) {
     if (mem_bw_gbps == 0) return {};
     if (mem_bw_gbps >= 1000) {
@@ -160,30 +113,33 @@ inline std::string format_bandwidth(std::size_t mem_bw_gbps) {
     }
     return std::to_string(mem_bw_gbps) + " GB/s";
 }
-std::string l2_hints_build_off_reason(int cuda_toolkit_version);
-std::string l2_hints_off_reason(const Facts& facts);
-std::string describe(const Precision& p);
 
-constexpr std::string_view name_of(Preset preset) noexcept { return lookup_name(k_preset_names, preset); }
-constexpr std::optional<Preset> parse(std::string_view s) noexcept { return lookup_value(k_preset_names, s); }
-constexpr std::string_view name_of_vision(std::optional<weights::QuantFormat> fmt) noexcept {
-    return fmt.has_value() ? weights::name_of(*fmt) : "auto";
+inline std::string l2_hints_build_off_reason(int cuda_toolkit_version) {
+    if (cuda_toolkit_version >= 13040) return "disabled at build time (SEPPIA_L2_HINTS=0)";
+    if (cuda_toolkit_version <= 0) return "needs CUDA 13.4+ toolkit";
+    return "built with CUDA " + format_cuda_version(cuda_toolkit_version) + ", needs 13.4+";
 }
-struct VisionQuant {
-    std::optional<weights::QuantFormat> format;
 
-    constexpr bool is_auto() const noexcept { return !format.has_value(); }
-    constexpr bool operator==(const VisionQuant&) const noexcept = default;
-};
-
-constexpr std::optional<VisionQuant> parse_vision(std::string_view s) noexcept {
-    if (s == "auto") return VisionQuant{std::nullopt};
-    if (s == "w4a8") return VisionQuant{weights::QuantFormat::int4};
-    const auto fmt = weights::parse_quant_format(s);
-    if (!fmt.has_value() || !weights::has_cap(*fmt, weights::QuantCap::vision)) return std::nullopt;
-    return VisionQuant{fmt};
+inline std::string l2_hints_off_reason(const Facts& facts) {
+    if (facts.has_l2_evict_first) return "disabled by profile";
+    if (facts.cc() < 80) return "requires sm_80+";
+    if (facts.cuda_runtime_version < k_l2_hints_min_runtime) {
+        return facts.cuda_runtime_version > 0
+                   ? "runtime " + format_cuda_version(facts.cuda_runtime_version) + ", needs 12.4+"
+                   : "runtime < 12.4";
+    }
+    if (facts.cuda_driver_version < k_l2_hints_min_runtime) {
+        return facts.cuda_driver_version > 0
+                   ? "driver " + format_cuda_version(facts.cuda_driver_version) + ", needs 12.4+"
+                   : "driver < 12.4";
+    }
+    if (!facts.has_l2_hints_compiled) return l2_hints_build_off_reason(facts.cuda_toolkit_version);
+    return "unsupported on this GPU/driver";
 }
-constexpr std::string_view name_of(VisionMode mode) noexcept { return lookup_name(k_vision_mode_names, mode); }
+
+constexpr std::string_view name_of(VisionMode mode) noexcept {
+    return lookup_name(k_vision_mode_names, mode);
+}
 constexpr std::optional<VisionMode> parse_vision_mode(std::string_view s) noexcept {
     return lookup_value(k_vision_mode_names, s);
 }

@@ -276,11 +276,11 @@ mem::ModelFootprint probe_nemochonk_footprint(const FootprintProbeInput& in) {
     };
 
     const bool wants_mtp_weights =
-        in.has_drafter && in.profile.drafter != draft::Kind::none &&
-        in.profile.drafter != draft::Kind::suffix && in.profile.drafter != draft::Kind::dflash2;
+        in.has_drafter && in.profile.drafter != spec::Kind::none &&
+        in.profile.drafter != spec::Kind::suffix && in.profile.drafter != spec::Kind::dflash2;
     if (wants_mtp_weights) {
         probe_in.drafter_path.reset();
-        probe_in.profile.drafter = draft::Kind::none;
+        probe_in.profile.drafter = spec::Kind::none;
     }
     weights::checkpoint::Bundle bundle;
     const auto adapters = [&](const weights::checkpoint::Bundle&) {
@@ -302,7 +302,7 @@ mem::ModelFootprint probe_nemochonk_footprint(const FootprintProbeInput& in) {
             const auto bytes = mtp_weight_bytes(source, arch.schedule.num_blocks(), in);
             fp.drafter.storage = mem::WorkingSet{bytes};
             has_mtp = mtp_projection_stem(source, arch.schedule.num_blocks()).has_value();
-            if (has_mtp) fp.drafter.native = draft::Kind::mtp;
+            if (has_mtp) fp.drafter.native = spec::Kind::mtp;
         } else if (in.model_path.empty()) {
             has_mtp = arch.mtp.enabled;
         }
@@ -933,9 +933,9 @@ bool is_nemochonk_mtp_checkpoint(const std::filesystem::path& path) {
 
 namespace {
 
-draft::Kind drafter_for_path(const std::filesystem::path& path) {
-    if (spec::dflash2::is_dflash2_checkpoint(path)) return draft::Kind::dflash2;
-    return is_nemochonk_mtp_checkpoint(path) ? draft::Kind::hybrid : draft::Kind::none;
+spec::Kind drafter_for_path(const std::filesystem::path& path) {
+    if (spec::dflash2::is_dflash2_checkpoint(path)) return spec::Kind::dflash2;
+    return is_nemochonk_mtp_checkpoint(path) ? spec::Kind::hybrid : spec::Kind::none;
 }
 
 }  // namespace
@@ -971,20 +971,20 @@ const Family& family() noexcept {
                 .has_runtime = true,
                 .supports_lora = true,
                 .supports_logprobs = true,
-                .default_drafter = draft::Kind::mtp,
+                .default_drafter = spec::Kind::mtp,
                 .default_drafter_requires_mtp = true,
                 .supported_kv_mask = k_gqa_kv_mask,
                 .supported_drafter_mask =
-                    drafter_mask(draft::Kind::none, draft::Kind::mtp, draft::Kind::dflash2,
-                                 draft::Kind::suffix, draft::Kind::hybrid),
+                    drafter_mask(spec::Kind::none, spec::Kind::mtp, spec::Kind::dflash2,
+                                 spec::Kind::suffix, spec::Kind::hybrid),
                 .supports_native_hybrid = true,
                 .supports_peer_vram_experts = false,
                 .supports_ablation = false,
                 .supports_vision_resident = true,
                 .max_verify_nodes = 8,
                 .batch = {.max_slots = 32, .recommended_max_slots = 32,
-                          .checkpoint_slots = models::k_max_checkpoint_slots,
-                          .max_spec_verify_rows = models::k_max_spec_verify_rows},
+                          .checkpoint_slots = nn::k_max_checkpoint_slots,
+                          .max_spec_verify_rows = nn::k_max_spec_verify_rows},
             },
         .drafter_for_path = &drafter_for_path,
         .probe_vision = &probe_vision,

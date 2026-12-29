@@ -30,12 +30,12 @@ constexpr uint32_t k_qwen4_bundle_magic = 0x51573430u;
 constexpr uint32_t k_qwen4_bundle_schema_version = 1u;
 constexpr std::size_t k_qwen4_slot_meta_header_words = 5u;
 
-std::optional<int> try_resolve_phys_slot(const models::KvSlots& slots, SlotRef ref) noexcept {
-    if (ref.kind == SlotKind::active) {
+std::optional<int> try_resolve_phys_slot(const models::KvSlots& slots, nn::SlotRef ref) noexcept {
+    if (ref.kind == nn::SlotKind::active) {
         if (ref.id < 0 || ref.id >= slots.max_slots) return std::nullopt;
         return ref.id;
     }
-    if (ref.kind == SlotKind::checkpoint) {
+    if (ref.kind == nn::SlotKind::checkpoint) {
         if (ref.id < 0 || ref.id >= slots.checkpoint_slots) return std::nullopt;
         return slots.max_slots + ref.id;
     }
@@ -53,31 +53,31 @@ std::size_t Model::kv_page_bytes_total() const noexcept {
 std::size_t Model::measure_slot_state_bytes() const noexcept {
     return estimate_slot_state_bytes(model_, state_->kv.format, state_->has_ple,
                                      state_->slots.max_pages_per_slot) +
-           models::Sampler::per_slot_state_bytes(model_.vocab_size);
+           nn::SlotSampler::per_slot_state_bytes(model_.vocab_size);
 }
 
 std::size_t Model::measure_spec_verify_row_bytes() const noexcept {
     return estimate_spec_verify_row_bytes(model_, state_->kv.format, state_->has_ple, num_taps_) +
-           models::Sampler::per_verify_row_bytes(model_.vocab_size);
+           nn::SlotSampler::per_verify_row_bytes(model_.vocab_size);
 }
 
-BatchSpec Model::batch_spec() const noexcept {
-    BatchSpec s{};
+nn::BatchSpec Model::batch_spec() const noexcept {
+    nn::BatchSpec s{};
     const bool has_rec =
         state_->num_gdn > 0 || state_->has_ple || kv::is_sealed(state_->kv.format);
-    s.branch_mode = has_rec ? BranchMode::checkpointed : BranchMode::any_page;
+    s.branch_mode = has_rec ? nn::BranchMode::checkpointed : nn::BranchMode::any_page;
     s.page_tokens = seppia::kernels::attn::k_kv_page_tokens;
     s.min_prefix_align_tokens = seppia::kernels::attn::k_kv_page_tokens;
-    s.max_slots = state_->batch_pool_initialized ? state_->slots.max_slots : k_max_active_slots;
+    s.max_slots = state_->batch_pool_initialized ? state_->slots.max_slots : nn::k_max_active_slots;
     s.recommended_max_slots = 32;
     s.max_kv_pages = state_->kv.max_pages;
     s.mapped_kv_pages = state_->kv.mapped_pages;
     s.checkpoint_slots = state_->batch_pool_initialized
                              ? state_->slots.checkpoint_slots
-                             : (has_rec ? k_max_checkpoint_slots : 0);
+                             : (has_rec ? nn::k_max_checkpoint_slots : 0);
     s.kv_page_bytes = kv_page_bytes_total();
     s.slot_state_bytes = measure_slot_state_bytes();
-    const std::size_t sampler_slot_b = models::Sampler::per_slot_state_bytes(model_.vocab_size);
+    const std::size_t sampler_slot_b = nn::SlotSampler::per_slot_state_bytes(model_.vocab_size);
     const std::size_t bt_b =
         static_cast<std::size_t>(std::max(1, state_->slots.max_pages_per_slot)) * sizeof(int32_t);
     s.checkpoint_bytes = s.slot_state_bytes > (sampler_slot_b + bt_b)
@@ -85,9 +85,9 @@ BatchSpec Model::batch_spec() const noexcept {
                              : 0;
     s.max_neural_spec_slots =
         (drafter_ != nullptr) ? std::min(s.max_slots, drafter_->slot_caps().max_neural_slots) : 0;
-    s.max_suffix_spec_slots = k_max_active_slots;
+    s.max_suffix_spec_slots = nn::k_max_active_slots;
     s.max_spec_verify_rows =
-        state_->batch_pool_initialized ? state_->fitted_spec_verify_rows : k_max_spec_verify_rows;
+        state_->batch_pool_initialized ? state_->fitted_spec_verify_rows : nn::k_max_spec_verify_rows;
     if (weights_ != nullptr && weights_->spill_moe != nullptr) {
         s.max_neural_spec_slots = std::min(s.max_neural_spec_slots, s.max_slots);
     }
@@ -352,7 +352,7 @@ void Model::flush_pending_gdn_if_needed(Stream stream) {
     }
 }
 
-void Model::allocate_batch_state(const PoolConfig& cfg) {
+void Model::allocate_batch_state(const mem::PoolConfig& cfg) {
     (void)cfg;
     const int slots = std::max(1, state_->slots.max_slots);
     const int ckpt_slots = std::max(0, state_->slots.checkpoint_slots);
@@ -377,7 +377,7 @@ void Model::allocate_batch_state(const PoolConfig& cfg) {
         const std::size_t o_toks =
             weights::bump_offset(b, static_cast<std::size_t>(max_rows) * sizeof(int32_t), k_align);
         const std::size_t o_trees = weights::bump_offset(
-            b, static_cast<std::size_t>(k_max_active_slots) * sizeof(seppia::kernels::TreeSpec), k_align);
+            b, static_cast<std::size_t>(nn::k_max_active_slots) * sizeof(seppia::kernels::TreeSpec), k_align);
         const std::size_t o_emb =
             weights_->embed_on_host
                 ? weights::bump_offset(b, static_cast<std::size_t>(max_rows) *
@@ -453,7 +453,7 @@ void Model::allocate_batch_state(const PoolConfig& cfg) {
         const std::size_t flush_slots_b = sizeof(seppia::kernels::SlotInput);
         const std::size_t flush_acc_b = sizeof(int32_t);
         const std::size_t batch_trees_b =
-            static_cast<std::size_t>(k_max_active_slots) * sizeof(seppia::kernels::TreeSpec);
+            static_cast<std::size_t>(nn::k_max_active_slots) * sizeof(seppia::kernels::TreeSpec);
         const std::size_t ho_flush_slots = weights::bump_offset(hb, flush_slots_b, k_align);
         const std::size_t ho_flush_acc = weights::bump_offset(hb, flush_acc_b, k_align);
         const std::size_t ho_batch_trees = weights::bump_offset(hb, batch_trees_b, k_align);
@@ -517,15 +517,15 @@ void Model::allocate_batch_state(const PoolConfig& cfg) {
 
     const int sampler_rows = std::max(
         max_rows,
-        models::resolve_sampler_max_rows(slots, state_->fitted_spec_verify_rows,
+        nn::resolve_sampler_max_rows(slots, state_->fitted_spec_verify_rows,
                                          state_->gdn_stash_max_rows,
                                          cfg_.enable_spec || drafter_ != nullptr));
     sampler_.init(model_.vocab_size, slots, sampler_rows, stream_.get(), 0.0f, sampler_rows,
                   k_graph_top_k);
 }
 
-void Model::init_batch_pool(const PoolConfig& cfg) {
-    SEPPIA_CHECK(cfg.max_slots >= 1 && cfg.max_slots <= k_max_active_slots,
+void Model::init_batch_pool(const mem::PoolConfig& cfg) {
+    SEPPIA_CHECK(cfg.max_slots >= 1 && cfg.max_slots <= nn::k_max_active_slots,
                  "qwen4::init_batch_pool: max_slots out of range");
     SEPPIA_CHECK(cfg.reserved_kv_pages >= 1, "qwen4::init_batch_pool: reserved_kv_pages < 1");
     flush_pending_gdn_if_needed(stream_.get());
@@ -534,13 +534,13 @@ void Model::init_batch_pool(const PoolConfig& cfg) {
         cfg_.profile.prefill_chunk_tokens =
             std::clamp(cfg.prefill_chunk_tokens, 1, k_max_prefill_chunk_tokens);
     }
-    const ElasticCtxBounds bounds =
-        resolve_elastic_ctx_bounds(cfg, seppia::kernels::attn::k_kv_page_tokens);
+    const nn::ElasticCtxBounds bounds =
+        nn::resolve_elastic_ctx_bounds(cfg, seppia::kernels::attn::k_kv_page_tokens);
     state_->slots.max_slots = cfg.max_slots;
-    state_->slots.checkpoint_slots = std::clamp(cfg.checkpoint_slots, 0, k_max_checkpoint_slots);
+    state_->slots.checkpoint_slots = std::clamp(cfg.checkpoint_slots, 0, nn::k_max_checkpoint_slots);
     state_->slots.max_pages_per_slot = bounds.reserved_kv_pages;
     state_->fitted_spec_verify_rows =
-        std::clamp(cfg.max_spec_verify_rows, 0, k_max_spec_verify_rows);
+        std::clamp(cfg.max_spec_verify_rows, 0, nn::k_max_spec_verify_rows);
 
     const int total_ctx = bounds.reserved_ctx_tokens;
     const int init_ctx = cfg.initial_kv_pages > 0 ? bounds.initial_mapped_ctx_tokens : 0;
@@ -617,7 +617,7 @@ void Model::set_slot_modifiers(int32_t slot_id, const Sampling& sampling,
     models::set_slot_modifiers(sampler_, slot_id, sampling, history_tokens, stream_.get());
 }
 
-void Model::copy_slot(SlotRef dst_ref, SlotRef src_ref) {
+void Model::copy_slot(nn::SlotRef dst_ref, nn::SlotRef src_ref) {
     const int dst = state_->slots.resolve_phys_slot(dst_ref);
     const int src = state_->slots.resolve_phys_slot(src_ref);
     if (dst == src) return;
@@ -667,7 +667,7 @@ void Model::copy_slot(SlotRef dst_ref, SlotRef src_ref) {
     state_->slots.copy_slot_meta(dst, src);
     state_->host_slot_ple_prev[du] = state_->host_slot_ple_prev[su];
     state_->rope_pos_delta[du] = state_->rope_pos_delta[su];
-    if (dst_ref.kind == SlotKind::active && src_ref.kind == SlotKind::active &&
+    if (dst_ref.kind == nn::SlotKind::active && src_ref.kind == nn::SlotKind::active &&
         sampler_.is_initialized()) {
         sampler_.copy_slot(dst_ref.id, src_ref.id, s);
     }
@@ -709,7 +709,7 @@ void Model::recover() {
     }
 }
 
-SlotSampleResult Model::sample_slot_logits(int32_t slot_id, const SlotSampling& sampling,
+nn::SlotSample Model::sample_slot_logits(int32_t slot_id, const nn::SlotSampling& sampling,
                                            const uint32_t* bitmask_host, int bitmask_stride_words) {
     sync_pending_draft_prompt();
     flush_pending_gdn_if_needed(stream_.get());
@@ -720,9 +720,9 @@ SlotSampleResult Model::sample_slot_logits(int32_t slot_id, const SlotSampling& 
                                       bitmask_stride_words, stream_.get());
 }
 
-SlotSampleResult Model::sample_logits_row(int32_t slot_id, const float* logits_dev,
+nn::SlotSample Model::sample_logits_row(int32_t slot_id, const float* logits_dev,
                                           int64_t logits_stride_elems, int row_idx,
-                                          const SlotSampling& sampling,
+                                          const nn::SlotSampling& sampling,
                                           const uint32_t* bitmask_host, int bitmask_stride_words) {
     sync_pending_draft_prompt();
     flush_pending_gdn_if_needed(stream_.get());
@@ -733,7 +733,7 @@ SlotSampleResult Model::sample_logits_row(int32_t slot_id, const float* logits_d
                                      bitmask_stride_words, stream_.get());
 }
 
-void Model::prepare_transfer(Stream stream, std::optional<SlotRef> state_slot) {
+void Model::prepare_transfer(Stream stream, std::optional<nn::SlotRef> state_slot) {
     if (state_slot.has_value()) {
         flush_pending_gdn_if_needed(stream);
     }
@@ -744,7 +744,7 @@ void Model::prepare_transfer(Stream stream, std::optional<SlotRef> state_slot) {
 }
 
 bool Model::describe_state_bundle(std::span<const int32_t> page_ids,
-                                  std::optional<SlotRef> state_slot,
+                                  std::optional<nn::SlotRef> state_slot,
                                   StateBundle& out_bundle) const {
     out_bundle = StateBundle{};
     out_bundle.family_magic = k_qwen4_bundle_magic;
@@ -811,7 +811,7 @@ bool Model::describe_state_bundle(std::span<const int32_t> page_ids,
     return !out_bundle.empty();
 }
 
-void Model::finalize_unpack(Stream stream, std::optional<SlotRef> state_slot) {
+void Model::finalize_unpack(Stream stream, std::optional<nn::SlotRef> state_slot) {
     if (!state_slot.has_value() || state_ == nullptr) return;
     Stream s = stream != nullptr ? stream : stream_.get();
     const int slot = state_->slots.resolve_phys_slot(*state_slot);
@@ -826,7 +826,7 @@ void Model::finalize_unpack(Stream stream, std::optional<SlotRef> state_slot) {
     }
 }
 
-bool Model::apply_slot_metadata(SlotRef state_slot, std::span<const int32_t> metadata) {
+bool Model::apply_slot_metadata(nn::SlotRef state_slot, std::span<const int32_t> metadata) {
     if (state_ == nullptr) return false;
     const std::optional<int> slot_opt = try_resolve_phys_slot(state_->slots, state_slot);
     if (!slot_opt.has_value()) return false;

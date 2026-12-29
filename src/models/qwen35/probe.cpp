@@ -17,16 +17,16 @@
 
 namespace seppia::models::qwen35 {
 
-draft::Kind native_drafter(const weights::checkpoint::Bundle& bundle, const ModelConfig& cfg) {
+spec::Kind native_drafter(const weights::checkpoint::Bundle& bundle, const ModelConfig& cfg) {
     if (bundle.gguf()) {
         const auto prefix = "blk." + std::to_string(cfg.num_layers) + ".nextn.";
         return bundle.contains(prefix + "eh_proj.weight") && bundle.contains(prefix + "enorm.weight")
-                   ? draft::Kind::mtp : draft::Kind::none;
+                   ? spec::Kind::mtp : spec::Kind::none;
     }
     return (bundle.contains("mtp.fc.weight") || weights::probe_ct_nvfp4(bundle, "mtp.fc")) &&
                    bundle.contains("mtp.pre_fc_norm_embedding.weight") &&
                    bundle.contains("mtp.layers.0.input_layernorm.weight")
-               ? draft::Kind::mtp : draft::Kind::none;
+               ? spec::Kind::mtp : spec::Kind::none;
 }
 
 namespace {
@@ -149,8 +149,8 @@ std::size_t estimate_checkpoint_state_bytes(const ModelConfig& cfg, kv::Format k
 
 constexpr TensorNamingSchema k_qwen35_schema = standard_tensor_schema(native_drafter);
 
-draft::Kind drafter_for_path(const std::filesystem::path& path) {
-    return spec::dflash2::is_dflash2_checkpoint(path) ? draft::Kind::dflash2 : draft::Kind::none;
+spec::Kind drafter_for_path(const std::filesystem::path& path) {
+    return spec::dflash2::is_dflash2_checkpoint(path) ? spec::Kind::dflash2 : spec::Kind::none;
 }
 
 mem::ModelFootprint probe_footprint(const FootprintProbeInput& in) {
@@ -217,7 +217,7 @@ mem::ModelFootprint probe_footprint(const FootprintProbeInput& in) {
         eff);
     const kv::Format probe_kv_fmt =
         supports_kv_format(in.profile.precision.kv) ? in.profile.precision.kv : fp.default_kv_format;
-    if (cfg.has_mtp && in.has_drafter && fp.drafter.native == draft::Kind::mtp) {
+    if (cfg.has_mtp && in.has_drafter && fp.drafter.native == spec::Kind::mtp) {
         const int page_toks = kernels::attn::k_kv_page_tokens;
         const KvPlaneBytes mtp_pb = layer_kv_bytes(probe_kv_fmt, page_toks, cfg);
         const std::size_t mtp_page_bytes = mtp_pb.k + mtp_pb.v + mtp_pb.aux;
@@ -305,19 +305,19 @@ const Family& family() noexcept {
                 .has_runtime = true,
                 .supports_lora = true,
                 .supports_logprobs = true,
-                .default_drafter = draft::Kind::hybrid,
+                .default_drafter = spec::Kind::hybrid,
                 .default_drafter_requires_mtp = true,
                 .supported_kv_mask = k_gqa_kv_mask,
                 .supported_drafter_mask =
-                    drafter_mask(draft::Kind::none, draft::Kind::mtp, draft::Kind::dflash2,
-                                 draft::Kind::suffix, draft::Kind::hybrid),
+                    drafter_mask(spec::Kind::none, spec::Kind::mtp, spec::Kind::dflash2,
+                                 spec::Kind::suffix, spec::Kind::hybrid),
                 .supports_native_hybrid = true,
                 .supports_peer_vram_experts = false,
                 .supports_ablation = false,
                 .supports_vision_resident = true,
                 .max_verify_nodes = 16,
                 .batch = {.max_slots = 64, .recommended_max_slots = 32,
-                          .checkpoint_slots = models::k_max_checkpoint_slots,
+                          .checkpoint_slots = nn::k_max_checkpoint_slots,
                           .max_spec_verify_rows = k_max_step_rows},
             },
         .drafter_for_path = &drafter_for_path,

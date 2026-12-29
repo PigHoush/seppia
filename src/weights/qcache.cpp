@@ -5,6 +5,7 @@
 #include "core/log.h"
 #include "core/math.h"
 #include "core/parse.h"
+#include "core/scope.h"
 
 #include <algorithm>
 #include <chrono>
@@ -25,43 +26,6 @@ std::optional<Config> g_cfg;
 
 std::mutex g_active_temps_mu;
 std::unordered_set<std::string> g_active_temps;
-
-class ActiveTempGuard {
-  public:
-    explicit ActiveTempGuard(const std::filesystem::path& p) : key_(os::path_utf8(p.filename())) {
-        std::lock_guard lock(g_active_temps_mu);
-        g_active_temps.insert(key_);
-    }
-    ~ActiveTempGuard() noexcept {
-        std::lock_guard lock(g_active_temps_mu);
-        g_active_temps.erase(key_);
-    }
-    ActiveTempGuard(const ActiveTempGuard&) = delete;
-    ActiveTempGuard& operator=(const ActiveTempGuard&) = delete;
-
-  private:
-    std::string key_;
-};
-
-class FileGuard {
-  public:
-    explicit FileGuard(std::FILE* fp) noexcept : fp_(fp) {}
-    ~FileGuard() noexcept {
-        if (fp_ != nullptr) (void)std::fclose(fp_);
-    }
-    FileGuard(const FileGuard&) = delete;
-    FileGuard& operator=(const FileGuard&) = delete;
-
-    std::FILE* get() const noexcept { return fp_; }
-    bool close() noexcept {
-        if (fp_ == nullptr) return true;
-        std::FILE* f = std::exchange(fp_, nullptr);
-        return std::fclose(f) == 0;
-    }
-
-  private:
-    std::FILE* fp_ = nullptr;
-};
 
 void sweep_stale_temps(const std::filesystem::path& dir) noexcept {
     if (dir.empty()) return;
@@ -338,7 +302,15 @@ bool save(const std::filesystem::path& file_path, uint64_t cache_key,
     hdr.entry_count = static_cast<uint32_t>(records.size());
 
     const std::filesystem::path tmp_path = os::unique_temp_path(file_path);
-    const ActiveTempGuard active_temp(tmp_path);
+    const std::string active_temp_key = os::path_utf8(tmp_path.filename());
+    {
+        std::lock_guard lock(g_active_temps_mu);
+        g_active_temps.insert(active_temp_key);
+    }
+    const core::ScopeExit active_temp_exit([&active_temp_key]() noexcept {
+        std::lock_guard lock(g_active_temps_mu);
+        g_active_temps.erase(active_temp_key);
+    });
 
     auto fail_write = [&](std::string_view detail) {
         std::error_code rm_ec;
@@ -348,7 +320,7 @@ bool save(const std::filesystem::path& file_path, uint64_t cache_key,
     };
 
     {
-        FileGuard out(os::open_temp_file_exclusive(tmp_path));
+        os::UniqueFile out(os::open_temp_file_exclusive(tmp_path));
         if (out.get() == nullptr) {
             log::warn("qcache: unable to write " + os::path_utf8(file_path));
             return false;

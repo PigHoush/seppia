@@ -560,7 +560,7 @@ CheckpointPaths write_inkling2_checkpoint(const std::filesystem::path& out_dir,
         const std::filesystem::path qpath = out_dir / "dspark-q8_0.gguf";
         write_dspark_q8_gguf(qpath, opts.seed ^ 0x44444444ULL);
         cp.quantized_drafter_path = qpath;
-        cp.quantized_drafter_kind = draft::Kind::dspark;
+        cp.quantized_drafter_kind = spec::Kind::dspark;
     }
     if (opts.with_lora) {
         const std::filesystem::path la = out_dir / "lora_a.safetensors";

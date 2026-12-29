@@ -2,11 +2,13 @@
 #include "lora/fold_layout.h"
 
 #include "cuda/arena.h"
+#include "cuda/buffer.h"
 #include "cuda/check.h"
 #include "cuda/uploader.h"
 #include "core/check.h"
 #include "core/math.h"
 #include "core/perf.h"
+#include "core/scope.h"
 #include "kernels/blas/blas.h"
 #include "kernels/common/convert.cuh"
 #include "kernels/common/dispatch.cuh"
@@ -340,19 +342,13 @@ void fold_impl(WeightT* w, int rows, int cols, std::span<const Factors> factors,
     }
 
     cuda::Arena local_arena;
-    struct ArenaSyncGuard {
-        Stream s = nullptr;
-        bool active = false;
-        ~ArenaSyncGuard() noexcept {
-            if (active) cuda::drain_teardown(s);
-        }
-    } sync_guard{stream, false};
+    core::ScopeExit sync_exit([&]() noexcept { cuda::drain_teardown(stream); }, false);
     auto* work = static_cast<std::byte*>(scratch);
     std::size_t work_bytes = work ? scratch_bytes : 0;
     if (work_bytes < workspace.minimum) {
         const auto alloc_bytes = workspace.bytes();
         local_arena.resize(alloc_bytes, stream);
-        sync_guard.active = true;
+        sync_exit.arm();
         work = local_arena.at(0);
         work_bytes = local_arena.capacity_bytes();
     }
@@ -441,7 +437,7 @@ void fold_impl(WeightT* w, int rows, int cols, std::span<const Factors> factors,
     }
     if (local_arena.capacity_bytes() > 0) {
         cuda::sync_setup(stream);
-        sync_guard.active = false;
+        sync_exit.dismiss();
     }
 }
 
@@ -492,6 +488,37 @@ void fold_bf16(void* w_bf16, int rows, int cols, std::span<const Factors> factor
                void* scratch, std::size_t scratch_bytes) {
     fold_impl<__nv_bfloat16>(static_cast<__nv_bfloat16*>(w_bf16), rows, cols, factors, stream,
                              scratch, scratch_bytes);
+}
+
+FoldArena::FoldArena() noexcept = default;
+FoldArena::~FoldArena() noexcept = default;
+FoldArena::FoldArena(FoldArena&&) noexcept = default;
+FoldArena& FoldArena::operator=(FoldArena&&) noexcept = default;
+
+FoldLayout::Buffers FoldArena::bind(const FoldLayout& layout, Stream stream) {
+    const auto bytes = layout.bytes();
+    if (!storage_ || storage_->bytes() < bytes) {
+        if (storage_ && *storage_) {
+            cuda::sync_setup(stream);
+            storage_->reset();
+        }
+        storage_ = std::make_unique<cuda::DeviceBuffer>(bytes);
+    }
+    auto bump = Bump::over(storage_->data(), bytes);
+    return layout.bind(bump);
+}
+
+void FoldArena::finish(const FoldLayout& layout, std::size_t retain_limit, Stream stream) {
+    if (std::max({layout.bf16_bytes, layout.raw_bytes, layout.factor_bytes}) > retain_limit) {
+        cuda::sync_setup(stream);
+        reset();
+    }
+}
+
+FoldArena::operator bool() const noexcept { return storage_ && bool(*storage_); }
+
+void FoldArena::reset() noexcept {
+    if (storage_) storage_->reset();
 }
 
 }  // namespace seppia::lora

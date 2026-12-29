@@ -6,13 +6,15 @@
 #include "kernels/common/slot_input.h"
 #include "kernels/common/tree_spec.h"
 #include "kernels/head/head.h"
-#include "models/common/batch.h"
-#include "models/common/model.h"
+#include "nn/batch.h"
 #include "nn/ctx.h"
 #include "nn/dispatch.h"
-#include "seppia/draft.h"
-#include "seppia/engine.h"
+#include "nn/sampler.h"
+#include "seppia/function_ref.h"
+#include "seppia/gpu_facts.h"
 #include "seppia/kv.h"
+#include "seppia/sampling.h"
+#include "seppia/spec.h"
 #include "seppia/types.h"
 #include "spec/gate.h"
 #include "spec/pending_commits.h"
@@ -20,15 +22,10 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <functional>
+#include <filesystem>
 #include <memory>
 #include <span>
 #include <type_traits>
-
-namespace seppia::models {
-class Sampler;
-class SpillMoe;
-}  // namespace seppia::models
 
 namespace seppia::spec {
 
@@ -41,37 +38,33 @@ class DraftHostIo {
     DraftHostIo(DraftHostIo&& other) noexcept;
     DraftHostIo& operator=(DraftHostIo&& other) noexcept;
 
-    int download_draft(const draft::Proposal& prop, int max_tokens, std::span<int32_t> out_tokens,
+    int download_draft(const Proposal& prop, int max_tokens, std::span<int32_t> out_tokens,
                        Stream stream);
-    void queue_tree_meta(const draft::Proposal& prop, Stream stream);
-    bool sync_and_read_tree_meta(draft::TreeDraftMeta& out, Stream stream);
+    void queue_tree_meta(const Proposal& prop, Stream stream);
+    bool sync_and_read_tree_meta(TreeDraftMeta& out, Stream stream);
 
   private:
     struct Block {
         int32_t count = 0;
         int32_t tokens[k_max_spec_step_rows]{};
-        draft::TreeDraftMeta tree_meta{};
+        TreeDraftMeta tree_meta{};
     };
     void ensure_pinned();
     void drain_tree_meta() noexcept;
     cuda::PinnedHost pinned_;
     Block* block_ = nullptr;
-    const draft::TreeDraftMeta* last_tree_meta_dev_ = nullptr;
+    const TreeDraftMeta* last_tree_meta_dev_ = nullptr;
     bool tree_meta_queued_ = false;
     cuda::Event tree_meta_done_{};
     bool tree_meta_in_flight_ = false;
 };
 
 struct VerifyConfig {
-    models::Model* model = nullptr;
-    models::Sampler* sampler = nullptr;
+    nn::SlotSampler* sampler = nullptr;
     DraftCostModel* solo_draft_cost = nullptr;
-    models::SpillMoe* spill_moe = nullptr;
-    int* pending_spill_settle_rows = nullptr;
     int* slot0_pos = nullptr;
     int* cur_pos = nullptr;
     const uint16_t* taps_dev = nullptr;
-    const std::vector<int32_t>* slot0_pages = nullptr;
     Stream stream = nullptr;
     int vocab_size = 0;
     int max_ctx_tokens = 0;
@@ -95,21 +88,28 @@ class VerifyModel {
   public:
     virtual ~VerifyModel() = default;
 
-    virtual VerifyMode mode(const Sampling& sampling, bool has_modifiers,
-                            const draft::Drafter& drafter, int pos, int want_wide_tokens) = 0;
-    virtual VerifyStepOutcome verify_step(const VerifyStepRequest& req,
-                                          draft::Drafter& drafter) = 0;
+    virtual VerifyMode mode(const Sampling& sampling, bool has_modifiers, const Drafter& drafter,
+                            int pos, int want_wide_tokens) = 0;
+    virtual VerifyStepOutcome verify_step(const VerifyStepRequest& req, Drafter& drafter) = 0;
     virtual void commit_or_rollback(const StateCommit& commit) = 0;
+
+    virtual int max_ctx_tokens() const noexcept { return 0; }
+    virtual void sync_pending_draft_prompt() {}
+    virtual bool prefill_forced(std::span<const int32_t> /*tokens*/, int /*start_pos*/,
+                                bool /*record_taps*/, CancelToken /*cancel*/, Drafter& /*drafter*/,
+                                const float** /*last_logits_dev_out*/ = nullptr) {
+        return false;
+    }
+    virtual const float* decode_logits(int32_t /*token*/, int /*pos*/) { return nullptr; }
+    virtual float settle_spill_accepted(int /*raw_acc_rows*/) { return -1.0f; }
 };
 
-models::SpecStats run_verify(VerifyModel& vm, const VerifyConfig& cfg,
-                             const float* first_logits_dev, int start_pos, int max_new_tokens,
-                             const Sampling& sampling, std::span<const int32_t> stop_ids,
-                             draft::Drafter& drafter,
-                             const std::function<bool(std::span<const int32_t>)>& on_tokens,
-                             CancelToken cancel, std::span<const int32_t> prompt_ids = {},
-                             models::SpecRoundSink* sink = nullptr,
-                             DraftHostIo* host_io = nullptr);
+Stats run_verify(VerifyModel& vm, const VerifyConfig& cfg, const float* first_logits_dev,
+                 int start_pos, int max_new_tokens, const Sampling& sampling,
+                 std::span<const int32_t> stop_ids, Drafter& drafter,
+                 FunctionRef<bool(std::span<const int32_t>)> on_tokens, CancelToken cancel,
+                 std::span<const int32_t> prompt_ids = {}, RoundSink* sink = nullptr,
+                 DraftHostIo* host_io = nullptr);
 
 struct GqaCommitTarget {
     kv::Format format = kv::Format::int8;
@@ -132,7 +132,7 @@ struct GqaCommitTarget {
 static_assert(std::is_trivially_copyable_v<GqaCommitTarget>);
 
 struct BatchStepStage {
-    models::Sampler* sampler = nullptr;
+    nn::SlotSampler* sampler = nullptr;
     Stream stream = nullptr;
     int32_t* host_tokens_pinned = nullptr;
     int32_t* dev_tokens = nullptr;
@@ -157,27 +157,30 @@ void commit_gqa_batch(const GqaCommitTarget& tgt, const kernels::SlotInput* slot
                       Stream stream);
 
 int init_wide_verify(const WideVerifyPlan& plan, Stream stream, cuda::DeviceBuffer& out_buf,
-                     const std::function<void(nn::Ctx&, int)>& measure_fn,
-                     const std::function<void(int, nn::Ctx&)>& bind_fn);
+                     FunctionRef<void(nn::Ctx&, int)> measure_fn,
+                     FunctionRef<void(int, nn::Ctx&)> bind_fn);
 
 void stage_batch_step_inputs(const BatchStepPlan& plan, const BatchStepStage& stage);
 
 void emit_batch_step_patch(const BatchStepPlan& plan, const BatchStepStage& stage);
 
-models::BatchResult finalize_batch_step(const BatchStepPlan& plan, models::Sampler& sampler,
-                                        nn::HeadSamplePath head_path, const int32_t* argmax_dev,
-                                        const int32_t* topk_ids_dev, const float* topk_vals_dev,
-                                        int top_k, float* logits_dev, int64_t logits_stride_elems,
-                                        bool has_modifiers,
-                                        const kernels::TreeSpec* slot_trees_dev, Stream stream);
+nn::BatchOut finalize_batch_step(const BatchStepPlan& plan, nn::SlotSampler& sampler,
+                                 nn::HeadSamplePath head_path, const int32_t* argmax_dev,
+                                 const int32_t* topk_ids_dev, const float* topk_vals_dev, int top_k,
+                                 float* logits_dev, int64_t logits_stride_elems, bool has_modifiers,
+                                 const kernels::TreeSpec* slot_trees_dev, Stream stream);
 
-int32_t sample_slot0_single(models::Sampler& sampler, int vocab_size, int64_t logits_stride_elems,
+int32_t sample_slot0_single(nn::SlotSampler& sampler, int vocab_size, int64_t logits_stride_elems,
                             const float* logits_dev, const kernels::head::SamplingParams& sp,
                             kernels::head::SamplerRng& rng, TokenConstraint* constraint,
                             bool has_modifiers, Stream stream);
 
-std::unique_ptr<draft::Drafter> make_suffix_drafter(const draft::Settings& settings,
-                                                    int max_ctx_tokens, Stream stream,
-                                                    int vocab_size = 0);
+std::unique_ptr<Drafter> make_suffix_drafter(const Settings& settings, int max_ctx_tokens,
+                                             Stream stream, int vocab_size = 0);
+
+std::unique_ptr<Drafter> make(Kind kind, const Settings& settings, const gpu::Facts& facts,
+                              bool use_cuda_graphs, const std::filesystem::path& model_path,
+                              const SharedWeights* shared_weights, int max_ctx_tokens,
+                              Stream stream);
 
 }  // namespace seppia::spec

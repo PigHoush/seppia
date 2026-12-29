@@ -3,8 +3,9 @@
 #include "cuda/check.h"
 #include "models/common/kv_lifecycle.h"
 #include "models/common/model.h"
-#include "models/common/sampler.h"
-#include "seppia/draft.h"
+#include "models/common/step_graph.h"
+#include "nn/sampler.h"
+#include "seppia/spec.h"
 #include "spec/pending_commits.h"
 #include "spec/suffix_hybrid.h"
 #include "spec/verify.h"
@@ -28,40 +29,40 @@ using namespace seppia::test::l0;
 namespace {
 
 void test_draft_make_all_six_kinds(const GpuContext& ctx) {
-    draft::Settings settings{};
+    spec::Settings settings{};
     settings.max_tokens = 4;
 
     {
-        auto d = draft::make(draft::Kind::none, settings, ctx.facts, false, {}, nullptr, 4096,
+        auto d = spec::make(spec::Kind::none, settings, ctx.facts, false, {}, nullptr, 4096,
                              ctx.stream.get());
         SEPPIA_TEST_CHECK(d == nullptr);
     }
 
     {
-        auto d = draft::make(draft::Kind::suffix, settings, ctx.facts, false, {}, nullptr, 4096,
+        auto d = spec::make(spec::Kind::suffix, settings, ctx.facts, false, {}, nullptr, 4096,
                              ctx.stream.get());
         SEPPIA_TEST_CHECK(d != nullptr);
-        SEPPIA_TEST_EQ(d->kind(), draft::Kind::suffix);
+        SEPPIA_TEST_EQ(d->kind(), spec::Kind::suffix);
     }
 
-    for (draft::Kind k :
-         {draft::Kind::dspark, draft::Kind::dflash2, draft::Kind::mtp, draft::Kind::hybrid}) {
+    for (spec::Kind k :
+         {spec::Kind::dspark, spec::Kind::dflash2, spec::Kind::mtp, spec::Kind::hybrid}) {
         SEPPIA_TEST_THROWS(
-            (void)draft::make(k, settings, ctx.facts, false, {}, nullptr, 4096, ctx.stream.get()),
+            (void)spec::make(k, settings, ctx.facts, false, {}, nullptr, 4096, ctx.stream.get()),
             std::exception);
     }
     std::printf("PASS draft_make_all_six_kinds (none/suffix ok, 4 neural kinds fail closed)\n");
 }
 
 void test_suffix_drafter_c4_slots_and_cuda_checkpoint_roundtrip(const GpuContext& ctx) {
-    draft::Settings settings{};
+    spec::Settings settings{};
     settings.max_tokens = 4;
 
-    auto drafter = draft::make(draft::Kind::suffix, settings, ctx.facts, false, {}, nullptr, 4096,
+    auto drafter = spec::make(spec::Kind::suffix, settings, ctx.facts, false, {}, nullptr, 4096,
                                ctx.stream.get());
     SEPPIA_TEST_CHECK(drafter != nullptr);
 
-    const draft::SlotCaps caps = drafter->slot_caps();
+    const spec::SlotCaps caps = drafter->slot_caps();
     SEPPIA_TEST_CHECK(caps.max_suffix_slots >= 4);
     drafter->init_slots(0, 4, ctx.stream.get());
 
@@ -77,9 +78,9 @@ void test_suffix_drafter_c4_slots_and_cuda_checkpoint_roundtrip(const GpuContext
         drafter->observe_slot(s, 0, seq, nullptr, ctx.stream.get());
     }
 
-    std::array<draft::ProposeSlot, 4> reqs{};
+    std::array<spec::ProposeSlot, 4> reqs{};
     for (int s = 0; s < 4; ++s) {
-        reqs[static_cast<std::size_t>(s)] = draft::ProposeSlot{
+        reqs[static_cast<std::size_t>(s)] = spec::ProposeSlot{
             .slot_id = s,
             .anchor_token_id = 1000 * (s + 1) + 3,
             .token_pos = 24,
@@ -90,7 +91,7 @@ void test_suffix_drafter_c4_slots_and_cuda_checkpoint_roundtrip(const GpuContext
     std::vector<float> out_confs(4u * k_stride, 0.0f);
     std::array<int32_t, 4> out_counts{};
 
-    drafter->propose_slots(draft::Source::suffix, reqs, out_toks, out_confs, out_counts, k_stride,
+    drafter->propose_slots(spec::Source::suffix, reqs, out_toks, out_confs, out_counts, k_stride,
                            ctx.stream.get());
     ctx.sync();
     for (int s = 0; s < 4; ++s) {
@@ -104,7 +105,7 @@ void test_suffix_drafter_c4_slots_and_cuda_checkpoint_roundtrip(const GpuContext
     drafter->reset_slot(0, ctx.stream.get());
     std::fill(out_toks.begin(), out_toks.end(), -1);
     std::fill(out_counts.begin(), out_counts.end(), 0);
-    drafter->propose_slots(draft::Source::suffix, reqs, out_toks, out_confs, out_counts, k_stride,
+    drafter->propose_slots(spec::Source::suffix, reqs, out_toks, out_confs, out_counts, k_stride,
                            ctx.stream.get());
     ctx.sync();
     SEPPIA_TEST_EQ(out_counts[0], 0);
@@ -132,7 +133,7 @@ void test_suffix_drafter_c4_slots_and_cuda_checkpoint_roundtrip(const GpuContext
     drafter->reset(ctx.stream.get());
     drafter->note_prompt(unrelated, nullptr, 0, ctx.stream.get());
     ctx.sync();
-    const draft::Proposal p_empty =
+    const spec::Proposal p_empty =
         drafter->propose(73, static_cast<int>(unrelated.size()), 0.0f, 42u, ctx.stream.get());
     ctx.sync();
     int32_t cnt_empty = p_empty.host_count;
@@ -145,7 +146,7 @@ void test_suffix_drafter_c4_slots_and_cuda_checkpoint_roundtrip(const GpuContext
     drafter->restore_checkpoint(ctx.stream.get());
     ctx.sync();
 
-    const draft::Proposal p =
+    const spec::Proposal p =
         drafter->propose(73, static_cast<int>(ckpt_prompt.size()), 0.0f, 42u, ctx.stream.get());
     ctx.sync();
     int32_t cnt = p.host_count;
@@ -167,7 +168,7 @@ void test_suffix_drafter_c4_slots_and_cuda_checkpoint_roundtrip(const GpuContext
     for (std::size_t i = 0; i < ckpt_prompt.size(); ++i) {
         SEPPIA_TEST_EQ(adopted_ctx[i], ckpt_prompt[i]);
     }
-    const draft::Proposal p_adopted =
+    const spec::Proposal p_adopted =
         drafter->propose(73, static_cast<int>(ckpt_prompt.size()), 0.0f, 42u, ctx.stream.get());
     ctx.sync();
     int32_t cnt_adopted = p_adopted.host_count;
@@ -181,17 +182,17 @@ void test_suffix_drafter_c4_slots_and_cuda_checkpoint_roundtrip(const GpuContext
 }
 
 void test_suffix_and_hybrid_retain_slot_prefix(const GpuContext& ctx) {
-    class StubNeuralDrafter final : public draft::Drafter {
+    class StubNeuralDrafter final : public spec::Drafter {
       public:
-        draft::Kind kind() const noexcept override { return draft::Kind::mtp; }
+        spec::Kind kind() const noexcept override { return spec::Kind::mtp; }
         bool has_taps() const noexcept override { return false; }
         int max_tokens() const noexcept override { return 4; }
         uint64_t fingerprint_hash() const noexcept override { return 1ULL; }
-        draft::Proposal proposal_buffers() const noexcept override { return {}; }
+        spec::Proposal proposal_buffers() const noexcept override { return {}; }
         void reset(Stream) override {}
         void note_prompt(std::span<const int32_t>, const uint16_t*, int, Stream) override {}
-        draft::Proposal propose(int32_t, int, float, uint64_t, Stream) override { return {}; }
-        draft::Proposal advance(std::span<const int32_t>, const int32_t*, const uint16_t*, int,
+        spec::Proposal propose(int32_t, int, float, uint64_t, Stream) override { return {}; }
+        spec::Proposal advance(std::span<const int32_t>, const int32_t*, const uint16_t*, int,
                                 float, uint64_t, Stream) override {
             return {};
         }
@@ -211,7 +212,7 @@ void test_suffix_and_hybrid_retain_slot_prefix(const GpuContext& ctx) {
         int last_prefix = -1;
     };
 
-    const auto verify_drafter = [&](draft::Drafter& d, const char* label) {
+    const auto verify_drafter = [&](spec::Drafter& d, const char* label) {
         d.init_slots(1, 2, ctx.stream.get());
         d.reset_slot(0, ctx.stream.get());
         const std::array<int32_t, 16> req1 = {
@@ -223,7 +224,7 @@ void test_suffix_and_hybrid_retain_slot_prefix(const GpuContext& ctx) {
 
         const std::array<int32_t, 3> probe_tail = {101, 102, 103};
         d.observe_slot(0, 8, probe_tail, nullptr, ctx.stream.get());
-        const draft::ProposeSlot req_tail{
+        const spec::ProposeSlot req_tail{
             .slot_id = 0,
             .anchor_token_id = 103,
             .token_pos = 11,
@@ -232,19 +233,19 @@ void test_suffix_and_hybrid_retain_slot_prefix(const GpuContext& ctx) {
         std::array<int32_t, 4> toks{};
         std::array<float, 4> confs{};
         std::array<int32_t, 1> cnt{-1};
-        d.propose_slots(draft::Source::suffix, std::span<const draft::ProposeSlot>(&req_tail, 1),
+        d.propose_slots(spec::Source::suffix, std::span<const spec::ProposeSlot>(&req_tail, 1),
                         toks, confs, cnt, 4, ctx.stream.get());
         SEPPIA_TEST_EQ(cnt[0], 0);
 
         const std::array<int32_t, 3> probe_pfx = {20, 30, 40};
         d.observe_slot(0, 11, probe_pfx, nullptr, ctx.stream.get());
-        const draft::ProposeSlot req_pfx{
+        const spec::ProposeSlot req_pfx{
             .slot_id = 0,
             .anchor_token_id = 40,
             .token_pos = 14,
             .max_draft_tokens = 4,
         };
-        d.propose_slots(draft::Source::suffix, std::span<const draft::ProposeSlot>(&req_pfx, 1),
+        d.propose_slots(spec::Source::suffix, std::span<const spec::ProposeSlot>(&req_pfx, 1),
                         toks, confs, cnt, 4, ctx.stream.get());
         SEPPIA_TEST_CHECK(cnt[0] >= 3);
         SEPPIA_TEST_EQ(toks[0], 50);
@@ -253,9 +254,9 @@ void test_suffix_and_hybrid_retain_slot_prefix(const GpuContext& ctx) {
         std::printf("PASS retain_slot_prefix drops tail on %s\n", label);
     };
 
-    draft::Settings settings{};
+    spec::Settings settings{};
     settings.max_tokens = 4;
-    auto suffix_only = draft::make(draft::Kind::suffix, settings, ctx.facts, false, {}, nullptr,
+    auto suffix_only = spec::make(spec::Kind::suffix, settings, ctx.facts, false, {}, nullptr,
                                    4096, ctx.stream.get());
     SEPPIA_TEST_CHECK(suffix_only != nullptr);
     verify_drafter(*suffix_only, "SuffixDrafter");
@@ -275,12 +276,12 @@ void test_run_verify_and_pending_commits(const GpuContext& ctx) {
         int commit_calls = 0;
         int next_tok = 100;
 
-        spec::VerifyMode mode(const Sampling&, bool, const draft::Drafter&, int, int) override {
+        spec::VerifyMode mode(const Sampling&, bool, const spec::Drafter&, int, int) override {
             return spec::VerifyMode{};
         }
 
         spec::VerifyStepOutcome verify_step(const spec::VerifyStepRequest& req,
-                                            draft::Drafter&) override {
+                                            spec::Drafter&) override {
             ++verify_calls;
             spec::VerifyStepOutcome out{};
             out.verified_rows = req.m;
@@ -293,7 +294,7 @@ void test_run_verify_and_pending_commits(const GpuContext& ctx) {
         void commit_or_rollback(const spec::StateCommit&) override { ++commit_calls; }
     };
 
-    draft::Settings settings{};
+    spec::Settings settings{};
     settings.max_tokens = 4;
     auto drafter = spec::make_suffix_drafter(settings, 256, ctx.stream.get(), 1024);
     MockVerifyModel vm;
@@ -316,13 +317,13 @@ void test_run_verify_and_pending_commits(const GpuContext& ctx) {
     const std::array<int32_t, 6> forced{11, 12, 13, 14, 15, 16};
     sampling.forced = forced;
     std::vector<int32_t> emitted;
-    const models::SpecStats stats = spec::run_verify(
-        vm, cfg, nullptr, 4, 6, sampling, {}, *drafter,
-        [&](std::span<const int32_t> toks) {
-            emitted.insert(emitted.end(), toks.begin(), toks.end());
-            return true;
-        },
-        CancelToken{}, std::span<const int32_t>{});
+    const auto collect_emitted = [&](std::span<const int32_t> toks) {
+        emitted.insert(emitted.end(), toks.begin(), toks.end());
+        return true;
+    };
+    const spec::Stats stats = spec::run_verify(
+        vm, cfg, nullptr, 4, 6, sampling, {}, *drafter, collect_emitted, CancelToken{},
+        std::span<const int32_t>{});
     SEPPIA_TEST_EQ(stats.generated_tokens, 6);
     SEPPIA_TEST_EQ(static_cast<int>(emitted.size()), 6);
     SEPPIA_TEST_CHECK(vm.verify_calls > 0);
@@ -387,13 +388,13 @@ void test_issue_696_verify_slot0_pages_live_and_self_aliasing(const GpuContext& 
     struct CapturePrefillModel final : public test::ContractRuntime {
         std::vector<int32_t> captured_pages;
         CapturePrefillModel() : test::ContractRuntime(test::ContractConfig{.max_ctx_tokens = 1024}) {}
-        models::PrefillResult prefill(const models::PrefillRequest& req, draft::Drafter*) override {
+        models::PrefillOut prefill(const models::PrefillRequest& req, spec::Drafter*) override {
             captured_pages.assign(req.page_ids.begin(), req.page_ids.end());
-            return models::PrefillResult{};
+            return models::PrefillOut{};
         }
     };
 
-    struct ReallocatingSink final : public models::SpecRoundSink {
+    struct ReallocatingSink final : public spec::RoundSink {
         std::vector<int32_t>& pages;
         int rounds = 0;
         explicit ReallocatingSink(std::vector<int32_t>& p) : pages(p) {}
@@ -405,12 +406,14 @@ void test_issue_696_verify_slot0_pages_live_and_self_aliasing(const GpuContext& 
         bool after_round(int, std::span<const int32_t>) override { return true; }
     };
 
-    struct StubVerifyModel final : public spec::VerifyModel {
-        spec::VerifyMode mode(const Sampling&, bool, const draft::Drafter&, int, int) override {
+    struct StubVerifyModel final : public models::ModelVerify {
+        StubVerifyModel(models::Model& m, const std::vector<int32_t>* pages) noexcept
+            : models::ModelVerify(m, pages) {}
+        spec::VerifyMode mode(const Sampling&, bool, const spec::Drafter&, int, int) override {
             return spec::VerifyMode{};
         }
         spec::VerifyStepOutcome verify_step(const spec::VerifyStepRequest& req,
-                                            draft::Drafter&) override {
+                                            spec::Drafter&) override {
             spec::VerifyStepOutcome out{};
             out.verified_rows = req.m;
             out.accepted = 0;
@@ -421,18 +424,18 @@ void test_issue_696_verify_slot0_pages_live_and_self_aliasing(const GpuContext& 
         void commit_or_rollback(const spec::StateCommit&) override {}
     };
 
-    draft::Settings settings{};
+    spec::Settings settings{};
     settings.max_tokens = 4;
     auto drafter = spec::make_suffix_drafter(settings, 256, ctx.stream.get(), 1024);
     CapturePrefillModel model;
-    StubVerifyModel vm;
-    spec::DraftCostModel cost{};
     std::vector<int32_t> slot0_pages{1};
+    StubVerifyModel vm(model, &slot0_pages);
+    spec::DraftCostModel cost{};
     ReallocatingSink sink(slot0_pages);
     int cur_pos = 4;
     int slot0_pos = 4;
 
-    models::Sampler sampler;
+    nn::SlotSampler sampler;
     sampler.init(1024, 1, 8, ctx.stream.get(), 0.0f, 0, 0);
     std::vector<float> host_logits(1024, 0.0f);
     host_logits[5] = 10.0f;
@@ -440,12 +443,10 @@ void test_issue_696_verify_slot0_pages_live_and_self_aliasing(const GpuContext& 
     dev_logits.upload(host_logits);
 
     const spec::VerifyConfig cfg{
-        .model = &model,
         .sampler = &sampler,
         .solo_draft_cost = &cost,
         .slot0_pos = &slot0_pos,
         .cur_pos = &cur_pos,
-        .slot0_pages = &slot0_pages,
         .stream = ctx.stream.get(),
         .vocab_size = 1024,
         .max_ctx_tokens = 1024,
@@ -457,13 +458,13 @@ void test_issue_696_verify_slot0_pages_live_and_self_aliasing(const GpuContext& 
     sampling.temperature = 0.0f;
     sampling.constraint = std::make_shared<ForcedConstraint>();
     std::vector<int32_t> emitted;
-    const models::SpecStats st = spec::run_verify(
-        vm, cfg, dev_logits.get(), 4, 3, sampling, {}, *drafter,
-        [&](std::span<const int32_t> toks) {
-            emitted.insert(emitted.end(), toks.begin(), toks.end());
-            return true;
-        },
-        CancelToken{}, std::span<const int32_t>{}, &sink);
+    const auto collect_emitted = [&](std::span<const int32_t> toks) {
+        emitted.insert(emitted.end(), toks.begin(), toks.end());
+        return true;
+    };
+    const spec::Stats st = spec::run_verify(
+        vm, cfg, dev_logits.get(), 4, 3, sampling, {}, *drafter, collect_emitted, CancelToken{},
+        std::span<const int32_t>{}, &sink);
     SEPPIA_TEST_EQ(st.generated_tokens, 3);
     SEPPIA_TEST_EQ(emitted.size(), std::size_t{3});
     SEPPIA_TEST_EQ(emitted[0], 5);

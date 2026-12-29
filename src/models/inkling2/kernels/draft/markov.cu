@@ -1126,11 +1126,11 @@ __global__ void __launch_bounds__(32)
 void topk_candidates(const float* base_f32, int rows, int cols, const int32_t* row_to_token,
                      float* cand_val, int32_t* cand_idx, int32_t* cand_row, void* topk_state,
                      Stream stream, bool enable_pdl, const int32_t* active_cols_dev) {
-    SEPPIA_CHECK(cols >= k_candidates, "draft::topk_candidates: cols must be >= 1024");
+    SEPPIA_CHECK(cols >= k_candidates, "spec::topk_candidates: cols must be >= 1024");
     if (rows <= 0) return;
     SEPPIA_CHECK(base_f32 != nullptr && cand_val != nullptr && cand_idx != nullptr &&
                      cand_row != nullptr && topk_state != nullptr,
-                 "draft::topk_candidates: null pointer");
+                 "spec::topk_candidates: null pointer");
     auto* ws = static_cast<TopkRowWs*>(topk_state);
     const dim3 grid(k_topk_slices, rows);
     launch_pdl(topk_hist_hi_kernel, grid, dim3(k_topk_threads), stream, enable_pdl, base_f32, cols,
@@ -1145,10 +1145,10 @@ void topk_candidates(const float* base_f32, int rows, int cols, const int32_t* r
 
 void markov_pre(const uint16_t* rnn_w_bf16, const uint16_t* h_bf16, const uint16_t* f_rnn_bf16,
                 float* part_f32, Stream stream, bool enable_pdl) {
-    require_aligned16(rnn_w_bf16, "draft::markov_pre: rnn_w_bf16 must be 16B-aligned");
-    require_aligned16(h_bf16, "draft::markov_pre: h_bf16 must be 16B-aligned");
-    require_aligned16(f_rnn_bf16, "draft::markov_pre: f_rnn_bf16 must be 16B-aligned");
-    SEPPIA_CHECK(part_f32 != nullptr, "draft::markov_pre: null part_f32");
+    require_aligned16(rnn_w_bf16, "spec::markov_pre: rnn_w_bf16 must be 16B-aligned");
+    require_aligned16(h_bf16, "spec::markov_pre: h_bf16 must be 16B-aligned");
+    require_aligned16(f_rnn_bf16, "spec::markov_pre: f_rnn_bf16 must be 16B-aligned");
+    SEPPIA_CHECK(part_f32 != nullptr, "spec::markov_pre: null part_f32");
     launch_pdl(markov_pre_kernel, dim3(k_rnn_out * 32 / k_pre_threads), dim3(k_pre_threads), stream,
                enable_pdl, rnn_w_bf16, h_bf16, f_rnn_bf16, part_f32);
 }
@@ -1182,22 +1182,22 @@ void markov_decode(const uint16_t* rnn_w_bf16, const uint16_t* rnn_b_bf16,
                    int grid_ctas, Stream stream, bool enable_pdl, float min_confidence,
                    TreeProposal* tree_out, void* tree_ws) {
     SEPPIA_CHECK(grid_ctas >= 32 && grid_ctas <= 128 && (grid_ctas % 32) == 0,
-                 "draft::markov_decode: grid_ctas must be a multiple of 32 in [32, 128]");
+                 "spec::markov_decode: grid_ctas must be a multiple of 32 in [32, 128]");
     SEPPIA_CHECK(logits_stride_elems >= k_candidates && (logits_stride_elems % 4) == 0,
-                 "draft::markov_decode: logits_stride_elems must be >= 1024 and 16B-aligned");
-    require_aligned16(rnn_w_bf16, "draft::markov_decode: rnn_w_bf16 must be 16B-aligned");
-    require_aligned16(w1_rows_bf16, "draft::markov_decode: w1_rows_bf16 must be 16B-aligned");
-    require_aligned16(w1_anchor_bf16, "draft::markov_decode: w1_anchor_bf16 must be 16B-aligned");
-    require_aligned16(state_bf16, "draft::markov_decode: state_bf16 must be 16B-aligned");
-    require_aligned16(fold_w, "draft::markov_decode: fold_w must be 16B-aligned");
-    require_aligned16(latent_bf16, "draft::markov_decode: latent_bf16 must be 16B-aligned");
-    require_aligned16(draft_logits, "draft::markov_decode: draft_logits must be 16B-aligned");
+                 "spec::markov_decode: logits_stride_elems must be >= 1024 and 16B-aligned");
+    require_aligned16(rnn_w_bf16, "spec::markov_decode: rnn_w_bf16 must be 16B-aligned");
+    require_aligned16(w1_rows_bf16, "spec::markov_decode: w1_rows_bf16 must be 16B-aligned");
+    require_aligned16(w1_anchor_bf16, "spec::markov_decode: w1_anchor_bf16 must be 16B-aligned");
+    require_aligned16(state_bf16, "spec::markov_decode: state_bf16 must be 16B-aligned");
+    require_aligned16(fold_w, "spec::markov_decode: fold_w must be 16B-aligned");
+    require_aligned16(latent_bf16, "spec::markov_decode: latent_bf16 must be 16B-aligned");
+    require_aligned16(draft_logits, "spec::markov_decode: draft_logits must be 16B-aligned");
     SEPPIA_CHECK(rnn_b_bf16 != nullptr && part_f32 != nullptr && fold_b_bf16 != nullptr &&
                      cand_val != nullptr && cand_idx != nullptr && cand_row != nullptr &&
                      cand_logits != nullptr && picks != nullptr && prev_cand != nullptr &&
                      tokens != nullptr && confidences != nullptr && qstats != nullptr &&
                      p != nullptr && barrier_ws != nullptr,
-                 "draft::markov_decode: null pointer");
+                 "spec::markov_decode: null pointer");
     const dim3 block(256);
     const bool use_tree = (tree_out != nullptr && tree_ws != nullptr);
     dispatch_bool(fold_scales != nullptr, [&](auto i8_c) {
@@ -1208,7 +1208,7 @@ void markov_decode(const uint16_t* rnn_w_bf16, const uint16_t* rnn_b_bf16,
             const int max_resident = (std::min(128, cap) / 32) * 32;
             const int launch_ctas = std::min(grid_ctas, max_resident);
             SEPPIA_CHECK(launch_ctas >= 32,
-                         "draft::markov_decode: insufficient cooperative residency for 32 CTAs");
+                         "spec::markov_decode: insufficient cooperative residency for 32 CTAs");
             seppia::kernels::sync::launch_coop(
                 kernel, dim3(static_cast<unsigned>(launch_ctas)), block, 0, stream, enable_pdl,
                 rnn_w_bf16, rnn_b_bf16, w1_rows_bf16, w1_anchor_bf16, tok_to_row, part_f32, fold_w,
@@ -1223,7 +1223,7 @@ void markov_decode(const uint16_t* rnn_w_bf16, const uint16_t* rnn_b_bf16,
 void tree_graft_suffix(TreeProposal* prop, const SuffixGraft& graft, Stream stream,
                        bool enable_pdl) {
     if (graft.count <= 0 || graft.match_len < 3) return;
-    SEPPIA_CHECK(prop != nullptr, "draft::tree_graft_suffix: null proposal");
+    SEPPIA_CHECK(prop != nullptr, "spec::tree_graft_suffix: null proposal");
     launch_pdl(tree_graft_suffix_kernel, dim3(1), dim3(32), stream, enable_pdl, prop, graft);
 }
 
@@ -1231,14 +1231,14 @@ void tree_verify_select(const TreeProposal* prop, int64_t* token_dev, int32_t* s
                         int32_t* branch_dev, uint64_t cond_handle, Stream stream) {
     SEPPIA_CHECK(prop != nullptr && token_dev != nullptr && selected_width_dev != nullptr &&
                      branch_dev != nullptr,
-                 "draft::tree_verify_select: null pointer");
+                 "spec::tree_verify_select: null pointer");
     tree_verify_select_kernel<<<1, 32, 0, stream>>>(prop, token_dev, selected_width_dev, branch_dev,
                                                     cond_handle);
     CUDA_CHECK(cudaGetLastError());
 }
 
 void tree_branch_select(const int32_t* branch_dev, uint64_t cond_handle, Stream stream) {
-    SEPPIA_CHECK(branch_dev != nullptr, "draft::tree_branch_select: null pointer");
+    SEPPIA_CHECK(branch_dev != nullptr, "spec::tree_branch_select: null pointer");
     tree_branch_select_kernel<<<1, 32, 0, stream>>>(branch_dev, cond_handle);
     CUDA_CHECK(cudaGetLastError());
 }
@@ -1248,7 +1248,7 @@ void tree_greedy_accept(const TreeProposal* prop, int m, const int32_t* target_a
                         TreeAcceptRecord* rec_mapped, Stream stream) {
     SEPPIA_CHECK(prop != nullptr && target_argmax != nullptr && accepted_out != nullptr &&
                      next_out != nullptr && rec_mapped != nullptr && m >= 2 && m <= k_block_tokens,
-                 "draft::tree_greedy_accept: invalid argument");
+                 "spec::tree_greedy_accept: invalid argument");
     tree_greedy_accept_kernel<<<1, 256, 0, stream>>>(prop, m, target_argmax, taps_bf16,
                                                      accepted_out, next_out, rec_mapped);
     CUDA_CHECK(cudaGetLastError());
@@ -1259,7 +1259,7 @@ void tree_publish_linear(const int32_t* m_dev, const int32_t* accepted_dev,
                          TreeAcceptRecord* rec_mapped, Stream stream) {
     SEPPIA_CHECK(m_dev != nullptr && accepted_dev != nullptr && next_dev != nullptr &&
                      token_dev != nullptr && rec_mapped != nullptr,
-                 "draft::tree_publish_linear: null pointer");
+                 "spec::tree_publish_linear: null pointer");
     tree_publish_linear_kernel<<<1, 32, 0, stream>>>(m_dev, accepted_dev, next_dev, token_dev,
                                                      rec_mapped);
     CUDA_CHECK(cudaGetLastError());

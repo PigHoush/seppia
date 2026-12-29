@@ -186,7 +186,7 @@ void down_nvfp4_bf16tc_residual(const uint16_t* act_bf16, int m, const int32_t* 
 #endif
     launch_down_nvfp4_bf16tc_epilogue(
         act_bf16, m, idx, wts, expert, ws, policy, shape, stream,
-        nvfp4_epilogue::ScaledResidualAdd{dst_f32, y_shared, scale});
+        detail::nvfp4_epilogue::ScaledResidualAdd{dst_f32, y_shared, scale});
 }
 
 void down_nvfp4_bf16tc_sigmoid_gate(const uint16_t* act_bf16, int m, const int32_t* idx,
@@ -207,7 +207,7 @@ void down_nvfp4_bf16tc_sigmoid_gate(const uint16_t* act_bf16, int m, const int32
 #endif
     launch_down_nvfp4_bf16tc_epilogue(
         act_bf16, m, idx, wts, expert, ws, policy, shape, stream,
-        nvfp4_epilogue::SigmoidGateAdd{dst_f32, y_shared, gate, per_token_gate});
+        detail::nvfp4_epilogue::SigmoidGateAdd{dst_f32, y_shared, gate, per_token_gate});
 }
 
 void down_nvfp4_bf16tc_hc_write(const uint16_t* act_bf16, int m, const int32_t* idx,

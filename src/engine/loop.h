@@ -4,7 +4,7 @@
 #include "engine/kv_pool.h"
 #include "engine/schedule.h"
 #include "models/common/model.h"
-#include "seppia/draft.h"
+#include "seppia/spec.h"
 #include "seppia/engine.h"
 #include "seppia/tier.h"
 #include "spec/gate.h"
@@ -39,7 +39,7 @@ struct PageTransfer {
     bool probe_only = false;
     const tier::Entry* entry = nullptr;
     std::span<const int32_t> page_ids{};
-    std::optional<models::SlotRef> state_slot{};
+    std::optional<nn::SlotRef> state_slot{};
     uint64_t id = 0;
     std::vector<std::byte>* out_blob = nullptr;
     CancelToken cancel{};
@@ -109,7 +109,7 @@ struct LoopStats {
 
 class Loop {
   public:
-    Loop(models::Model& runtime, draft::Drafter* drafter, tier::Store* store,
+    Loop(models::Model& runtime, spec::Drafter* drafter, tier::Store* store,
          const LoopConfig& config, std::unique_ptr<LoopDevice> device = {}, ClockFn clock = {});
     ~Loop() noexcept;
 
@@ -277,18 +277,18 @@ class Loop {
     SlotScope make_admit_scope(int32_t slot_id);
 
     struct PendingBatchDraft {
-        draft::BatchProposeHandle handle{};
+        spec::BatchProposeHandle handle{};
         int slot_count = 0;
         int slot_stride_tokens = 0;
-        std::array<int32_t, models::k_max_active_slots> slot_ids{};
-        std::array<int32_t, models::k_max_active_slots> anchor_tokens{};
-        std::array<int32_t, models::k_max_active_slots> seq_tokens{};
+        std::array<int32_t, nn::k_max_active_slots> slot_ids{};
+        std::array<int32_t, nn::k_max_active_slots> anchor_tokens{};
+        std::array<int32_t, nn::k_max_active_slots> seq_tokens{};
         int suffix_slot_count = 0;
-        std::array<int32_t, models::k_max_active_slots> suffix_slot_ids{};
-        std::array<int32_t, models::k_max_active_slots> suffix_anchor_tokens{};
-        std::array<int32_t, models::k_max_active_slots> suffix_seq_tokens{};
-        std::array<int32_t, models::k_max_active_slots> suffix_counts{};
-        std::array<bool, models::k_max_active_slots> suffix_strong{};
+        std::array<int32_t, nn::k_max_active_slots> suffix_slot_ids{};
+        std::array<int32_t, nn::k_max_active_slots> suffix_anchor_tokens{};
+        std::array<int32_t, nn::k_max_active_slots> suffix_seq_tokens{};
+        std::array<int32_t, nn::k_max_active_slots> suffix_counts{};
+        std::array<bool, nn::k_max_active_slots> suffix_strong{};
         std::vector<int32_t> suffix_tokens;
         std::vector<float> suffix_confs;
     };
@@ -297,9 +297,9 @@ class Loop {
         int stride_tokens = 1;
         std::vector<int32_t> tokens;
         std::vector<float> confidences;
-        std::array<int32_t, models::k_max_active_slots> counts{};
-        std::array<bool, models::k_max_active_slots> has_neural{};
-        std::array<bool, models::k_max_active_slots> has_suffix{};
+        std::array<int32_t, nn::k_max_active_slots> counts{};
+        std::array<bool, nn::k_max_active_slots> has_neural{};
+        std::array<bool, nn::k_max_active_slots> has_suffix{};
 
         void assign_slot(int decode_index, const int32_t* src_tokens, const float* src_confs,
                          int token_count, bool from_neural, bool from_suffix) noexcept;
@@ -398,12 +398,12 @@ class Loop {
     bool admit_one(std::shared_ptr<Request> req);
     SplitPlan plan_prefill_split(const ActiveReq& active_req, int max_chunk_tokens) const noexcept;
     void finish_prefill_slot(ActiveReq& active_req, const SplitPlan& split,
-                             const models::PrefillResult& result, bool allow_solo_spec);
+                             const models::PrefillOut& result, bool allow_solo_spec);
     void step_prefill(ActiveReq& ar);
     void step_prefill_batch(std::size_t leader_idx, int decode_count);
     bool step_solo_spec(ActiveReq& active_req);
     void step_batched_decode();
-    static draft::ProposeSlot make_propose_slot(const ActiveReq& active_req,
+    static spec::ProposeSlot make_propose_slot(const ActiveReq& active_req,
                                                 int max_draft_tokens) noexcept;
     int max_slot_draft_tokens(const ActiveReq& active_req, int active_decode_count,
                               int max_verify_rows, int drafter_max_tokens) const noexcept;
@@ -422,8 +422,8 @@ class Loop {
                                  bool fetch_suffix, int verify_row_cap,
                                  BatchDraftProposals& proposals);
     void commit_batch_results(std::span<const std::size_t> decode_indices,
-                              std::span<const models::SlotInput> slot_inputs,
-                              const models::BatchResult& batch_result, bool used_spec,
+                              std::span<const nn::SlotInput> slot_inputs,
+                              const nn::BatchOut& batch_result, bool used_spec,
                               int batch_tree_nodes, bool record_taps, int max_neural_slots,
                               int max_suffix_slots, int max_verify_rows, int drafter_max_tokens,
                               int stride_tokens, double step_round_ms);
@@ -441,7 +441,7 @@ class Loop {
     void seal_and_sync(ActiveReq& ar, bool force_seal_tail = false);
     static bool is_identity_pages(std::span<const int32_t> pages) noexcept;
     void reset_slot_and_drafter(int32_t slot_id) noexcept;
-    models::SlotSampling build_slot_sampling(const ActiveReq& ar, bool has_gumbel) const noexcept;
+    nn::SlotSampling build_slot_sampling(const ActiveReq& ar, bool has_gumbel) const noexcept;
     bool commit_tokens_state_only(ActiveReq& active_req, std::span<const int32_t> tokens,
                                   std::span<const TokenLogprob> logprobs,
                                   std::vector<int32_t>& out_tokens,
@@ -454,7 +454,7 @@ class Loop {
     void reload_tier_index();
     void drain_store_evictions();
     bool park_snapshot_to_tier(tier::Entry entry, std::span<const int32_t> page_ids,
-                               std::optional<models::SlotRef> state_slot, bool sync_disk,
+                               std::optional<nn::SlotRef> state_slot, bool sync_disk,
                                uint64_t protected_id = 0, uint64_t* out_store_id = nullptr);
     int park_prefix_for_slot(int32_t slot_id, std::span<const int32_t> tokens,
                              std::span<const tier::ImageDigest> image_digests, uint64_t eff_tenant,
@@ -479,13 +479,13 @@ class Loop {
     std::chrono::steady_clock::time_point now() const;
 
     models::Model& runtime_;
-    draft::Drafter* drafter_ = nullptr;
+    spec::Drafter* drafter_ = nullptr;
     tier::Store* store_ = nullptr;
     LoopConfig cfg_{};
     std::unique_ptr<LoopDevice> device_;
     ClockFn clock_{};
 
-    models::BatchSpec batch_spec_{};
+    nn::BatchSpec batch_spec_{};
     spec::DraftCostModel batch_draft_policy_{};
     spec::BatchSpecGate spec_gate_{};
     std::chrono::steady_clock::time_point batch_prev_step_end_{};

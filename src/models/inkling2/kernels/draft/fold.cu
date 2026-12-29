@@ -184,11 +184,11 @@ void fold_head(const void* unembed, const float* unembed_scales, int rows,
                const uint16_t* hw_bf16, const uint16_t* hb_bf16, uint16_t* fold_w_bf16,
                uint16_t* fold_b_bf16, Stream stream) {
     if (rows <= 0) return;
-    require_aligned16(unembed, "draft::fold_head: unembed must be 16B-aligned");
-    require_aligned16(hw_bf16, "draft::fold_head: hw_bf16 must be 16B-aligned");
-    require_aligned16(hb_bf16, "draft::fold_head: hb_bf16 must be 16B-aligned");
+    require_aligned16(unembed, "spec::fold_head: unembed must be 16B-aligned");
+    require_aligned16(hw_bf16, "spec::fold_head: hw_bf16 must be 16B-aligned");
+    require_aligned16(hb_bf16, "spec::fold_head: hb_bf16 must be 16B-aligned");
     SEPPIA_CHECK(fold_w_bf16 != nullptr && fold_b_bf16 != nullptr,
-                 "draft::fold_head: null pointer");
+                 "spec::fold_head: null pointer");
     const bool is_fp8 = (unembed_scales != nullptr);
     if (rows <= 32) {
         fold_w_small_kernel<<<dim3(static_cast<unsigned>(rows), k_rank / 32), 256, 0, stream>>>(

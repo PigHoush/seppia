@@ -79,12 +79,6 @@ struct QuantAct {
 };
 static_assert(std::is_trivially_copyable_v<QuantAct>);
 
-#if defined(SEPPIA_HAS_SM120A) || !defined(SEPPIA_HAS_CUDA)
-inline constexpr bool k_dispatch_has_sm120a = true;
-#else
-inline constexpr bool k_dispatch_has_sm120a = false;
-#endif
-
 namespace detail {
 
 inline weights::Dense probe_dense_for_measure(const weights::Dense& w) noexcept {
@@ -111,8 +105,8 @@ constexpr kernels::moe::LaunchConfig moe_launch_config(const gpu::Facts& facts,
         .has_clusters = facts.has_clusters,
         .pdl = paths.pdl && facts.has_pdl,
         .l2_evict_first = paths.l2_evict_first && facts.has_l2_evict_first,
-        .block_scaled_mma =
-            paths.moe_mma == gpu::MoeMmaPath::block_scaled_120a && facts.has_block_scaled_mma,
+        .block_scaled_mma = paths.moe_mma == gpu::MoeMmaPath::block_scaled_120a &&
+                            facts.has_block_scaled_mma,
         .split_down = paths.moe_down == gpu::MoeDownPath::split_k,
     };
 }

@@ -15,13 +15,13 @@
 #include "kernels/head/head.h"
 #include "kernels/head/pruned_unembed.h"
 #include "kernels/moe/moe.h"
-#include "models/common/batch.h"
-#include "models/common/graph.h"
+#include "nn/batch.h"
+#include "nn/step_graph_cache.h"
 #include "nn/dispatch.h"
 #include "models/common/kv_lifecycle.h"
 #include "models/common/model.h"
-#include "models/common/pruned_head.h"
-#include "models/common/sampler.h"
+#include "nn/pruned_head.h"
+#include "nn/sampler.h"
 #include "spec/verify.h"
 #include "spec/round.h"
 #include "models/common/step_graph.h"
@@ -50,8 +50,6 @@
 #include <vector>
 
 namespace seppia::models::inkling2 {
-
-inline constexpr int k_max_checkpoint_slots = models::k_max_checkpoint_slots;
 
 struct Layer {
     int idx = 0;
@@ -191,13 +189,13 @@ struct DecodeOut {
 };
 
 inline constexpr std::uint8_t k_step_solo_decode =
-    static_cast<std::uint8_t>(models::StepKind::linear_decode);
+    static_cast<std::uint8_t>(nn::StepKind::linear_decode);
 inline constexpr std::uint8_t k_step_dflash_tree =
-    static_cast<std::uint8_t>(models::StepKind::wide_verify);
+    static_cast<std::uint8_t>(nn::StepKind::wide_verify);
 inline constexpr std::uint8_t k_step_batch_solo =
-    static_cast<std::uint8_t>(models::StepKind::solo_verify_only);
+    static_cast<std::uint8_t>(nn::StepKind::solo_verify_only);
 inline constexpr std::uint8_t k_step_batch_multi =
-    static_cast<std::uint8_t>(models::StepKind::batch_verify);
+    static_cast<std::uint8_t>(nn::StepKind::batch_verify);
 
 inline constexpr std::uint8_t k_step_flag_history = 1u << 0;
 inline constexpr std::uint8_t k_step_flag_record_taps = 1u << 1;
@@ -206,7 +204,7 @@ inline constexpr std::uint8_t k_step_flag_copy_in_graph = 1u << 3;
 inline constexpr std::uint8_t k_step_flag_pruned_ready = 1u << 4;
 
 struct BatchStepIn {
-    std::int64_t tokens[models::k_max_spec_verify_rows]{};
+    std::int64_t tokens[nn::k_max_spec_verify_rows]{};
     std::int64_t pos = 0;
 };
 struct BatchStepOut {
@@ -443,7 +441,7 @@ struct ScratchArena {
     int32_t* topk_ids_dev = nullptr;
     float* topk_vals_dev = nullptr;
     int32_t* verify_width_dev = nullptr;
-    seppia::kernels::head::AcceptResult* accept_result_dev = nullptr;
+    seppia::kernels::head::Acceptance* accept_result_dev = nullptr;
     std::array<seppia::kernels::control::StepUndo, 2> undo{};
     seppia::kernels::control::VerifyBackup backup{};
     float* last_logits_dev = nullptr;
@@ -474,7 +472,7 @@ struct ScratchArena {
         if (token_stage_busy) cuda::drain_teardown(token_stage_done);
     }
 
-    static std::unique_ptr<ScratchArena> create(const gpu::Facts& facts, const gpu::Profile& profile,
+    static std::unique_ptr<ScratchArena> create(const gpu::Facts& facts, const mem::Profile& profile,
                                                 const State& state, bool enable_spec,
                                                 std::size_t prefill_scratch_bytes,
                                                 std::size_t decode_scratch_bytes, Stream stream);
@@ -534,7 +532,7 @@ struct TreeSpecRuntime {
 inline constexpr int k_inkling2_max_tree_nodes = 8;
 
 struct DFlashTreeOut {
-    seppia::kernels::head::AcceptResult accept;
+    seppia::kernels::head::Acceptance accept;
     seppia::kernels::TreeCommit commit;
     int32_t emitted[k_inkling2_max_tree_nodes];
 };
@@ -683,16 +681,16 @@ class Model final : public models::Model {
     bool has_drafter() const noexcept override { return drafter_ != nullptr; }
     bool has_width(int m) const noexcept override;
     std::span<const int> verify_widths() const noexcept override { return verify_widths_; }
-    draft::SharedWeights shared_drafter_weights() const noexcept override;
-    std::unique_ptr<draft::Drafter> make_native_drafter(
-        draft::Kind kind, const draft::Settings& settings, int max_ctx_tokens) override;
+    spec::SharedWeights shared_drafter_weights() const noexcept override;
+    std::unique_ptr<spec::Drafter> make_native_drafter(
+        spec::Kind kind, const spec::Settings& settings, int max_ctx_tokens) override;
     seppia::kernels::head::pruned::Handle pruned_unembed() const noexcept;
-    void bind_drafter(draft::Drafter* drafter) override;
-    BatchSpec batch_spec() const noexcept override;
+    void bind_drafter(spec::Drafter* drafter) override;
+    nn::BatchSpec batch_spec() const noexcept override;
     std::vector<mem::Backing> working_arenas() const override {
         return arena_backings(scratch_->arena, state_->batch_scratch_arena, state_->batch_spec_arena);
     }
-    void init_batch_pool(const PoolConfig& cfg) override;
+    void init_batch_pool(const mem::PoolConfig& cfg) override;
     void warm_batch_graphs(std::span<const int> slot_buckets,
                            std::span<const int> verify_row_buckets,
                            std::size_t vram_floor_bytes = 0) override;
@@ -710,24 +708,24 @@ class Model final : public models::Model {
     void commit_slot_tokens(int32_t slot_id, std::span<const int32_t> tokens) override {
         if (sampler_.is_initialized()) sampler_.commit_slot_tokens(slot_id, tokens, stream_.get());
     }
-    void copy_slot(SlotRef dst, SlotRef src) override;
+    void copy_slot(nn::SlotRef dst, nn::SlotRef src) override;
     void copy_kv_pages(std::span<const int32_t> dst_pages,
                        std::span<const int32_t> src_pages) override;
-    SlotSampleResult sample_slot_logits(int32_t slot_id, const SlotSampling& sampling,
+    nn::SlotSample sample_slot_logits(int32_t slot_id, const nn::SlotSampling& sampling,
                                         const uint32_t* bitmask_host = nullptr,
                                         int bitmask_stride_words = 0) override;
-    SlotSampleResult sample_logits_row(int32_t slot_id, const float* logits_dev,
+    nn::SlotSample sample_logits_row(int32_t slot_id, const float* logits_dev,
                                        int64_t logits_stride_elems, int row_idx,
-                                       const SlotSampling& sampling,
+                                       const nn::SlotSampling& sampling,
                                        const uint32_t* bitmask_host = nullptr,
                                        int bitmask_stride_words = 0) override;
-    BatchResult step_batch(const BatchRequest& req) override;
-    void prepare_transfer(Stream stream, std::optional<SlotRef> state_slot) override;
+    nn::BatchOut step_batch(const nn::BatchRequest& req) override;
+    void prepare_transfer(Stream stream, std::optional<nn::SlotRef> state_slot) override;
     bool describe_state_bundle(std::span<const int32_t> page_ids,
-                               std::optional<SlotRef> state_slot,
+                               std::optional<nn::SlotRef> state_slot,
                                StateBundle& out_bundle) const override;
-    void finalize_unpack(Stream stream, std::optional<SlotRef> state_slot) override;
-    bool apply_slot_metadata(SlotRef state_slot, std::span<const int32_t> metadata) override;
+    void finalize_unpack(Stream stream, std::optional<nn::SlotRef> state_slot) override;
+    bool apply_slot_metadata(nn::SlotRef state_slot, std::span<const int32_t> metadata) override;
     void set_inputs(std::span<const int32_t> tokens, int position) override;
 
     const float* run_step(int m) override;
@@ -735,15 +733,14 @@ class Model final : public models::Model {
     void run_greedy_step1() override;
     const float* decode_logits(int32_t token, int position) override;
 
-    PrefillResult prefill(const PrefillRequest& req, draft::Drafter* drafter) override;
+    PrefillOut prefill(const PrefillRequest& req, spec::Drafter* drafter) override;
 
-    SpecStats run_spec_decode(const float* first_logits_dev, int start_pos, int max_new_tokens,
-                              const Sampling& sampling, std::span<const int32_t> stop_ids,
-                              draft::Drafter& drafter,
-                              const std::function<bool(std::span<const int32_t>)>& on_tokens,
-                              CancelToken cancel,
-                              std::span<const int32_t> prompt_ids = {},
-                              SpecRoundSink* sink = nullptr) override;
+    spec::Stats run_spec_decode(const float* first_logits_dev, int start_pos, int max_new_tokens,
+                                const Sampling& sampling, std::span<const int32_t> stop_ids,
+                                spec::Drafter& drafter,
+                                FunctionRef<bool(std::span<const int32_t>)> on_tokens,
+                                CancelToken cancel, std::span<const int32_t> prompt_ids = {},
+                                spec::RoundSink* sink = nullptr) override;
 
     void copy_logits_to_host(const float* logits_dev, std::span<float> out_host) const override;
     bool can_sleep_to_ram() const noexcept override;
@@ -756,7 +753,7 @@ class Model final : public models::Model {
                         : resolve_prefill_chunk_tokens(cfg_.profile.prefill_chunk_tokens,
                                                        arch_.window);
     }
-    std::size_t step_graph_cache_size() const noexcept { return step_graphs_.entries.size(); }  // dead-wiring-ok: test-hook
+    std::size_t step_graph_cache_size() const noexcept { return step_graphs_.size(); }  // dead-wiring-ok: test-hook
     KvMemoryStats kv_memory_stats() const noexcept override {
         return state_ ? state_->kv.kv_memory_stats() : KvMemoryStats{};
     }
@@ -765,16 +762,16 @@ class Model final : public models::Model {
     void init_segments();
     nn::LmHead make_lm_head(const gpu::Paths* paths_override = nullptr) const noexcept;
     models::ElasticKvArgs elastic_kv_args();
-    models::StepKey make_step_key(std::uint8_t step_kind, nn::HeadSamplePath head_path, int bucket_slots,
+    nn::StepKey make_step_key(std::uint8_t step_kind, nn::HeadSamplePath head_path, int bucket_slots,
                                  int rows, std::uint8_t flags, int top_k = 0,
                                  int solo_slot_id = -1) const noexcept;
     void emit_topk_head1(nn::Ctx& c, int top_k, bool use_pruned);
     void run_topk_step1(int top_k, bool use_pruned, const seppia::kernels::head::SamplingParams& params,
                         seppia::kernels::head::SamplerRng& rng);
     void argmax_logits(const float* logits_dev, int rows, int32_t* out_dev, Stream s);
-    void verify_logits(const float* logits_dev, int m, const draft::Proposal& prop,
+    void verify_logits(const float* logits_dev, int m, const spec::Proposal& prop,
                        const seppia::kernels::head::SamplingParams& sp, seppia::kernels::head::SamplerRng& rng,
-                       const int32_t* forced_target_dev, seppia::kernels::head::AcceptResult* out_dev,
+                       const int32_t* forced_target_dev, seppia::kernels::head::Acceptance* out_dev,
                        Stream s);
 
     void run_dense_prefill(nn::Ctx& c, const weights::Dense& w, const uint16_t* x_bf16, int x_slots,
@@ -804,7 +801,7 @@ class Model final : public models::Model {
                         CancelToken cancel = {});
     bool prefill_chunk(nn::Ctx& c, int max_chunk, int t_len, int pos0, bool record_taps,
                        const std::vector<ChunkImageSpan>& chunk_imgs,
-                       std::span<const int32_t> chunk_tokens, draft::Drafter* drafter,
+                       std::span<const int32_t> chunk_tokens, spec::Drafter* drafter,
                        bool emit_last_logits, int slot_id = 0,
                        const int32_t* block_table = nullptr, float* logits_dst = nullptr,
                        CancelToken cancel = {});
@@ -833,15 +830,15 @@ class Model final : public models::Model {
                      const int64_t* pos_dev, bool history, bool record_taps,
                      const uint64_t* tree_mask_dev, const int8_t* pos_delta_dev, bool emit_logits,
                      const PagedSlotBind* paged_slot = nullptr);
-    void emit_batch_head_and_commit(nn::Ctx& c, const BatchRequest& req,
-                                    const models::StepKey& key, const uint16_t* xf_dev);
-    void emit_batch_multi(nn::Ctx& c, const BatchRequest& req, const models::StepKey& key);
-    void forward_step(nn::Ctx& c, const models::StepKey& key,
-                      const BatchRequest* batch_req = nullptr,
+    void emit_batch_head_and_commit(nn::Ctx& c, const nn::BatchRequest& req,
+                                    const nn::StepKey& key, const uint16_t* xf_dev);
+    void emit_batch_multi(nn::Ctx& c, const nn::BatchRequest& req, const nn::StepKey& key);
+    void forward_step(nn::Ctx& c, const nn::StepKey& key,
+                      const nn::BatchRequest* batch_req = nullptr,
                       const seppia::kernels::TreeSpec* tree_spec_dev = nullptr);
-    models::GraphCaptureResult dispatch_step_graph(const models::StepKey& key, bool allow_graph,
+    cuda::GraphOutcome dispatch_step_graph(const nn::StepKey& key, bool allow_graph,
                                                   bool is_spec_metric,
-                                                  const BatchRequest* batch_req = nullptr,
+                                                  const nn::BatchRequest* batch_req = nullptr,
                                                   const seppia::kernels::TreeSpec* tree_spec_dev = nullptr,
                                                   const char* fallback_note = "decode_graph_fallback");
     void run_decode(int m, const int64_t* pos_dev, bool history, bool record_taps, Stream s,
@@ -849,12 +846,12 @@ class Model final : public models::Model {
                     bool emit_logits = true);
     std::size_t measure_decode_scratch(int max_m);
 
-    void emit_greedy_verify_branch(Stream cs, int m, const draft::Proposal& branch_prop,
+    void emit_greedy_verify_branch(Stream cs, int m, const spec::Proposal& branch_prop,
                                    int32_t* argmax_dst, bool is_forced,
                                    MappedControlBlock* dev_blk);
     void prepare_spec_graphs(bool use_greedy_switch, bool use_tree_spec, bool use_device_overlap,
                              bool forced, const seppia::kernels::control::Widths& widths,
-                             const draft::Proposal& fixed_prop, draft::Drafter& drafter,
+                             const spec::Proposal& fixed_prop, spec::Drafter& drafter,
                              MappedControlBlock* dev_blk, Stream s);
 
     void ensure_dflash_tree(Stream s);
@@ -881,7 +878,7 @@ class Model final : public models::Model {
                                    MappedControlBlock* host_blk, MappedControlBlock* dev_blk,
                                    std::span<int32_t> emitted_out, Stream s);
     void verify_constrained_round(std::span<const int32_t> batch_in, int pos, int rem_ctx,
-                                  const draft::Proposal& prop,
+                                  const spec::Proposal& prop,
                                   const seppia::kernels::head::SamplingParams& sp,
                                   seppia::kernels::head::SamplerRng& rng, bool has_modifiers,
                                   TokenConstraint* constraint, MappedControlBlock* host_blk,
@@ -890,7 +887,7 @@ class Model final : public models::Model {
     void verify_linear_round(int rem_ctx, bool can_switch, bool greedy, bool forced,
                              bool has_modifiers, bool use_pruned_topk, int generated_tokens,
                              std::span<const int32_t> forced_tokens,
-                             const seppia::kernels::control::Widths& widths, const draft::Proposal& prop,
+                             const seppia::kernels::control::Widths& widths, const spec::Proposal& prop,
                              const seppia::kernels::head::SamplingParams& sp,
                              const seppia::kernels::head::SamplingParams& sp_topk,
                              seppia::kernels::head::SamplerRng& rng, MappedControlBlock* host_blk,
@@ -912,11 +909,11 @@ class Model final : public models::Model {
     std::unique_ptr<ScratchArena> scratch_;
     std::unique_ptr<VisionEncoder> vision_;
     cuda::DmaBatch park_dma_;
-    draft::Drafter* drafter_ = nullptr;
-    mutable models::Sampler sampler_;
+    spec::Drafter* drafter_ = nullptr;
+    mutable nn::SlotSampler sampler_;
     spec::DraftCostModel solo_draft_cost_{};
     spec::DraftHostIo draft_host_io_;
-    models::PrunedHead pruned_head_{};
+    nn::PrunedHead pruned_head_{};
 
     cuda::DeviceBuffer segments_buf_;
     const int* seg_sliding_single_ = nullptr;
@@ -928,7 +925,7 @@ class Model final : public models::Model {
     std::array<cuda::Event, 2> chain_done_;
     models::StepIo<BatchStepIn, BatchStepOut> step_io_{};
     static constexpr std::size_t k_step_graph_cache_cap = 320;
-    models::StepGraphCache<std::monostate, k_step_graph_cache_cap> step_graphs_;
+    nn::StepGraphCache<> step_graphs_{k_step_graph_cache_cap};
     cuda::Graph verify_switch_graph_;
     bool has_verify_switch_ = false;
     std::array<bool, k_decode_widths.size()> width_enabled_{true, false, false, false, false};
@@ -962,40 +959,39 @@ bool init_wide_verify_runtime(WideVerifyRuntime& wide, int chunk_cap, bool is_se
     cuda::DeviceBuffer next_buf;
     std::size_t chosen_sc_bytes = 0;
 
-    const int chosen = spec::init_wide_verify(
-        plan, s, next_buf,
-        [&](nn::Ctx& c, int cand) {
-            WideVerifyRuntime probe{};
-            probe.arch = wide.arch;
-            probe.is_sealed = is_sealed;
-            chosen_sc_bytes = measure_scratch(cand, probe);
-            layout_wide_buffers_ctx(c, cand, chosen_sc_bytes, is_sealed, probe);
-        },
-        [&](int cand, nn::Ctx& c) {
-            next = WideVerifyRuntime{};
-            next.arch = wide.arch;
-            next.is_sealed = is_sealed;
-            next.max_tokens = cand;
-            layout_wide_buffers_ctx(c, cand, chosen_sc_bytes, is_sealed, next);
-            if (next.arch.is_prod()) {
-                SEPPIA_CHECK(
-                    static_cast<std::size_t>(reinterpret_cast<const std::byte*>(next.ring_k_base) -
-                                             reinterpret_cast<const std::byte*>(next.hist_k_base)) >=
-                        static_cast<std::size_t>(k_window) * k_kv_dim * sizeof(uint16_t),
-                    "inkling2::ensure_wide_verify: ring_k prefix too small for ring_update");
-            }
-            bind_block_tables(next, s);
-            const std::size_t host_bytes =
-                math::align_up(static_cast<std::size_t>(cand) * sizeof(int32_t), k_wide_align_bytes);
-            auto pin = cuda::try_pin(host_bytes);
-            if (!pin) {
-                perf::state().note("unpinned_host",
-                                   "inkling2: wide verify host results fell back to pageable");
-            }
-            next.host_buf = pin ? std::move(*pin) : cuda::PinnedHost::unpinned(host_bytes);
-            next.results_host = reinterpret_cast<int32_t*>(next.host_buf.data());
-            next.initialized = true;
-        });
+    const auto measure_wide = [&](nn::Ctx& c, int cand) {
+        WideVerifyRuntime probe{};
+        probe.arch = wide.arch;
+        probe.is_sealed = is_sealed;
+        chosen_sc_bytes = measure_scratch(cand, probe);
+        layout_wide_buffers_ctx(c, cand, chosen_sc_bytes, is_sealed, probe);
+    };
+    const auto bind_wide = [&](int cand, nn::Ctx& c) {
+        next = WideVerifyRuntime{};
+        next.arch = wide.arch;
+        next.is_sealed = is_sealed;
+        next.max_tokens = cand;
+        layout_wide_buffers_ctx(c, cand, chosen_sc_bytes, is_sealed, next);
+        if (next.arch.is_prod()) {
+            SEPPIA_CHECK(
+                static_cast<std::size_t>(reinterpret_cast<const std::byte*>(next.ring_k_base) -
+                                         reinterpret_cast<const std::byte*>(next.hist_k_base)) >=
+                    static_cast<std::size_t>(k_window) * k_kv_dim * sizeof(uint16_t),
+                "inkling2::ensure_wide_verify: ring_k prefix too small for ring_update");
+        }
+        bind_block_tables(next, s);
+        const std::size_t host_bytes =
+            math::align_up(static_cast<std::size_t>(cand) * sizeof(int32_t), k_wide_align_bytes);
+        auto pin = cuda::try_pin(host_bytes);
+        if (!pin) {
+            perf::state().note("unpinned_host",
+                               "inkling2: wide verify host results fell back to pageable");
+        }
+        next.host_buf = pin ? std::move(*pin) : cuda::PinnedHost::unpinned(host_bytes);
+        next.results_host = reinterpret_cast<int32_t*>(next.host_buf.data());
+        next.initialized = true;
+    };
+    const int chosen = spec::init_wide_verify(plan, s, next_buf, measure_wide, bind_wide);
 
     if (chosen <= 0) {
         const ArchParams keep_arch = wide.arch;

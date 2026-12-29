@@ -488,16 +488,16 @@ void test_mxfp4_quant_and_isa_parity() {
 
                 std::vector<float> y_scalar_bf16(static_cast<std::size_t>(nt) * rows, 0.0f);
                 std::vector<float> y_scalar_f32(static_cast<std::size_t>(nt) * rows, 0.0f);
-                detail::mxfp4_matvec_scalar_bf16(w_raw.data(), 0, rows, cols, x_bf16.data(), nt,
+                models::detail::mxfp4_matvec_scalar_bf16(w_raw.data(), 0, rows, cols, x_bf16.data(), nt,
                                                  y_scalar_bf16.data(), rows);
-                detail::mxfp4_matvec_scalar_f32(w_raw.data(), 0, rows, cols, x_f32.data(), nt,
+                models::detail::mxfp4_matvec_scalar_f32(w_raw.data(), 0, rows, cols, x_f32.data(), nt,
                                                 y_scalar_f32.data(), rows);
                 SEPPIA_TEST_CHECK(rel_l2_f64(y_scalar_bf16, ref_f64) < 1e-5);
                 SEPPIA_TEST_CHECK(rel_l2_f64(y_scalar_f32, ref_f64) < 1e-5);
 
                 if (feats.has_avx2 && feats.has_fma) {
                     std::vector<float> y_avx2(static_cast<std::size_t>(nt) * rows, 0.0f);
-                    detail::mxfp4_matvec_avx2(w_raw.data(), 0, rows, cols, x_f32.data(), nt,
+                    models::detail::mxfp4_matvec_avx2(w_raw.data(), 0, rows, cols, x_f32.data(), nt,
                                               y_avx2.data(), rows);
                     SEPPIA_TEST_CHECK(rel_l2_f64(y_avx2, ref_f64) < 1e-5);
                     SEPPIA_TEST_CHECK(rel_l2_f32(y_avx2, y_scalar_f32) < 1e-5);
@@ -505,7 +505,7 @@ void test_mxfp4_quant_and_isa_parity() {
                 if (feats.has_avx512f && feats.has_avx512bw && feats.has_avx512vl &&
                     feats.has_avx512dq && feats.has_avx512_vnni) {
                     std::vector<float> y_avx512(static_cast<std::size_t>(nt) * rows, 0.0f);
-                    detail::mxfp4_matvec_avx512_f32(w_raw.data(), 0, rows, cols, x_f32.data(), nt,
+                    models::detail::mxfp4_matvec_avx512_f32(w_raw.data(), 0, rows, cols, x_f32.data(), nt,
                                                     y_avx512.data(), rows);
                     SEPPIA_TEST_CHECK(rel_l2_f64(y_avx512, ref_f64) < 1e-5);
                     SEPPIA_TEST_CHECK(rel_l2_f32(y_avx512, y_scalar_f32) < 1e-5);
@@ -513,7 +513,7 @@ void test_mxfp4_quant_and_isa_parity() {
                 if (feats.has_avx512f && feats.has_avx512bw && feats.has_avx512vl &&
                     feats.has_avx512dq && feats.has_avx512_bf16 && feats.has_avx512_vbmi) {
                     std::vector<float> y_bf16(static_cast<std::size_t>(nt) * rows, 0.0f);
-                    detail::mxfp4_matvec_avx512_bf16(w_raw.data(), 0, rows, cols, x_bf16.data(), nt,
+                    models::detail::mxfp4_matvec_avx512_bf16(w_raw.data(), 0, rows, cols, x_bf16.data(), nt,
                                                      y_bf16.data(), rows);
                     SEPPIA_TEST_CHECK(rel_l2_f64(y_bf16, ref_f64) < 2e-3);
                     SEPPIA_TEST_CHECK(rel_l2_f32(y_bf16, y_scalar_bf16) < 1e-3);
@@ -528,26 +528,26 @@ void test_mxfp4_quant_and_isa_parity() {
     std::vector<uint16_t> x_one_bf16(32);
     convert_row_bf16(x_one.data(), 32, x_one_bf16.data());
     float y_nan = 0.0f;
-    detail::mxfp4_matvec_scalar_bf16(nan_blk.data(), 0, 1, 32, x_one_bf16.data(), 1, &y_nan, 1);
+    models::detail::mxfp4_matvec_scalar_bf16(nan_blk.data(), 0, 1, 32, x_one_bf16.data(), 1, &y_nan, 1);
     SEPPIA_TEST_CHECK(std::isnan(y_nan));
     y_nan = 0.0f;
-    detail::mxfp4_matvec_scalar_f32(nan_blk.data(), 0, 1, 32, x_one.data(), 1, &y_nan, 1);
+    models::detail::mxfp4_matvec_scalar_f32(nan_blk.data(), 0, 1, 32, x_one.data(), 1, &y_nan, 1);
     SEPPIA_TEST_CHECK(std::isnan(y_nan));
     if (feats.has_avx2 && feats.has_fma) {
         y_nan = 0.0f;
-        detail::mxfp4_matvec_avx2(nan_blk.data(), 0, 1, 32, x_one.data(), 1, &y_nan, 1);
+        models::detail::mxfp4_matvec_avx2(nan_blk.data(), 0, 1, 32, x_one.data(), 1, &y_nan, 1);
         SEPPIA_TEST_CHECK(std::isnan(y_nan));
     }
     if (feats.has_avx512f && feats.has_avx512bw && feats.has_avx512vl && feats.has_avx512dq &&
         feats.has_avx512_vnni) {
         y_nan = 0.0f;
-        detail::mxfp4_matvec_avx512_f32(nan_blk.data(), 0, 1, 32, x_one.data(), 1, &y_nan, 1);
+        models::detail::mxfp4_matvec_avx512_f32(nan_blk.data(), 0, 1, 32, x_one.data(), 1, &y_nan, 1);
         SEPPIA_TEST_CHECK(std::isnan(y_nan));
     }
     if (feats.has_avx512f && feats.has_avx512bw && feats.has_avx512vl && feats.has_avx512dq &&
         feats.has_avx512_bf16 && feats.has_avx512_vbmi) {
         y_nan = 0.0f;
-        detail::mxfp4_matvec_avx512_bf16(nan_blk.data(), 0, 1, 32, x_one_bf16.data(), 1, &y_nan, 1);
+        models::detail::mxfp4_matvec_avx512_bf16(nan_blk.data(), 0, 1, 32, x_one_bf16.data(), 1, &y_nan, 1);
         SEPPIA_TEST_CHECK(std::isnan(y_nan));
     }
 
@@ -604,7 +604,7 @@ void test_mxfp4_quant_and_isa_parity() {
                      ac.mode == models::UpActMode::gated_split_softcap)
                         ? up.data()
                         : nullptr;
-                detail::eval_up_act_row_avx2(ac.mode, gate.data(), up_ptr, count, ac.swiglu_limit,
+                models::detail::eval_up_act_row_avx2(ac.mode, gate.data(), up_ptr, count, ac.swiglu_limit,
                                              ac.act_clamp, got.data());
                 for (int i = 0; i < count; ++i) {
                     const float g = is_interleaved ? gate[static_cast<std::size_t>(2 * i)]
@@ -622,7 +622,7 @@ void test_mxfp4_quant_and_isa_parity() {
         std::array<float, 8> nan_in{-1.0f, -2.0f, std::numeric_limits<float>::quiet_NaN(), 0.0f,
                                     -3.0f, -4.0f, -5.0f, -6.0f};
         std::array<float, 8> nan_out{};
-        detail::eval_up_act_row_avx2(models::UpActMode::nongated_sqrelu_tanh, nan_in.data(),
+        models::detail::eval_up_act_row_avx2(models::UpActMode::nongated_sqrelu_tanh, nan_in.data(),
                                      nullptr, 8, 0.0f, 16.0f, nan_out.data());
         SEPPIA_TEST_CHECK(std::isnan(nan_out[2]));
         SEPPIA_TEST_EQ(nan_out[0], 0.0f);
@@ -633,7 +633,7 @@ void test_mxfp4_quant_and_isa_parity() {
         std::array<float, 8> ext_g{-1e30f, -inf, inf, qnan, -200.0f, 200.0f, -10.0f, 10.0f};
         std::array<float, 8> ext_u{1e20f, 1.0f, 2.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f};
         std::array<float, 8> ext_out{};
-        detail::eval_up_act_row_avx2(models::UpActMode::gated_split, ext_g.data(), ext_u.data(), 8,
+        models::detail::eval_up_act_row_avx2(models::UpActMode::gated_split, ext_g.data(), ext_u.data(), 8,
                                      0.0f, 0.0f, ext_out.data());
         SEPPIA_TEST_EQ(ext_out[0], 0.0f);
         SEPPIA_TEST_CHECK(std::isnan(ext_out[1]));

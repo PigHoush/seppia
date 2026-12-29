@@ -65,7 +65,7 @@ void test_handoff() {
     options.model_path = paths[0];
     options.extra_weights.push_back(paths[1]);
     options.drafter.weights_path = paths[2];
-    options.overrides.drafter = draft::Kind::mtp;
+    options.overrides.drafter = spec::Kind::mtp;
     options.overrides.ctx = parse_ctx_limit("1024");
     options.max_batch_slots = 1;
     const PlanHardware hardware{{test_fixtures::make_gpu_by_vram(24)}, test_fixtures::make_host()};

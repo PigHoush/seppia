@@ -18,6 +18,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #if defined(_MSC_VER) && !defined(__clang__) && (defined(_M_X64) || defined(_M_ARM64))
@@ -343,6 +344,135 @@ void sync_parent_dir(const std::filesystem::path& path) noexcept;
 void atomic_replace(const std::filesystem::path& tmp, const std::filesystem::path& final_path,
                     bool accept_existing_on_race = false);
 
+class UniqueFile {
+  public:
+    UniqueFile() noexcept = default;
+    explicit UniqueFile(std::FILE* fp) noexcept : fp_(fp) {}
+    ~UniqueFile() noexcept { (void)close(); }
+
+    UniqueFile(const UniqueFile&) = delete;
+    UniqueFile& operator=(const UniqueFile&) = delete;
+    UniqueFile(UniqueFile&& other) noexcept : fp_(std::exchange(other.fp_, nullptr)) {}
+    UniqueFile& operator=(UniqueFile&& other) noexcept {
+        if (this != &other) {
+            (void)close();
+            fp_ = std::exchange(other.fp_, nullptr);
+        }
+        return *this;
+    }
+
+    std::FILE* get() const noexcept { return fp_; }
+    explicit operator bool() const noexcept { return fp_ != nullptr; }
+    std::FILE* release() noexcept { return std::exchange(fp_, nullptr); }
+
+    bool close() noexcept {
+        if (fp_ == nullptr) return true;
+        return std::fclose(std::exchange(fp_, nullptr)) == 0;
+    }
+
+  private:
+    std::FILE* fp_ = nullptr;
+};
+
+class UniqueFd {
+  public:
+    UniqueFd() noexcept = default;
+    explicit UniqueFd(FileHandle handle) noexcept : handle_(handle) {}
+    ~UniqueFd() noexcept { close(); }
+
+    UniqueFd(const UniqueFd&) = delete;
+    UniqueFd& operator=(const UniqueFd&) = delete;
+    UniqueFd(UniqueFd&& other) noexcept
+        : handle_(std::exchange(other.handle_, k_invalid_file)) {}
+    UniqueFd& operator=(UniqueFd&& other) noexcept {
+        if (this != &other) {
+            close();
+            handle_ = std::exchange(other.handle_, k_invalid_file);
+        }
+        return *this;
+    }
+
+    FileHandle get() const noexcept { return handle_; }
+    explicit operator bool() const noexcept { return handle_ != k_invalid_file; }
+    FileHandle release() noexcept { return std::exchange(handle_, k_invalid_file); }
+
+    void close() noexcept {
+        if (handle_ != k_invalid_file) {
+            close_file(std::exchange(handle_, k_invalid_file));
+        }
+    }
+
+  private:
+    FileHandle handle_ = k_invalid_file;
+};
+
+class TempFile {
+  public:
+    TempFile() noexcept = default;
+    explicit TempFile(std::filesystem::path path) noexcept : path_(std::move(path)) {}
+    ~TempFile() noexcept { reset(); }
+
+    TempFile(const TempFile&) = delete;
+    TempFile& operator=(const TempFile&) = delete;
+    TempFile(TempFile&& other) noexcept : path_(std::move(other.path_)) { other.path_.clear(); }
+    TempFile& operator=(TempFile&& other) noexcept {
+        if (this != &other) {
+            reset();
+            path_ = std::move(other.path_);
+            other.path_.clear();
+        }
+        return *this;
+    }
+
+    const std::filesystem::path& path() const noexcept { return path_; }
+    void dismiss() noexcept { path_.clear(); }
+    void reset() noexcept {
+        if (!path_.empty()) {
+            std::error_code ec;
+            std::filesystem::remove(path_, ec);
+            path_.clear();
+        }
+    }
+
+  private:
+    std::filesystem::path path_;
+};
+
+class AtomicFile {
+  public:
+    AtomicFile() noexcept = default;
+    AtomicFile(std::filesystem::path tmp_path, std::FILE* fp) noexcept
+        : tmp_(fp != nullptr ? std::move(tmp_path) : std::filesystem::path{}), file_(fp) {}
+    ~AtomicFile() noexcept = default;
+
+    AtomicFile(const AtomicFile&) = delete;
+    AtomicFile& operator=(const AtomicFile&) = delete;
+    AtomicFile(AtomicFile&&) noexcept = default;
+    AtomicFile& operator=(AtomicFile&& other) noexcept {
+        if (this != &other) {
+            file_.close();
+            tmp_ = std::move(other.tmp_);
+            file_ = std::move(other.file_);
+        }
+        return *this;
+    }
+
+    std::FILE* file() const noexcept { return file_.get(); }
+    explicit operator bool() const noexcept { return bool(file_); }
+
+    void commit(const std::filesystem::path& final_path, bool accept_existing_on_race = false) {
+        if (!file_) throw std::runtime_error("os::AtomicFile: commit on empty file");
+        sync_file(file_.get(), tmp_.path());
+        if (!file_.close()) throw std::runtime_error("os::AtomicFile: fclose failed");
+        atomic_replace(tmp_.path(), final_path, accept_existing_on_race);
+        tmp_.dismiss();
+    }
+
+  private:
+    TempFile tmp_;
+    UniqueFile file_;
+};
+
 class DirLock {
   public:
     DirLock() noexcept = default;
@@ -379,6 +509,43 @@ int invoke_seh_guarded(int (*fn)(void*) noexcept, void* arg, bool* faulted_out,
 
 void* alloc_aligned(std::size_t bytes, std::size_t align_bytes = 64);
 void free_aligned(void* ptr) noexcept;
+
+class AlignedBuffer {
+  public:
+    AlignedBuffer() noexcept = default;
+    AlignedBuffer(std::size_t bytes, std::size_t align_bytes = 64)
+        : ptr_(alloc_aligned(bytes, align_bytes)), bytes_(bytes) {}
+    ~AlignedBuffer() noexcept { reset(); }
+
+    AlignedBuffer(const AlignedBuffer&) = delete;
+    AlignedBuffer& operator=(const AlignedBuffer&) = delete;
+    AlignedBuffer(AlignedBuffer&& other) noexcept
+        : ptr_(std::exchange(other.ptr_, nullptr)), bytes_(std::exchange(other.bytes_, 0)) {}
+    AlignedBuffer& operator=(AlignedBuffer&& other) noexcept {
+        if (this != &other) {
+            reset();
+            ptr_ = std::exchange(other.ptr_, nullptr);
+            bytes_ = std::exchange(other.bytes_, 0);
+        }
+        return *this;
+    }
+
+    void* data() noexcept { return ptr_; }
+    const void* data() const noexcept { return ptr_; }
+    std::size_t bytes() const noexcept { return bytes_; }
+    explicit operator bool() const noexcept { return ptr_ != nullptr; }
+
+    void reset() noexcept {
+        if (ptr_ != nullptr) {
+            free_aligned(std::exchange(ptr_, nullptr));
+            bytes_ = 0;
+        }
+    }
+
+  private:
+    void* ptr_ = nullptr;
+    std::size_t bytes_ = 0;
+};
 
 void* alloc_host(std::size_t bytes);
 void* alloc_host_huge(std::size_t bytes);

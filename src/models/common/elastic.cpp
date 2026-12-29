@@ -86,7 +86,7 @@ struct ElasticDriverRefs {
     MoeCache* moe_cache = nullptr;
     SpillMoe* spill_moe = nullptr;
     Model* model = nullptr;
-    draft::Drafter* drafter = nullptr;
+    spec::Drafter* drafter = nullptr;
     std::uint32_t* kv_generation = nullptr;
     std::unique_ptr<mem::Budget>* budget = nullptr;
     std::size_t* floor_bytes = nullptr;

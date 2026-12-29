@@ -23,7 +23,7 @@ using namespace seppia;
 using Json = nlohmann::json;
 
 void test_finish_reason_precedence_186() {
-    using models::finish_reason_of;
+    using seppia::finish_reason_of;
     SEPPIA_TEST_EQ(finish_reason_of(true, true, false, false), FinishReason::stop);
     SEPPIA_TEST_EQ(finish_reason_of(true, false, true, false), FinishReason::length);
     SEPPIA_TEST_EQ(finish_reason_of(true, false, false, true), FinishReason::ctx_limit);

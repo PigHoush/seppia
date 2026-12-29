@@ -82,43 +82,6 @@ bool read_f32_le(std::span<const std::byte> buf, std::size_t& off, float& out) n
     return true;
 }
 
-class FileWriteGuard {
-  public:
-    FileWriteGuard(std::filesystem::path tmp_path, std::FILE* fp) noexcept
-        : tmp_path_(std::move(tmp_path)), fp_(fp) {}
-
-    ~FileWriteGuard() noexcept {
-        if (fp_ != nullptr) {
-            std::fclose(fp_);
-            fp_ = nullptr;
-        }
-        if (!committed_ && !tmp_path_.empty()) {
-            std::error_code ec;
-            std::filesystem::remove(tmp_path_, ec);
-        }
-    }
-
-    FileWriteGuard(const FileWriteGuard&) = delete;
-    FileWriteGuard& operator=(const FileWriteGuard&) = delete;
-
-    std::FILE* file() const noexcept { return fp_; }
-
-    void close_file() {
-        if (fp_ != nullptr) {
-            const int rc = std::fclose(fp_);
-            fp_ = nullptr;
-            if (rc != 0) throw std::runtime_error("save_usage_profile: fclose failed");
-        }
-    }
-
-    void mark_committed() noexcept { committed_ = true; }
-
-  private:
-    std::filesystem::path tmp_path_;
-    std::FILE* fp_ = nullptr;
-    bool committed_ = false;
-};
-
 }  // namespace
 
 ExpertTierSchedule::ExpertTierSchedule(std::span<const int> experts_per_layer, uint64_t model_hash) {
@@ -381,17 +344,14 @@ bool save_usage_profile(const std::filesystem::path& path, const ExpertUsageProf
         throw std::runtime_error("save_usage_profile: failed to open temp file " +
                                  os::path_utf8(tmp_path));
     }
-    FileWriteGuard guard(tmp_path, fp);
-    if (std::fwrite(payload.data(), 1, payload.size(), guard.file()) != payload.size()) {
+    os::AtomicFile out(tmp_path, fp);
+    if (std::fwrite(payload.data(), 1, payload.size(), out.file()) != payload.size()) {
         throw std::runtime_error("save_usage_profile: fwrite failed");
     }
-    if (std::fflush(guard.file()) != 0) {
+    if (std::fflush(out.file()) != 0) {
         throw std::runtime_error("save_usage_profile: fflush failed");
     }
-    os::sync_file(guard.file(), tmp_path);
-    guard.close_file();
-    os::atomic_replace(tmp_path, path);
-    guard.mark_committed();
+    out.commit(path);
     return true;
 }
 

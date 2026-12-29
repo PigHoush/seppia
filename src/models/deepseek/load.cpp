@@ -634,7 +634,7 @@ std::unique_ptr<LoadedWeights> load_weights(const RuntimeConfig& cfg, const Sche
         }
     }
 
-    out->has_dspark_weights = native_drafter(bundle, cfg.model) == draft::Kind::dspark;
+    out->has_dspark_weights = native_drafter(bundle, cfg.model) == spec::Kind::dspark;
 
     std::vector<ExpertLayerSpec> tier_descs;
     tier_descs.reserve(expert_metas.size());

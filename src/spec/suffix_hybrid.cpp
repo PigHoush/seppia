@@ -10,9 +10,9 @@
 
 namespace seppia::spec {
 
-SuffixHybridDrafter::SuffixHybridDrafter(std::unique_ptr<draft::Drafter> inner,
+SuffixHybridDrafter::SuffixHybridDrafter(std::unique_ptr<spec::Drafter> inner,
                                          std::string_view display_name, std::string_view fp_tag,
-                                         const HybridConfig& cfg, const draft::Settings& settings,
+                                         const HybridConfig& cfg, const spec::Settings& settings,
                                          int max_ctx_tokens, int32_t placeholder_id)
     : inner_(std::move(inner)),
       display_name_(display_name),
@@ -30,7 +30,7 @@ SuffixHybridDrafter::SuffixHybridDrafter(std::unique_ptr<draft::Drafter> inner,
     fingerprint_hash_ = fp;
 }
 
-void SuffixHybridDrafter::set_tree_config(const draft::TreeConfig& cfg) noexcept {
+void SuffixHybridDrafter::set_tree_config(const spec::TreeConfig& cfg) noexcept {
     if (cfg_.override_mode == HybridOverride::tree_hint_or_wide &&
         cfg.enabled != tree_mode_enabled_) {
         tree_wide_win_ = 8;
@@ -118,14 +118,14 @@ void SuffixHybridDrafter::maybe_graft(Stream stream) {
         stream);
 }
 
-draft::Proposal SuffixHybridDrafter::propose(int32_t anchor_token, int token_pos, float temperature,
+spec::Proposal SuffixHybridDrafter::propose(int32_t anchor_token, int token_pos, float temperature,
                                              uint64_t seed, Stream stream) {
     last_temperature_ = temperature;
     const int32_t safe_anchor = sanitize_token_id(anchor_token, placeholder_id_);
     solo_suffix().append(token_pos, std::span<const int32_t>(&safe_anchor, 1));
 
     if (cfg_.override_mode == HybridOverride::graft_after_neural) {
-        draft::Proposal prop = inner_->propose(anchor_token, token_pos, temperature, seed, stream);
+        spec::Proposal prop = inner_->propose(anchor_token, token_pos, temperature, seed, stream);
         maybe_graft(stream);
         return prop;
     }
@@ -173,7 +173,7 @@ draft::Proposal SuffixHybridDrafter::propose(int32_t anchor_token, int token_pos
                                   cfg_.default_neural_ms);
     if (strong || cost_bypass) {
         inner_->commit_pending_kv(anchor_token, token_pos - 1, stream);
-        const draft::Proposal ov = inner_->override_proposal(
+        const spec::Proposal ov = inner_->override_proposal(
             std::span<const int32_t>(m.tokens, static_cast<std::size_t>(m.count)), stream);
         if (ov.tokens_dev != nullptr || ov.host_count > 0) return ov;
     }
@@ -181,7 +181,7 @@ draft::Proposal SuffixHybridDrafter::propose(int32_t anchor_token, int token_pos
     return inner_->propose(anchor_token, token_pos, temperature, seed, stream);
 }
 
-draft::Proposal SuffixHybridDrafter::advance(std::span<const int32_t> verified_tokens,
+spec::Proposal SuffixHybridDrafter::advance(std::span<const int32_t> verified_tokens,
                                              const int32_t* verified_tokens_dev,
                                              const uint16_t* verified_taps_bf16_dev,
                                              int first_verified_pos, float temperature, uint64_t seed,
@@ -190,7 +190,7 @@ draft::Proposal SuffixHybridDrafter::advance(std::span<const int32_t> verified_t
     if (!verified_tokens.empty()) solo_suffix().append(first_verified_pos, verified_tokens);
 
     if (cfg_.override_mode == HybridOverride::graft_after_neural) {
-        draft::Proposal prop =
+        spec::Proposal prop =
             inner_->advance(verified_tokens, verified_tokens_dev, verified_taps_bf16_dev,
                             first_verified_pos, temperature, seed, stream);
         maybe_graft(stream);
@@ -256,7 +256,7 @@ draft::Proposal SuffixHybridDrafter::advance(std::span<const int32_t> verified_t
             inner_->commit_verified_kv(verified_tokens, verified_taps_bf16_dev,
                                        first_verified_pos - 1, stream);
         }
-        const draft::Proposal ov = inner_->override_proposal(
+        const spec::Proposal ov = inner_->override_proposal(
             std::span<const int32_t>(m.tokens, static_cast<std::size_t>(m.count)), stream);
         if (ov.tokens_dev != nullptr || ov.host_count > 0) return ov;
     }
@@ -312,8 +312,8 @@ bool SuffixHybridDrafter::adopt_checkpoint(std::span<const int32_t> ctx_tokens, 
     return true;
 }
 
-draft::SlotCaps SuffixHybridDrafter::slot_caps() const noexcept {
-    draft::SlotCaps caps = inner_->slot_caps();
+spec::SlotCaps SuffixHybridDrafter::slot_caps() const noexcept {
+    spec::SlotCaps caps = inner_->slot_caps();
     caps.max_suffix_slots = suffix_pool_.multi_slot_initialized() ? suffix_pool_.slot_count()
                                                                   : kernels::k_max_active_slots;
     return caps;
@@ -340,7 +340,7 @@ void SuffixHybridDrafter::observe_slot(int32_t slot_id, int start_token_pos,
     inner_->observe_slot(slot_id, start_token_pos, tokens, taps_bf16_dev, stream);
 }
 
-void SuffixHybridDrafter::observe_slots(std::span<const draft::ObserveSlot> slots,
+void SuffixHybridDrafter::observe_slots(std::span<const spec::ObserveSlot> slots,
                                         std::span<const int32_t> accepted_token_ids,
                                         const uint16_t* taps_bf16_dev, int tap_row_stride_elems,
                                         Stream stream) {
@@ -354,25 +354,25 @@ void SuffixHybridDrafter::observe_slots(std::span<const draft::ObserveSlot> slot
     inner_->observe_slots(slots, accepted_token_ids, taps_bf16_dev, tap_row_stride_elems, stream);
 }
 
-draft::BatchProposeHandle SuffixHybridDrafter::propose_slots_begin(
-    draft::Source source, std::span<const draft::ProposeSlot> slots, int verify_row_cap,
+spec::BatchProposeHandle SuffixHybridDrafter::propose_slots_begin(
+    spec::Source source, std::span<const spec::ProposeSlot> slots, int verify_row_cap,
     Stream stream) {
-    if (source == draft::Source::neural) {
+    if (source == spec::Source::neural) {
         return inner_->propose_slots_begin(source, slots, verify_row_cap, stream);
     }
     return {};
 }
 
-void SuffixHybridDrafter::propose_slots(draft::Source source,
-                                        std::span<const draft::ProposeSlot> slots,
+void SuffixHybridDrafter::propose_slots(spec::Source source,
+                                        std::span<const spec::ProposeSlot> slots,
                                         std::span<int32_t> out_tokens, std::span<float> out_confs,
                                         std::span<int32_t> out_counts, int slot_stride_tokens,
                                         Stream stream) {
-    if (source == draft::Source::suffix) {
+    if (source == spec::Source::suffix) {
         suffix_pool_.propose_slots(slots, out_tokens, out_confs, out_counts, slot_stride_tokens);
         return;
     }
-    if (source == draft::Source::neural) {
+    if (source == spec::Source::neural) {
         inner_->propose_slots(source, slots, out_tokens, out_confs, out_counts, slot_stride_tokens,
                               stream);
         return;

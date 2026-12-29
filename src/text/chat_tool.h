@@ -52,7 +52,7 @@ enum class ToolParseStatus : uint8_t {
     limit_reached,
 };
 
-struct ToolParseResult {
+struct ToolParse {
     ToolParseStatus status = ToolParseStatus::need_more;
     std::string remainder;
 };
@@ -77,7 +77,7 @@ class JsonToolParser {
     JsonToolParser(std::string fallback_name, std::string_view close_tag,
                    bool close_on_complete_object);
 
-    ToolParseResult feed(std::string_view chunk, const ToolSink& sink);
+    ToolParse feed(std::string_view chunk, const ToolSink& sink);
     bool flush(const ToolSink& sink, bool is_truncated = false);
     void reset();
     bool in_json_string() const noexcept { return json_str_.is_in_string; }
@@ -108,7 +108,7 @@ class TagToolParser {
     TagToolParser(TagToolSpec tag_spec, std::string_view open_tag, std::string_view close_tag,
                   bool close_on_non_tag_after_invoke);
 
-    ToolParseResult feed(std::string_view chunk, const ToolSink& sink);
+    ToolParse feed(std::string_view chunk, const ToolSink& sink);
     bool flush(const ToolSink& sink, bool is_truncated = false);
     void reset();
     bool in_json_string() const noexcept {
@@ -192,7 +192,7 @@ class TokenToolParser {
   public:
     TokenToolParser() = default;
 
-    ToolParseResult feed(std::string_view chunk, const ToolSink& sink);
+    ToolParse feed(std::string_view chunk, const ToolSink& sink);
     void feed_control(ToolControlToken token);
     bool flush(const ToolSink& sink, bool is_truncated = false);
     void reset();

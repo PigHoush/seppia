@@ -235,7 +235,6 @@ std::optional<DeviceVramInfo> try_device_vram_info(int device) noexcept {
 
 std::size_t available_vram_above_floor(int device, std::size_t floor_bytes) {
     if (device == -1) CUDA_CHECK(cudaGetDevice(&device));
-    const auto free_bytes = free_device_bytes(device);
     auto& ledger = memory_ledger();
     const Resource target{ResourceKind::device, device};
     if (const auto probed = ledger.probe(target)) {
@@ -243,6 +242,7 @@ std::size_t available_vram_above_floor(int device, std::size_t floor_bytes) {
         const auto current = ledger.probe(target).value();
         return current.account.headroom_bytes(floor_bytes);
     }
+    const auto free_bytes = free_device_bytes(device);
     return free_bytes > floor_bytes ? free_bytes - floor_bytes : 0;
 }
 

@@ -186,8 +186,8 @@ Model::~Model() noexcept {
     if (weights_ != nullptr) report_cache(*weights_, stream_.get());
 }
 
-draft::SharedWeights Model::shared_drafter_weights() const noexcept {
-    draft::SharedWeights sw{};
+spec::SharedWeights Model::shared_drafter_weights() const noexcept {
+    spec::SharedWeights sw{};
     if (weights_ != nullptr) {
         sw.embed = weights_->embed;
         sw.embed_norm_dev = nullptr;
@@ -213,14 +213,14 @@ SpillStats Model::spill_stats() const noexcept {
                                          cfg_.memory_plan);
 }
 
-std::unique_ptr<draft::Drafter> Model::make_native_drafter(draft::Kind kind,
-                                                           const draft::Settings& settings,
+std::unique_ptr<spec::Drafter> Model::make_native_drafter(spec::Kind kind,
+                                                           const spec::Settings& settings,
                                                            int max_ctx_tokens) {
     if (!has_native_mtp()) return nullptr;
     return make_mtp_drafter(*this, kind, settings, max_ctx_tokens);
 }
 
-void Model::bind_drafter(draft::Drafter* drafter) {
+void Model::bind_drafter(spec::Drafter* drafter) {
     flush_pending_gdn_if_needed(stream_.get());
     drafter_ = drafter;
     clear_all_graphs();
@@ -547,7 +547,7 @@ void Model::allocate_state(int ctx_tokens, int initial_ctx_tokens, int reserved_
             b, static_cast<std::size_t>(k_max_step_rows) * k_graph_top_k * sizeof(float),
             k_align_bytes);
         const std::size_t o_acc =
-            weights::bump_offset(b, sizeof(seppia::kernels::head::AcceptResult), k_align_bytes);
+            weights::bump_offset(b, sizeof(seppia::kernels::head::Acceptance), k_align_bytes);
         const std::size_t o_hws = weights::bump_offset(b, hwb.scratch_bytes, k_align_bytes);
         const std::size_t o_hct = weights::bump_offset(b, hwb.counter_bytes, k_align_bytes);
         const std::size_t o_ptok =
@@ -592,7 +592,7 @@ void Model::allocate_state(int ctx_tokens, int initial_ctx_tokens, int reserved_
         state_->dev_topk_ids = reinterpret_cast<int32_t*>(state_->fixed_io_arena.at(o_tk_ids));
         state_->dev_topk_vals = reinterpret_cast<float*>(state_->fixed_io_arena.at(o_tk_vals));
         state_->dev_accept =
-            reinterpret_cast<seppia::kernels::head::AcceptResult*>(state_->fixed_io_arena.at(o_acc));
+            reinterpret_cast<seppia::kernels::head::Acceptance*>(state_->fixed_io_arena.at(o_acc));
         state_->head_scratch = state_->fixed_io_arena.at(o_hws);
         state_->head_scratch_bytes = hwb.scratch_bytes;
         state_->head_counters = reinterpret_cast<uint32_t*>(state_->fixed_io_arena.at(o_hct));
@@ -645,11 +645,11 @@ void Model::allocate_state(int ctx_tokens, int initial_ctx_tokens, int reserved_
         const std::size_t bm_words = static_cast<std::size_t>(k_max_decode_m) *
                                      static_cast<std::size_t>(state_->bitmask_stride_words);
         auto layout_io = [&](Bump& b) {
-            state_->host_tree_meta_pinned = b.alloc<draft::TreeDraftMeta>(1, k_align_bytes);
+            state_->host_tree_meta_pinned = b.alloc<spec::TreeDraftMeta>(1, k_align_bytes);
             state_->host_tree_spec_ring[0] = b.alloc<seppia::kernels::TreeSpec>(1, k_align_bytes);
             state_->host_tree_spec_ring[1] = b.alloc<seppia::kernels::TreeSpec>(1, k_align_bytes);
             state_->host_out_token_pinned = b.alloc<int32_t>(1, k_align_bytes);
-            state_->host_accept_pinned = b.alloc<seppia::kernels::head::AcceptResult>(1, k_align_bytes);
+            state_->host_accept_pinned = b.alloc<seppia::kernels::head::Acceptance>(1, k_align_bytes);
             state_->host_draft_count_pinned = b.alloc<int32_t>(1, k_align_bytes);
             state_->host_draft_tokens_pinned =
                 b.alloc<int32_t>(static_cast<std::size_t>(k_max_step_rows), k_align_bytes);
@@ -747,34 +747,34 @@ std::size_t Model::measure_decode_scratch_bytes(int max_batch_rows) const {
         (edit_plan_.is_active() ? k_step_flag_cvec_steer : uint8_t{0}) | k_step_flag_sparse_qsa |
         (state_->kv.resident.is_active() ? k_step_flag_kv_resident : uint8_t{0}));
 
-    auto probe = [&](const models::StepKey& key) {
+    auto probe = [&](const nn::StepKey& key) {
         nn::Ctx m = nn::Ctx::measure();
         forward_step(m, key, nullptr);
         decode_bytes = std::max(decode_bytes, m.total_bytes());
     };
 
     constexpr std::array<uint8_t, 3> k_heads = {
-        static_cast<uint8_t>(models::StepHeadKind::dense_logits),
-        static_cast<uint8_t>(models::StepHeadKind::pruned_argmax),
-        static_cast<uint8_t>(models::StepHeadKind::pruned_topk),
+        static_cast<uint8_t>(nn::StepHeadKind::dense_logits),
+        static_cast<uint8_t>(nn::StepHeadKind::pruned_argmax),
+        static_cast<uint8_t>(nn::StepHeadKind::pruned_topk),
     };
 
     for (int m = 1; m <= std::min(cap_rows, k_max_decode_m); ++m) {
         for (uint8_t hk : k_heads) {
             for (uint8_t paged_bit : {uint8_t{0}, k_step_flag_paged}) {
                 const uint8_t flags = static_cast<uint8_t>(paged_bit | base_probe_flags);
-                probe(make_step_key(m, hk, models::StepKind::linear_decode, flags));
-                probe(make_step_key(m, hk, models::StepKind::solo_verify_only, flags));
+                probe(make_step_key(m, hk, nn::StepKind::linear_decode, flags));
+                probe(make_step_key(m, hk, nn::StepKind::solo_verify_only, flags));
             }
         }
     }
 
     if (k_evict_tree_m <= cap_rows) {
-        for (uint8_t hk : {static_cast<uint8_t>(models::StepHeadKind::pruned_argmax),
-                           static_cast<uint8_t>(models::StepHeadKind::pruned_topk)}) {
+        for (uint8_t hk : {static_cast<uint8_t>(nn::StepHeadKind::pruned_argmax),
+                           static_cast<uint8_t>(nn::StepHeadKind::pruned_topk)}) {
             for (uint8_t paged_bit : {uint8_t{0}, k_step_flag_paged}) {
                 const uint8_t flags = static_cast<uint8_t>(paged_bit | base_probe_flags);
-                probe(make_step_key(k_evict_tree_m, hk, models::StepKind::solo_drafter_mega, flags));
+                probe(make_step_key(k_evict_tree_m, hk, nn::StepKind::solo_drafter_mega, flags));
             }
         }
     }
@@ -787,23 +787,23 @@ std::size_t Model::measure_decode_scratch_bytes(int max_batch_rows) const {
             for (uint8_t paged_bit : {uint8_t{0}, k_step_flag_paged}) {
                 const uint8_t flags = static_cast<uint8_t>(paged_bit | base_probe_flags);
                 const bool is_dense =
-                    hk == static_cast<uint8_t>(models::StepHeadKind::dense_logits);
+                    hk == static_cast<uint8_t>(nn::StepHeadKind::dense_logits);
                 if (static_cast<int>(br) > k_max_decode_m && !is_dense) {
-                    probe(make_step_key(br, hk, models::StepKind::solo_verify_only, flags));
+                    probe(make_step_key(br, hk, nn::StepKind::solo_verify_only, flags));
                 }
                 if (br == k_max_decode_m && !is_dense) {
-                    probe(make_step_key(br, hk, models::StepKind::solo_drafter_mega, flags));
+                    probe(make_step_key(br, hk, nn::StepKind::solo_drafter_mega, flags));
                 }
                 if (paged_bit != 0u && static_cast<int>(br) <= std::max(1, max_batch_rows)) {
-                    probe(make_step_key(br, hk, models::StepKind::batch_verify, flags, probe_slots));
+                    probe(make_step_key(br, hk, nn::StepKind::batch_verify, flags, probe_slots));
                     if (is_dense) {
                         const uint8_t mod_bm_flags = static_cast<uint8_t>(
                             flags | k_step_flag_has_modifiers | k_step_flag_has_bitmask);
-                        probe(make_step_key(br, hk, models::StepKind::batch_verify, mod_bm_flags,
+                        probe(make_step_key(br, hk, nn::StepKind::batch_verify, mod_bm_flags,
                                             probe_slots));
                         if (static_cast<int>(br) <= 16) {
                             probe(make_step_key(br, k_head_prefill_last,
-                                                models::StepKind::batch_verify, flags, 1));
+                                                nn::StepKind::batch_verify, flags, 1));
                         }
                     }
                 }
@@ -813,7 +813,7 @@ std::size_t Model::measure_decode_scratch_bytes(int max_batch_rows) const {
     return decode_bytes;
 }
 
-std::size_t Model::measure_step_scratch_bytes(const models::StepKey& key) const {  // dead-wiring-ok: test-hook
+std::size_t Model::measure_step_scratch_bytes(const nn::StepKey& key) const {  // dead-wiring-ok: test-hook
     nn::Ctx m = nn::Ctx::measure();
     forward_step(m, key, nullptr);
     return m.total_bytes();
@@ -920,7 +920,7 @@ bool Model::wake_from_ram() {
 
 bool Model::can_use_pruned_unembed() const noexcept {
     return weights_ != nullptr &&
-           models::PrunedHead::can_use(cfg_.use_pruned_unembed, weights_->lm_head);
+           nn::PrunedHead::can_use(cfg_.use_pruned_unembed, weights_->lm_head);
 }
 
 void Model::init_pruned_unembed() {

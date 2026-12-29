@@ -27,13 +27,13 @@
 
 namespace seppia::models::deepseek {
 
-draft::Kind sidecar_drafter(const weights::checkpoint::Bundle& bundle) {
+spec::Kind sidecar_drafter(const weights::checkpoint::Bundle& bundle) {
     return bundle.contains("mtp.main_proj.weight") && bundle.contains("mtp.0.hc_attn.fn.weight")
-               ? draft::Kind::dspark : draft::Kind::none;
+               ? spec::Kind::dspark : spec::Kind::none;
 }
 
-draft::Kind native_drafter(const weights::checkpoint::Bundle& bundle, const ModelConfig& cfg) {
-    return cfg.has_mtp ? sidecar_drafter(bundle) : draft::Kind::none;
+spec::Kind native_drafter(const weights::checkpoint::Bundle& bundle, const ModelConfig& cfg) {
+    return cfg.has_mtp ? sidecar_drafter(bundle) : spec::Kind::none;
 }
 
 namespace {
@@ -596,15 +596,15 @@ constexpr TensorNamingSchema k_deepseek_schema{
     .sidecar_drafter = sidecar_drafter,
 };
 
-draft::Kind drafter_for_path(const std::filesystem::path& path) {
-    if (spec::dflash2::is_dflash2_checkpoint(path)) return draft::Kind::dflash2;
-    if (path.empty()) return draft::Kind::none;
+spec::Kind drafter_for_path(const std::filesystem::path& path) {
+    if (spec::dflash2::is_dflash2_checkpoint(path)) return spec::Kind::dflash2;
+    if (path.empty()) return spec::Kind::none;
     std::error_code ec;
-    if (!std::filesystem::exists(path, ec) || ec) return draft::Kind::none;
+    if (!std::filesystem::exists(path, ec) || ec) return spec::Kind::none;
     try {
         return sidecar_drafter(weights::checkpoint::Bundle(path));
     } catch (const std::exception&) {
-        return draft::Kind::none;
+        return spec::Kind::none;
     }
 }
 
@@ -963,20 +963,20 @@ const Family& family() noexcept {
                 .has_runtime = true,
                 .supports_lora = true,
                 .supports_logprobs = false,
-                .default_drafter = draft::Kind::dspark,
+                .default_drafter = spec::Kind::dspark,
                 .default_drafter_requires_mtp = true,
                 .supported_kv_mask = kv_mask(kv::Format::bf16, kv::Format::fp8),
                 .supported_drafter_mask =
-                    drafter_mask(draft::Kind::none, draft::Kind::dspark, draft::Kind::dflash2,
-                                 draft::Kind::suffix, draft::Kind::hybrid),
+                    drafter_mask(spec::Kind::none, spec::Kind::dspark, spec::Kind::dflash2,
+                                 spec::Kind::suffix, spec::Kind::hybrid),
                 .supports_peer_vram_experts = false,
                 .supports_ablation = false,
                 .supports_vision_resident = true,
                 .supports_tier_parking = true,
                 .max_verify_nodes = 8,
-                .batch = {.max_slots = k_max_active_slots,
+                .batch = {.max_slots = nn::k_max_active_slots,
                           .recommended_max_slots = 8,
-                          .checkpoint_slots = k_max_checkpoint_slots,
+                          .checkpoint_slots = nn::k_max_checkpoint_slots,
                           .max_spec_verify_rows = 0},
             },
         .drafter_for_path = &drafter_for_path,

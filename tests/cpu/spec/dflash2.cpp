@@ -13,7 +13,7 @@
 #include "kernels/dense/dense.h"
 #include "spec/dflash2/dflash2.h"
 #endif
-#include "seppia/draft.h"
+#include "seppia/spec.h"
 #include "test_support.h"
 
 #include <algorithm>
@@ -170,8 +170,8 @@ constexpr const char* k_mixed_ring_dflash2_json = R"({
 })";
 
 void test_enum_and_config() {
-    static_assert(draft::name_of(draft::Kind::dflash2) == "dflash2");
-    static_assert(draft::parse("dflash2") == draft::Kind::dflash2);
+    static_assert(spec::name_of(spec::Kind::dflash2) == "dflash2");
+    static_assert(spec::parse("dflash2") == spec::Kind::dflash2);
 
     const Config cfg = parse_config_json(k_inkling_dflash2_json);
     SEPPIA_TEST_EQ(cfg.hidden_size, 2304);
@@ -307,20 +307,20 @@ void test_dflash2_discovery_and_suffix_policy() {
     test::write_text_file(plain_model / "config.json", R"({"architectures":["Other"]})");
     SEPPIA_TEST_CHECK(!discover_checkpoint(plain_model).has_value());
 
-    draft::Settings default_s{};
+    spec::Settings default_s{};
     SEPPIA_TEST_CHECK(default_s.has_dflash2_suffix);
-    SEPPIA_TEST_CHECK(wants_hybrid_dflash2(draft::Kind::dflash2, default_s, model_dir));
-    SEPPIA_TEST_CHECK(wants_hybrid_dflash2(draft::Kind::hybrid, default_s, model_dir));
-    SEPPIA_TEST_CHECK(!wants_hybrid_dflash2(draft::Kind::hybrid, default_s, plain_model));
+    SEPPIA_TEST_CHECK(wants_hybrid_dflash2(spec::Kind::dflash2, default_s, model_dir));
+    SEPPIA_TEST_CHECK(wants_hybrid_dflash2(spec::Kind::hybrid, default_s, model_dir));
+    SEPPIA_TEST_CHECK(!wants_hybrid_dflash2(spec::Kind::hybrid, default_s, plain_model));
 
-    draft::Settings no_suf{};
+    spec::Settings no_suf{};
     no_suf.has_dflash2_suffix = false;
-    SEPPIA_TEST_CHECK(!wants_hybrid_dflash2(draft::Kind::dflash2, no_suf, model_dir));
-    SEPPIA_TEST_CHECK(wants_hybrid_dflash2(draft::Kind::hybrid, no_suf, model_dir));
+    SEPPIA_TEST_CHECK(!wants_hybrid_dflash2(spec::Kind::dflash2, no_suf, model_dir));
+    SEPPIA_TEST_CHECK(wants_hybrid_dflash2(spec::Kind::hybrid, no_suf, model_dir));
 
-    draft::Settings explicit_path{};
+    spec::Settings explicit_path{};
     explicit_path.weights_path = upper_df;
-    SEPPIA_TEST_CHECK(wants_hybrid_dflash2(draft::Kind::hybrid, explicit_path, plain_model));
+    SEPPIA_TEST_CHECK(wants_hybrid_dflash2(spec::Kind::hybrid, explicit_path, plain_model));
 }
 
 void test_shortlist_tier_plan_and_compact_q4_policy() {
@@ -581,14 +581,14 @@ void write_placement_checkpoint(const test::TempDir& dir, int vocab, int rank, i
     weights::safetensors::write_file(dir.child("model.safetensors"), tensors);
 }
 
-void check_rejected_grant(const PlacementInput& in, draft::Placement choice) {
+void check_rejected_grant(const PlacementInput& in, spec::Placement choice) {
     alignas(256) static constexpr std::byte k_weight[256]{};
-    draft::SharedWeights shared{};
+    spec::SharedWeights shared{};
     shared.valid_vocab_size = in.target_vocab;
     shared.unembed = in.unembed;
     shared.unembed.data = k_weight;
     shared.embed = shared.unembed;
-    draft::Settings settings{};
+    spec::Settings settings{};
     settings.weights_path = in.drafter_path;
     settings.weight_format = in.format;
     settings.placement = choice;
@@ -1063,39 +1063,39 @@ void test_shared_weights_vocab_and_anchor_validation() {
     const Config cfg = parse_config_json(k_qwen4_dflash2_json);
     alignas(16) std::byte dummy_buf[16]{};
 
-    draft::SharedWeights sw{};
+    spec::SharedWeights sw{};
     sw.embed = weights::Dense{dummy_buf, nullptr, nullptr, nullptr, cfg.vocab_size, cfg.hidden_size,
                               0, weights::QuantFormat::bf16};
     sw.unembed = weights::Dense{dummy_buf, nullptr, nullptr, nullptr, cfg.vocab_size,
                                 cfg.hidden_size, 0, weights::QuantFormat::bf16};
     validate_shared_weights(cfg, sw);
 
-    draft::SharedWeights smaller_unembed = sw;
+    spec::SharedWeights smaller_unembed = sw;
     smaller_unembed.unembed.rows = cfg.vocab_size - 128;
     validate_shared_weights(cfg, smaller_unembed);
 
-    draft::SharedWeights oversized_unembed = sw;
+    spec::SharedWeights oversized_unembed = sw;
     oversized_unembed.unembed.rows = cfg.vocab_size + 1;
     SEPPIA_TEST_THROWS(validate_shared_weights(cfg, oversized_unembed), std::runtime_error);
 
-    draft::SharedWeights tiny_embed = sw;
+    spec::SharedWeights tiny_embed = sw;
     tiny_embed.embed.rows = cfg.mask_token_id;
     SEPPIA_TEST_THROWS(validate_shared_weights(cfg, tiny_embed), std::runtime_error);
 
-    draft::SharedWeights wrong_hidden = sw;
+    spec::SharedWeights wrong_hidden = sw;
     wrong_hidden.unembed.cols = cfg.hidden_size / 2;
     SEPPIA_TEST_THROWS(validate_shared_weights(cfg, wrong_hidden), std::runtime_error);
 
-    draft::SharedWeights null_embed = sw;
+    spec::SharedWeights null_embed = sw;
     null_embed.embed.data = nullptr;
     SEPPIA_TEST_THROWS(validate_shared_weights(cfg, null_embed), std::runtime_error);
 
-    draft::SharedWeights uva_quant_embed = sw;
+    spec::SharedWeights uva_quant_embed = sw;
     uva_quant_embed.embed.format = weights::QuantFormat::q4_k;
     uva_quant_embed.embed_on_host = false;
     validate_shared_weights(cfg, uva_quant_embed);
 
-    draft::SharedWeights pinned_quant_embed = uva_quant_embed;
+    spec::SharedWeights pinned_quant_embed = uva_quant_embed;
     pinned_quant_embed.embed_on_host = true;
     SEPPIA_TEST_THROWS(validate_shared_weights(cfg, pinned_quant_embed), std::runtime_error);
 
@@ -1325,7 +1325,7 @@ void test_ring_slot_layout() {
         SEPPIA_TEST_EQ(rf.neural_slot_bytes, end);
         SEPPIA_TEST_EQ(rf.max_neural_slots, k_max_batch_draft_slots);
         SEPPIA_TEST_EQ(rf.bytes, base + 2u * end);
-        const draft::Placement choice{.full_ring_cap = cap,
+        const spec::Placement choice{.full_ring_cap = cap,
                                       .device_bytes = base + 2u * end,
                                       .load_peak_bytes = base + 2u * end + 37u,
                                       .pinned_host_bytes = 19,
@@ -1394,7 +1394,7 @@ void test_external_ring_cap() {
     }
     test::TempDir tmp("dflash2_ring_probe");
     test::write_text_file(tmp.child("config.json"), k_mixed_ring_dflash2_json);
-    gpu::Profile profile{};
+    mem::Profile profile{};
     profile.precision.draft = weights::QuantFormat::int8;
     for (int ctx : {0, 1, 15, 16, 17, 2048, 4095, 4096, 4097, 1048576}) {
         profile.ctx.tokens = ctx;

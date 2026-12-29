@@ -18,7 +18,7 @@
 #include <type_traits>
 #include <vector>
 
-namespace seppia::draft {
+namespace seppia::spec {
 class Drafter;
 }
 
@@ -185,7 +185,7 @@ struct ElasticVmmContext {
     MoeCache* moe_cache = nullptr;
     SpillMoe* spill_moe = nullptr;
     Model* model = nullptr;
-    draft::Drafter* drafter = nullptr;
+    spec::Drafter* drafter = nullptr;
     std::uint32_t* kv_generation = nullptr;
     Stream stream = nullptr;
     std::span<const Stream> aux_sync_streams{};

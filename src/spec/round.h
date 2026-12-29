@@ -4,14 +4,15 @@
 #include "kernels/common/slot_input.h"
 #include "kernels/common/tree_spec.h"
 #include "kernels/head/head.h"
-#include "models/common/batch.h"
+#include "nn/batch.h"
 #include "nn/dispatch.h"
-#include "seppia/draft.h"
-#include "seppia/engine.h"
+#include "seppia/sampling.h"
+#include "seppia/spec.h"
 #include "spec/suffix.h"
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <span>
@@ -20,6 +21,21 @@
 #include <vector>
 
 namespace seppia::spec {
+
+class SpecGate;
+
+struct RoundSink {
+    virtual ~RoundSink() = default;
+    virtual bool before_round(int /*pos_tokens*/, int /*max_verify_tokens*/) { return true; }
+    virtual bool after_round(int /*new_pos_tokens*/,
+                             std::span<const int32_t> /*committed_tokens*/) {
+        return true;
+    }
+    virtual std::chrono::steady_clock::time_point now() {
+        return std::chrono::steady_clock::now();
+    }
+    virtual SpecGate* gate() noexcept { return nullptr; }
+};
 
 inline constexpr float k_cascade_pass2_discount = 0.78f;
 inline constexpr double k_min_gate_timing_ms = 0.05;
@@ -66,7 +82,7 @@ constexpr bool is_tree_path(VerifyPath path) noexcept {
 }
 
 struct TreeMetaEma {
-    draft::TreeDraftMeta last{};
+    spec::TreeDraftMeta last{};
     float ema_exp_5 = 0.0f;
     float ema_exp_8 = 0.0f;
     float ema_depth7 = 0.0f;
@@ -74,19 +90,19 @@ struct TreeMetaEma {
 
     static constexpr float k_alpha = 0.35f;
 
-    static constexpr float meta_evict_exp(const draft::TreeDraftMeta& meta) noexcept {
+    static constexpr float meta_evict_exp(const spec::TreeDraftMeta& meta) noexcept {
         return meta.probe_count > 0 ? meta.probe_exp_tokens[0] : 0.0f;
     }
 
-    static constexpr float meta_full_exp(const draft::TreeDraftMeta& meta) noexcept {
-        return (meta.probe_count > 0 && meta.probe_count <= draft::k_max_tree_probes)
+    static constexpr float meta_full_exp(const spec::TreeDraftMeta& meta) noexcept {
+        return (meta.probe_count > 0 && meta.probe_count <= spec::k_max_tree_probes)
                    ? meta.probe_exp_tokens[meta.probe_count - 1]
                    : 0.0f;
     }
 
     void reset() noexcept { *this = {}; }
 
-    void harvest(const draft::TreeDraftMeta& meta) noexcept {
+    void harvest(const spec::TreeDraftMeta& meta) noexcept {
         const float exp_evict = meta_evict_exp(meta);
         const float exp_full = meta_full_exp(meta);
         if (exp_evict <= 0.0f || exp_full <= 0.0f) return;
@@ -129,7 +145,7 @@ struct VerifyStepRequest {
     std::span<const int32_t> tokens{};
     const int32_t* dev_draft_tokens = nullptr;
     const void* tree_spec_dev = nullptr;
-    const draft::Proposal* proposal = nullptr;
+    const spec::Proposal* proposal = nullptr;
     VerifyPath path = VerifyPath::linear;
     bool is_device_handoff = false;
     bool is_device_overlap = false;
@@ -158,8 +174,8 @@ struct VerifyStepOutcome {
     bool used_device_overlap = false;
     bool is_tree_actual = false;
     bool tree_meta_ready = false;
-    draft::TreeDraftMeta tree_meta{};
-    draft::Proposal overlapped_prop{};
+    spec::TreeDraftMeta tree_meta{};
+    spec::Proposal overlapped_prop{};
 };
 
 struct VerifyMode {
@@ -207,10 +223,10 @@ struct BatchStepPlan {
     bool use_batch_tree = false;
     bool use_device_trees = false;
     bool use_device_drafts = false;
-    models::BatchRequest effective_req{};
+    nn::BatchRequest effective_req{};
 };
 
-BatchStepPlan plan_batch_step(const models::BatchRequest& req, int max_slots, int max_logits_rows,
+BatchStepPlan plan_batch_step(const nn::BatchRequest& req, int max_slots, int max_logits_rows,
                               bool supports_batch_trees, bool supports_device_drafts,
                               std::span<const uint8_t> row_buckets = {}) noexcept;
 
@@ -248,7 +264,7 @@ inline int clip_constrained_draft(TokenConstraint* constraint,
                                   std::span<const int32_t> draft_tokens) {
     if (constraint == nullptr || draft_tokens.empty()) return static_cast<int>(draft_tokens.size());
     const int mark = constraint->checkpoint();
-    const core::ScopeRollback rollback{[constraint, mark] { constraint->rollback_to(mark); }};
+    const core::ScopeExit rollback{[constraint, mark] { constraint->rollback_to(mark); }};
     const bool was_active = constraint->is_active();
     int valid_tokens = 0;
     for (int32_t token_id : draft_tokens) {
@@ -274,7 +290,7 @@ struct WideVerifyConfig {
         return 15;
     }
 
-    int plan(const draft::Drafter& drafter, std::span<int32_t> draft_out,
+    int plan(const spec::Drafter& drafter, std::span<int32_t> draft_out,
              int wide_chunk_cap_tokens, int rem_ctx_tokens, int rem_gen_tokens,
              float temperature, TokenConstraint* constraint,
              int* out_raw_tokens = nullptr) const {
@@ -460,8 +476,8 @@ inline bool match_wide_slice(std::span<const int32_t> target_tokens,
 }
 
 struct TreeModeScope {
-    draft::Drafter& drafter;
-    ~TreeModeScope() noexcept { drafter.set_tree_config(draft::TreeConfig{.enabled = false}); }
+    spec::Drafter& drafter;
+    ~TreeModeScope() noexcept { drafter.set_tree_config(spec::TreeConfig{.enabled = false}); }
 };
 
 }  // namespace seppia::spec

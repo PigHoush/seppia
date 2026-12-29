@@ -648,9 +648,9 @@ void add_engine_flags(ArgParser& ap, EngineFlags& f) {
               "                        vision={auto,bf16,fp8,mxfp8,nvfp4,int8,int4}",
               &f.quant);
     ap.option("--ctx", "N|auto", "maximum context tokens or 'auto'", &f.ctx);
-    std::vector<std::string> drafters = enum_choices(draft::k_kind_names);
+    std::vector<std::string> drafters = enum_choices(spec::k_kind_names);
     drafters.insert(drafters.begin(), "auto");
-    ap.option("--drafter", "{auto," + join_names(draft::k_kind_names) + "}",
+    ap.option("--drafter", "{auto," + join_names(spec::k_kind_names) + "}",
               "speculative drafter (auto: profile default + DFlash2 discovery)", &f.drafter,
               std::move(drafters));
     ap.flag("--spec", "shorthand for --drafter dspark", &f.spec);
@@ -705,9 +705,9 @@ void add_engine_flags(ArgParser& ap, EngineFlags& f) {
     ap.option("--device", "N", "CUDA device index (default: 0)", &f.device);
 
     ap.section("advanced engine options");
-    ap.advanced_option("--profile", "{" + join_names(gpu::k_preset_names) + "}",
+    ap.advanced_option("--profile", "{" + join_names(mem::k_preset_names) + "}",
                        "GPU serving profile (default: auto)", &f.profile,
-                       enum_choices(gpu::k_preset_names));
+                       enum_choices(mem::k_preset_names));
     ap.advanced_option("--prefill-chunk", "N", "prompt tokens per prefill chunk", &f.prefill_chunk);
     ap.advanced_option("--moe-host-budget", "SIZE|auto|off",
                        "MoE expert bytes kept in pinned host RAM (unit required; auto fits --vram-budget)",
@@ -828,7 +828,7 @@ Options build_engine_options(const ArgParser& ap, const EngineFlags& f, bool def
 
     if (!f.model.empty()) opt.model_path = os::path_from_utf8(f.model);
     if (ap.given("--profile")) {
-        opt.preset = parse::named("--profile", f.profile, gpu::k_preset_names);
+        opt.preset = parse::named("--profile", f.profile, mem::k_preset_names);
     }
     for (const std::string& raw : f.quant) {
         engine::apply_quant_spec("--quant", raw, opt.overrides);
@@ -839,10 +839,10 @@ Options build_engine_options(const ArgParser& ap, const EngineFlags& f, bool def
         if (f.drafter == "auto") {
             opt.overrides.drafter.reset();
         } else {
-            opt.overrides.drafter = parse::named("--drafter", f.drafter, draft::k_kind_names);
+            opt.overrides.drafter = parse::named("--drafter", f.drafter, spec::k_kind_names);
         }
     } else if (f.spec) {
-        opt.overrides.drafter = draft::Kind::dspark;
+        opt.overrides.drafter = spec::Kind::dspark;
     }
     if (ap.given("--drafter-path")) opt.drafter.weights_path = os::path_from_utf8(f.drafter_path);
     if (ap.given("--draft-shortlist")) {
@@ -852,8 +852,8 @@ Options build_engine_options(const ArgParser& ap, const EngineFlags& f, bool def
         opt.drafter.suffix_corpus_path = os::path_from_utf8(f.suffix_corpus);
     }
     if (opt.drafter.suffix_corpus_path.has_value() &&
-        (opt.overrides.drafter == draft::Kind::none ||
-         (opt.preset == gpu::Preset::none && !opt.overrides.drafter.has_value()))) {
+        (opt.overrides.drafter == spec::Kind::none ||
+         (opt.preset == mem::Preset::none && !opt.overrides.drafter.has_value()))) {
         throw ArgError("--suffix-corpus needs a drafter: use --drafter auto|suffix|hybrid|dflash2, "
                        "not --drafter none or --profile none");
     }

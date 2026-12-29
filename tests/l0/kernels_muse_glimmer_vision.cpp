@@ -414,7 +414,7 @@ void test_synthetic_encoder_zero_growth(Stream stream) {
     write_safetensors(tmp_dir / "model.safetensors", entries);
 
     const gpu::Facts facts = gpu::read(0);
-    const gpu::Paths paths = gpu::pick(facts, gpu::Preset::auto_pick).precision.paths;
+    const gpu::Paths paths = mem::pick(facts, mem::Preset::auto_pick).precision.paths;
     VisionEncoder enc(tmp_dir, vcfg, k_llm_hidden, facts, paths, stream, true);
 
     constexpr int k_h = 84;

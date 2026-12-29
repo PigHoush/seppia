@@ -1,7 +1,7 @@
 #pragma once
 
 #include "core/math.h"
-#include "seppia/draft.h"
+#include "seppia/spec.h"
 
 #include <algorithm>
 #include <array>
@@ -18,9 +18,9 @@ inline constexpr int k_mtp_max_neural_slots = 64;
 inline constexpr int k_mtp_max_batch_observe_rows = 128;
 inline constexpr std::size_t k_mtp_pool_align_bytes = 256;
 
-inline draft::Proposal make_greedy_proposal(const int32_t* tokens_dev, int count) noexcept {
-    draft::Proposal p{};
-    p.mode = draft::Mode::greedy_only;
+inline spec::Proposal make_greedy_proposal(const int32_t* tokens_dev, int count) noexcept {
+    spec::Proposal p{};
+    p.mode = spec::Mode::greedy_only;
     p.tokens_dev = tokens_dev;
     p.max_tokens = count;
     p.host_count = count;
@@ -234,7 +234,7 @@ constexpr std::size_t mtp_extra_slot_bytes(
     return bytes;
 }
 
-constexpr draft::SlotCaps plan_mtp_slot_caps(const MtpSlotPoolSpec& spec, int requested_slots,
+constexpr spec::SlotCaps plan_mtp_slot_caps(const MtpSlotPoolSpec& spec, int requested_slots,
                                              std::size_t usable_vram_bytes,
                                              int& out_slot_count) noexcept {
     const int max_slots = std::clamp(spec.max_slots, 1, k_mtp_max_neural_slots);
@@ -257,7 +257,7 @@ constexpr draft::SlotCaps plan_mtp_slot_caps(const MtpSlotPoolSpec& spec, int re
     }
     out_slot_count = std::clamp(fitted, floor_slots, target_max);
 
-    draft::SlotCaps caps{};
+    spec::SlotCaps caps{};
     caps.max_neural_slots = out_slot_count;
     caps.max_suffix_slots = 0;
     caps.neural_slot_bytes = per_extra;

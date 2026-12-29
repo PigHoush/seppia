@@ -1,18 +1,17 @@
-#include "models/common/sampler.h"
+#include "nn/sampler.h"
 
+#include "core/os.h"
 #include "core/perf.h"
 #include "core/scope.h"
 #include "kernels/head/pruned_unembed.h"
-#include "models/common/footprint.h"
-#include "models/common/logprob.h"
-#include "models/common/model.h"
+#include "nn/logprob.h"
 
 #include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <numeric>
 
-namespace seppia::models {
+namespace seppia::nn {
 namespace {
 
 constexpr std::size_t k_align = 256;
@@ -28,134 +27,7 @@ struct BumpCalc {
     }
 };
 
-template <class Fn>
-void prepare_slots(Model& runtime, int first_slot, int slots, int rows, Fn&& dispatch) {
-    const auto spec = runtime.batch_spec();
-    if (first_slot < 0 || first_slot >= spec.max_slots ||
-        slots < 1 || slots > std::min(spec.max_slots - first_slot, k_max_active_slots) ||
-        rows < slots || rows > k_max_spec_verify_rows || spec.page_tokens < 1) {
-        throw std::invalid_argument("invalid preparation batch");
-    }
-    std::vector<SlotInput> inputs(slots);
-    std::vector<int32_t> pages(rows);
-    std::iota(pages.begin(), pages.end(), 0);
-    const auto clear = [&] {
-        cuda::sync_setup(runtime.stream());
-        for (int i = 0; i < slots; ++i) {
-            runtime.reset_slot(first_slot + i);
-            runtime.set_slot_pages(first_slot + i, {});
-        }
-        cuda::sync_setup(runtime.stream());
-    };
-    try {
-        int offset = 0;
-        int page = 0;
-        for (int i = 0; i < slots; ++i) {
-            const int count = rows / slots + (i < rows % slots);
-            const int need = math::ceil_div(count, spec.page_tokens);
-            if (page + need > spec.mapped_kv_pages) {
-                throw std::logic_error("preparation batch exceeds mapped KV pages");
-            }
-            runtime.reset_slot(first_slot + i);
-            runtime.set_slot_pages(first_slot + i, std::span(pages).subspan(page, need));
-            inputs[i] = {.slot_id = first_slot + i, .draft_tokens = count - 1, .offset_rows = offset};
-            offset += count;
-            page += need;
-        }
-        dispatch(inputs);
-    } catch (...) {
-        clear();
-        throw;
-    }
-    clear();
-}
-
 }  // namespace
-
-void prepare_solo(Model& runtime, int rows,
-                  const std::function<void(std::span<const int32_t>)>& dispatch) {
-    prepare_slots(runtime, 0, 1, rows, [&](const auto&) {
-        const std::vector<int32_t> tokens(rows);
-        dispatch(tokens);
-    });
-}
-
-void prepare_batch(Model& runtime, WarmBatch batch) {
-    const auto [slots, rows, head, record_taps, use_tree, allow_graph, first_slot] = batch;
-    prepare_slots(runtime, first_slot, slots, rows, [&](std::span<const SlotInput> inputs) {
-        const bool masked = head == WarmHead::masked;
-        const int stride = masked ? math::ceil_div(runtime.vocab_size(), 32) : 0;
-        std::vector<uint32_t> masks(checked::mul(slots, stride), ~uint32_t{0});
-        std::vector<kernels::TreeSpec> trees(use_tree ? slots : 0);
-        std::vector<SlotSampling> sampling(slots);
-        const std::vector<int32_t> drafts(rows - slots);
-        for (int i = 0; i < slots; ++i) {
-            if (use_tree) trees[i] = kernels::make_linear_tree_spec(1 + inputs[i].draft_tokens);
-            if (head == WarmHead::greedy || masked) sampling[i].params.temperature = 0.0f;
-            if (head == WarmHead::topk) sampling[i].params.top_k = kernels::head::pruned::k_max_top_k;
-            sampling[i].has_bitmask = masked;
-        }
-        const auto result = runtime.step_batch({
-            .bucket_slots = slots,
-            .verify_bucket_rows = rows > slots ? rows : 0,
-            .active_slots = slots,
-            .total_rows = rows,
-            .slots = inputs,
-            .sampling = sampling,
-            .draft_token_ids = drafts,
-            .slot_trees = trees,
-            .bitmasks_host = masked ? masks.data() : nullptr,
-            .bitmask_stride_words = stride,
-            .record_taps = record_taps,
-            .allow_graph = allow_graph,
-        });
-        if (std::ranges::any_of(result.slot_errors, [](auto e) { return e != SlotError::none; })) {
-            throw std::runtime_error("invalid decode result during graph preparation");
-        }
-    });
-}
-
-void prepare_decode(Model& runtime, int slots, bool fast_head, bool record_taps,
-                    int first_slot, bool warm_dense) {
-    WarmBatch batch{.slots = slots, .rows = slots, .first_slot = first_slot};
-    prepare_batch(runtime, batch);
-    if (slots == 1 && first_slot == 0) {
-        batch.head = WarmHead::masked;
-        prepare_batch(runtime, batch);
-    }
-    if (fast_head) {
-        if ((slots == 1 && first_slot == 0) || warm_dense) {
-            batch.head = WarmHead::dense;
-            prepare_batch(runtime, batch);
-        }
-        batch.head = WarmHead::topk;
-        prepare_batch(runtime, batch);
-    }
-    if (record_taps) {
-        batch.head = WarmHead::greedy;
-        batch.record_taps = true;
-        prepare_batch(runtime, batch);
-        if (fast_head && warm_dense) {
-            batch.head = WarmHead::dense;
-            prepare_batch(runtime, batch);
-        }
-    }
-}
-
-void prepare_verify(Model& runtime, int slots, int rows, bool fast_head, bool record_taps,
-                    bool use_tree, bool warm_dense) {
-    prepare_batch(runtime, {slots, rows, WarmHead::greedy, record_taps});
-    if (fast_head) {
-        prepare_batch(runtime, {slots, rows, WarmHead::topk, record_taps});
-        if (warm_dense) {
-            prepare_batch(runtime, {slots, rows, WarmHead::dense, record_taps});
-        }
-    }
-    if (use_tree) {
-        prepare_batch(runtime, {slots, rows, WarmHead::greedy, record_taps, true});
-        if (fast_head) prepare_batch(runtime, {slots, rows, WarmHead::topk, record_taps, true});
-    }
-}
 
 bool fill_constrained_bitmasks(TokenConstraint* constraint, std::span<const int32_t> draft_tokens,
                                uint32_t* host_dst, int words, int stride_words) {
@@ -163,7 +35,7 @@ bool fill_constrained_bitmasks(TokenConstraint* constraint, std::span<const int3
     const int rows = static_cast<int>(draft_tokens.size()) + 1;
     SEPPIA_CHECK(rows <= 32, "fill_constrained_bitmasks: rows exceed 32");
     const int mark = constraint->checkpoint();
-    const core::ScopeRollback rollback{[constraint, mark] { constraint->rollback_to(mark); }};
+    const core::ScopeExit rollback{[constraint, mark] { constraint->rollback_to(mark); }};
     bool any_masked = false;
     uint32_t unmasked_bits = 0u;
     for (int r = 0; r < rows; ++r) {
@@ -220,7 +92,7 @@ void apply_batch_bitmask(const BitmaskBuf& bm, float* logits_dev, int vocab,
                                  bm.stride_words, stream);
 }
 
-Sampler::~Sampler() noexcept {
+SlotSampler::~SlotSampler() noexcept {
     if (stage_h2d_inflight_ && stage_h2d_ev_) {
         cuda::drain_teardown(stage_h2d_ev_);
         stage_h2d_inflight_ = false;
@@ -231,20 +103,20 @@ Sampler::~Sampler() noexcept {
     }
 }
 
-std::size_t Sampler::per_slot_state_bytes(int vocab_size) noexcept {
+std::size_t SlotSampler::per_slot_state_bytes(int vocab_size) noexcept {
     return sampler_per_slot_state_bytes(vocab_size);
 }
 
-std::size_t Sampler::per_verify_row_bytes(int vocab_size) noexcept {
+std::size_t SlotSampler::per_verify_row_bytes(int vocab_size) noexcept {
     return sampler_per_verify_row_bytes(vocab_size);
 }
 
-void Sampler::init(int vocab_size, int max_slots, int max_rows, Stream stream,
+void SlotSampler::init(int vocab_size, int max_slots, int max_rows, Stream stream,
                    float default_softcap, int pruned_max_m, int pruned_max_k) {
     SEPPIA_CHECK(vocab_size > 0 && max_slots >= 1 && max_slots <= k_max_active_slots &&
                      max_rows >= max_slots && max_rows <= k_max_spec_verify_rows,
-                 "models::Sampler::init: invalid dimensions");
-    SEPPIA_CHECK(stream != nullptr, "models::Sampler::init: explicit stream required");
+                 "models::SlotSampler::init: invalid dimensions");
+    SEPPIA_CHECK(stream != nullptr, "models::SlotSampler::init: explicit stream required");
     vocab_size_ = vocab_size;
     max_slots_ = max_slots;
     max_rows_ = max_rows;
@@ -384,7 +256,7 @@ void Sampler::init(int vocab_size, int max_slots, int max_rows, Stream stream,
     host_logprob_row_.clear();
 }
 
-void Sampler::resize_head_workspace(int max_rows, Stream stream) {
+void SlotSampler::resize_head_workspace(int max_rows, Stream stream) {
     const auto head_wb = kernels::head::workspace_bytes(max_rows);
     BumpCalc hws{};
     const std::size_t off_hws = hws.add(head_wb.scratch_bytes);
@@ -400,7 +272,7 @@ void Sampler::resize_head_workspace(int max_rows, Stream stream) {
     }
 }
 
-void Sampler::grow_spec_rows(int vocab_size, int want_slots, int want_rows, Stream stream,
+void SlotSampler::grow_spec_rows(int vocab_size, int want_slots, int want_rows, Stream stream,
                              float default_softcap, int pruned_max_k) {
     if (!is_initialized() || vocab_size_ != vocab_size) {
         const int clamped_pruned_m =
@@ -414,7 +286,7 @@ void Sampler::grow_spec_rows(int vocab_size, int want_slots, int want_rows, Stre
     const int target_rows = std::max(max_rows_, want_rows);
     if (target_slots == max_slots_) {
         SEPPIA_CHECK(target_rows <= k_max_spec_verify_rows,
-                     "models::Sampler::grow_spec_rows: target_rows out of range");
+                     "models::SlotSampler::grow_spec_rows: target_rows out of range");
         resize_head_workspace(target_rows, stream);
         max_rows_ = target_rows;
         return;
@@ -460,7 +332,7 @@ void Sampler::grow_spec_rows(int vocab_size, int want_slots, int want_rows, Stre
     if (copied) cuda::sync_setup(stream);
 }
 
-void Sampler::reset_slot(int slot_id, Stream stream) {
+void SlotSampler::reset_slot(int slot_id, Stream stream) {
     if (slot_id < 0 || slot_id >= max_slots_) return;
     auto& sp = slot_penalties_[static_cast<std::size_t>(slot_id)];
     const bool had_penalties = sp.has_penalties;
@@ -472,7 +344,7 @@ void Sampler::reset_slot(int slot_id, Stream stream) {
     }
 }
 
-void Sampler::copy_slot(int dst_slot, int src_slot, Stream stream) {
+void SlotSampler::copy_slot(int dst_slot, int src_slot, Stream stream) {
     if (dst_slot < 0 || dst_slot >= max_slots_ || src_slot < 0 || src_slot >= max_slots_ ||
         dst_slot == src_slot) {
         return;
@@ -497,10 +369,10 @@ void Sampler::copy_slot(int dst_slot, int src_slot, Stream stream) {
     }
 }
 
-void Sampler::set_slot_modifiers(int slot_id, const Sampling& sampling,
+void SlotSampler::set_slot_modifiers(int slot_id, const Sampling& sampling,
                                  std::span<const int32_t> history_ids, Stream stream) {
     SEPPIA_CHECK(slot_id >= 0 && slot_id < max_slots_,
-                 "models::Sampler::set_slot_modifiers: slot_id out of range");
+                 "models::SlotSampler::set_slot_modifiers: slot_id out of range");
     auto& sp = slot_penalties_[static_cast<std::size_t>(slot_id)];
     sp = SlotPenalty{};
     sp.params = kernels::head::PenaltyParams{sampling.presence_penalty, sampling.frequency_penalty,
@@ -575,19 +447,19 @@ void Sampler::set_slot_modifiers(int slot_id, const Sampling& sampling,
     }
 }
 
-bool Sampler::slot_has_modifiers(int slot_id) const noexcept {
+bool SlotSampler::slot_has_modifiers(int slot_id) const noexcept {
     if (slot_id < 0 || slot_id >= max_slots_) return false;
     return slot_penalties_[static_cast<std::size_t>(slot_id)].active;
 }
 
-bool Sampler::slot_uses_modifiers(const BatchRequest& req, int slot_idx) const noexcept {
+bool SlotSampler::slot_uses_modifiers(const BatchRequest& req, int slot_idx) const noexcept {
     if (slot_idx < 0 || slot_idx >= req.active_slots) return false;
     const SlotSampling& sampling = req.sampling[static_cast<std::size_t>(slot_idx)];
     const int slot_id = req.slots[static_cast<std::size_t>(slot_idx)].slot_id;
     return sampling.has_modifiers || slot_has_modifiers(slot_id);
 }
 
-SamplerGraphKey Sampler::pick_graph_key(const BatchRequest& req, bool has_pruned,
+SamplerGraphKey SlotSampler::pick_graph_key(const BatchRequest& req, bool has_pruned,
                                         bool has_s8tc_q6k) const noexcept {
     SamplerGraphKey key{};
     bool can_fast_head = (req.active_slots > 0);
@@ -635,10 +507,10 @@ SamplerGraphKey Sampler::pick_graph_key(const BatchRequest& req, bool has_pruned
     return key;
 }
 
-void Sampler::stage_request(const BatchRequest& req, Stream stream) {
+void SlotSampler::stage_request(const BatchRequest& req, Stream stream) {
     SEPPIA_CHECK(req.bucket_slots >= 1 && req.bucket_slots <= k_max_active_slots &&
                      req.active_slots >= 0 && req.active_slots <= req.bucket_slots,
-                 "models::Sampler::stage_request: invalid slot counts");
+                 "models::SlotSampler::stage_request: invalid slot counts");
     if (stage_h2d_inflight_ && stage_h2d_ev_) {
         cuda::sync_stage(stage_h2d_ev_);
         stage_h2d_inflight_ = false;
@@ -736,11 +608,11 @@ void Sampler::stage_request(const BatchRequest& req, Stream stream) {
     }
 }
 
-void Sampler::stage_prefill_slot(int32_t slot_id, int start_pos, int token_count, Stream stream) {
-    SEPPIA_CHECK(is_initialized(), "models::Sampler::stage_prefill_slot: not initialized");
+void SlotSampler::stage_prefill_slot(int32_t slot_id, int start_pos, int token_count, Stream stream) {
+    SEPPIA_CHECK(is_initialized(), "models::SlotSampler::stage_prefill_slot: not initialized");
     SEPPIA_CHECK(slot_id >= 0 && slot_id < max_slots_ && token_count >= 1 &&
                      token_count <= max_rows_,
-                 "models::Sampler::stage_prefill_slot: invalid slot or token_count");
+                 "models::SlotSampler::stage_prefill_slot: invalid slot or token_count");
     if (stage_h2d_inflight_ && stage_h2d_ev_) {
         cuda::sync_stage(stage_h2d_ev_);
         stage_h2d_inflight_ = false;
@@ -771,7 +643,7 @@ void Sampler::stage_prefill_slot(int32_t slot_id, int start_pos, int token_count
     }
 }
 
-void Sampler::emit_apply_and_sample(float* logits_dev, int64_t logits_stride_elems,
+void SlotSampler::emit_apply_and_sample(float* logits_dev, int64_t logits_stride_elems,
                                     const BatchRequest& req, Stream stream, bool has_modifiers,
                                     const kernels::TreeSpec* slot_trees_dev) {
     if (has_modifiers) {
@@ -798,7 +670,7 @@ void Sampler::emit_apply_and_sample(float* logits_dev, int64_t logits_stride_ele
     }
 }
 
-void Sampler::emit_sample_argmax(const int32_t* argmax_dev, const BatchRequest& req, Stream stream,
+void SlotSampler::emit_sample_argmax(const int32_t* argmax_dev, const BatchRequest& req, Stream stream,
                                  const kernels::TreeSpec* slot_trees_dev) {
     kernels::head::verify_coupled_argmax_slots(
         argmax_dev, req.bucket_slots, vocab_size_, dev_slot_inputs_, dev_slot_sampling_,
@@ -806,7 +678,7 @@ void Sampler::emit_sample_argmax(const int32_t* argmax_dev, const BatchRequest& 
         stream, slot_trees_dev, slot_trees_dev != nullptr ? dev_slot_tree_commits_ : nullptr);
 }
 
-void Sampler::emit_sample_topk(const int32_t* topk_ids_dev, const float* topk_vals_dev, int top_k,
+void SlotSampler::emit_sample_topk(const int32_t* topk_ids_dev, const float* topk_vals_dev, int top_k,
                                const BatchRequest& req, Stream stream,
                                const kernels::TreeSpec* slot_trees_dev) {
     kernels::head::verify_coupled_topk_slots(
@@ -816,12 +688,12 @@ void Sampler::emit_sample_topk(const int32_t* topk_ids_dev, const float* topk_va
         slot_trees_dev != nullptr ? dev_slot_tree_commits_ : nullptr);
 }
 
-void Sampler::commit_slot_tokens(int slot_id, std::span<const int32_t> tokens, Stream stream) {
+void SlotSampler::commit_slot_tokens(int slot_id, std::span<const int32_t> tokens, Stream stream) {
     if (slot_id < 0 || slot_id >= max_slots_ || tokens.empty()) return;
     auto& sp = slot_penalties_[static_cast<std::size_t>(slot_id)];
     if (!sp.has_penalties) return;
     const int n = static_cast<int>(tokens.size());
-    SEPPIA_CHECK(n * 2 <= k_penalty_chunk_tokens, "models::Sampler::commit_slot_tokens: too large");
+    SEPPIA_CHECK(n * 2 <= k_penalty_chunk_tokens, "models::SlotSampler::commit_slot_tokens: too large");
     std::memcpy(host_penalty_tokens_, tokens.data(), static_cast<std::size_t>(n) * sizeof(int32_t));
     int evicted = 0;
     if (sp.repeat_last_n > 0) {
@@ -852,7 +724,7 @@ void Sampler::commit_slot_tokens(int slot_id, std::span<const int32_t> tokens, S
     bias_h2d_inflight_ = false;
 }
 
-BatchResult Sampler::download_and_commit(const BatchRequest& req, Stream stream,
+BatchOut SlotSampler::download_and_commit(const BatchRequest& req, Stream stream,
                                          const float* logits_dev, int64_t logits_stride_elems) {
     const int out_rows = std::max(req.total_rows, req.active_slots);
     if (out_rows > 0) {
@@ -939,7 +811,7 @@ BatchResult Sampler::download_and_commit(const BatchRequest& req, Stream stream,
             stream);
     }
 
-    BatchResult res{};
+    BatchOut res{};
     res.sampled_tokens =
         std::span<const int32_t>(host_sampled_tokens_, static_cast<std::size_t>(out_rows));
     res.slot_accepted_tokens = std::span<const int32_t>(
@@ -958,13 +830,13 @@ BatchResult Sampler::download_and_commit(const BatchRequest& req, Stream stream,
     return res;
 }
 
-SlotSampleResult Sampler::sample_single_logits(int slot_id, const float* logits_dev,
+SlotSample SlotSampler::sample_single_logits(int slot_id, const float* logits_dev,
                                                int64_t logits_stride_elems,
                                                const SlotSampling& sampling,
                                                const uint32_t* bitmask_host,
                                                int bitmask_stride_words, Stream stream) {
     SEPPIA_CHECK(slot_id >= 0 && slot_id < max_slots_ && logits_dev != nullptr,
-                 "models::Sampler::sample_single_logits: invalid arguments");
+                 "models::SlotSampler::sample_single_logits: invalid arguments");
     (void)logits_stride_elems;
     CUDA_CHECK(cudaMemcpyAsync(dev_single_logits_scratch_, logits_dev,
                                static_cast<std::size_t>(vocab_size_) * sizeof(float),
@@ -988,10 +860,10 @@ SlotSampleResult Sampler::sample_single_logits(int slot_id, const float* logits_
     stage_request(req, stream);
     emit_apply_and_sample(dev_single_logits_scratch_, vocab_size_, req, stream,
                           sampling.has_modifiers && slot_has_modifiers(slot_id));
-    const BatchResult br =
+    const BatchOut br =
         download_and_commit(req, stream, dev_single_logits_scratch_, vocab_size_);
 
-    SlotSampleResult out{};
+    SlotSample out{};
     out.error = br.slot_errors.empty() ? SlotError::none : br.slot_errors[0];
     out.token_id =
         (out.error == SlotError::none && !br.sampled_tokens.empty()) ? br.sampled_tokens[0] : -1;
@@ -1001,4 +873,4 @@ SlotSampleResult Sampler::sample_single_logits(int slot_id, const float* logits_
     return out;
 }
 
-}  // namespace seppia::models
+}  // namespace seppia::nn

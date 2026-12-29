@@ -4,7 +4,7 @@
 #include "core/math.h"
 #include "kernels/attn/gqa_qsa.h"
 #include "kernels/head/pruned_unembed.h"
-#include "models/common/batch.h"
+#include "nn/batch.h"
 #include "weights/layout.h"
 #include "models/muse_glimmer/kernels.h"
 #include "seppia/engine.h"
@@ -106,7 +106,7 @@ struct StepInDev {
     const int32_t* dev_draft_tokens = nullptr;
     int32_t dev_draft_stride = 0;
     const seppia::kernels::TreeSpec* dev_draft_slot_trees = nullptr;
-    int8_t draft_src_idx[k_max_active_slots]{};
+    int8_t draft_src_idx[nn::k_max_active_slots]{};
 };
 static_assert(std::is_trivially_copyable_v<StepInDev>);
 
@@ -129,15 +129,15 @@ inline PrefillIoLayout layout_prefill_io(int target, int hidden) noexcept {
     return l;
 }
 
-constexpr BranchMode batch_branch_mode(int num_swa, kv::Format kv_fmt) noexcept {
-    return (num_swa > 0 || kv::is_sealed(kv_fmt)) ? BranchMode::checkpointed
-                                                  : BranchMode::any_page;
+constexpr nn::BranchMode batch_branch_mode(int num_swa, kv::Format kv_fmt) noexcept {
+    return (num_swa > 0 || kv::is_sealed(kv_fmt)) ? nn::BranchMode::checkpointed
+                                                  : nn::BranchMode::any_page;
 }
 
 constexpr int batch_checkpoint_slots(bool pool_initialized, int allocated_checkpoint_slots,
                                      int num_swa, kv::Format kv_fmt) noexcept {
     if (pool_initialized) return allocated_checkpoint_slots;
-    return batch_branch_mode(num_swa, kv_fmt) == BranchMode::checkpointed
+    return batch_branch_mode(num_swa, kv_fmt) == nn::BranchMode::checkpointed
                ? k_default_checkpoint_slots
                : 0;
 }
@@ -432,7 +432,7 @@ inline std::size_t estimate_fixed_io_arena_bytes(const ArchParams& arch) noexcep
                                      seppia::kernels::head::pruned::k_max_top_k * sizeof(int32_t));
     (void)weights::bump_offset(fb, static_cast<std::size_t>(k_max_step_rows) *
                                      seppia::kernels::head::pruned::k_max_top_k * sizeof(float));
-    (void)weights::bump_offset(fb, sizeof(seppia::kernels::head::AcceptResult));
+    (void)weights::bump_offset(fb, sizeof(seppia::kernels::head::Acceptance));
     (void)weights::bump_offset(fb, head_scratch_bytes);
     (void)weights::bump_offset(fb, head_counter_bytes);
     (void)weights::bump_offset(fb, static_cast<std::size_t>(k_max_decode_m) *

@@ -25,7 +25,7 @@ inline constexpr std::size_t k_max_disk_budget_bytes = std::size_t{65536} << 30;
 
 struct ResolvedOptions {
     Options options{};
-    gpu::Profile profile{};
+    mem::Profile profile{};
     weights::Policy weight_policy{};
 };
 
@@ -40,8 +40,8 @@ std::filesystem::path default_kv_disk_dir();
 PathWithScale parse_scale_suffix(std::string_view key, std::string_view raw,
                                  bool require_scale = false);
 
-void apply_quant_spec(std::string_view key, std::string_view raw, gpu::Overrides& overrides);
-gpu::CtxLimit parse_ctx_limit(std::string_view spec);
+void apply_quant_spec(std::string_view key, std::string_view raw, mem::Overrides& overrides);
+mem::CtxLimit parse_ctx_limit(std::string_view spec);
 void parse_host_budget(std::string_view spec, tier::Settings& tier);
 void parse_kv_resident(std::string_view key, std::string_view spec,
                        gpu::KvResidentMode& mode_out, int& tokens_out);
@@ -79,18 +79,18 @@ models::FootprintProbeInput make_footprint_probe_input(const ResolvedOptions& re
                                                        bool has_drafter);
 
 struct DrafterResolution {
-    draft::Kind kind = draft::Kind::none;
+    spec::Kind kind = spec::Kind::none;
     std::string off_reason;
 
     bool uses_native_loader(bool has_dflash2_path) const noexcept {
-        return kind == draft::Kind::mtp || kind == draft::Kind::dspark ||
-               (kind == draft::Kind::hybrid && !has_dflash2_path);
+        return kind == spec::Kind::mtp || kind == spec::Kind::dspark ||
+               (kind == spec::Kind::hybrid && !has_dflash2_path);
     }
 };
 
 DrafterResolution resolve_drafter(const ResolvedOptions& resolved,
                                   const models::DetectedModel& detected,
-                                  const draft::Settings& draft_settings, bool has_dflash2_path,
+                                  const spec::Settings& draft_settings, bool has_dflash2_path,
                                   bool has_native_mtp = true, bool has_shared_embed = true,
                                   bool dropped_for_vram = false);
 
@@ -121,7 +121,7 @@ struct PlannedMemory {
     bool drafter_measurement_deferred = false;
     bool reduced_draft_format = false;
 
-    bool has_drafter() const noexcept { return resolved.profile.drafter != draft::Kind::none; }
+    bool has_drafter() const noexcept { return resolved.profile.drafter != spec::Kind::none; }
 };
 
 PlannedMemory plan_model_memory(const Options& options, models::DetectedModel detected,

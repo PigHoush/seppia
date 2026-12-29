@@ -1,15 +1,13 @@
 #pragma once
 
-#include "core/perf.h"
-
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
 #include <type_traits>
 
-namespace seppia::models {
+namespace seppia::nn {
 
-inline constexpr std::size_t k_max_graph_entries = 4;
+inline constexpr std::size_t k_max_step_graph_entries = 4;
 
 enum class StepHeadKind : std::uint8_t { dense_logits = 0, pruned_argmax = 1, pruned_topk = 2 };
 
@@ -33,6 +31,7 @@ struct StepKey {
     std::uint64_t active_lora_hash = 0;
     std::uint64_t edit_plan_hash = 0;
     std::uint64_t family_bits = 0;
+    bool direct_experts = false;
 
     bool operator==(const StepKey&) const noexcept = default;
 };
@@ -55,25 +54,4 @@ concept StepKeyLike = std::is_trivially_copyable_v<K> && requires(const K& k) {
 };
 static_assert(StepKeyLike<StepKey>);
 
-enum class GraphReplay : std::uint8_t { hit, captured, fallback, executed_uncached };
-
-struct GraphCaptureResult {
-    GraphReplay status = GraphReplay::fallback;
-    const char* error = nullptr;
-};
-
-inline void record_graph_result(perf::GraphStats& stats, const GraphCaptureResult& r,
-                                const char* fallback_reason = "capture_fallback") {
-    if (r.status == GraphReplay::fallback) {
-        stats.record_off(r.error ? r.error : fallback_reason, true);
-        return;
-    }
-    if (r.status == GraphReplay::executed_uncached) {
-        stats.record_off(r.error ? r.error : "vram_pressure", true);
-        return;
-    }
-    if (r.status == GraphReplay::captured) stats.record_capture();
-    stats.record_replay();
-}
-
-}  // namespace seppia::models
+}  // namespace seppia::nn

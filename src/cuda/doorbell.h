@@ -14,7 +14,6 @@
 #include <cstdint>
 #include <cstring>
 #include <exception>
-#include <functional>
 #include <mutex>
 #include <thread>
 #include <type_traits>
@@ -22,10 +21,10 @@
 
 namespace seppia::cuda {
 
-template <class Bell>
+template <class Bell, class OnRing>
 class Doorbell;
 
-template <class Bell>
+template <class Bell, class OnRing>
 class [[nodiscard]] DoorbellScope {
   public:
     DoorbellScope() noexcept = default;
@@ -46,7 +45,7 @@ class [[nodiscard]] DoorbellScope {
     }
 
     void commit(const Event& completion_ev) {
-        Doorbell<Bell>* const owner = std::exchange(owner_, nullptr);
+        Doorbell<Bell, OnRing>* const owner = std::exchange(owner_, nullptr);
         if (owner == nullptr) return;
         try {
             DeviceScope guard(owner->device());
@@ -59,7 +58,7 @@ class [[nodiscard]] DoorbellScope {
     }
 
     void commit_stream(Stream stream) {
-        Doorbell<Bell>* const owner = std::exchange(owner_, nullptr);
+        Doorbell<Bell, OnRing>* const owner = std::exchange(owner_, nullptr);
         if (owner == nullptr) return;
         try {
             DeviceScope guard(owner->device());
@@ -72,7 +71,7 @@ class [[nodiscard]] DoorbellScope {
     }
 
     void abort() noexcept {
-        if (Doorbell<Bell>* const owner = std::exchange(owner_, nullptr)) {
+        if (Doorbell<Bell, OnRing>* const owner = std::exchange(owner_, nullptr)) {
             owner->abort_and_wait_idle();
         }
     }
@@ -80,20 +79,23 @@ class [[nodiscard]] DoorbellScope {
     explicit operator bool() const noexcept { return owner_ != nullptr; }
 
   private:
-    friend class Doorbell<Bell>;
-    explicit DoorbellScope(Doorbell<Bell>* owner) noexcept : owner_(owner) {}
+    friend class Doorbell<Bell, OnRing>;
+    explicit DoorbellScope(Doorbell<Bell, OnRing>* owner) noexcept : owner_(owner) {}
 
-    Doorbell<Bell>* owner_ = nullptr;
+    Doorbell<Bell, OnRing>* owner_ = nullptr;
 };
 
-template <class Bell>
+template <class Bell, class OnRing>
 class Doorbell {
   public:
     static_assert(std::is_trivially_copyable_v<Bell>);
+    static_assert(std::is_invocable_r_v<void, OnRing&, const Bell&>);
 
-    Doorbell(int device_id, std::function<void(const Bell&)> on_ring)
+    Doorbell(int device_id, OnRing on_ring)
         : device_id_(device_id), on_ring_(std::move(on_ring)) {
-        SEPPIA_CHECK(static_cast<bool>(on_ring_), "cuda::Doorbell: on_ring callback required");
+        if constexpr (std::is_pointer_v<OnRing>) {
+            SEPPIA_CHECK(on_ring_ != nullptr, "cuda::Doorbell: on_ring callback required");
+        }
         DeviceScope guard(device_id_);
         auto mapped = try_map(sizeof(Bell), os::host_pin_headroom_bytes());
         if (!mapped.has_value()) {
@@ -114,7 +116,7 @@ class Doorbell {
     Doorbell(const Doorbell&) = delete;
     Doorbell& operator=(const Doorbell&) = delete;
 
-    [[nodiscard]] DoorbellScope<Bell> open_window() {
+    [[nodiscard]] DoorbellScope<Bell, OnRing> open_window() {
         check_healthy();
         SEPPIA_CHECK(
             std::atomic_ref<uint32_t>(host_ptr()->abort).load(std::memory_order_acquire) == 0u,
@@ -124,7 +126,7 @@ class Doorbell {
             window_active_.store(true, std::memory_order_release);
         }
         server_cv_.notify_one();
-        return DoorbellScope<Bell>(this);
+        return DoorbellScope<Bell, OnRing>(this);
     }
 
     void abort() noexcept {
@@ -216,7 +218,7 @@ class Doorbell {
     }
 
   private:
-    friend class DoorbellScope<Bell>;
+    friend class DoorbellScope<Bell, OnRing>;
 
     void close_clean_and_check() {
         window_active_.store(false, std::memory_order_release);
@@ -271,7 +273,7 @@ class Doorbell {
     }
 
     int device_id_ = -1;
-    std::function<void(const Bell&)> on_ring_;
+    OnRing on_ring_;
     MappedHost bell_mapped_;
     std::mutex server_mu_;
     std::condition_variable server_cv_;

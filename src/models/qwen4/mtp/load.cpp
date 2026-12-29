@@ -24,7 +24,7 @@ namespace {
 constexpr std::size_t k_align_bytes = weights::k_align_bytes;
 constexpr int k_mtp_suffix_t1_min_len = 8;
 
-int resolve_mtp_steps(const draft::Settings& settings) {
+int resolve_mtp_steps(const spec::Settings& settings) {
     const bool use_setting =
         settings.max_tokens_explicit ||
         (settings.max_tokens > 0 && settings.max_tokens < k_max_mtp_steps);
@@ -34,7 +34,7 @@ int resolve_mtp_steps(const draft::Settings& settings) {
     return std::clamp(steps, 1, k_max_mtp_steps);
 }
 
-int resolve_mtp_vocab_override(const draft::Settings& settings, int vocab) {
+int resolve_mtp_vocab_override(const spec::Settings& settings, int vocab) {
     const int raw = settings.vocab_override > 0 ? settings.vocab_override
                                                 : env::integer_or("SEPPIA_MTP_VOCAB", 0);
     if (raw <= 0) return 0;
@@ -44,7 +44,7 @@ int resolve_mtp_vocab_override(const draft::Settings& settings, int vocab) {
 
 }  // namespace
 
-MtpBackend::MtpBackend(Model& rt, const draft::Settings& settings, int max_ctx_tokens)
+MtpBackend::MtpBackend(Model& rt, const spec::Settings& settings, int max_ctx_tokens)
     : rt_(rt),
       kv_fmt_(rt.cfg_.facts.has_fp8 ? kv::Format::fp8 : kv::Format::bf16),
       fitted_ctx_tokens_(std::max(16, max_ctx_tokens)),
@@ -299,15 +299,15 @@ void MtpBackend::wait_sample_stage() {
     }
 }
 
-std::unique_ptr<draft::Drafter> make_mtp_drafter(Model& rt, draft::Kind kind,
-                                                 const draft::Settings& settings,
+std::unique_ptr<spec::Drafter> make_mtp_drafter(Model& rt, spec::Kind kind,
+                                                 const spec::Settings& settings,
                                                  int max_ctx_tokens) {
     auto backend = std::make_unique<MtpBackend>(rt, settings, max_ctx_tokens);
     const int max_steps = backend->max_steps();
     const int32_t placeholder_id = backend->image_token_id();
     auto mtp = std::make_unique<spec::MtpDrafter>(std::move(backend), max_ctx_tokens, rt.stream());
-    if (kind == draft::Kind::hybrid ||
-        (kind == draft::Kind::mtp && env::integer_or("SEPPIA_MTP_SUFFIX", 1) != 0)) {
+    if (kind == spec::Kind::hybrid ||
+        (kind == spec::Kind::mtp && env::integer_or("SEPPIA_MTP_SUFFIX", 1) != 0)) {
         spec::HybridConfig hcfg{};
         hcfg.override_mode = spec::HybridOverride::strong_or_cost;
         hcfg.allow_stochastic_suffix = true;
@@ -317,7 +317,7 @@ std::unique_ptr<draft::Drafter> make_mtp_drafter(Model& rt, draft::Kind kind,
                                      : spec::k_suffix_max_tokens;
         hcfg.kind = kind;
         const std::string_view name =
-            kind == draft::Kind::mtp ? "Qwen4 MTP drafter" : "Qwen4 MTP + Suffix drafter";
+            kind == spec::Kind::mtp ? "Qwen4 MTP drafter" : "Qwen4 MTP + Suffix drafter";
         return std::make_unique<spec::SuffixHybridDrafter>(
             std::move(mtp), name, "seppia.qwen4.hybrid_mtp.v1", hcfg, settings, max_ctx_tokens,
             placeholder_id);
@@ -325,7 +325,7 @@ std::unique_ptr<draft::Drafter> make_mtp_drafter(Model& rt, draft::Kind kind,
     return mtp;
 }
 
-void resize_mtp_drafter_ctx(draft::Drafter* drafter, int fitted_ctx_tokens) {
+void resize_mtp_drafter_ctx(spec::Drafter* drafter, int fitted_ctx_tokens) {
     if (drafter == nullptr) return;
     if (auto* hyb = dynamic_cast<spec::SuffixHybridDrafter*>(drafter)) drafter = &hyb->inner();
     auto* mtp = dynamic_cast<spec::MtpDrafter*>(drafter);

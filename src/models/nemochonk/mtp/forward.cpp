@@ -91,6 +91,7 @@ class MtpBackend final : public spec::MtpBackend {
 
     cuda::Arena scratch_arena;
     cuda::Arena io_arena;
+    models::SpillMoe* spill_moe_ = nullptr;
     int32_t* dev_prop_tokens = nullptr;
     __nv_bfloat16* dev_h_cur = nullptr;
     float* dev_logits = nullptr;
@@ -115,7 +116,7 @@ class MtpBackend final : public spec::MtpBackend {
     bool min_confidence_explicit = false;
     float min_confidence = 0.0f;
 
-    MtpBackend(Model& model, const draft::Settings& settings, int max_ctx_tokens)
+    MtpBackend(Model& model, const spec::Settings& settings, int max_ctx_tokens)
         : rt(model),
           weights(load_mtp_weights(model, settings, model.stream())),
           max_ctx(std::max(max_ctx_tokens, 64)),
@@ -214,7 +215,7 @@ class MtpBackend final : public spec::MtpBackend {
         buffers_.scratch_bytes = scratch_arena.capacity_bytes();
         buffers_.q8_workspace = st.q8_workspace.data();
         buffers_.q8_workspace_bytes = st.q8_workspace.bytes();
-        buffers_.spill_moe =
+        spill_moe_ =
             (weights != nullptr && weights->moe.spill_index >= 0) ? rt.weights().spill_moe.get()
                                                                   : nullptr;
         buffers_.prev_chunk_last_h = reinterpret_cast<const uint16_t*>(st.prev_chunk_last_h);
@@ -223,6 +224,22 @@ class MtpBackend final : public spec::MtpBackend {
             (weights->cfg.n_layers == 1) && (scratch_arena.capacity_bytes() > 0) &&
             (!weights->has_indexer || idx_d == seppia::kernels::attn::k_qsa_head_dim);
         buffers_.has_pruned_head = rt.pruned_head().ready;
+    }
+
+    void run_in_spill_window(Stream stream, FunctionRef<void()> body) override {
+        if (spill_moe_ == nullptr) {
+            body();
+            return;
+        }
+        const core::ScopeExit settle([s = spill_moe_]() noexcept {
+            try {
+                s->settle_accepted(0);
+            } catch (...) {
+            }
+        });
+        models::SpillWindow win(spill_moe_, stream);
+        body();
+        win.commit(0);
     }
 
     void observe_shortlist_tokens(std::span<const int32_t> tokens) noexcept {
@@ -966,7 +983,7 @@ class MtpBackend final : public spec::MtpBackend {
 
 }  // namespace
 
-std::unique_ptr<draft::Drafter> make_mtp_drafter(Model& rt, const draft::Settings& settings,
+std::unique_ptr<spec::Drafter> make_mtp_drafter(Model& rt, const spec::Settings& settings,
                                                  int max_ctx_tokens) {
     auto backend = std::make_unique<MtpBackend>(rt, settings, max_ctx_tokens);
     MtpBackend* raw = backend.get();
@@ -977,7 +994,7 @@ std::unique_ptr<draft::Drafter> make_mtp_drafter(Model& rt, const draft::Setting
     return drafter;
 }
 
-std::unique_ptr<draft::Drafter> make_mtp_hybrid_drafter(Model& rt, const draft::Settings& settings,
+std::unique_ptr<spec::Drafter> make_mtp_hybrid_drafter(Model& rt, const spec::Settings& settings,
                                                         int max_ctx_tokens) {
     constexpr spec::HybridConfig k_hybrid_cfg{
         .use_cost_bypass = true,

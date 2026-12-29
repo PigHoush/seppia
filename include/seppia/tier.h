@@ -261,9 +261,7 @@ class Store {
 
 inline constexpr std::size_t k_default_disk_budget_bytes = std::size_t{16} << 30;
 
-#if defined(SEPPIA_HAS_CUDA)
 std::unique_ptr<Store> make(const Settings& settings, const Fingerprint& fingerprint,
                             std::size_t full_snapshot_bytes);
-#endif
 
 }  // namespace seppia::tier

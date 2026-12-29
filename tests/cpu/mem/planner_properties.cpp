@@ -164,8 +164,8 @@ void audit_vram_monotonicity_and_pareto(AuditReport& r) {
     const mem::HostSnapshot host64 = make_host(64, 48, false);
 
     for (const ModelFixture& fx : fixtures) {
-        for (gpu::CtxMode mode : {gpu::CtxMode::fixed, gpu::CtxMode::auto_fit}) {
-            const int target_ctx = (mode == gpu::CtxMode::fixed) ? 262144 : 512000;
+        for (mem::CtxMode mode : {mem::CtxMode::fixed, mem::CtxMode::auto_fit}) {
+            const int target_ctx = (mode == mem::CtxMode::fixed) ? 262144 : 512000;
             bool prev_feasible = false;
             int prev_ctx = 0;
             double prev_res = 0.0;
@@ -173,13 +173,13 @@ void audit_vram_monotonicity_and_pareto(AuditReport& r) {
                 const mem::DeviceSnapshot dev = make_device(
                     0, vram_gib, vram_gib * 1024u - 512u, 8, 9, 128, 1008, false, false);
                 mem::PlanRequest req{};
-                req.ctx = gpu::CtxLimit{mode, target_ctx};
+                req.ctx = mem::CtxLimit{mode, target_ctx};
                 req.kv_format = kv::Format::fp8;
                 req.is_kv_format_explicit = true;
                 req.kv_grow = true;
                 req.is_embed_host = true;
                 req.vision_preference = gpu::VisionPreference::off;
-                req.dense_repack = gpu::DenseRepackMode::native;
+                req.dense_repack = mem::DenseRepackMode::native;
                 req.max_batch_slots = 1;
                 req.is_max_batch_explicit = true;
                 req.max_decode_m = 8;
@@ -191,7 +191,7 @@ void audit_vram_monotonicity_and_pareto(AuditReport& r) {
                         mem::summarize_residency(mp, fx.cfg.num_layers, fx.cfg.experts).resident_ratio;
                     bool ok = mp.is_feasible;
                     if (ok) {
-                        if (mode == gpu::CtxMode::fixed || std::abs(cur_res - prev_res) < 1e-6) {
+                        if (mode == mem::CtxMode::fixed || std::abs(cur_res - prev_res) < 1e-6) {
                             ok = (mp.fitted_ctx_tokens >= prev_ctx) && (cur_res + 1e-9 >= prev_res);
                         } else {
                             ok = !(mp.fitted_ctx_tokens < prev_ctx && cur_res < prev_res);
@@ -230,13 +230,13 @@ void audit_elastic_full_spread_and_post_1m_residency(AuditReport& r) {
             auto dev = make_gpu_by_vram(vram_gib);
             dev.vmm_granularity_bytes = 2 * k_mib;
             mem::PlanRequest req{};
-            req.ctx = gpu::CtxLimit{gpu::CtxMode::fixed, 1048576};
+            req.ctx = mem::CtxLimit{mem::CtxMode::fixed, 1048576};
             req.kv_format = fmt;
             req.is_kv_format_explicit = true;
             req.kv_grow = true;
             req.is_embed_host = true;
             req.has_drafter = true;
-            req.dense_repack = gpu::DenseRepackMode::native;
+            req.dense_repack = mem::DenseRepackMode::native;
             req.max_decode_m = 8;
 
             const mem::MemoryPlan mp = mem::plan(std::span(&dev, 1), host64, q4.fp, req);
@@ -336,7 +336,7 @@ void audit_elastic_full_spread_and_post_1m_residency(AuditReport& r) {
             dev.vmm_granularity_bytes = 2 * k_mib;
             const mem::HostSnapshot host = make_host(ram_gib, ram_gib - 4, false);
             mem::PlanRequest req{};
-            req.ctx = gpu::CtxLimit{gpu::CtxMode::fixed, 1048576};
+            req.ctx = mem::CtxLimit{mem::CtxMode::fixed, 1048576};
             req.kv_format = fmt;
             req.is_kv_format_explicit = true;
             req.kv_grow = true;
@@ -359,13 +359,13 @@ void audit_elastic_full_spread_and_post_1m_residency(AuditReport& r) {
         const mem::HostSnapshot host = make_host(ram_gib, ram_gib - 4, false);
         const mem::DeviceSnapshot dev24 = make_gpu_by_vram(24);
         mem::PlanRequest req{};
-        req.ctx = gpu::CtxLimit{gpu::CtxMode::fixed, 1048576};
+        req.ctx = mem::CtxLimit{mem::CtxMode::fixed, 1048576};
         req.kv_format = kv::Format::seal4;
         req.is_kv_format_explicit = true;
         req.kv_grow = true;
         req.is_embed_host = true;
         req.kv_host_mode = tier::HostMode::auto_size;
-        req.dense_repack = gpu::DenseRepackMode::native;
+        req.dense_repack = mem::DenseRepackMode::native;
         const mem::MemoryPlan mp = mem::plan(std::span(&dev24, 1), host, q4.fp, req);
         std::ostringstream os;
         os << "ram=" << ram_gib << "G feas=" << mp.is_feasible
@@ -376,14 +376,14 @@ void audit_elastic_full_spread_and_post_1m_residency(AuditReport& r) {
     {
         const mem::DeviceSnapshot dev22 = make_gpu_by_vram(22);
         mem::PlanRequest tight_req{};
-        tight_req.ctx = gpu::CtxLimit{gpu::CtxMode::fixed, 262144};
+        tight_req.ctx = mem::CtxLimit{mem::CtxMode::fixed, 262144};
         tight_req.kv_format = kv::Format::seal4;
         tight_req.is_kv_format_explicit = true;
         tight_req.kv_grow = true;
         tight_req.is_embed_host = true;
         tight_req.max_batch_slots = 3;
         tight_req.is_max_batch_explicit = true;
-        tight_req.dense_repack = gpu::DenseRepackMode::native;
+        tight_req.dense_repack = mem::DenseRepackMode::native;
         tight_req.max_decode_m = 8;
 
         const mem::MemoryPlan mp = mem::plan(std::span(&dev22, 1), host64, q4.fp, tight_req);
@@ -391,7 +391,7 @@ void audit_elastic_full_spread_and_post_1m_residency(AuditReport& r) {
         if (ok) {
             const mem::KvFormatFootprint& kvf =
                 q4.fp.kv_by_format[static_cast<std::size_t>(mp.resolved_kv_format)];
-            models::BatchSpec bspec{};
+            nn::BatchSpec bspec{};
             bspec.max_slots = 8;
             bspec.recommended_max_slots = std::min(8, mp.recommended_max_slots);
             bspec.page_tokens = kvf.page_tokens;
@@ -433,7 +433,7 @@ void audit_elastic_full_spread_and_post_1m_residency(AuditReport& r) {
         auto dev4090 = make_gpu_by_vram(24);
         dev4090.vmm_granularity_bytes = 2 * k_mib;
         mem::PlanRequest req{};
-        req.ctx = gpu::CtxLimit{gpu::CtxMode::fixed, 32768};
+        req.ctx = mem::CtxLimit{mem::CtxMode::fixed, 32768};
         req.kv_format = kv::Format::fp8;
         req.kv_grow = true;
         const mem::MemoryPlan mp = mem::plan(std::span(&dev4090, 1), host64, small.fp, req);
@@ -443,7 +443,7 @@ void audit_elastic_full_spread_and_post_1m_residency(AuditReport& r) {
 }
 
 void audit_auto_spec_budget_and_mle(AuditReport& r) {
-    using namespace seppia::draft;
+    using namespace seppia::spec;
     auto& b_q4_t8 = r.bucket("A1_471_resident_qwen4_dflash2_int8_T8");
     auto& b_mtp6 = r.bucket("A1_calibrated_mtp_allows_depth_6");
     auto& b_mle_1m = r.bucket("A1_mle_depth_no_262k_hard_zero");
@@ -467,7 +467,7 @@ void audit_auto_spec_budget_and_mle(AuditReport& r) {
         mem::PlanRequest req{};
         req.has_drafter = true;
         req.max_decode_m = 8;
-        req.ctx = {gpu::CtxMode::fixed, 2048};
+        req.ctx = {mem::CtxMode::fixed, 2048};
         const auto plan = mem::plan(std::span(&card, 1), host, fp, req);
         if (!plan.is_feasible) return spec::AutoSpecPlan{.max_verify_nodes = 0};
         const auto& choice = plan.drafter_placement.value();
@@ -603,7 +603,7 @@ void audit_wddm_profile_dual_gpu_and_outliers(AuditReport& r) {
     const mem::DeviceSnapshot wddm_trap =
         make_device(0, 24, 23 * 1024, 8, 9, 128, 1008, true, false, true, 14 * 1024);
     mem::PlanRequest wddm_req{};
-    wddm_req.ctx = gpu::CtxLimit{gpu::CtxMode::fixed, 65536};
+    wddm_req.ctx = mem::CtxLimit{mem::CtxMode::fixed, 65536};
     wddm_req.kv_format = kv::Format::fp8;
     wddm_req.is_kv_format_explicit = true;
     wddm_req.kv_grow = true;
@@ -629,7 +629,7 @@ void audit_wddm_profile_dual_gpu_and_outliers(AuditReport& r) {
                                  std::size_t{48}, std::size_t{64}, std::size_t{96},
                                  std::size_t{128}}) {
         const mem::DeviceSnapshot d = make_gpu_by_vram(vram_gib);
-        const gpu::Profile pr = gpu::pick(d.facts, gpu::Preset::auto_pick, {}, tiny_vis.cfg);
+        const mem::Profile pr = mem::pick(d.facts, mem::Preset::auto_pick, {}, tiny_vis.cfg);
         mem::PlanRequest cap_req{};
         cap_req.ctx = pr.ctx;
         const int eff_cap = cap_req.context_limit(tiny_vis.fp, d.facts.vram_bytes).tokens;
@@ -642,7 +642,7 @@ void audit_wddm_profile_dual_gpu_and_outliers(AuditReport& r) {
         prev_cap = eff_cap;
         if (vram_gib == 24) {
             b_prof_vis.record(pr.vision_mode != gpu::VisionMode::off,
-                              "24GB gpu::pick forced vision_mode=off on 4B resident vision model");
+                              "24GB mem::pick forced vision_mode=off on 4B resident vision model");
         }
     }
 
@@ -652,7 +652,7 @@ void audit_wddm_profile_dual_gpu_and_outliers(AuditReport& r) {
          {make_1layer_outlier(), make_1024expert_outlier(), make_2m_ctx_outlier(),
           make_deepseek_v41_flash(), make_muse_glimmer_bf16()}) {
         mem::PlanRequest oreq{};
-        oreq.ctx = gpu::CtxLimit{gpu::CtxMode::fixed, out_fx.cfg.max_position_embeddings > 0
+        oreq.ctx = mem::CtxLimit{mem::CtxMode::fixed, out_fx.cfg.max_position_embeddings > 0
                                                           ? out_fx.cfg.max_position_embeddings
                                                           : 65536};
         oreq.kv_format = kv::Format::fp8;
@@ -688,7 +688,7 @@ void audit_arch_wddm_multigpu_and_ckpt_ladder(AuditReport& r) {
         const mem::HostSnapshot h = dev.is_unified_memory ? make_host(128, 100, false) : host64;
         for (const ModelFixture* fx : {&q4, &tiny}) {
             mem::PlanRequest req{};
-            req.ctx = gpu::CtxLimit{gpu::CtxMode::fixed, 65536};
+            req.ctx = mem::CtxLimit{mem::CtxMode::fixed, 65536};
             req.kv_format = kv::Format::fp8;
             req.is_kv_format_explicit = true;
             req.kv_grow = true;
@@ -705,7 +705,7 @@ void audit_arch_wddm_multigpu_and_ckpt_ladder(AuditReport& r) {
         const mem::DeviceSnapshot d_wddm =
             make_device(0, vgib, vgib * 1024u - 512u, 8, 9, 60, 504, true, false);
         mem::PlanRequest req{};
-        req.ctx = gpu::CtxLimit{gpu::CtxMode::auto_fit, 65536};
+        req.ctx = mem::CtxLimit{mem::CtxMode::auto_fit, 65536};
         req.kv_format = kv::Format::fp8;
         req.is_kv_format_explicit = true;
         req.kv_grow = true;
@@ -719,7 +719,7 @@ void audit_arch_wddm_multigpu_and_ckpt_ladder(AuditReport& r) {
         mem::DeviceSnapshot d_wddm_uma =
             make_device(0, 32, 28 * 1024, 12, 1, 48, 256, true, true);
         mem::PlanRequest req{};
-        req.ctx = gpu::CtxLimit{gpu::CtxMode::fixed, 65536};
+        req.ctx = mem::CtxLimit{mem::CtxMode::fixed, 65536};
         req.kv_format = kv::Format::fp8;
         req.is_kv_format_explicit = true;
         req.kv_grow = true;
@@ -733,7 +733,7 @@ void audit_arch_wddm_multigpu_and_ckpt_ladder(AuditReport& r) {
         mem::ModelFootprint fp_novmm = q4.fp;
         fp_novmm.kv_backing = mem::KvBacking::linear;
         mem::PlanRequest req_on{};
-        req_on.ctx = gpu::CtxLimit{gpu::CtxMode::fixed, 131072};
+        req_on.ctx = mem::CtxLimit{mem::CtxMode::fixed, 131072};
         req_on.kv_format = kv::Format::fp8;
         req_on.is_kv_format_explicit = true;
         req_on.kv_grow = true;
@@ -752,7 +752,7 @@ void audit_arch_wddm_multigpu_and_ckpt_ladder(AuditReport& r) {
 
     {
         mem::PlanRequest mreq{};
-        mreq.ctx = gpu::CtxLimit{gpu::CtxMode::fixed, 131072};
+        mreq.ctx = mem::CtxLimit{mem::CtxMode::fixed, 131072};
         mreq.kv_format = kv::Format::fp8;
         mreq.is_kv_format_explicit = true;
         mreq.kv_grow = true;
@@ -801,7 +801,7 @@ void audit_arch_wddm_multigpu_and_ckpt_ladder(AuditReport& r) {
         auto dev4090 = make_gpu_by_vram(24);
         dev4090.vmm_granularity_bytes = 2 * k_mib;
         mem::PlanRequest req{};
-        req.ctx = gpu::CtxLimit{gpu::CtxMode::fixed, 65536};
+        req.ctx = mem::CtxLimit{mem::CtxMode::fixed, 65536};
         req.kv_format = kv::Format::fp8;
         req.is_kv_format_explicit = true;
         req.kv_grow = true;
@@ -809,7 +809,7 @@ void audit_arch_wddm_multigpu_and_ckpt_ladder(AuditReport& r) {
         const mem::MemoryPlan mp = mem::plan(std::span(&dev4090, 1), host64, fx->fp, req);
 
         testing::PoolCase pin{};
-        pin.spec.branch_mode = models::BranchMode::checkpointed;
+        pin.spec.branch_mode = nn::BranchMode::checkpointed;
         pin.spec.page_tokens = 16;
         pin.spec.max_slots = 64;
         pin.spec.recommended_max_slots = std::max(1, mp.recommended_max_slots);
@@ -835,7 +835,7 @@ void audit_arch_wddm_multigpu_and_ckpt_ladder(AuditReport& r) {
         auto dev4090 = make_gpu_by_vram(24);
         dev4090.vmm_granularity_bytes = 2 * k_mib;
         mem::PlanRequest req{};
-        req.ctx = gpu::CtxLimit{gpu::CtxMode::fixed, 512000};
+        req.ctx = mem::CtxLimit{mem::CtxMode::fixed, 512000};
         req.kv_format = kv::Format::fp8;
         req.is_kv_format_explicit = true;
         req.kv_grow = true;
@@ -846,7 +846,7 @@ void audit_arch_wddm_multigpu_and_ckpt_ladder(AuditReport& r) {
         const mem::KvFormatFootprint& kvf =
             q4.fp.kv_by_format[static_cast<std::size_t>(kv::Format::fp8)];
         testing::PoolCase pin{};
-        pin.spec.branch_mode = models::BranchMode::checkpointed;
+        pin.spec.branch_mode = nn::BranchMode::checkpointed;
         pin.spec.page_tokens = kvf.page_tokens;
         pin.spec.max_slots = 64;
         pin.spec.recommended_max_slots = std::max(1, mp.recommended_max_slots);
@@ -1147,7 +1147,7 @@ void audit_conservation_and_monotonicity_sweep(AuditReport& r) {
                 for (std::size_t cap : plan_caps) {
                     if (cap == 0) continue;
                     mem::PlanRequest req{};
-                    req.ctx = gpu::CtxLimit{gpu::CtxMode::fixed, 8192};
+                    req.ctx = mem::CtxLimit{mem::CtxMode::fixed, 8192};
                     req.kv_format = kv::Format::fp8;
                     req.is_kv_format_explicit = true;
                     req.kv_grow = true;
@@ -1203,7 +1203,7 @@ void audit_dense_boundaries(AuditReport& r) {
         for (std::size_t stride : {1u, 255u, 256u, 257u, 65537u}) {
             kv = {page, stride, 97};
             for (int ctx : {16, 31, 32, 33, 255, 256, 257, 8191, 8192, 8193, 411856, 501056}) {
-                req.ctx = {gpu::CtxMode::fixed, ctx};
+                req.ctx = {mem::CtxMode::fixed, ctx};
                 const int pages = (ctx + page - 1) / page;
                 const auto kv_bytes = 97u + static_cast<std::size_t>(pages) * stride;
                 for (int path = 0; path < 12; ++path) {
@@ -1310,7 +1310,7 @@ void audit_all_families_kv_ctx_feature_matrix(AuditReport& r, bool exhaustive) {
         pin.model_path = tmp.path();
         pin.config = p.cfg;
         pin.facts = probe_dev.facts;
-        pin.profile = gpu::pick(probe_dev.facts, gpu::Preset::auto_pick, {}, p.cfg);
+        pin.profile = mem::pick(probe_dev.facts, mem::Preset::auto_pick, {}, p.cfg);
         p.fp = models::probe_footprint(p.det, pin);
         p.fp.static_dense_bytes = static_mib * k_mib;
         p.fp.embed_bytes = 512 * k_mib;
@@ -1382,7 +1382,7 @@ void audit_all_families_kv_ctx_feature_matrix(AuditReport& r, bool exhaustive) {
                     pin.model_path = tmp.path();
                     pin.config = p.cfg;
                     pin.facts = dev.facts;
-                    pin.profile = gpu::pick(dev.facts, gpu::Preset::auto_pick, {}, p.cfg);
+                    pin.profile = mem::pick(dev.facts, mem::Preset::auto_pick, {}, p.cfg);
                     const auto native = models::probe_footprint(p.det, pin);
                     const std::string tag = p.fname + "/" + env.name;
                     const auto requires_spill = [&](const mem::ModelFootprint& layout,
@@ -1413,7 +1413,7 @@ void audit_all_families_kv_ctx_feature_matrix(AuditReport& r, bool exhaustive) {
                         req.kv_format = fmt;
                         req.is_kv_format_explicit = true;
                         req.max_decode_m = 8;
-                        req.ctx = {gpu::CtxMode::fixed, 2048};
+                        req.ctx = {mem::CtxMode::fixed, 2048};
                         req.kv_grow = native.supports_kv_grow();
                         const auto raw =
                             mem::plan(std::span(&dev, 1), host, native, req);
@@ -1447,8 +1447,8 @@ void audit_all_families_kv_ctx_feature_matrix(AuditReport& r, bool exhaustive) {
                                     vision_grid[(variant / 6) % 3];
                                 req.vision_preference =
                                     gpu::vision_preference_from_mode(expected_vision);
-                                req.ctx = {(variant / 18) % 2 ? gpu::CtxMode::auto_fit
-                                                              : gpu::CtxMode::fixed,
+                                req.ctx = {(variant / 18) % 2 ? mem::CtxMode::auto_fit
+                                                              : mem::CtxMode::fixed,
                                            ctx};
                                 req.max_batch_slots = 1 << ((variant / 36) % 3);
                                 req.is_max_batch_explicit = true;
@@ -1479,7 +1479,7 @@ void audit_all_families_kv_ctx_feature_matrix(AuditReport& r, bool exhaustive) {
                                 const bool ok =
                                     mp.cards.size() == 1 && mp.resolved_kv_format == fmt &&
                                     mp.vision_mode == expected_vision &&
-                                    (req.ctx.mode == gpu::CtxMode::fixed
+                                    (req.ctx.mode == mem::CtxMode::fixed
                                          ? mp.fitted_ctx_tokens == ctx
                                          : mp.fitted_ctx_tokens <= ctx) &&
                                     mp.kv_reserved_pages == pages &&
@@ -1538,7 +1538,7 @@ void audit_all_families_kv_ctx_feature_matrix(AuditReport& r, bool exhaustive) {
         for (std::size_t cap_gib : {std::size_t{16}, std::size_t{18}, std::size_t{20},
                                     std::size_t{22}, std::size_t{24}}) {
             mem::PlanRequest req{};
-            req.ctx = gpu::CtxLimit{gpu::CtxMode::fixed, 8192};
+            req.ctx = mem::CtxLimit{mem::CtxMode::fixed, 8192};
             req.kv_format = p.supported_fmts[0];
             req.is_kv_format_explicit = true;
             req.kv_grow = p.fp.supports_kv_grow();

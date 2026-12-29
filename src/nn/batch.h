@@ -2,11 +2,11 @@
 
 #include "core/checked.h"
 #include "core/math.h"
-#include "mem/pool.h"
 #include "kernels/common/slot_input.h"
 #include "kernels/common/tree_spec.h"
 #include "kernels/head/head.h"
-#include "seppia/engine.h"
+#include "mem/pool.h"
+#include "seppia/sampling.h"
 
 #include <algorithm>
 #include <array>
@@ -14,10 +14,11 @@
 #include <cstdint>
 #include <optional>
 #include <span>
+#include <stdexcept>
 #include <type_traits>
 #include <vector>
 
-namespace seppia::models {
+namespace seppia::nn {
 
 using SlotInput = kernels::SlotInput;
 using SlotError = kernels::SlotError;
@@ -81,11 +82,11 @@ struct BatchSpec {
     bool supports_device_drafts = false;
     bool supports_batch_trees = false;
 
-    constexpr bool supports_batching() const noexcept { return max_slots > 1; }
+    constexpr bool supports_batching() const noexcept { return max_slots > 1; }  // dead-wiring-ok: test-hook
     constexpr bool supports_packed_prefill() const noexcept {
         return packed_prefill_cap_tokens > 0;
     }
-    constexpr bool supports_spec_verify() const noexcept {
+    constexpr bool supports_spec_verify() const noexcept {  // dead-wiring-ok: test-hook
         return max_spec_verify_rows > 0 && (max_neural_spec_slots > 0 || max_suffix_spec_slots > 0);
     }
 };
@@ -163,7 +164,7 @@ constexpr ElasticCtxBounds resolve_elastic_ctx_bounds(const PoolConfig& cfg, int
     return {ctx, std::min(ctx, initial * page_tokens), pages, initial};
 }
 
-struct SlotSampleResult {
+struct SlotSample {
     int32_t token_id = -1;
     SlotError error = SlotError::none;
     std::optional<TokenLogprob> logprob;
@@ -209,7 +210,7 @@ struct BatchRequest {
     }
 };
 
-struct BatchResult {
+struct BatchOut {
     std::span<const int32_t> sampled_tokens{};
     std::span<const int32_t> slot_accepted_tokens{};
     std::span<const SlotError> slot_errors{};
@@ -225,4 +226,25 @@ struct BatchResult {
 inline constexpr int k_penalty_chunk_tokens = 1024;
 inline constexpr std::size_t k_penalty_align_bytes = 256;
 
-}  // namespace seppia::models
+constexpr std::size_t sampler_per_slot_state_bytes(int vocab_size) noexcept {
+    if (vocab_size <= 0) return 0;
+    constexpr std::size_t k_align = 256;
+    const std::size_t counts =
+        math::align_up(static_cast<std::size_t>(vocab_size) * sizeof(uint32_t), k_align);
+    const std::size_t bias = math::align_up(
+        static_cast<std::size_t>(k_max_logit_bias) * (sizeof(int32_t) + sizeof(float)), k_align);
+    const int bm_words = (vocab_size + 31) / 32;
+    const int bm_stride = math::align_up(bm_words, 64);
+    const std::size_t bm =
+        math::align_up(static_cast<std::size_t>(bm_stride) * sizeof(uint32_t), k_align);
+    return counts + bias + bm;
+}
+
+constexpr std::size_t sampler_per_verify_row_bytes(int vocab_size) noexcept {
+    if (vocab_size <= 0) return 0;
+    constexpr std::size_t k_align = 256;
+    const auto wb = kernels::head::workspace_bytes(1);
+    return math::align_up(wb.scratch_bytes + sizeof(int32_t) * 2, k_align);
+}
+
+}  // namespace seppia::nn

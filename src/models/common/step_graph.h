@@ -1,20 +1,23 @@
 #pragma once
 
-#include "cuda/check.h"
-#include "cuda/buffer.h"
 #include "core/perf.h"
+#include "cuda/buffer.h"
+#include "cuda/check.h"
+#include "cuda/graph_cache.h"
 #include "cuda/stream.h"
 #include "kernels/common/tree_spec.h"
-#include "kernels/dense/dense.h"
-#include "models/common/graph.h"
-#include "nn/dispatch.h"
 #include "kernels/control/spec.h"
+#include "kernels/dense/dense.h"
 #include "kernels/norm/norm.h"
 #include "models/common/kv_resident.h"
-#include "models/common/pruned_head.h"
-#include "models/common/sampler.h"
 #include "models/common/spill_moe.h"
+#include "nn/dispatch.h"
 #include "nn/head.h"
+#include "nn/pruned_head.h"
+#include "nn/sampler.h"
+#include "nn/step_graph_cache.h"
+#include "seppia/function_ref.h"
+#include "spec/verify.h"
 
 #include <cuda_runtime.h>
 
@@ -26,28 +29,45 @@
 #include <utility>
 #include <vector>
 
-namespace seppia::spill {
+namespace seppia::models {
 
-class Window {
+class Model;
+
+enum class WarmHead { greedy, dense, topk, masked };
+
+struct WarmBatch {
+    int slots;
+    int rows;
+    WarmHead head = WarmHead::greedy;
+    bool record_taps = false;
+    bool use_tree = false;
+    bool allow_graph = true;
+    int first_slot = 0;
+};
+
+void prepare_batch(Model& runtime, WarmBatch batch);
+void prepare_decode(Model& runtime, int slots, bool fast_head, bool record_taps,
+                    int first_slot = 0, bool warm_dense = false);
+void prepare_verify(Model& runtime, int slots, int rows, bool fast_head, bool record_taps,
+                    bool use_tree, bool warm_dense = false);
+void prepare_solo(Model& runtime, int rows, FunctionRef<void(std::span<const int32_t>)> dispatch);
+
+class SpillWindow {
   public:
-    Window(models::SpillMoe* spill, Stream stream, int* pending_settle_rows = nullptr);
-    ~Window() noexcept;
-    Window(const Window&) = delete;
-    Window& operator=(const Window&) = delete;
+    SpillWindow(SpillMoe* spill, Stream stream, int* pending_settle_rows = nullptr);
+    ~SpillWindow() noexcept;
+    SpillWindow(const SpillWindow&) = delete;
+    SpillWindow& operator=(const SpillWindow&) = delete;
 
     void commit(int next_pending_settle_rows = 0);
 
   private:
-    models::SpillMoe* spill_ = nullptr;
+    SpillMoe* spill_ = nullptr;
     Stream stream_ = nullptr;
     int* pending_settle_rows_ = nullptr;
     int uncaught_on_enter_ = 0;
     bool committed_ = false;
 };
-
-}  // namespace seppia::spill
-
-namespace seppia::models {
 
 namespace detail {
 
@@ -219,21 +239,20 @@ struct StepRunConfig {
 
 namespace detail {
 
-template <class Key, class Payload, std::size_t MaxEntries, bool EnforceStepKey, class EmitFn>
-GraphCaptureResult dispatch_step_graph(
-    GraphCache<Key, Payload, MaxEntries, EnforceStepKey>& cache, const Key& key,
-    const StepRunConfig& cfg, EmitFn&& emit_body) {
+template <class Cache, class Key, class EmitFn>
+cuda::GraphOutcome dispatch_step_graph(Cache& cache, const Key& key, const StepRunConfig& cfg,
+                                       EmitFn&& emit_body) {
     auto& metric = cfg.is_spec_metric ? perf::state().spec_graph() : perf::state().decode_graph();
-    GraphCaptureResult replay{};
+    cuda::GraphOutcome replay{};
     if (cfg.allow_graph && cfg.graphs_enabled) {
         replay = capture_or_replay(cache, key, cfg.stream, emit_body);
-        const bool is_fallback = (replay.status == GraphReplay::fallback);
+        const bool is_fallback = (replay.status == cuda::GraphReplay::fallback);
         const char* const fb_reason = replay.error ? replay.error : cfg.fallback_reason;
         if (is_fallback) {
             perf::state().note(cfg.fallback_note_tag, fb_reason);
             emit_body();
         }
-        record_graph_result(metric, replay, fb_reason);
+        cuda::record_graph_outcome(metric, replay, fb_reason);
         if (cfg.is_mega_graph) {
             perf::state().record_mega_graph(!is_fallback, is_fallback ? fb_reason : nullptr,
                                             is_fallback);
@@ -254,31 +273,29 @@ GraphCaptureResult dispatch_step_graph(
 
 }  // namespace detail
 
-template <class Key, class Payload, std::size_t MaxEntries, bool EnforceStepKey, class EmitFn>
-GraphCaptureResult run_step_graph(GraphCache<Key, Payload, MaxEntries, EnforceStepKey>& cache,
-                                  const Key& key, const StepRunConfig& cfg, EmitFn&& emit_body) {
+template <class Cache, class Key, class EmitFn>
+cuda::GraphOutcome run_step_graph(Cache& cache, const Key& key, const StepRunConfig& cfg,
+                                  EmitFn&& emit_body) {
     if (cfg.kv_resident != nullptr && cfg.kv_resident->is_active()) {
         cfg.kv_resident->wait_d2h_on_compute(cfg.stream);
     }
-    spill::Window spill_window(cfg.spill_moe, cfg.stream, cfg.pending_spill_settle_rows);
-    const GraphCaptureResult replay =
+    SpillWindow spill_window(cfg.spill_moe, cfg.stream, cfg.pending_spill_settle_rows);
+    const cuda::GraphOutcome replay =
         detail::dispatch_step_graph(cache, key, cfg, std::forward<EmitFn>(emit_body));
     spill_window.commit(cfg.next_spill_settle_rows);
     return replay;
 }
 
-template <class In, class Out, class Key, class Payload, std::size_t MaxEntries,
-          bool EnforceStepKey, class EmitFn>
-GraphCaptureResult run_step_graph(GraphCache<Key, Payload, MaxEntries, EnforceStepKey>& cache,
-                                  const Key& key, const StepRunConfig& cfg,
+template <class In, class Out, class Cache, class Key, class EmitFn>
+cuda::GraphOutcome run_step_graph(Cache& cache, const Key& key, const StepRunConfig& cfg,
                                   StepIo<In, Out>& step_io, In* in_dev, const Out* out_dev,
                                   EmitFn&& emit_body) {
     if (cfg.kv_resident != nullptr && cfg.kv_resident->is_active()) {
         cfg.kv_resident->wait_d2h_on_compute(cfg.stream);
     }
-    spill::Window spill_window(cfg.spill_moe, cfg.stream, cfg.pending_spill_settle_rows);
+    SpillWindow spill_window(cfg.spill_moe, cfg.stream, cfg.pending_spill_settle_rows);
     step_io.stage_in(in_dev, cfg.stream);
-    const GraphCaptureResult replay =
+    const cuda::GraphOutcome replay =
         detail::dispatch_step_graph(cache, key, cfg, std::forward<EmitFn>(emit_body));
     step_io.stage_out(out_dev, cfg.stream);
     spill_window.commit(cfg.next_spill_settle_rows);
@@ -302,11 +319,9 @@ struct WarmGraphPlan {
     bool seal_after_warm = true;
 };
 
-template <class Derived, class Key, class Payload, std::size_t MaxEntries, bool EnforceStepKey,
-          class ExtraWarmFn = std::nullptr_t>
-void warm_runtime_graphs(Derived& model,
-                         GraphCache<Key, Payload, MaxEntries, EnforceStepKey>& cache,
-                         const WarmGraphPlan& plan, std::span<const int> slot_buckets,
+template <class Derived, class Cache, class ExtraWarmFn = std::nullptr_t>
+void warm_runtime_graphs(Derived& model, Cache& cache, const WarmGraphPlan& plan,
+                         std::span<const int> slot_buckets,
                          std::span<const int> verify_row_buckets,
                          ExtraWarmFn&& extra_warm = nullptr) {
     if (!plan.graphs_enabled || !plan.pool_initialized) return;
@@ -353,19 +368,44 @@ struct LmHeadEmitArgs {
     const std::int32_t* active_rows_dev = nullptr;
     const kernels::SlotInput* slots_dev = nullptr;
     int capture_slots = 0;
-    const PrunedHead* pruned = nullptr;
+    const nn::PrunedHead* pruned = nullptr;
     const std::int32_t* active_k_dev = nullptr;
     bool round_bf16_out = false;
     float* logits_dev = nullptr;
     std::int32_t* solo_ids_out = nullptr;
     float* solo_vals_out = nullptr;
-    Sampler* sampler = nullptr;
-    const BatchRequest* batch_req = nullptr;
+    nn::SlotSampler* sampler = nullptr;
+    const nn::BatchRequest* batch_req = nullptr;
     const kernels::TreeSpec* batch_slot_trees_dev = nullptr;
     bool apply_logit_modifiers = true;
 };
 
 void emit_lm_head(nn::Ctx& c, const nn::LmHead& head, nn::Tensor<__nv_bfloat16> final_h,
                   const LmHeadEmitArgs& args);
+
+class ModelVerify : public spec::VerifyModel {
+  public:
+    explicit ModelVerify(Model& model, const std::vector<int32_t>* slot0_pages = nullptr,
+                         SpillMoe* spill_moe = nullptr,
+                         int* pending_spill_settle_rows = nullptr) noexcept
+        : model_(model),
+          slot0_pages_(slot0_pages),
+          spill_moe_(spill_moe),
+          pending_spill_settle_rows_(pending_spill_settle_rows) {}
+
+    int max_ctx_tokens() const noexcept override;
+    void sync_pending_draft_prompt() override;
+    bool prefill_forced(std::span<const int32_t> tokens, int start_pos, bool record_taps,
+                        CancelToken cancel, spec::Drafter& drafter,
+                        const float** last_logits_dev_out = nullptr) override;
+    const float* decode_logits(int32_t token, int pos) override;
+    float settle_spill_accepted(int raw_acc_rows) override;
+
+  private:
+    Model& model_;
+    const std::vector<int32_t>* slot0_pages_ = nullptr;
+    SpillMoe* spill_moe_ = nullptr;
+    int* pending_spill_settle_rows_ = nullptr;
+};
 
 }  // namespace seppia::models

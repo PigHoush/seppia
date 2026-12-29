@@ -102,7 +102,6 @@ def _make_minimal_valid_repo(root: Path) -> None:
     )
     (root / "include" / "seppia" / "weights.h").write_text(
         "static_assert(true);\n"
-        "inline constexpr std::size_t k_storage_count = 34;\n"
         "inline constexpr std::size_t k_quant_format_count = 40;\n"
         "inline constexpr std::size_t k_dense_format_count = 30;\n"
         "inline constexpr std::size_t k_expert_format_count = 29;\n"
@@ -115,9 +114,19 @@ def _make_minimal_valid_repo(root: Path) -> None:
         "constexpr int format_spec(int) { return 0; }\n",
         encoding="utf-8",
     )
+    (root / "src" / "weights" / "io").mkdir(parents=True, exist_ok=True)
+    (root / "src" / "weights" / "io" / "wire_type.h").write_text(
+        "static_assert(true);\n"
+        "inline constexpr std::size_t k_storage_count = 34;\n",
+        encoding="utf-8",
+    )
     (root / "include" / "seppia" / "gpu.h").write_text(
         "static_assert(true);\n"
-        "constexpr bool is_supported() { return true; }\n"
+        "constexpr bool is_supported() { return true; }\n",
+        encoding="utf-8",
+    )
+    (root / "include" / "seppia" / "mem.h").write_text(
+        "static_assert(true);\n"
         "constexpr void parse_vision() {}\n",
         encoding="utf-8",
     )
@@ -125,7 +134,7 @@ def _make_minimal_valid_repo(root: Path) -> None:
         "static_assert(true);\ninline constexpr std::size_t k_format_count = 12;\n",
         encoding="utf-8",
     )
-    (root / "include" / "seppia" / "draft.h").write_text(
+    (root / "include" / "seppia" / "spec.h").write_text(
         "static_assert(true);\n"
         "enum class Kind : uint8_t { none };\n"
         "inline constexpr int k_kind_names = 1;\n"

@@ -8,7 +8,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
-#include <functional>
 #include <memory>
 #include <optional>
 #include <span>
@@ -48,6 +47,21 @@ enum class ToolFraming : uint8_t {
 enum class CallIdStyle : uint8_t {
     call_hex24 = 0,
     alnum9 = 1,
+};
+
+struct CallIdGen {
+    enum class Mode : uint8_t {
+        random = 0,
+        sequence = 1,
+        fixed = 2,
+    };
+
+    Mode mode = Mode::random;
+    CallIdStyle style = CallIdStyle::call_hex24;
+    std::string prefix = "call_";
+    uint64_t next = 0;
+
+    std::string operator()();
 };
 
 struct TagToolSpec {
@@ -144,7 +158,7 @@ struct ChatOptions {
 
 struct StreamOptions {
     std::vector<std::string> stop;
-    std::function<std::string()> next_call_id;
+    CallIdGen call_id;
     bool accumulate = true;
     bool parse_think_tags = false;
     bool parallel_tool_calls = true;
@@ -250,10 +264,9 @@ class ChatFormat {
                           const ChatOptions& options) const;
     StreamParser parser(std::span<const int32_t> prefill_ids, StreamOptions options) const;
     StreamParser parser(std::span<const int32_t> prefill_ids, std::vector<std::string> stop = {},
-                        std::function<std::string()> next_call_id = {}) const;
+                        CallIdGen call_id = {}) const;
     Completion parse(std::span<const int32_t> ids, std::span<const int32_t> prefill_ids = {},
-                     std::vector<std::string> stop = {},
-                     std::function<std::string()> next_call_id = {}) const;
+                     std::vector<std::string> stop = {}, CallIdGen call_id = {}) const;
     struct GrammarSpec {
         ChatFraming framing = ChatFraming::structured_header;
         std::optional<int32_t> trigger_token;

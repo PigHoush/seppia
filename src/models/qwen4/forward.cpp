@@ -4,6 +4,7 @@
 #include "core/log.h"
 #include "core/math.h"
 #include "core/perf.h"
+#include "core/scope.h"
 #include "cuda/check.h"
 #include "cuda/probe.h"
 #include "kernels/attn/gqa_qsa.h"
@@ -291,13 +292,6 @@ void zero_pad_tail(T* ptr, int valid_rows, int pad_rows, int cols, cudaStream_t 
                                stream));
 }
 
-struct PlePrefetchGuard {
-    State* st = nullptr;
-    ~PlePrefetchGuard() noexcept {
-        if (st != nullptr && st->has_ple) st->ple_prefetch.cancel_noexcept();
-    }
-};
-
 struct PrefillEncodedImage {
     int begin = 0;
     int end = 0;
@@ -560,7 +554,7 @@ void emit_batch_deferred_commit(const State& st, const Weights& w, const ModelCo
     std::copy_n(st.qsa_k_tail, n_full, append_args.k_raw_tail_base);
     seppia::kernels::attn::qsa_index_append_slots(append_args, stream);
 
-    static_assert(k_max_spec_verify_rows <= kv::k_seal_eff_tail_tokens - kv::k_seal_block_tokens + 1);
+    static_assert(nn::k_max_spec_verify_rows <= kv::k_seal_eff_tail_tokens - kv::k_seal_block_tokens + 1);
     spec::commit_gqa_batch(make_gqa_commit_target(st, model), slots_dev, accepted_dev,
                            slot_commits_dev, capture_slots, slot_commits_dev != nullptr,
                            st.slots.dev_block_tables, st.slots.max_pages_per_slot, stream);
@@ -3221,17 +3215,17 @@ void Model::set_l2_window_suspended(bool suspend) noexcept {
                                      state_->aux_stream ? state_->aux_stream.get() : nullptr);
 }
 
-void Model::forward_step(nn::Ctx& c, const models::StepKey& key,
-                                const BatchRequest* batch_req) const {
+void Model::forward_step(nn::Ctx& c, const nn::StepKey& key,
+                                const nn::BatchRequest* batch_req) const {
     const int rows = static_cast<int>(key.bucket_rows);
     const int hidden = model_.hidden;
     const int hc_count = eff_hc_count(model_);
     const int hc_dim = hc_count * hidden;
-    const bool is_batch = (key.step_kind == static_cast<uint8_t>(models::StepKind::batch_verify));
+    const bool is_batch = (key.step_kind == static_cast<uint8_t>(nn::StepKind::batch_verify));
     const bool is_solo_mega =
-        (key.step_kind == static_cast<uint8_t>(models::StepKind::solo_drafter_mega));
+        (key.step_kind == static_cast<uint8_t>(nn::StepKind::solo_drafter_mega));
     const bool is_deferred =
-        (key.step_kind != static_cast<uint8_t>(models::StepKind::linear_decode));
+        (key.step_kind != static_cast<uint8_t>(nn::StepKind::linear_decode));
     const bool use_tree_spec = (!is_batch && is_deferred && rows <= k_qwen4_max_tree_nodes);
     const bool solo_stash =
         step_key_uses_solo_stash(key, state_->kv.format, state_->kv.num_layers);
@@ -3382,9 +3376,9 @@ void Model::forward_step(nn::Ctx& c, const models::StepKey& key,
                               dummy_q8, hc_cache_ptr, false);
 
     const bool is_argmax_head =
-        key.head_kind == static_cast<uint8_t>(models::StepHeadKind::pruned_argmax);
+        key.head_kind == static_cast<uint8_t>(nn::StepHeadKind::pruned_argmax);
     const bool is_topk_head =
-        key.head_kind == static_cast<uint8_t>(models::StepHeadKind::pruned_topk);
+        key.head_kind == static_cast<uint8_t>(nn::StepHeadKind::pruned_topk);
     const bool is_prefill_last = (key.head_kind == k_head_prefill_last);
     const int fast_top_k = is_argmax_head ? 1 : (is_topk_head ? k_graph_top_k : 0);
     const nn::HeadSamplePath head_path =
@@ -3404,7 +3398,7 @@ void Model::forward_step(nn::Ctx& c, const models::StepKey& key,
             : nn::HeadSamplePath::dense_logits;
 
     if (is_batch) {
-        BatchRequest eff_req = batch_req != nullptr ? *batch_req : BatchRequest{};
+        nn::BatchRequest eff_req = batch_req != nullptr ? *batch_req : nn::BatchRequest{};
         eff_req.bucket_slots = capture_slots;
         eff_req.verify_bucket_rows = rows;
         if (eff_req.active_slots <= 0) eff_req.active_slots = capture_slots;
@@ -3491,8 +3485,8 @@ void Model::forward_step(nn::Ctx& c, const models::StepKey& key,
     }
 }
 
-models::GraphCaptureResult Model::run_step_graph(const models::StepKey& key, bool allow_graph,
-                                                        const BatchRequest* batch_req) {
+cuda::GraphOutcome Model::run_step_graph(const nn::StepKey& key, bool allow_graph,
+                                                        const nn::BatchRequest* batch_req) {
     Stream s = stream_.get();
     if (allow_graph && graphs_enabled_ && state_->has_ple && !weights_->ple_uva.active()) {
         const int slot = static_cast<int>(step_key_ple_slot(key));
@@ -3502,9 +3496,9 @@ models::GraphCaptureResult Model::run_step_graph(const models::StepKey& key, boo
                      "qwen4::run_step_graph: staged PLE graph slot mismatch or missing buffer");
     }
     const bool is_spec_metric =
-        (key.step_kind == static_cast<uint8_t>(models::StepKind::solo_verify_only) ||
-         key.step_kind == static_cast<uint8_t>(models::StepKind::solo_drafter_mega) ||
-         (key.step_kind == static_cast<uint8_t>(models::StepKind::batch_verify) &&
+        (key.step_kind == static_cast<uint8_t>(nn::StepKind::solo_verify_only) ||
+         key.step_kind == static_cast<uint8_t>(nn::StepKind::solo_drafter_mega) ||
+         (key.step_kind == static_cast<uint8_t>(nn::StepKind::batch_verify) &&
           batch_req != nullptr && batch_req->is_spec_verify()));
     const models::StepRunConfig run_cfg{
         .stream = s,
@@ -3512,8 +3506,8 @@ models::GraphCaptureResult Model::run_step_graph(const models::StepKey& key, boo
         .graphs_enabled = graphs_enabled_,
         .is_spec_metric = is_spec_metric,
         .is_mega_graph =
-            key.step_kind == static_cast<uint8_t>(models::StepKind::solo_drafter_mega),
-        .is_batch_tree = key.step_kind == static_cast<uint8_t>(models::StepKind::batch_verify) &&
+            key.step_kind == static_cast<uint8_t>(nn::StepKind::solo_drafter_mega),
+        .is_batch_tree = key.step_kind == static_cast<uint8_t>(nn::StepKind::batch_verify) &&
                          step_key_batch_tree(key),
         .q8_workspace = state_->q8_workspace.data(),
         .q8_workspace_bytes = state_->q8_workspace.bytes(),
@@ -3770,10 +3764,10 @@ void Model::emit_prefill_logits(nn::Ctx& c, nn::Tensor<const __nv_bfloat16> hc_s
 void Model::run_prefill_chunk(std::span<PrefillSlice> slices, bool packed_slices,
                                      int total_tokens, bool use_ple_async, bool ple_uva,
                                      int chunk_ple_slot,
-                                     const std::function<void()>& on_ple_consumed,
+                                     FunctionRef<void()> on_ple_consumed,
                                      const int32_t* mrope_host,
                                      std::span<const PrefillImageSpan> image_spans,
-                                     draft::Drafter* active_drafter, bool async_solo_draft,
+                                     spec::Drafter* active_drafter, bool async_solo_draft,
                                      bool paged_solo) {
     const int hidden = model_.hidden;
     const int hc_count = eff_hc_count(model_);
@@ -3938,7 +3932,7 @@ void Model::run_prefill_chunk(std::span<PrefillSlice> slices, bool packed_slices
     }
 }
 
-PrefillResult Model::prefill(const PrefillRequest& req, draft::Drafter* drafter) {
+PrefillOut Model::prefill(const PrefillRequest& req, spec::Drafter* drafter) {
     sync_pending_draft_prompt();
     flush_pending_gdn_if_needed(stream_.get());
     Qwen4L2SuspendScope l2_suspend(stream_.get(),
@@ -3964,7 +3958,7 @@ PrefillResult Model::prefill(const PrefillRequest& req, draft::Drafter* drafter)
     }
     const int32_t* const block_table = slot_block_table_ptr(*state_, slot_id, paged);
 
-    draft::Drafter* const active_drafter = drafter;
+    spec::Drafter* const active_drafter = drafter;
     const int chunk_cap = prefill_chunk_cap();
     reset_slot_prefill_state(*state_, slot_id, req.start_pos);
 
@@ -3984,8 +3978,8 @@ PrefillResult Model::prefill(const PrefillRequest& req, draft::Drafter* drafter)
         in.cur_gdn_bank = next_gdn_bank;
         in.active_rows = total;
         in.active_slots = 1;
-        for (int i = 0; i < k_max_active_slots; ++i) in.draft_src_idx[i] = -1;
-        if (slot_id >= 0 && slot_id < k_max_active_slots) {
+        for (int i = 0; i < nn::k_max_active_slots; ++i) in.draft_src_idx[i] = -1;
+        if (slot_id >= 0 && slot_id < nn::k_max_active_slots) {
             in.slot_rope_deltas[slot_id] =
                 state_->rope_pos_delta[static_cast<std::size_t>(slot_id)];
         }
@@ -4046,15 +4040,15 @@ PrefillResult Model::prefill(const PrefillRequest& req, draft::Drafter* drafter)
         const bool overlap_ctx_proj =
             req.record_taps && active_drafter != nullptr && active_drafter->has_taps() &&
             can_overlap_draft_ctx_proj(short_bucket_rows);
-        const models::StepKey key =
-            make_step_key(short_bucket_rows, k_head_prefill_last, models::StepKind::batch_verify,
+        const nn::StepKey key =
+            make_step_key(short_bucket_rows, k_head_prefill_last, nn::StepKind::batch_verify,
                           current_step_flags(true, sparse_qsa, overlap_ctx_proj), 1);
         const bool use_short_prefill_graph =
-            graphs_enabled_ && (step_graphs_.preparing || step_graphs_.find(key) != nullptr);
+            graphs_enabled_ && (step_graphs_.is_preparing() || step_graphs_.find(key) != nullptr);
         (void)run_step_graph(key, use_short_prefill_graph, nullptr);
 
         if (state_->num_gdn > 0) {
-            const SlotInput slot_in{
+            const nn::SlotInput slot_in{
                 .slot_id = slot_id,
                 .token_id = req.tokens[0],
                 .seq_tokens = req.start_pos,
@@ -4065,7 +4059,7 @@ PrefillResult Model::prefill(const PrefillRequest& req, draft::Drafter* drafter)
             };
             const int32_t acc = total;
             state_->pending_gdn.arm_batch(next_gdn_bank, 1, 1, false, total,
-                                          std::span<const SlotInput>(&slot_in, 1),
+                                          std::span<const nn::SlotInput>(&slot_in, 1),
                                           std::span<const int32_t>(&acc, 1), {});
             flush_pending_gdn_if_needed(stream);
         }
@@ -4103,7 +4097,7 @@ PrefillResult Model::prefill(const PrefillRequest& req, draft::Drafter* drafter)
         if (static_cast<std::size_t>(slot_id) < state_->slots.host_slot_pos.size()) {
             state_->slots.host_slot_pos[static_cast<std::size_t>(slot_id)] = req.start_pos + total;
         }
-        return PrefillResult{logits_dst, total, false};
+        return PrefillOut{logits_dst, total, false};
     }
     const int full_len = req.start_pos + total;
     const int32_t img_pad_id = model_.ple_image_token_id > 0 ? model_.ple_image_token_id : 248056;
@@ -4148,7 +4142,7 @@ PrefillResult Model::prefill(const PrefillRequest& req, draft::Drafter* drafter)
             SEPPIA_CHECK((!needs_encode && !im.rgb) || vision_ != nullptr,
                          "qwen4::prefill: prompt contains images but vision is disabled");
             if (needs_encode) {
-                if (req.cancel.is_requested()) return PrefillResult{nullptr, 0, true};
+                if (req.cancel.is_requested()) return PrefillOut{nullptr, 0, true};
                 encoded_imgs.push_back(
                     {im.token_pos, im.token_pos + n_im,
                      vision_->encode(im.rgb->data(), im.height_px, im.width_px,
@@ -4170,7 +4164,9 @@ PrefillResult Model::prefill(const PrefillRequest& req, draft::Drafter* drafter)
         spec::sanitize_tokens(req.tokens, all_sanitized, img_pad_id);
     }
 
-    PlePrefetchGuard ple_guard{state_.get()};
+    const core::ScopeExit cancel_ple([st = state_.get()]() noexcept {
+        if (st != nullptr && st->has_ple) st->ple_prefetch.cancel_noexcept();
+    });
     VramLoan scratch_loan;
     SpillMoe::PrefillScope spill_guard;
     struct SpillPrefillBind {
@@ -4232,7 +4228,7 @@ PrefillResult Model::prefill(const PrefillRequest& req, draft::Drafter* drafter)
     while (done < total) {
         if (req.cancel.is_requested()) {
             if (prefetched_slot >= 0) state_->ple_prefetch.cancel_pending();
-            return PrefillResult{nullptr, done, true};
+            return PrefillOut{nullptr, done, true};
         }
         const int n = std::min(eff_chunk_cap, total - done);
         const int pos0 = req.start_pos + done;
@@ -4286,7 +4282,7 @@ PrefillResult Model::prefill(const PrefillRequest& req, draft::Drafter* drafter)
             .wants_logits = (done + n == total && req.wants_logits),
             .logits_out = last_logits_ptr,
         };
-        std::optional<spill::Window> spill_win;
+        std::optional<models::SpillWindow> spill_win;
         if (weights_->spill_moe != nullptr && !spill_guard.is_staged()) {
             spill_win.emplace(weights_->spill_moe.get(), stream_.get());
         }
@@ -4313,11 +4309,11 @@ PrefillResult Model::prefill(const PrefillRequest& req, draft::Drafter* drafter)
         cuda::sync_setup(stream_.get());
         encoded_imgs.clear();
     }
-    return PrefillResult{req.wants_logits ? last_logits_ptr : nullptr, done, false};
+    return PrefillOut{req.wants_logits ? last_logits_ptr : nullptr, done, false};
 }
 
-std::vector<PrefillResult> Model::prefill_batch(std::span<const PrefillRequest> reqs,
-                                                       draft::Drafter* drafter) {
+std::vector<PrefillOut> Model::prefill_batch(std::span<const PrefillRequest> reqs,
+                                                       spec::Drafter* drafter) {
     if (reqs.empty()) return {};
     if (reqs.size() == 1) return {prefill(reqs[0], drafter)};
     if (weights_->spill_moe != nullptr) return models::Model::prefill_batch(reqs, drafter);
@@ -4337,7 +4333,7 @@ std::vector<PrefillResult> Model::prefill_batch(std::span<const PrefillRequest> 
         }
     }
     if (all_small_graphed) {
-        std::vector<PrefillResult> results(reqs.size());
+        std::vector<PrefillOut> results(reqs.size());
         std::size_t slot0_idx = reqs.size();
         for (std::size_t b = 0; b < reqs.size(); ++b) {
             if (reqs[b].slot_id == 0) {
@@ -4382,10 +4378,10 @@ std::vector<PrefillResult> Model::prefill_batch(std::span<const PrefillRequest> 
     Qwen4L2SuspendScope l2_suspend(stream_.get(),
                                    state_->aux_stream ? state_->aux_stream.get() : nullptr, nullptr);
 
-    std::array<bool, k_max_active_slots> seen_slots{};
+    std::array<bool, nn::k_max_active_slots> seen_slots{};
     std::vector<PrefillSlice> slices;
     slices.reserve(reqs.size());
-    std::vector<PrefillResult> results(reqs.size());
+    std::vector<PrefillOut> results(reqs.size());
     int offset = 0;
     for (std::size_t b = 0; b < reqs.size(); ++b) {
         const PrefillRequest& req = reqs[b];
@@ -4409,11 +4405,13 @@ std::vector<PrefillResult> Model::prefill_batch(std::span<const PrefillRequest> 
             .record_taps = req.record_taps,
             .wants_logits = req.wants_logits,
         });
-        results[b] = PrefillResult{nullptr, n, false};
+        results[b] = PrefillOut{nullptr, n, false};
         offset += n;
     }
 
-    PlePrefetchGuard ple_guard{state_.get()};
+    const core::ScopeExit cancel_ple([st = state_.get()]() noexcept {
+        if (st != nullptr && st->has_ple) st->ple_prefetch.cancel_noexcept();
+    });
     const bool use_ple_async = wants_ple_async(*state_, *weights_, total_tokens);
     const bool ple_uva = state_->has_ple && weights_->ple_uva.active() && !use_ple_async;
 

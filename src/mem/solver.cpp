@@ -97,7 +97,7 @@ Fit simulate(const Snapshot& snapshot, std::span<const PhaseCost> costs) {
 }
 
 std::optional<int> largest_fitting(std::span<const Interval> intervals,
-                                   const std::function<bool(int)>& fits) {
+                                   FunctionRef<bool(int)> fits) {
     std::optional<int> best;
     for (const auto& range : intervals) {
         if (range.first < 0 || range.last < range.first) {

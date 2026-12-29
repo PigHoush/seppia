@@ -41,27 +41,8 @@
 namespace seppia::models {
 
 using weights::probe_hf_prefix;
-
-constexpr std::size_t sampler_per_slot_state_bytes(int vocab_size) noexcept {
-    if (vocab_size <= 0) return 0;
-    constexpr std::size_t k_align = 256;
-    const std::size_t counts =
-        math::align_up(static_cast<std::size_t>(vocab_size) * sizeof(uint32_t), k_align);
-    const std::size_t bias = math::align_up(
-        static_cast<std::size_t>(k_max_logit_bias) * (sizeof(int32_t) + sizeof(float)), k_align);
-    const int bm_words = (vocab_size + 31) / 32;
-    const int bm_stride = math::align_up(bm_words, 64);
-    const std::size_t bm =
-        math::align_up(static_cast<std::size_t>(bm_stride) * sizeof(uint32_t), k_align);
-    return counts + bias + bm;
-}
-
-constexpr std::size_t sampler_per_verify_row_bytes(int vocab_size) noexcept {
-    if (vocab_size <= 0) return 0;
-    constexpr std::size_t k_align = 256;
-    const auto wb = kernels::head::workspace_bytes(1);
-    return math::align_up(wb.scratch_bytes + sizeof(int32_t) * 2, k_align);
-}
+using nn::sampler_per_slot_state_bytes;
+using nn::sampler_per_verify_row_bytes;
 
 constexpr int step_down_prefill_chunk(int chunk, int min_chunk) noexcept {
     const int floor_chunk = std::max(1, min_chunk);
@@ -84,7 +65,7 @@ inline constexpr std::uint32_t k_high_bit_kv_formats_mask =
     kv_format_bit(kv::Format::bf16) | kv_format_bit(kv::Format::fp8) |
     kv_format_bit(kv::Format::int8);
 
-kv::Format resolve_default_kv_format(const gpu::Facts& facts, const gpu::Profile& profile,
+kv::Format resolve_default_kv_format(const gpu::Facts& facts, const mem::Profile& profile,
                                      std::uint32_t supported_kv_mask = k_all_kv_formats_mask) noexcept;
 
 constexpr std::size_t seal_slot_state_bytes(const ModelConfig& cfg,
@@ -225,8 +206,8 @@ struct FamilyFootprintSpec {
 void finalize_family_footprint(mem::ModelFootprint& fp, const FamilyFootprintSpec& spec,
                                const FootprintProbeInput& in) noexcept;
 
-using NativeDrafter = draft::Kind (*)(const weights::checkpoint::Bundle&, const ModelConfig&);
-using SidecarDrafter = draft::Kind (*)(const weights::checkpoint::Bundle&);
+using NativeDrafter = spec::Kind (*)(const weights::checkpoint::Bundle&, const ModelConfig&);
+using SidecarDrafter = spec::Kind (*)(const weights::checkpoint::Bundle&);
 
 struct TensorNamingSchema {
     std::span<const std::string_view> embed_stems{};
@@ -530,7 +511,7 @@ inline weights::DensePlanes folded_layout(DenseTensor& tensor, const lora::Linea
     const bool quantized = policy.retain_quantized_folds && !tensor.floating() &&
                            !bf16 && !(head && fmt == F::bf16);
     const bool repack = tensor.role == DenseRole::dense && !policy.is_excluded_fp8_repack(target.key) &&
-                        in.dense_repack == gpu::DenseRepackMode::fp8 && in.facts.has_fp8;
+                        in.dense_repack == mem::DenseRepackMode::fp8 && in.facts.has_fp8;
     const auto layout = weights::folded_projection(rows, cols, fmt, quantized, repack);
     if (layout.format == F::q8_0) {
         tensor.fold_bytes = checked::add(tensor.fold_bytes, weights::k_align_bytes);
@@ -615,7 +596,7 @@ inline weights::DensePlanes gguf_projection_layout(DenseTensor& tensor,
     using Projection = weights::QuantizedProjection;
     const auto& src = tensor.src;
     const std::string_view name = src.name;
-    const bool repack = in.dense_repack == gpu::DenseRepackMode::fp8 && in.facts.has_fp8;
+    const bool repack = in.dense_repack == mem::DenseRepackMode::fp8 && in.facts.has_fp8;
     const auto accept = [&](const Projection& layout) {
         tensor.can_repack = layout.can_repack;
         tensor.weight.rows = layout.rows;
@@ -850,17 +831,17 @@ inline bool is_moe_aux_meta_tensor(std::string_view name) noexcept {
 }
 
 inline mem::DrafterLayout probe_external_drafter_footprint(
-    const std::filesystem::path& drafter_path, const gpu::Profile& profile,
+    const std::filesystem::path& drafter_path, const mem::Profile& profile,
     int target_vocab = 0, bool use_strips_shortlist = false, int vocab_override = 0,
     SidecarDrafter sidecar_drafter = nullptr,
-    const std::optional<DraftFootprint>& precomputed = std::nullopt,
+    const std::optional<spec::Footprint>& precomputed = std::nullopt,
     DraftFootprintProbeFn probe_draft_footprint = nullptr) {
     SEPPIA_CHECK(!drafter_path.empty(), "missing external drafter path");
     const auto format = profile.precision.draft.value_or(
         profile.precision.dense == weights::QuantFormat::bf16 ? weights::QuantFormat::bf16
                                                               : weights::QuantFormat::int8);
     mem::DrafterLayout layout;
-    std::optional<DraftFootprint> probed = precomputed;
+    std::optional<spec::Footprint> probed = precomputed;
     if (!probed.has_value() && probe_draft_footprint != nullptr) {
         probed = probe_draft_footprint(drafter_path, format, use_strips_shortlist, vocab_override,
                                        target_vocab, profile.ctx.tokens);
@@ -933,7 +914,7 @@ inline mem::ModelFootprint probe_standard_footprint(
     weights::checkpoint::Bundle* bundle_out = nullptr, SelectLayout select = {},
     WordTableConfig tables = {}, OpenAdapters open_adapters = {}) {
     const ModelConfig& cfg = in.config;
-    const gpu::Profile& profile = in.profile;
+    const mem::Profile& profile = in.profile;
     mem::ModelFootprint fp{};
     fp.num_layers = cfg.num_layers;
     if (cfg.is_mla()) {
@@ -1138,8 +1119,8 @@ inline mem::ModelFootprint probe_standard_footprint(
             fp.drafter = probe_external_drafter_footprint(
                 *in.drafter_path, profile, cfg.vocab_size, use_strips, in.drafter_vocab_override,
                 schema.sidecar_drafter, in.draft_footprint, in.probe_draft_footprint);
-        } else if (profile.drafter != draft::Kind::none && profile.drafter != draft::Kind::suffix &&
-                   profile.drafter != draft::Kind::dflash2) {
+        } else if (profile.drafter != spec::Kind::none && profile.drafter != spec::Kind::suffix &&
+                   profile.drafter != spec::Kind::dflash2) {
             fp.drafter.storage = mem::WorkingSet{drafter.used_bytes()};
             if (schema.native_drafter) fp.drafter.native = schema.native_drafter(bundle, cfg);
         }

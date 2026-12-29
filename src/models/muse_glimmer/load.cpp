@@ -370,7 +370,6 @@ void Model::load_weights() {
 
     ld.flush();
     ld.release_scratch();
-    uploader.drain();
     cuda::sync_setup(stream_.get());
     if (lora_stack) {
         lora::verify_all_applied(*lora_stack, ld.lora_applied_targets(),

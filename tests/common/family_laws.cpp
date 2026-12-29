@@ -10,7 +10,7 @@
 #include "spec/dflash2/config.h"
 #include "models/common/model.h"
 #include "models/common/registry.h"
-#include "seppia/draft.h"
+#include "seppia/spec.h"
 #include "seppia/engine.h"
 #include "test_support.h"
 #include "text/chat.h"
@@ -45,21 +45,21 @@ mem::Account device_owned_account(int device = 0) {
     return lim ? lim->account : mem::Account{};
 }
 
-std::optional<std::filesystem::path> drafter_path_for_kind(const LawConfig& cfg, draft::Kind kind) {
-    if (kind == draft::Kind::dflash2) {
+std::optional<std::filesystem::path> drafter_path_for_kind(const LawConfig& cfg, spec::Kind kind) {
+    if (kind == spec::Kind::dflash2) {
         if (cfg.dflash2_drafter_path.has_value()) return cfg.dflash2_drafter_path;
         if (cfg.drafter_path.has_value() && spec::dflash2::is_dflash2_checkpoint(*cfg.drafter_path)) {
             return cfg.drafter_path;
         }
         return std::nullopt;
     }
-    if (kind == draft::Kind::dspark || kind == draft::Kind::mtp) {
+    if (kind == spec::Kind::dspark || kind == spec::Kind::mtp) {
         if (cfg.drafter_path.has_value() && !spec::dflash2::is_dflash2_checkpoint(*cfg.drafter_path)) {
             return cfg.drafter_path;
         }
         return std::nullopt;
     }
-    if (kind == draft::Kind::hybrid) {
+    if (kind == spec::Kind::hybrid) {
         if (cfg.drafter_path.has_value()) return cfg.drafter_path;
         if (cfg.dflash2_drafter_path.has_value()) return cfg.dflash2_drafter_path;
         return std::nullopt;
@@ -68,7 +68,7 @@ std::optional<std::filesystem::path> drafter_path_for_kind(const LawConfig& cfg,
 }
 
 Options make_options(const LawConfig& cfg, kv::Format kv_fmt, bool graphs,
-                     draft::Kind drafter = draft::Kind::none,
+                     spec::Kind drafter = spec::Kind::none,
                      gpu::VisionMode vision = gpu::VisionMode::off) {
     Options opt{};
     opt.model_path = cfg.model_path;
@@ -78,12 +78,12 @@ Options make_options(const LawConfig& cfg, kv::Format kv_fmt, bool graphs,
     opt.ple_path = cfg.ple_path;
     opt.use_cuda_graphs = graphs;
     opt.kv_grow = false;
-    opt.preset = gpu::Preset::auto_pick;
-    opt.overrides.ctx = gpu::CtxLimit{gpu::CtxMode::fixed, cfg.max_ctx_tokens};
+    opt.preset = mem::Preset::auto_pick;
+    opt.overrides.ctx = mem::CtxLimit{mem::CtxMode::fixed, cfg.max_ctx_tokens};
     opt.overrides.kv = kv_fmt;
     opt.overrides.drafter = drafter;
     opt.overrides.vision_preference = gpu::vision_preference_from_mode(vision);
-    if (drafter != draft::Kind::none) {
+    if (drafter != spec::Kind::none) {
         opt.drafter.weights_path = drafter_path_for_kind(cfg, drafter);
     }
     return opt;
@@ -326,7 +326,7 @@ void run_u2_chunk_reuse_park_parity(const LawConfig& cfg, MatrixLedger& ledger) 
         probe_in.host_table_path = cfg.ple_path;
         probe_in.config = det.config;
         probe_in.facts = facts;
-        probe_in.profile = gpu::pick(facts, gpu::Preset::auto_pick);
+        probe_in.profile = mem::pick(facts, mem::Preset::auto_pick);
         probe_in.profile.precision.kv = kv_fmt;
         probe_in.profile.vision_mode = gpu::VisionMode::off;
         const mem::ModelFootprint fp = models::probe_footprint(det, probe_in);
@@ -336,7 +336,7 @@ void run_u2_chunk_reuse_park_parity(const LawConfig& cfg, MatrixLedger& ledger) 
             const int min_pages = std::max(1024, fp.kv_resident.min_resident_pages);
             const int res_tokens = std::max(16384, min_pages * page_tokens);
             Options opt = make_options(cfg, kv_fmt, true);
-            opt.overrides.ctx = gpu::CtxLimit{gpu::CtxMode::fixed,
+            opt.overrides.ctx = mem::CtxLimit{mem::CtxMode::fixed,
                                               std::max(cfg.max_ctx_tokens, res_tokens)};
             opt.kv_resident_mode = gpu::KvResidentMode::fixed;
             opt.kv_resident_tokens = res_tokens;
@@ -366,7 +366,7 @@ void run_u3_spec_tree_suffix_scratch(const LawConfig& cfg, MatrixLedger& ledger)
 
     GenResult greedy_ref{};
     {
-        Options opt = make_options(cfg, base_kv, true, draft::Kind::none);
+        Options opt = make_options(cfg, base_kv, true, spec::Kind::none);
         opt.max_batch_slots = 1;
         auto eng = open_engine(opt);
         greedy_ref = run_gen(*eng, Prompt{prompt, {}}, cfg.decode_steps, greedy());
@@ -383,16 +383,16 @@ void run_u3_spec_tree_suffix_scratch(const LawConfig& cfg, MatrixLedger& ledger)
     }
 
     for (kv::Format kv_fmt : test_kvs) {
-        for (draft::Kind dk : synthetic::supported_drafters(fam->caps)) {
-            if (dk == draft::Kind::none) continue;
+        for (spec::Kind dk : synthetic::supported_drafters(fam->caps)) {
+            if (dk == spec::Kind::none) continue;
             const auto dpath = drafter_path_for_kind(cfg, dk);
-            if (dk == draft::Kind::dflash2 && !dpath.has_value()) continue;
-            if (dk == draft::Kind::hybrid && !fam->caps.supports_native_hybrid &&
+            if (dk == spec::Kind::dflash2 && !dpath.has_value()) continue;
+            if (dk == spec::Kind::hybrid && !fam->caps.supports_native_hybrid &&
                 !cfg.dflash2_drafter_path.has_value()) {
                 continue;
             }
-            if ((dk == draft::Kind::dspark || dk == draft::Kind::mtp ||
-                 dk == draft::Kind::hybrid) &&
+            if ((dk == spec::Kind::dspark || dk == spec::Kind::mtp ||
+                 dk == spec::Kind::hybrid) &&
                 !det.config.has_mtp && !dpath.has_value()) {
                 continue;
             }
@@ -406,7 +406,7 @@ void run_u3_spec_tree_suffix_scratch(const LawConfig& cfg, MatrixLedger& ledger)
                 SEPPIA_TEST_EQ(spec_res.tokens.size(), greedy_ref.tokens.size());
             }
             ledger.record_positive("M6", fam->name,
-                                   std::string("draft_") + std::string(draft::name_of(dk)) + "_" +
+                                   std::string("draft_") + std::string(spec::name_of(dk)) + "_" +
                                        std::string(kv::name_of(kv_fmt)),
                                    OracleKind::zero_ulp, 1);
             ++assertions;
@@ -414,7 +414,7 @@ void run_u3_spec_tree_suffix_scratch(const LawConfig& cfg, MatrixLedger& ledger)
     }
 
     int neg = 0;
-    for (draft::Kind bad_dk : synthetic::unsupported_drafters(fam->caps)) {
+    for (spec::Kind bad_dk : synthetic::unsupported_drafters(fam->caps)) {
         mem::MemoryPlan plan{};
         plan.resolved_kv_format = base_kv;
         plan.spec_plan = mem::SpecPlanSummary{.kind = bad_dk};
@@ -429,16 +429,16 @@ void run_u3_spec_tree_suffix_scratch(const LawConfig& cfg, MatrixLedger& ledger)
     }
 
     if (cfg.quantized_drafter_path.has_value()) {
-        draft::Kind quant_kind = cfg.quantized_drafter_kind;
-        if (quant_kind == draft::Kind::none) {
+        spec::Kind quant_kind = cfg.quantized_drafter_kind;
+        if (quant_kind == spec::Kind::none) {
             if (spec::dflash2::is_dflash2_checkpoint(*cfg.quantized_drafter_path)) {
-                quant_kind = draft::Kind::dflash2;
+                quant_kind = spec::Kind::dflash2;
             } else if (fam->drafter_for_path != nullptr) {
                 quant_kind = fam->drafter_for_path(*cfg.quantized_drafter_path);
             }
         }
-        if (quant_kind == draft::Kind::none) quant_kind = fam->caps.default_drafter;
-        SEPPIA_TEST_CHECK(quant_kind != draft::Kind::none);
+        if (quant_kind == spec::Kind::none) quant_kind = fam->caps.default_drafter;
+        SEPPIA_TEST_CHECK(quant_kind != spec::Kind::none);
         Options opt = make_options(cfg, base_kv, true, quant_kind);
         opt.drafter.weights_path = cfg.quantized_drafter_path;
         opt.max_batch_slots = 1;
@@ -676,7 +676,7 @@ void run_u7_vision_multimodal(const LawConfig& cfg, MatrixLedger& ledger) {
 
     int assertions = 0;
     for (gpu::VisionMode vmode : {gpu::VisionMode::resident, gpu::VisionMode::dynamic}) {
-        Options opt = make_options(cfg, kv_fmt, true, draft::Kind::none, vmode);
+        Options opt = make_options(cfg, kv_fmt, true, spec::Kind::none, vmode);
         opt.checkpoint_slots = std::min(1, std::max(0, fam->caps.batch.checkpoint_slots));
         opt.max_batch_slots = std::min(4, std::max(1, fam->caps.batch.max_slots));
         auto eng = open_engine(opt);
@@ -731,9 +731,9 @@ void run_u8_lethal_intersection(const LawConfig& cfg, MatrixLedger& ledger) {
 
     const auto run_lethal_cycle = [&](int cycle) {
         Options opt = make_options(cfg, kv_fmt, true,
-                                   fam->caps.supports_drafter(draft::Kind::suffix)
-                                       ? draft::Kind::suffix
-                                       : draft::Kind::none);
+                                   fam->caps.supports_drafter(spec::Kind::suffix)
+                                       ? spec::Kind::suffix
+                                       : spec::Kind::none);
         opt.max_batch_slots = std::min(4, std::max(1, fam->caps.batch.max_slots));
         opt.checkpoint_slots = std::min(2, std::max(0, fam->caps.batch.checkpoint_slots));
         if (fam->caps.supports_lora && cfg.lora_a_path.has_value()) {
@@ -802,7 +802,7 @@ void run_u9_cancel_mid_generation(const LawConfig& cfg, MatrixLedger& ledger) {
 
     const VramScope vram{};
     {
-        Options opt = make_options(cfg, kv_fmt, true, draft::Kind::none);
+        Options opt = make_options(cfg, kv_fmt, true, spec::Kind::none);
         opt.max_batch_slots = std::min(4, std::max(1, fam->caps.batch.max_slots));
         auto eng = open_engine(opt);
         assert_vram_within_budget(cfg);

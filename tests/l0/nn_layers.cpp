@@ -7,7 +7,7 @@
 #include "kernels/norm/norm.h"
 #include "l0_harness.h"
 #include "l0_q8.h"
-#include "models/common/graph.h"
+#include "nn/step_graph_cache.h"
 #include "nn/ctx.h"
 #include "nn/embedding.h"
 #include "nn/head.h"
@@ -981,15 +981,15 @@ void test_ctx_and_graph_cache(Rng& rng, const GpuContext& gpu, weights::Q8Worksp
     gpu.sync();
     const auto eager_out = d_eager.download();
 
-    models::GraphCache<int, int, 2> cache;
-    const auto r1 = models::capture_or_replay(
+    cuda::GraphCache<int, int> cache(2);
+    const auto r1 = cuda::capture_or_replay(
         cache, 1, gpu.stream.get(),
         [&] {
             nn::Ctx c = nn::Ctx::over(scratch.at(0), scratch.capacity_bytes(), gpu.stream.get(), {}, q8_ws);
             run_body(c, d_graph.get());
         },
         [] { return 42; });
-    SEPPIA_TEST_EQ(r1.status, models::GraphReplay::captured);
+    SEPPIA_TEST_EQ(r1.status, cuda::GraphReplay::captured);
     SEPPIA_TEST_CHECK(cache.contains(1));
     gpu.sync();
     const auto graph_out_1 = d_graph.download();
@@ -999,10 +999,10 @@ void test_ctx_and_graph_cache(Rng& rng, const GpuContext& gpu, weights::Q8Worksp
     }
 
     d_graph.upload(h_init);
-    const auto r2 = models::capture_or_replay(
+    const auto r2 = cuda::capture_or_replay(
         cache, 1, gpu.stream.get(), [&] { throw std::logic_error("must hit cache"); },
         [] { return 99; });
-    SEPPIA_TEST_EQ(r2.status, models::GraphReplay::hit);
+    SEPPIA_TEST_EQ(r2.status, cuda::GraphReplay::hit);
     gpu.sync();
     const auto graph_out_2 = d_graph.download();
     for (std::size_t i = 0; i < eager_out.size(); ++i) {
@@ -1010,11 +1010,11 @@ void test_ctx_and_graph_cache(Rng& rng, const GpuContext& gpu, weights::Q8Worksp
     }
 
     for (const int key : {2, 3}) {
-        const auto res = models::capture_or_replay(cache, key, gpu.stream.get(), [&] {
+        const auto res = cuda::capture_or_replay(cache, key, gpu.stream.get(), [&] {
             nn::Ctx c = nn::Ctx::over(scratch.at(0), scratch.capacity_bytes(), gpu.stream.get(), {}, q8_ws);
             run_body(c, d_graph.get());
         });
-        SEPPIA_TEST_EQ(res.status, models::GraphReplay::captured);
+        SEPPIA_TEST_EQ(res.status, cuda::GraphReplay::captured);
     }
     gpu.sync();
     SEPPIA_TEST_CHECK(!cache.contains(1));

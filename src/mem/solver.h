@@ -1,13 +1,13 @@
 #pragma once
 
 #include "mem/admission.h"
+#include "seppia/function_ref.h"
 #include "seppia/memory_plan.h"
 
 #include <array>
 #include <compare>
 #include <cstddef>
 #include <cstdint>
-#include <functional>
 #include <optional>
 #include <span>
 #include <vector>
@@ -21,7 +21,7 @@ struct Interval {
 };
 
 std::optional<int> largest_fitting(std::span<const Interval> intervals,
-                                   const std::function<bool(int)>& fits);
+                                   FunctionRef<bool(int)> fits);
 
 struct CacheLayer {
     int layer = 0;

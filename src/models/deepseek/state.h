@@ -8,13 +8,13 @@
 #include "cuda/vmm.h"
 #include "kernels/attn/mla.h"
 #include "kernels/common/slot_input.h"
-#include "models/common/batch.h"
+#include "nn/batch.h"
 #include "models/common/elastic.h"
-#include "models/common/graph.h"
+#include "nn/step_graph_cache.h"
 #include "weights/host_table.h"
 #include "models/common/kv_lifecycle.h"
 #include "models/common/kv_resident.h"
-#include "models/common/pruned_head.h"
+#include "nn/pruned_head.h"
 #include "models/common/step_graph.h"
 #include "models/deepseek/arch.h"
 #include "models/deepseek/engram.h"
@@ -35,7 +35,7 @@
 #include <variant>
 #include <vector>
 
-namespace seppia::draft {
+namespace seppia::spec {
 class Drafter;
 }
 
@@ -43,7 +43,7 @@ namespace seppia::models::deepseek {
 
 inline constexpr int k_step_batch_tokens = 8;
 inline constexpr int k_max_step_rows =
-    k_max_active_slots > k_step_batch_tokens ? k_max_active_slots : k_step_batch_tokens;
+    nn::k_max_active_slots > k_step_batch_tokens ? nn::k_max_active_slots : k_step_batch_tokens;
 inline constexpr uint32_t k_state_bundle_magic = 0x44534D4Cu;
 inline constexpr uint32_t k_state_bundle_schema_version = 1u;
 inline constexpr int32_t k_slot_meta_magic = static_cast<int32_t>(k_state_bundle_magic);
@@ -209,7 +209,7 @@ struct RuntimeState {
     bool nvme_wave_stage_busy = false;
     bool nvme_wave_stage_tried = false;
     cuda::DeviceBuffer nvme_slot_idx_dev;
-    models::PrunedHead pruned_head;
+    nn::PrunedHead pruned_head;
 
     models::KvSlots slots;
     std::vector<std::vector<int32_t>> slot_recent_tokens;
@@ -225,7 +225,7 @@ struct RuntimeState {
     StepIn* step_in_ptr() const noexcept { return static_cast<StepIn*>(step_in_dev.data()); }
     StepOut* step_out_ptr() const noexcept { return static_cast<StepOut*>(step_out_dev.data()); }
     int total_slots() const noexcept { return max_slots + checkpoint_slots; }
-    int resolve_phys_slot(SlotRef ref) const { return slots.resolve_phys_slot(ref); }
+    int resolve_phys_slot(nn::SlotRef ref) const { return slots.resolve_phys_slot(ref); }
     void* window_ring_ptr(int layer, int phys_slot) const noexcept;
     const int32_t* slot_block_table_dev(int slot_id) const noexcept;
     bool slot_has_pages(int slot_id) const noexcept;
@@ -235,7 +235,7 @@ struct RuntimeState {
     void set_slot_pages(int32_t slot_id, std::span<const int32_t> page_ids, Stream stream);
     void set_slot_page(int32_t slot_id, int32_t logical_page, int32_t physical_page, Stream stream);
     void ensure_default_pages(int32_t slot_id, int needed_tokens, Stream stream);
-    void copy_slot(SlotRef dst, SlotRef src, Stream stream);
+    void copy_slot(nn::SlotRef dst, nn::SlotRef src, Stream stream);
     void copy_kv_pages(std::span<const int32_t> dst_pages, std::span<const int32_t> src_pages,
                        Stream stream);
     void save_draft_checkpoint(int slot_id, int start_pos, int count, Stream stream);
@@ -244,15 +244,15 @@ struct RuntimeState {
 
     int grow_kv_pages(int target_pages, int min_target_pages, std::size_t vram_floor_bytes,
                       std::optional<std::size_t> retry_vram_floor_bytes, bool is_wddm,
-                      models::Model* model, draft::Drafter* drafter, Stream stream);
+                      models::Model* model, spec::Drafter* drafter, Stream stream);
     int shrink_kv_pages(int target_pages, bool release_to_driver, std::size_t vram_floor_bytes,
                         std::optional<std::size_t> retry_vram_floor_bytes, bool is_wddm,
-                        models::Model* model, draft::Drafter* drafter, Stream stream);
+                        models::Model* model, spec::Drafter* drafter, Stream stream);
 
     bool describe_state_bundle(std::span<const int32_t> page_ids,
-                               std::optional<SlotRef> state_slot, std::size_t host_mirror_bytes,
+                               std::optional<nn::SlotRef> state_slot, std::size_t host_mirror_bytes,
                                StateBundle& out_bundle) const;
-    bool apply_slot_metadata(SlotRef state_slot, std::span<const int32_t> metadata, Stream stream);
+    bool apply_slot_metadata(nn::SlotRef state_slot, std::span<const int32_t> metadata, Stream stream);
 
     int32_t* host_top_idx_buf(std::size_t count);
     int32_t* host_slot_idx_buf(std::size_t count);

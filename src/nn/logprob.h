@@ -1,6 +1,6 @@
 #pragma once
 
-#include "seppia/engine.h"
+#include "seppia/sampling.h"
 
 #include <algorithm>
 #include <cmath>
@@ -12,7 +12,7 @@
 #include <utility>
 #include <vector>
 
-namespace seppia::models {
+namespace seppia::nn {
 
 inline TokenLogprob compute_token_logprob(const float* row, int vocab,
                                           std::span<const int32_t> tokens, int k) {
@@ -76,4 +76,4 @@ inline TokenLogprob compute_token_logprob(const float* row, int vocab,
     return out;
 }
 
-}  // namespace seppia::models
+}  // namespace seppia::nn

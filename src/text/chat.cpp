@@ -1564,18 +1564,16 @@ StreamParser ChatFormat::parser(std::span<const int32_t> prefill_ids, StreamOpti
 }
 
 StreamParser ChatFormat::parser(std::span<const int32_t> prefill_ids,
-                                std::vector<std::string> stop,
-                                std::function<std::string()> next_call_id) const {
+                                std::vector<std::string> stop, CallIdGen call_id) const {
     StreamOptions options;
     options.stop = std::move(stop);
-    options.next_call_id = std::move(next_call_id);
+    options.call_id = std::move(call_id);
     return parser(prefill_ids, std::move(options));
 }
 
 Completion ChatFormat::parse(std::span<const int32_t> ids, std::span<const int32_t> prefill_ids,
-                             std::vector<std::string> stop,
-                             std::function<std::string()> next_call_id) const {
-    StreamParser p = parser(prefill_ids, std::move(stop), std::move(next_call_id));
+                             std::vector<std::string> stop, CallIdGen call_id) const {
+    StreamParser p = parser(prefill_ids, std::move(stop), std::move(call_id));
     std::vector<Delta> discard;
     for (const int32_t t : ids) {
         if (p.finished()) break;

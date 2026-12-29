@@ -5,7 +5,7 @@
 #include "kernels/head/head.h"
 #include "kernels/head/pruned_unembed.h"
 #include "kernels/control/spec.h"
-#include "models/common/sampler.h"
+#include "nn/sampler.h"
 #include "spec/round.h"
 #include "spec/verify.h"
 #include "models/inkling2/arch.h"
@@ -192,7 +192,7 @@ void test_active_topk_graph(const GpuContext& ctx, bool fast) {
         DeviceArray<int32_t> ids{sz(m, stride)};
         DeviceArray<float> vals{sz(m, stride)};
         DeviceArray<head::pruned::Stats> stats{1};
-        DeviceArray<head::AcceptResult> accept{1};
+        DeviceArray<head::Acceptance> accept{1};
         DeviceArray<kernels::TreeCommit> commit{1};
         DeviceArray<int32_t> emitted{m};
     } full, prefix;
@@ -396,13 +396,13 @@ bool test_verify_accept(const GpuContext& ctx, Rng& rng, bool fast) {
     bool ok = true;
 
     auto run_1tok_trials = [&](const char* tag, int vocab, int full_trials, const DeviceArray<float>& dtgt,
-                               const draft::Proposal& prop, const head::SamplingParams& sp,
+                               const spec::Proposal& prop, const head::SamplingParams& sp,
                                head::SamplerRng sr, VerifyWs& vw, const std::vector<double>& p0,
                                double expect_acc, bool check_zero_leaks, auto&& draw_fn) {
         const int trials = fast ? 16 : full_trials;
         DeviceArray<int32_t> ddraft(1);
-        DeviceArray<head::AcceptResult> dout(1);
-        draft::Proposal p = prop;
+        DeviceArray<head::Acceptance> dout(1);
+        spec::Proposal p = prop;
         p.tokens_dev = ddraft.get();
         std::vector<long> counts(sz(vocab), 0);
         int acc_cnt = 0;
@@ -432,12 +432,12 @@ bool test_verify_accept(const GpuContext& ctx, Rng& rng, bool fast) {
         tgt[0 * k_v + 3] = 5.0f; tgt[1 * k_v + 7] = 5.0f; tgt[2 * k_v + 2] = 5.0f; tgt[3 * k_v + 9] = 5.0f;
         DeviceArray<float> dtgt(tgt), dlogits(std::vector<float>(3 * k_v, -10.0f));
         DeviceArray<int32_t> ddrafts(std::vector<int32_t>{3, 7, 11}), dcnt(std::vector<int32_t>{3});
-        DeviceArray<head::AcceptResult> dout(1);
+        DeviceArray<head::Acceptance> dout(1);
         head::SamplerRng sr{1, 0};
-        for (draft::Mode mode : {draft::Mode::distribution, draft::Mode::greedy_only}) {
-            draft::Proposal prop{};
+        for (spec::Mode mode : {spec::Mode::distribution, spec::Mode::greedy_only}) {
+            spec::Proposal prop{};
             prop.mode = mode; prop.tokens_dev = ddrafts.get(); prop.count_dev = dcnt.get();
-            prop.logits_dev = (mode == draft::Mode::distribution) ? dlogits.get() : nullptr;
+            prop.logits_dev = (mode == spec::Mode::distribution) ? dlogits.get() : nullptr;
             prop.logits_stride_elems = k_v; prop.max_tokens = 3;
             head::verify_accept(dtgt.get(), 4, k_v, k_v, prop, {0.0f, 0, 1.0f, 0.0f}, sr, vws.view(),
                                 dout.get(), hws.view(), ctx.stream.get());
@@ -465,9 +465,9 @@ bool test_verify_accept(const GpuContext& ctx, Rng& rng, bool fast) {
         }
         DeviceArray<float> dtgt(tgt);
         DeviceArray<int32_t> ddrafts(std::vector<int32_t>{d0});
-        DeviceArray<head::AcceptResult> dout(trials);
-        draft::Proposal prop{};
-        prop.mode = draft::Mode::greedy_only; prop.tokens_dev = ddrafts.get(); prop.max_tokens = 1;
+        DeviceArray<head::Acceptance> dout(trials);
+        spec::Proposal prop{};
+        prop.mode = spec::Mode::greedy_only; prop.tokens_dev = ddrafts.get(); prop.max_tokens = 1;
         head::SamplerRng sr{4242, 0};
         for (int t = 0; t < trials; ++t) {
             head::verify_accept(dtgt.get(), 2, k_v, k_v, prop, {1.0f, 0, 1.0f, 0.0f}, sr, vws.view(),
@@ -498,8 +498,8 @@ bool test_verify_accept(const GpuContext& ctx, Rng& rng, bool fast) {
         double expect_acc = 0.0;
         for (int i = 0; i < k_v; ++i) expect_acc += std::min(p0[sz(i)], q0[sz(i)]);
         DeviceArray<float> dtgt(tgt), ddlog(dlog);
-        draft::Proposal prop{};
-        prop.mode = draft::Mode::distribution; prop.logits_dev = ddlog.get();
+        spec::Proposal prop{};
+        prop.mode = spec::Mode::distribution; prop.logits_dev = ddlog.get();
         prop.logits_stride_elems = k_v; prop.max_tokens = 1;
         run_1tok_trials("verify_accept distribution T>0", k_v, 8000, dtgt, prop, sp, {777, 0},
                         vws, p0, expect_acc, false, [&] { return draw_categorical(rng, q0); });
@@ -537,8 +537,8 @@ bool test_verify_accept(const GpuContext& ctx, Rng& rng, bool fast) {
         VerifyWs vws_sp(8, k_sv);
         DeviceArray<float> dtgt(tgt), ds_probs(s_probs);
         DeviceArray<int32_t> ds_ids(s_ids);
-        draft::Proposal prop{};
-        prop.mode = draft::Mode::greedy_only; prop.max_tokens = 1;
+        spec::Proposal prop{};
+        prop.mode = spec::Mode::greedy_only; prop.max_tokens = 1;
         prop.sparse_ids_dev = ds_ids.get(); prop.sparse_probs_dev = ds_probs.get();
         prop.sparse_stride_elems = k_stride; prop.sparse_k_elems = k_sk;
         run_1tok_trials("verify_accept sparse_distribution T=1.0 top_k=20 top_p=0.95", k_sv, 16000,
@@ -564,9 +564,9 @@ bool test_verify_accept(const GpuContext& ctx, Rng& rng, bool fast) {
         }
         DeviceArray<float> dtgt4(tgt4), dprobs4(probs4);
         DeviceArray<int32_t> dids4(ids4), ddrafts4(drafts4);
-        DeviceArray<head::AcceptResult> dout(1);
-        draft::Proposal prop4{};
-        prop4.mode = draft::Mode::greedy_only; prop4.tokens_dev = ddrafts4.get(); prop4.max_tokens = 3;
+        DeviceArray<head::Acceptance> dout(1);
+        spec::Proposal prop4{};
+        prop4.mode = spec::Mode::greedy_only; prop4.tokens_dev = ddrafts4.get(); prop4.max_tokens = 3;
         prop4.sparse_ids_dev = dids4.get(); prop4.sparse_probs_dev = dprobs4.get();
         prop4.sparse_stride_elems = k_stride; prop4.sparse_k_elems = 8;
         head::SamplerRng sr4{9911, 0};
@@ -666,11 +666,11 @@ bool test_verify_accept(const GpuContext& ctx, Rng& rng, bool fast) {
 
         DeviceArray<float> d_tlog(t_logits), d_sp_probs(sp_probs);
         DeviceArray<int32_t> d_sp_ids(sp_ids), d_draft(2);
-        DeviceArray<head::AcceptResult> d_acc(1);
+        DeviceArray<head::Acceptance> d_acc(1);
         HeadWs ws2(k_sm);
         VerifyWs vws2(k_sm, k_sv);
-        draft::Proposal prop{};
-        prop.mode = draft::Mode::greedy_only; prop.tokens_dev = d_draft.get();
+        spec::Proposal prop{};
+        prop.mode = spec::Mode::greedy_only; prop.tokens_dev = d_draft.get();
         prop.max_tokens = 2; prop.host_count = 2;
         prop.sparse_ids_dev = d_sp_ids.get(); prop.sparse_probs_dev = d_sp_probs.get();
         prop.sparse_stride_elems = k_sk; prop.sparse_k_elems = k_sk;
@@ -894,12 +894,12 @@ bool test_penalties_bias_and_counts(GpuContext& ctx, Rng& rng) {
             head::update_token_counts(d_seq_counts.get(), d_one_tok.get(), 1, 1, k_v, ctx.stream.get());
         }
     }
-    draft::Proposal greedy_prop{};
-    greedy_prop.mode = draft::Mode::greedy_only;
+    spec::Proposal greedy_prop{};
+    greedy_prop.mode = spec::Mode::greedy_only;
     greedy_prop.tokens_dev = d_draft.get();
     greedy_prop.max_tokens = k_rows - 1;
     greedy_prop.host_count = k_rows - 1;
-    DeviceArray<head::AcceptResult> d_acc(1);
+    DeviceArray<head::Acceptance> d_acc(1);
     head::SamplerRng vrng{1234ULL, 0ULL};
     head::verify_accept(d_spec_logits.get(), k_rows, k_v, k_stride, greedy_prop,
                         {0.0f, 0, 1.0f, 0.0f, 0.0f}, vrng, {}, d_acc.get(), hws.view(),
@@ -914,7 +914,7 @@ bool test_penalties_bias_and_counts(GpuContext& ctx, Rng& rng) {
 
     constexpr int k_mod_v = 256;
     const std::vector<int32_t> prompt_ids = {10, 10, 20};
-    models::Sampler sampler;
+    nn::SlotSampler sampler;
     sampler.init(k_mod_v, 1, 1, ctx.stream.get());
     DeviceArray<float> d_dst(std::vector<float>(k_mod_v, 2.0f));
 
@@ -944,12 +944,12 @@ bool test_penalties_bias_and_counts(GpuContext& ctx, Rng& rng) {
             sampler.commit_slot_tokens(0, std::span<const int32_t>(one, 1), ctx.stream.get());
         }
         d_dst.upload(std::vector<float>(k_mod_v, 2.0f));
-        const std::array<models::SlotInput, 1> sin{
-            models::SlotInput{.slot_id = 0, .token_id = 0, .seq_tokens = 1, .draft_tokens = 0, .offset_rows = 0},
+        const std::array<nn::SlotInput, 1> sin{
+            nn::SlotInput{.slot_id = 0, .token_id = 0, .seq_tokens = 1, .draft_tokens = 0, .offset_rows = 0},
         };
-        std::array<models::SlotSampling, 1> ssamp{};
+        std::array<nn::SlotSampling, 1> ssamp{};
         ssamp[0].has_modifiers = true;
-        models::BatchRequest breq{};
+        nn::BatchRequest breq{};
         breq.bucket_slots = 1;
         breq.active_slots = 1;
         breq.total_rows = 1;
@@ -976,7 +976,7 @@ bool test_penalties_bias_and_counts(GpuContext& ctx, Rng& rng) {
     bool resize_ok = grew_to_spec && !noop_same && !noop_smaller && graph_clears == 1 &&
                      sampler.max_rows() >= 16;
 
-    models::Sampler mod_sampler;
+    nn::SlotSampler mod_sampler;
     mod_sampler.init(k_mod_v, 2, 2, ctx.stream.get(), 0.0f,
                      kernels::head::pruned::k_max_batch_rows,
                      kernels::head::pruned::k_max_top_k);
@@ -1018,16 +1018,16 @@ bool test_penalties_bias_and_counts(GpuContext& ctx, Rng& rng) {
     two_row_logits[sz(1, k_mod_v) + 13] = 2.0f;
     two_row_logits[sz(1, k_mod_v) + 26] = 2.0f;
     DeviceArray<float> d_two_logits(two_row_logits);
-    const std::array<models::SlotInput, 2> sin2{
-        models::SlotInput{.slot_id = 0, .token_id = 0, .seq_tokens = 2, .draft_tokens = 0, .offset_rows = 0},
-        models::SlotInput{.slot_id = 1, .token_id = 0, .seq_tokens = 1, .draft_tokens = 0, .offset_rows = 1},
+    const std::array<nn::SlotInput, 2> sin2{
+        nn::SlotInput{.slot_id = 0, .token_id = 0, .seq_tokens = 2, .draft_tokens = 0, .offset_rows = 0},
+        nn::SlotInput{.slot_id = 1, .token_id = 0, .seq_tokens = 1, .draft_tokens = 0, .offset_rows = 1},
     };
-    std::array<models::SlotSampling, 2> ssamp2{};
+    std::array<nn::SlotSampling, 2> ssamp2{};
     ssamp2[0].params.temperature = 0.0f;
     ssamp2[0].has_modifiers = true;
     ssamp2[1].params.temperature = 0.0f;
     ssamp2[1].has_modifiers = true;
-    models::BatchRequest breq2{};
+    nn::BatchRequest breq2{};
     breq2.bucket_slots = 2;
     breq2.active_slots = 2;
     breq2.total_rows = 2;
@@ -1035,23 +1035,23 @@ bool test_penalties_bias_and_counts(GpuContext& ctx, Rng& rng) {
     breq2.sampling = ssamp2;
     mod_sampler.stage_request(breq2, ctx.stream.get());
     mod_sampler.emit_apply_and_sample(d_two_logits.get(), k_mod_v, breq2, ctx.stream.get(), true);
-    const models::BatchResult bres2 = mod_sampler.download_and_commit(breq2, ctx.stream.get());
+    const nn::BatchOut bres2 = mod_sampler.download_and_commit(breq2, ctx.stream.get());
     resize_ok &= (bres2.sampled_tokens.size() >= 2 && bres2.sampled_tokens[0] == 25 &&
                   bres2.sampled_tokens[1] == 26);
 
-    const std::array<models::SlotInput, 1> sin64{
-        models::SlotInput{.slot_id = 2, .token_id = 0, .seq_tokens = 1, .draft_tokens = 63, .offset_rows = 0},
+    const std::array<nn::SlotInput, 1> sin64{
+        nn::SlotInput{.slot_id = 2, .token_id = 0, .seq_tokens = 1, .draft_tokens = 63, .offset_rows = 0},
     };
-    std::array<models::SlotSampling, 1> ssamp64{};
+    std::array<nn::SlotSampling, 1> ssamp64{};
     ssamp64[0].params.temperature = 0.0f;
-    models::BatchRequest breq64{};
+    nn::BatchRequest breq64{};
     breq64.bucket_slots = 1;
     breq64.verify_bucket_rows = 64;
     breq64.active_slots = 1;
     breq64.total_rows = 64;
     breq64.slots = sin64;
     breq64.sampling = ssamp64;
-    const models::SamplerGraphKey sk64 = mod_sampler.pick_graph_key(breq64, true, false);
+    const nn::SamplerGraphKey sk64 = mod_sampler.pick_graph_key(breq64, true, false);
     resize_ok &= (sk64.head_path == nn::HeadSamplePath::dense_logits);
     std::printf("%s sampler ensure_spec_rows (#688/#689) preserves modifiers & pruned_max_m\n",
                 resize_ok ? "PASS" : "FAIL");
@@ -1156,17 +1156,17 @@ bool test_topk_softcap(GpuContext& ctx) {
     return ok;
 }
 
-struct StubWideDrafter final : seppia::draft::Drafter {
+struct StubWideDrafter final : seppia::spec::Drafter {
     int avail_tokens = 0;
-    draft::Kind kind() const noexcept override { return draft::Kind::suffix; }
+    spec::Kind kind() const noexcept override { return spec::Kind::suffix; }
     bool has_taps() const noexcept override { return false; }
     int max_tokens() const noexcept override { return 7; }
     uint64_t fingerprint_hash() const noexcept override { return 1; }
-    draft::Proposal proposal_buffers() const noexcept override { return {}; }
+    spec::Proposal proposal_buffers() const noexcept override { return {}; }
     void reset(Stream) override {}
     void note_prompt(std::span<const int32_t>, const uint16_t*, int, Stream) override {}
-    draft::Proposal propose(int32_t, int, float, uint64_t, Stream) override { return {}; }
-    draft::Proposal advance(std::span<const int32_t>, const int32_t*, const uint16_t*, int, float,
+    spec::Proposal propose(int32_t, int, float, uint64_t, Stream) override { return {}; }
+    spec::Proposal advance(std::span<const int32_t>, const int32_t*, const uint16_t*, int, float,
                             uint64_t, Stream) override {
         return {};
     }
@@ -1254,12 +1254,12 @@ bool test_rejection_sampling_invariance(const GpuContext& ctx, Rng& rng, bool fa
 
         DeviceArray<float> ddlog(q_logits);
         DeviceArray<int32_t> ddrafts(draft_toks);
-        DeviceArray<head::AcceptResult> dout(k_trials);
+        DeviceArray<head::Acceptance> dout(k_trials);
         dout.poison(0xFF, ctx.stream.get());
         head::SamplerRng sr{seed++, 0};
         for (int t = 0; t < k_trials; ++t) {
-            draft::Proposal prop{};
-            prop.mode = draft::Mode::distribution;
+            spec::Proposal prop{};
+            prop.mode = spec::Mode::distribution;
             prop.tokens_dev = ddrafts.get() + t;
             prop.logits_dev = ddlog.get();
             prop.logits_stride_elems = k_v;
@@ -1325,19 +1325,19 @@ bool test_verify_accept_oob_draft_rejected(const GpuContext& ctx) {
     const head::SamplingParams sp{1.0f, 0, 1.0f, 0.0f};
     for (int32_t bad : {k_v, k_v + 1, -1}) {
         DeviceArray<int32_t> ddrafts(std::vector<int32_t>{bad, 10, 5});
-        DeviceArray<head::AcceptResult> dout(1);
+        DeviceArray<head::Acceptance> dout(1);
         for (int mode_idx = 0; mode_idx < 3; ++mode_idx) {
-            draft::Proposal prop{};
+            spec::Proposal prop{};
             prop.tokens_dev = ddrafts.get();
             prop.max_tokens = k_m - 1;
             if (mode_idx == 0) {
-                prop.mode = draft::Mode::distribution;
+                prop.mode = spec::Mode::distribution;
                 prop.logits_dev = ddlog.get();
                 prop.logits_stride_elems = k_stride;
             } else if (mode_idx == 1) {
-                prop.mode = draft::Mode::greedy_only;
+                prop.mode = spec::Mode::greedy_only;
             } else {
-                prop.mode = draft::Mode::distribution;
+                prop.mode = spec::Mode::distribution;
                 prop.sparse_ids_dev = ds_ids.get();
                 prop.sparse_probs_dev = ds_probs.get();
                 prop.sparse_stride_elems = k_sp_stride;
@@ -1894,10 +1894,10 @@ bool test_verify_accept_64_rows_and_tree(GpuContext& ctx) {
             DeviceArray<float> d_logits(h_logits), d_topk_vals(h_topk_vals);
             DeviceArray<int32_t> d_argmax(h_argmax), d_topk_ids(h_topk_ids), d_draft(h_draft);
             DeviceArray<int32_t> d_cnt(std::vector<int32_t>{m - 1});
-            DeviceArray<head::AcceptResult> d_out_g(1), d_out_s(1), d_out_ag(1), d_out_tk(1);
+            DeviceArray<head::Acceptance> d_out_g(1), d_out_s(1), d_out_ag(1), d_out_tk(1);
 
-            draft::Proposal prop{};
-            prop.mode = draft::Mode::greedy_only;
+            spec::Proposal prop{};
+            prop.mode = spec::Mode::greedy_only;
             prop.tokens_dev = d_draft.get();
             prop.count_dev = d_cnt.get();
             prop.max_tokens = m - 1;
@@ -1968,7 +1968,7 @@ bool test_verify_accept_64_rows_and_tree(GpuContext& ctx) {
         DeviceArray<kernels::TreeSpec> d_ts(std::vector<kernels::TreeSpec>{ts});
         DeviceArray<int32_t> d_argmax(h_argmax), d_ids(h_ids);
         DeviceArray<float> d_vals(h_vals);
-        DeviceArray<head::AcceptResult> d_acc_g(1), d_acc_t(1);
+        DeviceArray<head::Acceptance> d_acc_g(1), d_acc_t(1);
         DeviceArray<kernels::TreeCommit> d_com_g(1), d_com_t(1);
         DeviceArray<int32_t> d_emit_g(k_nodes), d_emit_t(k_nodes);
 
@@ -2199,9 +2199,9 @@ bool test_wave_r6a_extreme_temp_and_all_neg_inf(GpuContext& ctx, bool fast) {
         h_vl[k_v + 42] = 5.0f;
         DeviceArray<float> d_vl(h_vl);
         DeviceArray<int32_t> d_draft(std::vector<int32_t>{17}), d_cnt(std::vector<int32_t>{1});
-        DeviceArray<head::AcceptResult> d_ar(1);
-        draft::Proposal prop{};
-        prop.mode = draft::Mode::greedy_only;
+        DeviceArray<head::Acceptance> d_ar(1);
+        spec::Proposal prop{};
+        prop.mode = spec::Mode::greedy_only;
         prop.tokens_dev = d_draft.get();
         prop.count_dev = d_cnt.get();
         prop.max_tokens = 1;

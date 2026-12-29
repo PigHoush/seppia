@@ -2,7 +2,7 @@
 
 #include "models/common/model.h"
 #include "models/common/registry.h"
-#include "seppia/draft.h"
+#include "seppia/spec.h"
 #include "seppia/kv.h"
 #include "text/chat.h"
 
@@ -60,7 +60,7 @@ struct CheckpointPaths {
     std::optional<std::filesystem::path> drafter_path;
     std::optional<std::filesystem::path> dflash2_drafter_path;
     std::optional<std::filesystem::path> quantized_drafter_path;
-    draft::Kind quantized_drafter_kind = draft::Kind::none;
+    spec::Kind quantized_drafter_kind = spec::Kind::none;
     std::optional<std::filesystem::path> lora_a_path;
     std::optional<std::filesystem::path> lora_b_path;
     std::optional<std::filesystem::path> vision_path;
@@ -99,8 +99,8 @@ const SyntheticFamily* find_family(models::ArchFamily id) noexcept;
 
 std::vector<kv::Format> supported_kv_formats(const models::FamilyCaps& caps);
 std::vector<kv::Format> unsupported_kv_formats(const models::FamilyCaps& caps);
-std::vector<draft::Kind> supported_drafters(const models::FamilyCaps& caps);
-std::vector<draft::Kind> unsupported_drafters(const models::FamilyCaps& caps);
+std::vector<spec::Kind> supported_drafters(const models::FamilyCaps& caps);
+std::vector<spec::Kind> unsupported_drafters(const models::FamilyCaps& caps);
 
 text::ChatFormat build_chat_format(const SyntheticFamily& sf);
 std::vector<int32_t> make_prompt_tokens(const CheckpointPaths& cp, int vocab_size, int count,

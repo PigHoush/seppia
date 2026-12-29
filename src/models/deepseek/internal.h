@@ -3,7 +3,7 @@
 #include "cuda/stream.h"
 #include "models/common/kv_lifecycle.h"
 #include "models/common/model.h"
-#include "models/common/sampler.h"
+#include "nn/sampler.h"
 #include "models/common/step_graph.h"
 #include "models/deepseek/arch.h"
 #include "models/deepseek/deepseek.h"
@@ -74,16 +74,16 @@ class Model final : public models::Model {
         return resolve_prefill_chunk_tokens(cfg_.profile.prefill_chunk_tokens);
     }
 
-    draft::SharedWeights shared_drafter_weights() const noexcept override;
-    std::unique_ptr<draft::Drafter> make_native_drafter(draft::Kind kind,
-                                                        const draft::Settings& settings,
+    spec::SharedWeights shared_drafter_weights() const noexcept override;
+    std::unique_ptr<spec::Drafter> make_native_drafter(spec::Kind kind,
+                                                        const spec::Settings& settings,
                                                         int max_ctx_tokens) override;
-    void bind_drafter(draft::Drafter* drafter) override { drafter_ = drafter; }
-    BatchSpec batch_spec() const noexcept override;
+    void bind_drafter(spec::Drafter* drafter) override { drafter_ = drafter; }
+    nn::BatchSpec batch_spec() const noexcept override;
     std::vector<mem::Backing> working_arenas() const override {
         return state_ ? arena_backings(state_->scratch) : std::vector<mem::Backing>{};
     }
-    void init_batch_pool(const PoolConfig& cfg) override;
+    void init_batch_pool(const mem::PoolConfig& cfg) override;
     void warm_batch_graphs(std::span<const int> slot_buckets,
                            std::span<const int> verify_row_buckets,
                            std::size_t vram_floor_bytes = 0) override;
@@ -100,7 +100,7 @@ class Model final : public models::Model {
     void commit_slot_tokens(int32_t slot_id, std::span<const int32_t> tokens) override {
         if (sampler_.is_initialized()) sampler_.commit_slot_tokens(slot_id, tokens, stream_.get());
     }
-    void copy_slot(SlotRef dst, SlotRef src) override;
+    void copy_slot(nn::SlotRef dst, nn::SlotRef src) override;
     void copy_kv_pages(std::span<const int32_t> dst_pages,
                        std::span<const int32_t> src_pages) override;
     void invalidate_kv_pages(std::span<const int32_t> page_ids) override;
@@ -110,21 +110,21 @@ class Model final : public models::Model {
     void unpack_host_kv_pages(std::span<const int32_t> page_ids, std::size_t offset_bytes,
                               std::size_t len_bytes, const std::byte* src) override;
     KvResidentStats kv_resident_stats() const noexcept override;
-    SlotSampleResult sample_slot_logits(int32_t slot_id, const SlotSampling& sampling,
+    nn::SlotSample sample_slot_logits(int32_t slot_id, const nn::SlotSampling& sampling,
                                         const uint32_t* bitmask_host = nullptr,
                                         int bitmask_stride_words = 0) override;
-    SlotSampleResult sample_logits_row(int32_t slot_id, const float* logits_dev,
+    nn::SlotSample sample_logits_row(int32_t slot_id, const float* logits_dev,
                                        int64_t logits_stride_elems, int row_idx,
-                                       const SlotSampling& sampling,
+                                       const nn::SlotSampling& sampling,
                                        const uint32_t* bitmask_host = nullptr,
                                        int bitmask_stride_words = 0) override;
-    BatchResult step_batch(const BatchRequest& req) override;
-    void prepare_transfer(Stream stream, std::optional<SlotRef> state_slot) override;
+    nn::BatchOut step_batch(const nn::BatchRequest& req) override;
+    void prepare_transfer(Stream stream, std::optional<nn::SlotRef> state_slot) override;
     bool describe_state_bundle(std::span<const int32_t> page_ids,
-                               std::optional<SlotRef> state_slot,
+                               std::optional<nn::SlotRef> state_slot,
                                StateBundle& out_bundle) const override;
-    void finalize_unpack(Stream stream, std::optional<SlotRef> state_slot) override;
-    bool apply_slot_metadata(SlotRef state_slot, std::span<const int32_t> metadata) override;
+    void finalize_unpack(Stream stream, std::optional<nn::SlotRef> state_slot) override;
+    bool apply_slot_metadata(nn::SlotRef state_slot, std::span<const int32_t> metadata) override;
 
     void set_inputs(std::span<const int32_t> tokens, int position) override;
     const float* run_step(int m) override;
@@ -132,14 +132,14 @@ class Model final : public models::Model {
     void run_greedy_step1() override;
     const float* decode_logits(int32_t token, int position) override;
 
-    PrefillResult prefill(const PrefillRequest& req, draft::Drafter* drafter = nullptr) override;
+    PrefillOut prefill(const PrefillRequest& req, spec::Drafter* drafter = nullptr) override;
 
-    SpecStats run_spec_decode(const float* first_logits_dev, int start_pos, int max_new_tokens,
-                              const Sampling& sampling, std::span<const int32_t> stop_ids,
-                              draft::Drafter& drafter,
-                              const std::function<bool(std::span<const int32_t>)>& on_tokens,
-                              CancelToken cancel, std::span<const int32_t> prompt_ids = {},
-                              SpecRoundSink* sink = nullptr) override;
+    spec::Stats run_spec_decode(const float* first_logits_dev, int start_pos, int max_new_tokens,
+                                const Sampling& sampling, std::span<const int32_t> stop_ids,
+                                spec::Drafter& drafter,
+                                FunctionRef<bool(std::span<const int32_t>)> on_tokens,
+                                CancelToken cancel, std::span<const int32_t> prompt_ids = {},
+                                spec::RoundSink* sink = nullptr) override;
 
     void copy_logits_to_host(const float* logits_dev, std::span<float> out_host) const override;
 
@@ -153,7 +153,7 @@ class Model final : public models::Model {
     void clamp_max_ctx_tokens(int new_max_ctx_tokens, int checkpoint_tail_pages = 0) override;
     KvMemoryStats kv_memory_stats() const noexcept override;
     std::size_t graph_cache_size() const noexcept {  // dead-wiring-ok: test-hook
-        return step_graphs_.entries.size();
+        return step_graphs_.size();
     }
 
   private:
@@ -162,9 +162,9 @@ class Model final : public models::Model {
     const float* run_step_impl(int m, bool allow_graph, bool record_verify_history = false);
     bool prepare_batch_step_state(const spec::BatchStepPlan& plan, Stream s);
     spec::VerifyStepOutcome spec_verify_step(const spec::VerifyStepRequest& req);
-    PrefillResult prefill_layer_major(const PrefillRequest& req,
+    PrefillOut prefill_layer_major(const PrefillRequest& req,
                                       const std::vector<vision::EncodedImage>& img_embs);
-    models::StepKey make_step_key(int m, bool record_taps, bool record_verify_history,
+    nn::StepKey make_step_key(int m, bool record_taps, bool record_verify_history,
                                   int island = -1, int batch_bucket_slots = 1, bool is_paged = true,
                                   bool is_multi_slot = false) const noexcept;
     int max_compress_ratio() const noexcept;
@@ -181,7 +181,7 @@ class Model final : public models::Model {
     std::unique_ptr<LoadedWeights> weights_;
     std::unique_ptr<RuntimeState> state_;
     std::unique_ptr<VisionEncoder> vision_;
-    draft::Drafter* drafter_ = nullptr;
+    spec::Drafter* drafter_ = nullptr;
     kv::Format kv_format_ = kv::Format::fp8;
     int max_ctx_ = 0;
     uint64_t model_hash_ = 0;
@@ -194,17 +194,17 @@ class Model final : public models::Model {
     std::vector<int32_t> h_prefill_safe_toks_;
     std::vector<uint8_t> h_prefill_mask_;
     cuda::DeviceBuffer q8_workspace_;
-    mutable models::Sampler sampler_;
-    models::StepGraphCache<std::monostate, 128> step_graphs_;
+    mutable nn::SlotSampler sampler_;
+    nn::StepGraphCache<> step_graphs_{128};
     spec::DraftCostModel solo_draft_cost_{};
     spec::DraftHostIo draft_host_io_;
     cuda::Arena spec_buf_dev_;
     cuda::PinnedHost spec_buf_host_;
     std::vector<std::byte> spec_buf_pageable_;
-    BitmaskBuf bitmask_buf_{};
+    nn::BitmaskBuf bitmask_buf_{};
     int32_t* spec_out_tokens_host_ = nullptr;
     int32_t* spec_out_accepted_host_ = nullptr;
-    SlotError* spec_out_error_host_ = nullptr;
+    nn::SlotError* spec_out_error_host_ = nullptr;
     int max_slots_ = 1;
     int checkpoint_slots_ = 1;
     int reserved_kv_pages_ = 0;

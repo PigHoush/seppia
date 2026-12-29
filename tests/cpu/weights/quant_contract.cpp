@@ -1,10 +1,12 @@
 #include "gpu_profiles.h"
 #include "matrix_ledger.h"
-#include "seppia/draft.h"
+#include "seppia/spec.h"
 #include "seppia/gpu.h"
 #include "seppia/kv.h"
+#include "seppia/mem.h"
 #include "seppia/weights.h"
 #include "test_support.h"
+#include "weights/io/wire_type.h"
 
 #include <array>
 #include <cstddef>
@@ -140,8 +142,8 @@ constexpr bool vision_requires_fp8(weights::QuantFormat fmt) noexcept {
     return fmt == weights::QuantFormat::fp8;
 }
 
-constexpr bool draft_is_neural(draft::Kind kind) noexcept {
-    using K = draft::Kind;
+constexpr bool draft_is_neural(spec::Kind kind) noexcept {
+    using K = spec::Kind;
     switch (kind) {
         case K::dspark:
         case K::dflash2:
@@ -276,9 +278,9 @@ void verify_dense_formats(MatrixLedger& ledger, const std::array<GpuProfile, 7>&
             SEPPIA_TEST_EQ(sup, want);
             ++assertions;
             if (!sup) {
-                gpu::Overrides ov{};
+                mem::Overrides ov{};
                 ov.dense = fmt;
-                SEPPIA_TEST_THROWS((void)gpu::pick(gp.facts, gpu::Preset::auto_pick, ov),
+                SEPPIA_TEST_THROWS((void)mem::pick(gp.facts, mem::Preset::auto_pick, ov),
                                    std::invalid_argument);
                 ledger.record_negative("M2", "dense_format",
                                        std::string(name) + "@" + std::string(gp.arch), "exception",
@@ -444,7 +446,7 @@ void verify_kv_formats(MatrixLedger& ledger, const std::array<GpuProfile, 7>& pr
 }
 
 void verify_vision_formats(MatrixLedger& ledger, const std::array<GpuProfile, 7>& profiles) {
-    const auto parsed_auto = gpu::parse_vision("auto");
+    const auto parsed_auto = mem::parse_vision("auto");
     SEPPIA_TEST_CHECK(parsed_auto.has_value() && parsed_auto->is_auto());
     ledger.record_positive("M2", "vision_format", "auto", "roundtrip", 1);
 
@@ -454,7 +456,7 @@ void verify_vision_formats(MatrixLedger& ledger, const std::array<GpuProfile, 7>
         if (!weights::has_cap(fmt, weights::QuantCap::vision)) continue;
         ++vision_seen;
         SEPPIA_TEST_EQ(weights::name_of(fmt), name);
-        const auto parsed = gpu::parse_vision(name);
+        const auto parsed = mem::parse_vision(name);
         SEPPIA_TEST_CHECK(parsed.has_value() && parsed->format.has_value());
         SEPPIA_TEST_EQ(*parsed->format, fmt);
 
@@ -465,9 +467,9 @@ void verify_vision_formats(MatrixLedger& ledger, const std::array<GpuProfile, 7>
             SEPPIA_TEST_EQ(sup, want);
             ++assertions;
             if (!sup) {
-                gpu::Overrides ov{};
+                mem::Overrides ov{};
                 ov.vision = fmt;
-                SEPPIA_TEST_THROWS((void)gpu::pick(gp.facts, gpu::Preset::auto_pick, ov),
+                SEPPIA_TEST_THROWS((void)mem::pick(gp.facts, mem::Preset::auto_pick, ov),
                                    std::invalid_argument);
                 ledger.record_negative("M2", "vision_format",
                                        std::string(name) + "@" + std::string(gp.arch), "exception",
@@ -478,34 +480,34 @@ void verify_vision_formats(MatrixLedger& ledger, const std::array<GpuProfile, 7>
     }
     SEPPIA_TEST_EQ(vision_seen, weights::k_vision_format_count);
 
-    const auto parsed_w4a8 = gpu::parse_vision("w4a8");
+    const auto parsed_w4a8 = mem::parse_vision("w4a8");
     SEPPIA_TEST_CHECK(parsed_w4a8.has_value() && parsed_w4a8->format.has_value());
     SEPPIA_TEST_EQ(*parsed_w4a8->format, weights::QuantFormat::int4);
-    SEPPIA_TEST_CHECK(!gpu::parse_vision("").has_value());
-    SEPPIA_TEST_CHECK(!gpu::parse_vision("w2a8").has_value());
+    SEPPIA_TEST_CHECK(!mem::parse_vision("").has_value());
+    SEPPIA_TEST_CHECK(!mem::parse_vision("w2a8").has_value());
     ledger.record_positive("M2", "vision_format", "alias_w4a8", "roundtrip", 1);
     ledger.record_negative("M2", "vision_format", "parse_invalid", "exception", 2);
 }
 
 void verify_draft_kinds(MatrixLedger& ledger, const std::array<GpuProfile, 7>& profiles) {
-    for (std::size_t i = 0; i < draft::k_kind_count; ++i) {
-        const auto [name, kind] = draft::k_kind_names[i];
+    for (std::size_t i = 0; i < spec::k_kind_count; ++i) {
+        const auto [name, kind] = spec::k_kind_names[i];
         SEPPIA_TEST_EQ(static_cast<std::size_t>(kind), i);
-        SEPPIA_TEST_EQ(draft::name_of(kind), name);
-        SEPPIA_TEST_EQ(draft::parse(name), kind);
+        SEPPIA_TEST_EQ(spec::name_of(kind), name);
+        SEPPIA_TEST_EQ(spec::parse(name), kind);
         const bool neural = draft_is_neural(kind);
-        SEPPIA_TEST_EQ(neural, kind != draft::Kind::none && kind != draft::Kind::suffix);
+        SEPPIA_TEST_EQ(neural, kind != spec::Kind::none && kind != spec::Kind::suffix);
 
-        draft::SlotCaps caps{};
+        spec::SlotCaps caps{};
         caps.max_neural_slots = neural ? 4 : 0;
-        caps.max_suffix_slots = (kind == draft::Kind::suffix || kind == draft::Kind::hybrid) ? 8 : 0;
+        caps.max_suffix_slots = (kind == spec::Kind::suffix || kind == spec::Kind::hybrid) ? 8 : 0;
         SEPPIA_TEST_CHECK(caps.max_slots() >= 0);
 
         int assertions = 5;
         for (const GpuProfile& gp : profiles) {
-            gpu::Overrides ov{};
+            mem::Overrides ov{};
             ov.drafter = kind;
-            const gpu::Profile picked = gpu::pick(gp.facts, gpu::Preset::auto_pick, ov);
+            const mem::Profile picked = mem::pick(gp.facts, mem::Preset::auto_pick, ov);
             SEPPIA_TEST_EQ(picked.drafter, kind);
             ++assertions;
         }
@@ -515,8 +517,8 @@ void verify_draft_kinds(MatrixLedger& ledger, const std::array<GpuProfile, 7>& p
                                "state_conservation", assertions);
     }
 
-    SEPPIA_TEST_CHECK(!draft::parse("").has_value());
-    SEPPIA_TEST_CHECK(!draft::parse("eagle99").has_value());
+    SEPPIA_TEST_CHECK(!spec::parse("").has_value());
+    SEPPIA_TEST_CHECK(!spec::parse("eagle99").has_value());
     ledger.record_negative("M2", "draft_kind", "parse_invalid", "exception", 2);
     ledger.record_negative("M6", "draft_kind", "reject_invalid_kind", "exception", 2);
 }

@@ -233,8 +233,8 @@ class KvState final : public KvReclaimer {
     void quiesce_reclaim() override;
     void fence_park_reads() noexcept;
     void force_fence_park_reads();
-    void fence_park_slot(models::SlotRef dst_slot) noexcept;
-    void record_park_read(std::optional<models::SlotRef> state_slot) noexcept;
+    void fence_park_slot(nn::SlotRef dst_slot) noexcept;
+    void record_park_read(std::optional<nn::SlotRef> state_slot) noexcept;
 
     AdmitScope kv_admit(int32_t slot_id);
     CheckpointScope kv_checkpoint(int32_t ckpt_slot);

@@ -112,12 +112,12 @@ std::size_t Model::kv_bytes_for(int ctx_tokens) const noexcept {
     return total;
 }
 
-draft::SharedWeights Model::shared_drafter_weights() const noexcept {
+spec::SharedWeights Model::shared_drafter_weights() const noexcept {
     const int32_t img_tok =
         (arch_.image_token_id >= 0 && arch_.image_token_id < arch_.vocab_size)
             ? arch_.image_token_id
             : 0;
-    return draft::SharedWeights{
+    return spec::SharedWeights{
         .embed = embed_,
         .embed_norm_dev = nullptr,
         .unembed = lm_head_,
@@ -129,7 +129,7 @@ draft::SharedWeights Model::shared_drafter_weights() const noexcept {
     };
 }
 
-void Model::bind_drafter(draft::Drafter* drafter) {
+void Model::bind_drafter(spec::Drafter* drafter) {
     drafter_ = drafter;
     tap_slot_.assign(static_cast<std::size_t>(arch_.num_layers), -1);
     num_taps_ = 0;
@@ -144,7 +144,7 @@ void Model::bind_drafter(draft::Drafter* drafter) {
         invalidate_step_graphs();
         return;
     }
-    if (embed_on_host_ && drafter_->kind() == draft::Kind::dflash2) {
+    if (embed_on_host_ && drafter_->kind() == spec::Kind::dflash2) {
         SEPPIA_CHECK(embed_.format == weights::QuantFormat::bf16,
                      "muse_glimmer::bind_drafter: DFlash2 with pinned host-staged embed requires "
                      "BF16 or UVA-mapped embed_tokens");

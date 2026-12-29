@@ -2,11 +2,11 @@
 
 #include "cuda/stream.h"
 #include "mem/admission.h"
+#include "seppia/function_ref.h"
 #include "seppia/types.h"
 
 #include <cuda_runtime.h>
 
-#include <functional>
 #include <memory>
 
 namespace seppia::cuda {
@@ -21,7 +21,14 @@ class Graph {
     Graph(Graph&& other) noexcept;
     Graph& operator=(Graph&& other) noexcept;
 
-    void capture(Stream stream, const std::function<void()>& body);
+    void capture(Stream stream, FunctionRef<void()> body);
+    template <class Fn>
+        requires(!std::is_same_v<std::remove_cvref_t<Fn>, FunctionRef<void()>> &&
+                 std::is_invocable_r_v<void, Fn&>)
+    void capture(Stream stream, Fn&& body) {
+        auto& fn = body;
+        capture(stream, FunctionRef<void()>(fn));
+    }
     void instantiate(Stream upload_stream = nullptr);
     void launch(Stream stream) const;
     void release();
@@ -35,8 +42,8 @@ class Graph {
     using ConditionalHandle = cudaGraphConditionalHandle;
 
     static Graph capture_switch(Stream capture_stream, Stream upload_stream, int branch_count,
-                                const std::function<void(Stream, ConditionalHandle)>& head,
-                                const std::function<void(Stream, int)>& branch);
+                                FunctionRef<void(Stream, ConditionalHandle)> head,
+                                FunctionRef<void(Stream, int)> branch);
 #endif
 
   private:
@@ -54,6 +61,6 @@ class Graph {
 };
 
 void trim_device_mem_pools(Stream stream) noexcept;
-void release_graphs_and_trim(Stream stream, const std::function<void()>& close_graphs) noexcept;
+void release_graphs_and_trim(Stream stream, FunctionRef<void()> close_graphs) noexcept;
 
 }  // namespace seppia::cuda

@@ -12,7 +12,7 @@
 namespace {
 
 using namespace seppia;
-using namespace seppia::dma;
+using namespace seppia::core;
 
 struct MockRegion {
     std::uintptr_t host_base = 0;

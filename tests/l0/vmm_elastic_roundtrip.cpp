@@ -15,7 +15,7 @@
 #include "kernels/moe/cache.h"
 #include "kernels/rope/rope.h"
 #include "models/common/elastic.h"
-#include "models/common/graph.h"
+#include "nn/step_graph_cache.h"
 #include "models/common/spill_moe.h"
 #include "models/common/step_graph.h"
 #include "models/common/reclaim.h"
@@ -1162,7 +1162,7 @@ void test_park_async_followed_by_overwrite_and_vmm_shrink(const GpuContext& ctx)
     std::memcpy(pinned->data(), expected_blob.data(), plan.total_bytes);
     {
         cuda::SegmentCursor seed_cur(plan.segments);
-        std::vector<dma::Copy> ops;
+        std::vector<core::Copy> ops;
         for (std::size_t off = 0; off < plan.total_bytes;) {
             const std::size_t take = std::min(k_bounce_bytes, plan.total_bytes - off);
             CUDA_CHECK(cudaMemcpyAsync(bounce.data(), pinned->data() + off, take,
@@ -1179,7 +1179,7 @@ void test_park_async_followed_by_overwrite_and_vmm_shrink(const GpuContext& ctx)
     park_src_ready.wait(aux_stream.get());
     {
         cuda::SegmentCursor pack_cur(plan.segments);
-        std::vector<dma::Copy> ops;
+        std::vector<core::Copy> ops;
         for (std::size_t off = 0; off < plan.total_bytes;) {
             const std::size_t take = std::min(k_bounce_bytes, plan.total_bytes - off);
             SEPPIA_TEST_EQ(pack_cur.next_pack_ops(bounce.data(), take, ops), take);
@@ -1192,7 +1192,7 @@ void test_park_async_followed_by_overwrite_and_vmm_shrink(const GpuContext& ctx)
     park_read_done.record(aux_stream.get());
 
     park_read_done.wait(ctx.stream.get());
-    for (const dma::Segment& seg : plan.segments) {
+    for (const core::Segment& seg : plan.segments) {
         CUDA_CHECK(cudaMemsetAsync(seg.ptr, 0x5A, seg.bytes, ctx.stream.get()));
     }
     st->shrink_ctx(k_init_ctx, ctx.stream.get());
@@ -1203,7 +1203,7 @@ void test_park_async_followed_by_overwrite_and_vmm_shrink(const GpuContext& ctx)
     park_src_ready.wait(aux_stream.get());
     {
         cuda::SegmentCursor restore_cur(plan.segments);
-        std::vector<dma::Copy> ops;
+        std::vector<core::Copy> ops;
         for (std::size_t off = 0; off < plan.total_bytes;) {
             const std::size_t take = std::min(k_bounce_bytes, plan.total_bytes - off);
             CUDA_CHECK(cudaMemcpyAsync(bounce.data(), pinned->data() + off, take,
@@ -1219,7 +1219,7 @@ void test_park_async_followed_by_overwrite_and_vmm_shrink(const GpuContext& ctx)
 
     std::vector<uint8_t> restored_blob(plan.total_bytes, 0);
     std::size_t pos = 0;
-    for (const dma::Segment& seg : plan.segments) {
+    for (const core::Segment& seg : plan.segments) {
         CUDA_CHECK(cudaMemcpy(restored_blob.data() + pos, seg.ptr, seg.bytes,
                               cudaMemcpyDeviceToHost));
         pos += seg.bytes;
@@ -1476,54 +1476,56 @@ void test_transition_faults_bind_experts_and_warm_reservoir(GpuContext& ctx) {
         }
 
         perf::state().reset();
-        models::GraphCache<int> cache;
+        nn::StepGraphCache<> cache;
+        const nn::StepKey k1{.bucket_rows = 1};
+        const nn::StepKey k2{.bucket_rows = 2};
         cache.bind_experts(false, ctx.stream.get());
         cache.prepare(0, [&] {
-            (void)models::capture_or_replay(cache, 2, ctx.stream.get(), [&] {
+            (void)nn::capture_or_replay(cache, k2, ctx.stream.get(), [&] {
                 CUDA_CHECK(cudaMemsetAsync(kv_heap.base(), 0x2A, 64, ctx.stream.get()));
             });
         });
         cache.bind_experts(true, ctx.stream.get());
-        SEPPIA_TEST_EQ(cache.entries.size(), 1u);
-        SEPPIA_TEST_CHECK(!cache.contains(2));
+        SEPPIA_TEST_EQ(cache.size(), 1u);
+        SEPPIA_TEST_CHECK(!cache.contains(k2));
         cache.prepare(0, [&] {
-            (void)models::capture_or_replay(cache, 1, ctx.stream.get(), [&] {
+            (void)nn::capture_or_replay(cache, k1, ctx.stream.get(), [&] {
                 CUDA_CHECK(cudaMemsetAsync(kv_heap.base(), 0x3B, 64, ctx.stream.get()));
             });
         });
-        SEPPIA_TEST_EQ(cache.entries.size(), 2u);
-        SEPPIA_TEST_CHECK(cache.contains(1));
-        SEPPIA_TEST_CHECK(!cache.contains(2));
+        SEPPIA_TEST_EQ(cache.size(), 2u);
+        SEPPIA_TEST_CHECK(cache.contains(k1));
+        SEPPIA_TEST_CHECK(!cache.contains(k2));
         SEPPIA_TEST_EQ(perf::state().live_graph_instantiations.load(std::memory_order_relaxed),
                        uint64_t{0});
 
         kv_heap.grow(2 * gran, gran);
         kv_heap.shrink(gran);
         cache.bind_experts(false, ctx.stream.get());
-        SEPPIA_TEST_EQ(cache.entries.size(), 2u);
-        SEPPIA_TEST_CHECK(!cache.contains(1));
-        SEPPIA_TEST_CHECK(cache.contains(2));
-        const auto replay_remapped = models::capture_or_replay(cache, 2, ctx.stream.get(), [] {
+        SEPPIA_TEST_EQ(cache.size(), 2u);
+        SEPPIA_TEST_CHECK(!cache.contains(k1));
+        SEPPIA_TEST_CHECK(cache.contains(k2));
+        const auto replay_remapped = nn::capture_or_replay(cache, k2, ctx.stream.get(), [] {
             throw std::logic_error("unexpected remapped recapture");
         });
-        SEPPIA_TEST_EQ(replay_remapped.status, models::GraphReplay::hit);
+        SEPPIA_TEST_EQ(replay_remapped.status, cuda::GraphReplay::hit);
         cache.bind_experts(true, ctx.stream.get());
-        const auto replay_direct = models::capture_or_replay(cache, 1, ctx.stream.get(), [] {
+        const auto replay_direct = nn::capture_or_replay(cache, k1, ctx.stream.get(), [] {
             throw std::logic_error("unexpected direct recapture");
         });
-        SEPPIA_TEST_EQ(replay_direct.status, models::GraphReplay::hit);
+        SEPPIA_TEST_EQ(replay_direct.status, cuda::GraphReplay::hit);
         SEPPIA_TEST_EQ(perf::state().live_graph_instantiations.load(std::memory_order_relaxed),
                        uint64_t{0});
 
         cache.bind_experts(false, ctx.stream.get(), true);
-        SEPPIA_TEST_EQ(cache.entries.size(), 1u);
-        SEPPIA_TEST_CHECK(cache.contains(2));
+        SEPPIA_TEST_EQ(cache.size(), 1u);
+        SEPPIA_TEST_CHECK(cache.contains(k2));
         cache.bind_experts(true, ctx.stream.get(), true);
-        SEPPIA_TEST_EQ(cache.entries.size(), 0u);
-        const auto replay_after_trim = models::capture_or_replay(cache, 1, ctx.stream.get(), [&] {
+        SEPPIA_TEST_EQ(cache.size(), 0u);
+        const auto replay_after_trim = nn::capture_or_replay(cache, k1, ctx.stream.get(), [&] {
             CUDA_CHECK(cudaMemsetAsync(kv_heap.base(), 0x4C, 64, ctx.stream.get()));
         });
-        SEPPIA_TEST_EQ(replay_after_trim.status, models::GraphReplay::captured);
+        SEPPIA_TEST_EQ(replay_after_trim.status, cuda::GraphReplay::captured);
         SEPPIA_TEST_EQ(perf::state().live_graph_instantiations.load(std::memory_order_relaxed),
                        uint64_t{1});
         cache.clear(ctx.stream.get());
@@ -1588,35 +1590,35 @@ void test_m2_moe_cache_bank_commit_slots_direct_recovery_and_rollback(const GpuC
             bool has_drafter() const noexcept override { return false; }
             bool has_width(int) const noexcept override { return false; }
             std::span<const int> verify_widths() const noexcept override { return {}; }
-            draft::SharedWeights shared_drafter_weights() const noexcept override { return {}; }
-            void bind_drafter(draft::Drafter*) override {}
-            models::BatchSpec batch_spec() const noexcept override { return {}; }
-            void init_batch_pool(const models::PoolConfig&) override {}
+            spec::SharedWeights shared_drafter_weights() const noexcept override { return {}; }
+            void bind_drafter(spec::Drafter*) override {}
+            nn::BatchSpec batch_spec() const noexcept override { return {}; }
+            void init_batch_pool(const mem::PoolConfig&) override {}
             void warm_batch_graphs(std::span<const int>, std::span<const int>,
                                    std::size_t) override {}
             void reset_state() override {}
             void reset_slot(int32_t) override {}
             void set_slot_modifiers(int32_t, const Sampling&,
                                     std::span<const int32_t>) override {}
-            void copy_slot(models::SlotRef, models::SlotRef) override {}
-            models::SlotSampleResult sample_slot_logits(int32_t, const models::SlotSampling&,
+            void copy_slot(nn::SlotRef, nn::SlotRef) override {}
+            nn::SlotSample sample_slot_logits(int32_t, const nn::SlotSampling&,
                                                         const uint32_t*, int) override {
                 return {};
             }
-            models::BatchResult step_batch(const models::BatchRequest&) override { return {}; }
+            nn::BatchOut step_batch(const nn::BatchRequest&) override { return {}; }
             void set_inputs(std::span<const int32_t>, int) override {}
             const float* run_step(int) override { return nullptr; }
             const float* run_step_eager(int) override { return nullptr; }
             void run_greedy_step1() override {}
             const float* decode_logits(int32_t, int) override { return nullptr; }
-            models::PrefillResult prefill(const models::PrefillRequest&,
-                                          draft::Drafter*) override {
+            models::PrefillOut prefill(const models::PrefillRequest&,
+                                          spec::Drafter*) override {
                 return {};
             }
-            models::SpecStats run_spec_decode(
-                const float*, int, int, const Sampling&, std::span<const int32_t>, draft::Drafter&,
-                const std::function<bool(std::span<const int32_t>)>&, CancelToken,
-                std::span<const int32_t>, models::SpecRoundSink*) override {
+            spec::Stats run_spec_decode(
+                const float*, int, int, const Sampling&, std::span<const int32_t>, spec::Drafter&,
+                FunctionRef<bool(std::span<const int32_t>)>, CancelToken,
+                std::span<const int32_t>, spec::RoundSink*) override {
                 return {};
             }
             void copy_logits_to_host(const float*, std::span<float>) const override {}

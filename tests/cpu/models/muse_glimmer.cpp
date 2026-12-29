@@ -334,14 +334,14 @@ void test_json_and_gguf_probe() {
 
     for (const kv::Format fmt :
          {kv::Format::seal4, kv::Format::seal42, kv::Format::seal3, kv::Format::seal2}) {
-        SEPPIA_TEST_EQ(mg::batch_branch_mode(0, fmt), models::BranchMode::checkpointed);
+        SEPPIA_TEST_EQ(mg::batch_branch_mode(0, fmt), nn::BranchMode::checkpointed);
         SEPPIA_TEST_CHECK(mg::batch_checkpoint_slots(false, 0, 0, fmt) > 0);
-        SEPPIA_TEST_EQ(mg::batch_branch_mode(39, fmt), models::BranchMode::checkpointed);
+        SEPPIA_TEST_EQ(mg::batch_branch_mode(39, fmt), nn::BranchMode::checkpointed);
     }
     for (const kv::Format fmt : {kv::Format::bf16, kv::Format::fp8, kv::Format::int8}) {
-        SEPPIA_TEST_EQ(mg::batch_branch_mode(0, fmt), models::BranchMode::any_page);
+        SEPPIA_TEST_EQ(mg::batch_branch_mode(0, fmt), nn::BranchMode::any_page);
         SEPPIA_TEST_EQ(mg::batch_checkpoint_slots(false, 0, 0, fmt), 0);
-        SEPPIA_TEST_EQ(mg::batch_branch_mode(39, fmt), models::BranchMode::checkpointed);
+        SEPPIA_TEST_EQ(mg::batch_branch_mode(39, fmt), nn::BranchMode::checkpointed);
         SEPPIA_TEST_CHECK(mg::batch_checkpoint_slots(false, 0, 39, fmt) > 0);
     }
 

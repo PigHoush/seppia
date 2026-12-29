@@ -2,6 +2,7 @@
 
 #include "seppia/gpu_facts.h"
 #include "seppia/types.h"
+#include "seppia/weights.h"
 
 #include <cstddef>
 #include <cstdint>

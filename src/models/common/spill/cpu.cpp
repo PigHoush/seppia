@@ -4,6 +4,7 @@
 #include "core/check.h"
 #include "core/convert.h"
 #include "core/math.h"
+#include "core/scope.h"
 
 #include <algorithm>
 #include <array>
@@ -2059,22 +2060,17 @@ struct alignas(64) ExpertPool::Impl {
             if (wake_line.stop.load(std::memory_order_acquire) && cur == seen_gen) return;
             seen_gen = cur;
 
-            struct ActiveGuard {
-                Impl* self;
-                uint64_t gen;
-                ~ActiveGuard() noexcept {
-                    if (self->done_line.remaining_workers.fetch_sub(1, std::memory_order_acq_rel) ==
-                        1) {
-                        self->done_line.done_generation.store(gen, std::memory_order_seq_cst);
-                        if (self->done_line.caller_sleeping.load(std::memory_order_seq_cst)) {
-                            {
-                                std::lock_guard lk(self->sleep_sync.mu);
-                            }
-                            self->sleep_sync.cv_done.notify_one();
+            const core::ScopeExit done_exit([this, cur]() noexcept {
+                if (done_line.remaining_workers.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                    done_line.done_generation.store(cur, std::memory_order_seq_cst);
+                    if (done_line.caller_sleeping.load(std::memory_order_seq_cst)) {
+                        {
+                            std::lock_guard lk(sleep_sync.mu);
                         }
+                        sleep_sync.cv_done.notify_one();
                     }
                 }
-            } guard{this, cur};
+            });
 
             try {
                 execute_epoch(worker_idx);

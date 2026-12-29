@@ -5,7 +5,7 @@
 #include "core/check.h"
 #include "core/os.h"
 #include "core/parse.h"
-#include "seppia/draft.h"
+#include "seppia/spec.h"
 #include "seppia/kv.h"
 
 #include <algorithm>
@@ -49,12 +49,12 @@ std::string drafter_label(const LiveStats& stats, bool is_tty) {
         return parse::normalize_display_glyphs(stats.drafter_label, is_tty);
     }
     switch (stats.drafter) {
-        case draft::Kind::dspark:  return "DSpark drafter";
-        case draft::Kind::dflash2: return "DFlash2 drafter";
-        case draft::Kind::mtp:     return "MTP drafter";
-        case draft::Kind::suffix:  return "Suffix drafter";
-        case draft::Kind::hybrid:  return "DSpark + Suffix drafter";
-        case draft::Kind::none:    return stats.drafter_is_auto ? "off" : "off (user)";
+        case spec::Kind::dspark:  return "DSpark drafter";
+        case spec::Kind::dflash2: return "DFlash2 drafter";
+        case spec::Kind::mtp:     return "MTP drafter";
+        case spec::Kind::suffix:  return "Suffix drafter";
+        case spec::Kind::hybrid:  return "DSpark + Suffix drafter";
+        case spec::Kind::none:    return stats.drafter_is_auto ? "off" : "off (user)";
     }
     SEPPIA_UNREACHABLE();
 }

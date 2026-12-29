@@ -1,6 +1,7 @@
 #pragma once
 
 #include "seppia/gpu_facts.h"
+#include "seppia/sampling.h"
 #include "seppia/types.h"
 #include "seppia/weights.h"
 
@@ -16,7 +17,7 @@
 #include <utility>
 #include <vector>
 
-namespace seppia::draft {
+namespace seppia::spec {
 
 inline constexpr int k_max_tree_nodes = 64;
 inline constexpr int k_max_tree_probes = 4;
@@ -392,15 +393,26 @@ class Drafter {
     virtual std::size_t workspace_bytes() const noexcept { return 0; }
 };
 
+struct Footprint {
+    std::size_t bytes = 0;
+    std::size_t headroom_bytes = 0;
+    std::size_t neural_slot_bytes = 0;
+    int max_neural_slots = 0;
+    int tap_count = 0;
+};
+static_assert(std::is_trivially_copyable_v<Footprint>);
+
+struct Stats {
+    int generated_tokens = 0;
+    int rounds = 0;
+    int draft_tokens = 0;
+    int accepted_tokens = 0;
+    FinishReason finish = FinishReason::stop;
+    bool drafter_synced = true;
+};
+
 constexpr std::string_view name_of(Kind kind) noexcept { return lookup_name(k_kind_names, kind); }
 constexpr std::optional<Kind> parse(std::string_view s) noexcept { return lookup_value(k_kind_names, s); }
 
-#if defined(SEPPIA_HAS_CUDA)
-std::unique_ptr<Drafter> make(Kind kind, const Settings& settings,
-                              const gpu::Facts& facts, bool use_cuda_graphs,
-                              const std::filesystem::path& model_path,
-                              const SharedWeights* shared_weights,
-                              int max_ctx_tokens, Stream stream);
-#endif
 
-}  // namespace seppia::draft
+}  // namespace seppia::spec

@@ -67,7 +67,7 @@ void test_host_pin_priority_tiered_and_untiered() {
         const mem::HostSnapshot host_tight = test_fixtures::make_host(64, 22);
 
         mem::PlanRequest req{};
-        req.ctx = gpu::CtxLimit{gpu::CtxMode::fixed, 65536};
+        req.ctx = mem::CtxLimit{mem::CtxMode::fixed, 65536};
         req.kv_format = kv::Format::fp8;
         req.kv_grow = true;
         req.ple_io = PleIoPreference::auto_pick;
@@ -102,7 +102,7 @@ void test_host_pin_priority_tiered_and_untiered() {
         const mem::HostSnapshot host_impossible_ple = test_fixtures::make_host(64, 14);
 
         mem::PlanRequest req{};
-        req.ctx = gpu::CtxLimit{gpu::CtxMode::fixed, 65536};
+        req.ctx = mem::CtxLimit{mem::CtxMode::fixed, 65536};
         req.kv_format = kv::Format::fp8;
         req.kv_grow = true;
         req.ple_io = PleIoPreference::auto_pick;
@@ -125,7 +125,7 @@ void test_wsl2_half_pin_cap_preserves_ple_ram() {
         wsl2.platform_pin_budget_bytes = 20 * k_gib;
 
         mem::PlanRequest req{};
-        req.ctx = gpu::CtxLimit{gpu::CtxMode::fixed, 65536};
+        req.ctx = mem::CtxLimit{mem::CtxMode::fixed, 65536};
         req.kv_format = kv::Format::fp8;
         req.kv_grow = true;
         req.ple_io = PleIoPreference::auto_pick;

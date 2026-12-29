@@ -9,7 +9,7 @@
 #include "models/common/elastic.h"
 #include "models/common/model.h"
 #include "models/common/spill_moe.h"
-#include "seppia/draft.h"
+#include "seppia/spec.h"
 
 #include <cuda_runtime.h>
 

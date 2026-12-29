@@ -80,8 +80,8 @@ std::size_t Model::measure_prefill_scratch_bytes(int target) const {
         const int probe_pos0 =
             kv::is_sealed(kv_.format) ? std::max(0, std::min(kv_.max_ctx, 16384) - p) : 0;
         for (bool sp : {false, true}) {
-            const models::StepKey key = make_step_key(
-                0, 1, k_head_prefill_last, static_cast<uint8_t>(models::StepKind::linear_decode),
+            const nn::StepKey key = make_step_key(
+                0, 1, k_head_prefill_last, static_cast<uint8_t>(nn::StepKind::linear_decode),
                 sp ? static_cast<uint8_t>(k_step_sparse_dsa) : uint8_t{0});
             nn::Ctx m = nn::Ctx::measure();
             const_cast<Model*>(this)->emit_step_body(
@@ -117,8 +117,8 @@ void Model::ensure_prefill_scratch(int chunk_tokens) {
     state_->prefill_scratch_hwm = target;
 }
 
-PrefillResult Model::prefill(const PrefillRequest& req, draft::Drafter* drafter) {
-    PrefillResult out{};
+PrefillOut Model::prefill(const PrefillRequest& req, spec::Drafter* drafter) {
+    PrefillOut out{};
     const int n_tok = static_cast<int>(req.tokens.size());
     if (n_tok <= 0) return out;
 
@@ -405,7 +405,7 @@ PrefillResult Model::prefill(const PrefillRequest& req, draft::Drafter* drafter)
     };
 
     const bool can_multi_chunk_spilled =
-        weights_->moe_host_layers > 0 && n_tok > chunk_cap && !layer_dump_cb_ &&
+        weights_->moe_host_layers > 0 && n_tok > chunk_cap &&
         (weights_->spill_moe == nullptr || spill_guard.is_staged());
     if (can_multi_chunk_spilled) {
         const int dim = model_.hidden;
@@ -601,9 +601,9 @@ PrefillResult Model::prefill(const PrefillRequest& req, draft::Drafter* drafter)
                                                   : uint8_t{0}) |
             (edit_plan_.is_active() ? static_cast<uint8_t>(k_step_has_edit) : uint8_t{0}) |
             (capture_dflash_taps ? static_cast<uint8_t>(k_step_record_taps) : uint8_t{0});
-        const models::StepKey key =
+        const nn::StepKey key =
             make_step_key(0, 1, (is_last && req.wants_logits) ? k_head_prefill_last : k_head_none,
-                          static_cast<uint8_t>(models::StepKind::linear_decode), flags);
+                          static_cast<uint8_t>(nn::StepKind::linear_decode), flags);
 
         nn::Ctx pc = nn::Ctx::over(state_->prefill_scratch.data(),
                                    state_->prefill_scratch.capacity_bytes(), s, {},
@@ -611,7 +611,7 @@ PrefillResult Model::prefill(const PrefillRequest& req, draft::Drafter* drafter)
         const bool spill_decode_chunk =
             weights_->spill_moe != nullptr && !spill_guard.is_staged();
         {
-            spill::Window spill_win(spill_decode_chunk ? weights_->spill_moe.get() : nullptr, s);
+            models::SpillWindow spill_win(spill_decode_chunk ? weights_->spill_moe.get() : nullptr, s);
             emit_step_body(pc, key, cur, pos0, nullptr, chunk_tok_dev, emb_override, nullptr, 1,
                            true, false, block_table, max_pages,
                            (is_last && req.wants_logits) ? slot_logits_dst : nullptr,

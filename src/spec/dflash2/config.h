@@ -3,8 +3,7 @@
 #include "core/check.h"
 #include "kernels/common/tree_spec.h"
 #include "kernels/head/topk_lm_head.h"
-#include "models/common/registry.h"
-#include "seppia/draft.h"
+#include "seppia/spec.h"
 #include "seppia/gpu_facts.h"
 #include "seppia/model_config.h"
 #include "seppia/types.h"
@@ -333,7 +332,7 @@ struct Config {
     void validate() const;
 };
 
-inline void validate_shared_weights(const Config& cfg, const draft::SharedWeights& shared) {
+inline void validate_shared_weights(const Config& cfg, const spec::SharedWeights& shared) {
     SEPPIA_CHECK(shared.embed.data != nullptr && shared.unembed.data != nullptr,
                  "dflash2: missing shared target weights");
     SEPPIA_CHECK(shared.embed.cols == cfg.hidden_size && shared.unembed.cols == cfg.hidden_size,
@@ -434,9 +433,9 @@ struct PlacementInput {
     }
 };
 
-using MeasurePlacementsFn = std::vector<draft::Placement> (*)(const PlacementInput&);
-std::vector<draft::Placement> measure_placements(const PlacementInput& in);
-draft::Placement resize_placement(const Config& cfg, draft::Placement choice, int max_ctx_tokens);
+using MeasurePlacementsFn = std::vector<spec::Placement> (*)(const PlacementInput&);
+std::vector<spec::Placement> measure_placements(const PlacementInput& in);
+spec::Placement resize_placement(const Config& cfg, spec::Placement choice, int max_ctx_tokens);
 
 using ArchMatcherFn = bool (*)(std::string_view lower_arch) noexcept;
 
@@ -455,7 +454,7 @@ bool is_dflash2_checkpoint(const std::filesystem::path& path);
 std::optional<std::filesystem::path> discover_checkpoint(
     const std::filesystem::path& model_path, const ModelConfig* model_cfg = nullptr,
     ArchMatcherFn arch_matcher = nullptr);
-bool wants_hybrid_dflash2(draft::Kind kind, const draft::Settings& settings,
+bool wants_hybrid_dflash2(spec::Kind kind, const spec::Settings& settings,
                           const std::filesystem::path& model_path);
 
 inline constexpr int k_suffix_hint_min_match_len = 6;
@@ -481,7 +480,7 @@ TreeSuffixPlan plan_tree_suffix(const SuffixIndex& suffix, int tree_wide_win, in
                                 std::span<int32_t> out_tokens, int32_t placeholder_id = 0,
                                 int vocab_size = 0) noexcept;
 
-std::optional<models::DraftFootprint> probe_draft_footprint(
+std::optional<spec::Footprint> probe_draft_footprint(
     const std::filesystem::path& drafter_path, weights::QuantFormat weight_fmt,
     bool use_strips_shortlist, int vocab_override, int target_vocab, int ctx_tokens);
 

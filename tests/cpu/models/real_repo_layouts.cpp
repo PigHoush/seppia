@@ -1,4 +1,4 @@
-#include "cli/plan_run.h"
+#include "cli/plan_format.h"
 #include "weights/io/checkpoint.h"
 #include "weights/io/safetensors.h"
 #include "gguf_writer.h"
@@ -87,8 +87,8 @@ void write_mmproj_gguf(const fs::path& path, uint32_t out_hidden) {
     w.write_to(path);
 }
 
-cli::PlanHardware make_dummy_hw() {
-    return cli::PlanHardware{{test_fixtures::make_gpu_by_vram(24)}, test_fixtures::make_host(),
+engine::PlanHardware make_dummy_hw() {
+    return engine::PlanHardware{{test_fixtures::make_gpu_by_vram(24)}, test_fixtures::make_host(),
                              true};
 }
 
@@ -290,8 +290,7 @@ void test_unsupported_archs_and_sentencepiece_errors() {
         opts.model_path = p;
         std::ostringstream out;
         std::ostringstream err;
-        const int rc = cli::run_plan_options(
-            opts, true, [](const Options&) { return make_dummy_hw(); }, out, err);
+        const int rc = cli::run_plan_options(opts, true, make_dummy_hw(), out, err);
         SEPPIA_TEST_CHECK(rc != 0);
         SEPPIA_TEST_CHECK(!err.str().empty());
     }

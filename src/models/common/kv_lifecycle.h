@@ -9,9 +9,9 @@
 #include "models/common/elastic.h"
 #include "models/common/kv_resident.h"
 #include "models/common/model.h"
-#include "models/common/sampler.h"
+#include "nn/sampler.h"
 #include "models/common/spill_moe.h"
-#include "seppia/draft.h"
+#include "seppia/spec.h"
 #include "seppia/kv.h"
 #include "seppia/types.h"
 
@@ -23,7 +23,7 @@
 #include <utility>
 #include <vector>
 
-namespace seppia::draft {
+namespace seppia::spec {
 class Drafter;
 }
 
@@ -33,7 +33,7 @@ struct ElasticKvArgs {
     MoeCache* moe_cache = nullptr;
     SpillMoe* spill_moe = nullptr;
     Model* model = nullptr;
-    draft::Drafter* drafter = nullptr;
+    spec::Drafter* drafter = nullptr;
     Stream stream = nullptr;
     std::span<const Stream> aux_sync_streams{};
     std::size_t vram_floor_bytes = 0;
@@ -128,7 +128,7 @@ struct KvSlots {
     void record_page(int slot_id, int logical_page, int phys_page);
     void clear_slot(std::int32_t slot_id) noexcept;
     void copy_slot_meta(int dst_slot, int src_slot) noexcept;
-    int resolve_phys_slot(SlotRef ref) const;
+    int resolve_phys_slot(nn::SlotRef ref) const;
     void drain_uploads() noexcept;
 
   private:
@@ -144,21 +144,21 @@ struct KvSlots {
 
 bool wake_heap_from_ram(cuda::Heap& weight_heap, Stream stream);
 
-SlotSampleResult sample_slot_logits(Sampler& sampler, std::int32_t slot_id, int max_slots,
-                                    const float* batch_logits_dev, int batch_logits_rows,
-                                    const float* fallback_logits_dev, int vocab_size,
-                                    const SlotSampling& sampling,
-                                    const std::uint32_t* bitmask_host, int bitmask_stride_words,
-                                    Stream stream);
+nn::SlotSample sample_slot_logits(nn::SlotSampler& sampler, std::int32_t slot_id, int max_slots,
+                                  const float* batch_logits_dev, int batch_logits_rows,
+                                  const float* fallback_logits_dev, int vocab_size,
+                                  const nn::SlotSampling& sampling,
+                                  const std::uint32_t* bitmask_host, int bitmask_stride_words,
+                                  Stream stream);
 
-SlotSampleResult sample_logits_row(Sampler& sampler, std::int32_t slot_id, int max_slots,
-                                   const float* logits_dev, const float* fallback_logits_dev,
-                                   std::int64_t logits_stride_elems, int vocab_size, int row_idx,
-                                   const SlotSampling& sampling,
-                                   const std::uint32_t* bitmask_host, int bitmask_stride_words,
-                                   Stream stream);
+nn::SlotSample sample_logits_row(nn::SlotSampler& sampler, std::int32_t slot_id, int max_slots,
+                                 const float* logits_dev, const float* fallback_logits_dev,
+                                 std::int64_t logits_stride_elems, int vocab_size, int row_idx,
+                                 const nn::SlotSampling& sampling,
+                                 const std::uint32_t* bitmask_host, int bitmask_stride_words,
+                                 Stream stream);
 
-void set_slot_modifiers(Sampler& sampler, std::int32_t slot_id, const Sampling& sampling,
+void set_slot_modifiers(nn::SlotSampler& sampler, std::int32_t slot_id, const Sampling& sampling,
                         std::span<const std::int32_t> history_tokens, Stream stream);
 
 void copy_logits_to_host(const float* logits_dev, std::span<float> out_host, int min_vocab_size,

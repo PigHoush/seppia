@@ -1,5 +1,10 @@
 #include "cli/plan_format.h"
 
+#include "cli/args.h"
+#include "models/common/registry.h"
+
+#include <exception>
+
 #include "core/os.h"
 #include "core/parse.h"
 
@@ -60,7 +65,7 @@ std::string format_plan(const mem::MemoryPlan& plan, bool as_json) {
         json["is_feasible"] = plan.is_feasible;
         json["layout_v1"] = layout_record(plan, "preview", 0);
         if (plan.drafter_placement) {
-            const draft::Placement& draft = *plan.drafter_placement;
+            const spec::Placement& draft = *plan.drafter_placement;
             json["drafter_placement"] = {{"format", weights::name_of(draft.format)},
                                          {"codebook_format", weights::name_of(draft.codebook_format)},
                                          {"host_codebooks", draft.host_codebooks},
@@ -115,7 +120,7 @@ std::string format_plan(const mem::MemoryPlan& plan, bool as_json) {
 
         if (plan.spec_plan) {
             const SpecPlanSummary& spec = *plan.spec_plan;
-            json["spec"] = {{"kind", std::string(draft::name_of(spec.kind))},
+            json["spec"] = {{"kind", std::string(spec::name_of(spec.kind))},
                             {"is_auto", spec.is_auto},
                             {"max_verify_nodes", spec.max_verify_nodes},
                             {"initial_mtp_depth", spec.initial_mtp_depth},
@@ -201,10 +206,10 @@ std::string format_plan(const mem::MemoryPlan& plan, bool as_json) {
         out += "  spec: ";
         if (!spec.label.empty()) {
             out += parse::normalize_display_glyphs(spec.label, false);
-        } else if (spec.kind == draft::Kind::none) {
+        } else if (spec.kind == spec::Kind::none) {
             out += spec.is_auto ? "off" : "off (user)";
         } else {
-            out += std::string(draft::name_of(spec.kind));
+            out += std::string(spec::name_of(spec.kind));
         }
         out += "\n";
     }
@@ -241,6 +246,68 @@ std::string format_plan(const mem::MemoryPlan& plan, bool as_json) {
         out += "\n";
     }
     return out;
+}
+
+int run_plan_options(const Options& options, bool as_json, const engine::PlanHardware& hw,
+                     std::ostream& out, std::ostream& err) {
+    try {
+        engine::validate_options(options);
+        if (options.model_path.empty()) {
+            err << "seppia plan: error: MODEL path is required\n";
+            return 2;
+        }
+        if (hw.devices.empty()) {
+            err << "seppia plan: error: no GPU devices detected\n";
+            return 2;
+        }
+        models::DetectedModel detected = models::detect_model(options.model_path);
+        if (!models::has_runtime(detected.family)) {
+            const std::string label = detected.arch_name.empty()
+                                          ? std::string(models::name_of(detected.family))
+                                          : detected.arch_name;
+            err << "seppia plan: error: unsupported model architecture '" << label << "'\n";
+            return 2;
+        }
+        const engine::PlannedMemory selection =
+            engine::plan_model_memory(options, std::move(detected), hw);
+        if (selection.drafter_measurement_deferred) {
+            err << "seppia plan: DFlash2 placement deferred until runtime measurement\n";
+        }
+        const mem::MemoryPlan& plan = selection.plan;
+        out << format_plan(plan, as_json) << "\n";
+        if (!plan.is_feasible) {
+            if (!as_json) err << "seppia plan: infeasible: " << plan.reject_reason << "\n";
+            return 2;
+        }
+        return 0;
+    } catch (const std::exception& e) {
+        err << "seppia plan: error: " << e.what() << "\n";
+        return 2;
+    }
+}
+
+int run_plan(int argc, char** argv, const engine::PlanHardware& hw, std::ostream& out,  // dead-wiring-ok: test-hook
+             std::ostream& err) {
+    PlanFlags flags;
+    ArgParser ap("seppia plan",
+                 "Dry-run GPU/RAM/NVMe memory planner (reads checkpoint headers only).");
+    add_flags(ap, flags);
+    try {
+        ap.parse_or_throw(argc, argv);
+    } catch (const HelpRequested& h) {
+        out << ap.help(h.all);
+        return 0;
+    } catch (const ArgError& e) {
+        err << ap.usage() << "seppia plan: error: " << e.what() << "\n";
+        return 2;
+    }
+    try {
+        const Options opt = build_engine_options(ap, flags.engine);
+        return run_plan_options(opt, flags.as_json, hw, out, err);
+    } catch (const std::exception& e) {
+        err << "seppia plan: error: " << e.what() << "\n";
+        return 2;
+    }
 }
 
 }  // namespace seppia::cli

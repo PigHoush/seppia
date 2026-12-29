@@ -587,11 +587,11 @@ constexpr PageCost expected_kv(ArchFamily family, kv::Format format) {
 
 mem::PlanRequest fixed_request(kv::Format format) {
     mem::PlanRequest req{};
-    req.ctx = {gpu::CtxMode::fixed, 2049};
+    req.ctx = {mem::CtxMode::fixed, 2049};
     req.kv_format = format;
     req.is_kv_format_explicit = true;
     req.kv_grow = false;
-    req.dense_repack = gpu::DenseRepackMode::native;
+    req.dense_repack = mem::DenseRepackMode::native;
     req.is_embed_host = false;
     req.ple_io = PleIoPreference::ram;
     req.kv_host_mode = tier::HostMode::disabled;
@@ -712,7 +712,7 @@ void check_budgets(const mem::ModelFootprint& fp, const mem::DeviceSnapshot& dev
         SEPPIA_TEST_CHECK(!refused.is_feasible && refused.reject_reason.find("VRAM") != std::string::npos);
         ++counts.no_vram;
         auto fit = req;
-        fit.ctx.mode = gpu::CtxMode::auto_fit;
+        fit.ctx.mode = mem::CtxMode::auto_fit;
         fit.vram_reserve_bytes = 0;
         fit.moe_host_bytes = 0;
         const auto& alloc = plan.cards.front();
@@ -781,10 +781,10 @@ void test_encoded_checkpoint_matrix() {
                 in.model_path = path;
                 in.config = detected.config;
                 in.facts = dev.facts;
-                in.profile = gpu::pick(dev.facts, gpu::Preset::auto_pick, {}, detected.config);
+                in.profile = mem::pick(dev.facts, mem::Preset::auto_pick, {}, detected.config);
                 in.use_pruned_unembed = false;
                 in.has_drafter = true;
-                in.profile.drafter = draft::Kind::suffix;
+                in.profile.drafter = spec::Kind::suffix;
                 auto& precision = in.profile.precision;
                 precision.dense =
                     weights::storage_to_quant_format(row.storage).value_or(weights::QuantFormat::bf16);
@@ -874,7 +874,7 @@ void test_moe_placement_edges() {
         in.model_path = path;
         in.config = detected.config;
         in.facts = dev.facts;
-        in.profile = gpu::pick(dev.facts, gpu::Preset::auto_pick, {}, detected.config);
+        in.profile = mem::pick(dev.facts, mem::Preset::auto_pick, {}, detected.config);
         in.profile.precision.kv = kv::Format::bf16;
         in.profile.precision.dense = weights::QuantFormat::mxfp4;
         in.profile.precision.w13_expert = weights::QuantFormat::mxfp4;
@@ -1044,7 +1044,7 @@ void check_safetensors_formats(const FamilyFixtureSpec& spec, const DetectedMode
     std::size_t profiles = 0;
     for (const auto& dev : matrix_devices()) {
         in.facts = dev.facts;
-        in.profile = gpu::pick(dev.facts, gpu::Preset::auto_pick, {}, detected.config);
+        in.profile = mem::pick(dev.facts, mem::Preset::auto_pick, {}, detected.config);
         std::size_t expert_formats = 0;
         for (const auto& [name, fmt] : weights::k_quant_format_names) {
         if (!weights::has_cap(fmt, weights::QuantCap::dense)) continue;
@@ -1185,7 +1185,7 @@ void test_all_families_safetensors_and_gguf_conservation() {
 
         FootprintProbeInput in_st_draft = in_st;
         in_st_draft.has_drafter = true;
-        in_st_draft.profile.drafter = draft::Kind::mtp;
+        in_st_draft.profile.drafter = spec::Kind::mtp;
         const mem::ModelFootprint fp_st_draft = probe_footprint(det_st, in_st_draft);
         SEPPIA_TEST_EQ(fp_st_draft.drafter.storage.minimum_bytes, expected_aligned(drafter_b.size()));
 
@@ -1234,7 +1234,7 @@ void test_tied_and_scale_storage() {
     in.config.num_layers = 1;
     in.config.vocab_size = 71;
     in.has_drafter = true;
-    in.profile.drafter = draft::Kind::suffix;
+    in.profile.drafter = spec::Kind::suffix;
     in.profile.precision.dense = weights::QuantFormat::bf16;
     const auto codes = std::vector<std::byte>(71u * 128u);
     const auto scales = std::vector<std::byte>(71u * 16u);
@@ -1418,7 +1418,7 @@ void test_host_table_layout() {
 }
 
 void test_qwen_gguf_grouping() {
-    using Mode = gpu::DenseRepackMode;
+    using Mode = mem::DenseRepackMode;
     using Projection = weights::QuantizedProjection;
     constexpr EncodedRow q8{8, Storage::q8_0, 272, 544};
     constexpr EncodedRow q4{2, Storage::q4_0, 144, 288};
@@ -1549,7 +1549,7 @@ void test_dense_boundaries() {
     fs::create_directories(in.model_path.parent_path());
     in.profile.precision.dense = F::mxfp8;
     in.has_drafter = true;
-    in.profile.drafter = draft::Kind::suffix;
+    in.profile.drafter = spec::Kind::suffix;
     in.facts = test_fixtures::make_device(0, 24, 24064, 8, 6, 82, 936).facts;
     const auto data = make_bf16_bytes(64u * 256u);
     for (const auto family : {ArchFamily::qwen35, ArchFamily::qwen4}) {
@@ -1659,7 +1659,7 @@ void test_pruned_layout() {
     in.model_path = tmp.child("checkpoint/head.gguf");
     fs::create_directories(in.model_path.parent_path());
     in.has_drafter = true;
-    in.profile.drafter = draft::Kind::suffix;
+    in.profile.drafter = spec::Kind::suffix;
     in.config.vocab_size = 63;
     const auto width = static_cast<std::size_t>(in.config.hidden);
     const auto dev = test_fixtures::make_device(0, 24, 24064, 8, 6, 82, 936);
@@ -1713,7 +1713,7 @@ void test_tied_word_tables() {
     const auto host = test_fixtures::make_host();
     FootprintProbeInput in{};
     in.has_drafter = true;
-    in.profile.drafter = draft::Kind::suffix;
+    in.profile.drafter = spec::Kind::suffix;
     in.profile.precision.dense = F::fp8;
     in.profile.precision.kv = kv::Format::seal3;
     in.facts = dev.facts;
@@ -1818,7 +1818,7 @@ void test_fp8_storage() {
     in.model_path = tmp.child("checkpoint/scaled.safetensors");
     fs::create_directories(in.model_path.parent_path());
     in.has_drafter = true;
-    in.profile.drafter = draft::Kind::suffix;
+    in.profile.drafter = spec::Kind::suffix;
     in.use_pruned_unembed = true;
     const auto cards = matrix_devices();
     const std::vector<std::byte> data(1152u * 1024u);
@@ -1949,7 +1949,7 @@ void test_nvfp4_storage() {
     in.model_path = tmp.child("checkpoint/packed.safetensors");
     fs::create_directories(in.model_path.parent_path());
     in.has_drafter = true;
-    in.profile.drafter = draft::Kind::suffix;
+    in.profile.drafter = spec::Kind::suffix;
     in.use_pruned_unembed = true;
     in.profile.precision.dense = F::mxfp8;
     const auto cards = matrix_devices();
@@ -2024,7 +2024,7 @@ void test_exl3_head() {
     in.config.hidden = 128;
     in.config.vocab_size = 256;
     in.has_drafter = true;
-    in.profile.drafter = draft::Kind::suffix;
+    in.profile.drafter = spec::Kind::suffix;
     const auto suh = make_bf16_bytes(128);
     const auto svh = make_bf16_bytes(256);
     const std::array<uint32_t, 1> marker{weights::k_exl3_mcg_mult};
@@ -2074,7 +2074,7 @@ void test_overlaid_weight_stream() {
     in.use_pruned_unembed = false;
     in.profile.precision.dense = weights::QuantFormat::bf16;
     in.has_drafter = true;
-    in.profile.drafter = draft::Kind::mtp;
+    in.profile.drafter = spec::Kind::mtp;
 
     const auto one = make_bf16_bytes(1);
     const auto two = make_bf16_bytes(129);

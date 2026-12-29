@@ -157,8 +157,8 @@ SpillStats Model::spill_stats() const noexcept {
                                          cfg_.memory_plan);
 }
 
-draft::SharedWeights Model::shared_drafter_weights() const noexcept {
-    draft::SharedWeights sw{};
+spec::SharedWeights Model::shared_drafter_weights() const noexcept {
+    spec::SharedWeights sw{};
     if (weights_ != nullptr) {
         sw.embed = weights_->embed;
         sw.embed_norm_dev = nullptr;
@@ -172,14 +172,14 @@ draft::SharedWeights Model::shared_drafter_weights() const noexcept {
     return sw;
 }
 
-std::unique_ptr<draft::Drafter> Model::make_native_drafter(draft::Kind kind,
-                                                           const draft::Settings& settings,
+std::unique_ptr<spec::Drafter> Model::make_native_drafter(spec::Kind kind,
+                                                           const spec::Settings& settings,
                                                            int max_ctx_tokens) {
     if (!has_native_mtp()) return nullptr;
     return make_mtp_drafter(*this, kind, settings, max_ctx_tokens);
 }
 
-void Model::bind_drafter(draft::Drafter* drafter) {
+void Model::bind_drafter(spec::Drafter* drafter) {
     flush_pending_gdn_if_needed(stream_.get());
     drafter_ = drafter;
     clear_all_graphs();
@@ -229,12 +229,12 @@ uint8_t Model::current_step_flags(bool paged, bool draft_ctx_proj) const noexcep
     return f;
 }
 
-models::StepKey Model::make_step_key(uint16_t bucket_rows, uint16_t bucket_slots,
-                                     models::StepHeadKind head_kind, models::StepKind step_kind,
+nn::StepKey Model::make_step_key(uint16_t bucket_rows, uint16_t bucket_slots,
+                                     nn::StepHeadKind head_kind, nn::StepKind step_kind,
                                      uint8_t flags) const noexcept {
     const uint64_t fam_bits =
         (num_taps_ > 0 ? uint64_t{1} : uint64_t{0}) | (wants_final_h_ ? uint64_t{2} : uint64_t{0});
-    return models::StepKey{
+    return nn::StepKey{
         .bucket_rows = bucket_rows,
         .bucket_slots = bucket_slots,
         .head_kind = static_cast<uint8_t>(head_kind),
@@ -259,7 +259,7 @@ void Model::ensure_pool_initialized() {
     if (batch_pool_initialized_) return;
     const int pt = kernels::attn::k_kv_page_tokens;
     const int pages = math::ceil_div(std::max(16, cfg_.max_ctx_tokens), pt);
-    PoolConfig pool{};
+    mem::PoolConfig pool{};
     pool.max_slots = 1;
     pool.reserved_kv_pages = pages;
     pool.initial_kv_pages = pages;
@@ -295,9 +295,9 @@ void Model::stage_embed_if_host(std::span<const int32_t> tokens, Stream stream) 
     }
 }
 
-models::GraphCaptureResult Model::run_step_graph(const models::StepKey& key, bool allow_graph,
+cuda::GraphOutcome Model::run_step_graph(const nn::StepKey& key, bool allow_graph,
                                                  const BatchStepSlots* bs,
-                                                 const BatchRequest* sample_req) {
+                                                 const nn::BatchRequest* sample_req) {
     if (l2_persist_.window_bytes() > 0) {
         const int active_slots = (bs != nullptr && bs->bucket_slots > 1) ? bs->bucket_slots : 1;
         const std::size_t per_slot_gdn_bytes =
@@ -311,18 +311,18 @@ models::GraphCaptureResult Model::run_step_graph(const models::StepKey& key, boo
         set_l2_window_suspended(suspend_l2);
     }
     Stream stream = stream_.get();
-    const auto mode = static_cast<models::StepKind>(key.step_kind);
+    const auto mode = static_cast<nn::StepKind>(key.step_kind);
     const bool is_spec_metric =
-        (mode == models::StepKind::solo_verify_only || mode == models::StepKind::solo_drafter_mega ||
-         (mode == models::StepKind::batch_verify && sample_req != nullptr &&
+        (mode == nn::StepKind::solo_verify_only || mode == nn::StepKind::solo_drafter_mega ||
+         (mode == nn::StepKind::batch_verify && sample_req != nullptr &&
           sample_req->is_spec_verify()));
     const models::StepRunConfig run_cfg{
         .stream = stream,
         .allow_graph = allow_graph,
         .graphs_enabled = graphs_enabled_,
         .is_spec_metric = is_spec_metric,
-        .is_mega_graph = (mode == models::StepKind::solo_drafter_mega),
-        .is_batch_tree = (mode == models::StepKind::batch_verify &&
+        .is_mega_graph = (mode == nn::StepKind::solo_drafter_mega),
+        .is_batch_tree = (mode == nn::StepKind::batch_verify &&
                           has_step_flag(key, k_step_flag_batch_tree)),
         .q8_workspace = q8_workspace_.data(),
         .q8_workspace_bytes = q8_workspace_.bytes(),
@@ -366,14 +366,14 @@ const float* Model::run_step(int m) {
     in.cur_gdn_bank = pending_gdn_.cur_bank() & 1;
     in.active_rows = m;
     in.active_slots = 1;
-    for (int i = 0; i < k_max_active_slots; ++i) in.draft_src_idx[i] = -1;
+    for (int i = 0; i < nn::k_max_active_slots; ++i) in.draft_src_idx[i] = -1;
     *step_io_.in_host() = in;
     stage_embed_if_host(
         std::span<const int32_t>(last_input_tokens_.data(), static_cast<std::size_t>(m)), stream);
 
-    const models::StepKey key = make_step_key(
-        static_cast<uint16_t>(m), 1u, models::StepHeadKind::dense_logits,
-        models::StepKind::linear_decode, current_step_flags(true));
+    const nn::StepKey key = make_step_key(
+        static_cast<uint16_t>(m), 1u, nn::StepHeadKind::dense_logits,
+        nn::StepKind::linear_decode, current_step_flags(true));
     (void)run_step_graph(key, true, nullptr, nullptr);
     return dev_batch_logits_;
 }
@@ -397,16 +397,16 @@ void Model::run_greedy_step1() {
     in.cur_gdn_bank = pending_gdn_.cur_bank() & 1;
     in.active_rows = 1;
     in.active_slots = 1;
-    for (int i = 0; i < k_max_active_slots; ++i) in.draft_src_idx[i] = -1;
+    for (int i = 0; i < nn::k_max_active_slots; ++i) in.draft_src_idx[i] = -1;
     *step_io_.in_host() = in;
     stage_embed_if_host(std::span<const int32_t>(last_input_tokens_.data(), 1), stream);
 
     const bool fast_greedy =
         pruned_head_.ready || kernels::dense::supports_s8tc_q6k_topk(weights_->lm_head, 1, 1);
-    const models::StepKey key = make_step_key(
+    const nn::StepKey key = make_step_key(
         1u, 1u,
-        fast_greedy ? models::StepHeadKind::pruned_argmax : models::StepHeadKind::dense_logits,
-        models::StepKind::linear_decode, current_step_flags(true));
+        fast_greedy ? nn::StepHeadKind::pruned_argmax : nn::StepHeadKind::dense_logits,
+        nn::StepKind::linear_decode, current_step_flags(true));
     (void)run_step_graph(key, true, nullptr, nullptr);
 }
 
@@ -416,7 +416,7 @@ const float* Model::decode_logits(int32_t token, int position) {
     return run_step(1);
 }
 
-PrefillResult Model::prefill(const PrefillRequest& req, draft::Drafter* drafter) {
+PrefillOut Model::prefill(const PrefillRequest& req, spec::Drafter* drafter) {
     ensure_pool_initialized();
     Stream stream = stream_.get();
     flush_pending_gdn_if_needed(stream);
@@ -505,7 +505,7 @@ PrefillResult Model::prefill(const PrefillRequest& req, draft::Drafter* drafter)
                     mrope_thw[off + 2] = p + j % nx;
                 }
                 if (c_pos + n_im > req.start_pos && c_pos < full_len) {
-                    if (req.cancel.is_requested()) return PrefillResult{nullptr, 0, true};
+                    if (req.cancel.is_requested()) return PrefillOut{nullptr, 0, true};
                     encoded_imgs.push_back(vision::EncodedImage{
                         .embeddings = vision_->encode(im.rgb->data(), im.height_px, im.width_px,
                                                       {q8_workspace_.data(), q8_workspace_.bytes()}),
@@ -532,7 +532,7 @@ PrefillResult Model::prefill(const PrefillRequest& req, draft::Drafter* drafter)
         spec::sanitize_tokens(req.tokens, sanitized, img_pad_id);
     }
 
-    draft::Drafter* const active_drafter = drafter;
+    spec::Drafter* const active_drafter = drafter;
     const int chunk_cap = prefill_chunk_cap();
     SpillMoe::PrefillScope spill_guard;
     struct SpillPrefillBind {
@@ -578,7 +578,7 @@ PrefillResult Model::prefill(const PrefillRequest& req, draft::Drafter* drafter)
     log::progress("prefill", "done=0 total=" + std::to_string(total));
 
     while (done < total) {
-        if (req.cancel.is_requested()) return PrefillResult{nullptr, done, true};
+        if (req.cancel.is_requested()) return PrefillOut{nullptr, done, true};
         const int n = std::min(eff_chunk_cap, total - done);
         const int pos0 = req.start_pos + done;
         const std::span<const int32_t> chunk_toks =
@@ -639,7 +639,7 @@ PrefillResult Model::prefill(const PrefillRequest& req, draft::Drafter* drafter)
         const bool spill_decode_chunk =
             weights_->spill_moe != nullptr && !spill_guard.is_staged();
         {
-            spill::Window spill_win(spill_decode_chunk ? weights_->spill_moe.get() : nullptr,
+            models::SpillWindow spill_win(spill_decode_chunk ? weights_->spill_moe.get() : nullptr,
                                     stream);
             run_prefill_chunk(chunk_toks, std::span<const PrefillSlotSlice>(&slice, 1), vis_emb_dev,
                               vis_rows, mrope_dev, is_last && req.wants_logits, req.record_taps,
@@ -660,7 +660,7 @@ PrefillResult Model::prefill(const PrefillRequest& req, draft::Drafter* drafter)
     const float* last_logits =
         req.wants_logits ? (dev_batch_logits_ + static_cast<std::size_t>(slot_id) * model_.vocab_size)
                          : nullptr;
-    return PrefillResult{last_logits, done, false};
+    return PrefillOut{last_logits, done, false};
 }
 
 void Model::copy_logits_to_host(const float* logits_dev, std::span<float> out_host) const {

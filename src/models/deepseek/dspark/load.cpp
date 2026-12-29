@@ -200,7 +200,7 @@ std::vector<int32_t> load_expert_profile(const std::filesystem::path& path, int 
 
 std::unique_ptr<DSparkWeights> load_dspark_weights(const std::filesystem::path& weights_path,
                                                    const ModelConfig& cfg,
-                                                   const draft::Settings& settings,
+                                                   const spec::Settings& settings,
                                                    const gpu::Facts& /*facts*/, Stream stream) {
     weights::checkpoint::Bundle bundle(weights_path);
     SEPPIA_CHECK(bundle.find("mtp.main_proj.weight") != nullptr &&
@@ -370,7 +370,7 @@ std::unique_ptr<DSparkWeights> load_dspark_weights(const std::filesystem::path& 
 }
 
 Dspark::Dspark(std::unique_ptr<DSparkWeights> weights,
-                               const draft::SharedWeights& shared, const draft::Settings& settings,
+                               const spec::SharedWeights& shared, const spec::Settings& settings,
                                const gpu::Facts& facts, const gpu::Paths& paths, Stream stream)
     : weights_(std::move(weights)),
       shared_(shared),

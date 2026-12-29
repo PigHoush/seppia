@@ -133,7 +133,7 @@ __global__ void uniform_kernel(int n, unsigned long long seed, unsigned long lon
 __global__ void greedy_accept_kernel(const int32_t* __restrict__ target,
                                      const int32_t* __restrict__ drafts,
                                      const int32_t* __restrict__ count_dev, int n_cap,
-                                     AcceptResult* __restrict__ out) {
+                                     Acceptance* __restrict__ out) {
     const int n = count_dev != nullptr ? min(max(*count_dev, 0), n_cap) : n_cap;
     int acc = 0;
     while (acc < n && drafts[acc] == target[acc]) ++acc;
@@ -167,7 +167,7 @@ residual_kernel(const float* __restrict__ p, const float* __restrict__ draft_log
                 const int32_t* __restrict__ count_dev, int n_cap, float temperature,
                 const float* __restrict__ qstats, const float* __restrict__ u,
                 float* __restrict__ ws_sum, float* __restrict__ resid,
-                AcceptResult* __restrict__ out) {
+                Acceptance* __restrict__ out) {
     __shared__ int sh_acc;
     __shared__ int sh_aux;
     __shared__ float scratch[k_res_threads / 32];
@@ -257,7 +257,7 @@ residual_sparse_kernel(const float* __restrict__ p, int vocab,
                        int n_cap, const int32_t* __restrict__ sparse_ids,
                        const float* __restrict__ sparse_probs, int sparse_stride, int sparse_k,
                        const float* __restrict__ u, float* __restrict__ ws_sum,
-                       float* __restrict__ resid, AcceptResult* __restrict__ out) {
+                       float* __restrict__ resid, Acceptance* __restrict__ out) {
     __shared__ int sh_acc;
     __shared__ int sh_n;
     __shared__ int sh_local_n;
@@ -332,7 +332,7 @@ residual_sparse_kernel(const float* __restrict__ p, int vocab,
 
 __global__ void __launch_bounds__(k_res_threads)
 residual_fallback_kernel(const float* __restrict__ p, int vocab, const float* __restrict__ ws_sum,
-                         float* __restrict__ resid, const AcceptResult* __restrict__ out) {
+                         float* __restrict__ resid, const Acceptance* __restrict__ out) {
     __shared__ float scratch[k_res_threads / 32];
     float s = 0.0f;
     const int nblocks = residual_blocks(vocab);
@@ -457,7 +457,7 @@ verify_accept_topk_kernel(const int32_t* __restrict__ topk_ids,
                           const float* __restrict__ sparse_probs, int sparse_stride, int sparse_k,
                           float temperature, float top_p, float min_p, float softcap,
                           unsigned long long seed, unsigned long long counter,
-                          AcceptResult* __restrict__ out) {
+                          Acceptance* __restrict__ out) {
     __shared__ float probs[k_max_pruned_topk];
     __shared__ double resid[k_max_pruned_topk];
     if (threadIdx.x != 0) return;
@@ -554,7 +554,7 @@ verify_accept_topk_kernel(const int32_t* __restrict__ topk_ids,
 __global__ void __launch_bounds__(32)
 verify_accept_tree_greedy_kernel(const int32_t* __restrict__ target_argmax,
                                  const TreeSpec* __restrict__ tree_spec,
-                                 AcceptResult* __restrict__ accept_out,
+                                 Acceptance* __restrict__ accept_out,
                                  TreeCommit* __restrict__ commit_out,
                                  int32_t* __restrict__ emitted_out) {
     if (threadIdx.x != 0) return;
@@ -592,7 +592,7 @@ verify_accept_tree_topk_kernel(const int32_t* __restrict__ topk_ids,
                                const float* __restrict__ topk_vals, int top_k,
                                const TreeSpec* __restrict__ tree_spec, float temperature,
                                float top_p, float min_p, float softcap, unsigned long long seed,
-                               unsigned long long counter, AcceptResult* __restrict__ accept_out,
+                               unsigned long long counter, Acceptance* __restrict__ accept_out,
                                TreeCommit* __restrict__ commit_out,
                                int32_t* __restrict__ emitted_out) {
     __shared__ float probs[k_max_pruned_topk];
@@ -683,8 +683,8 @@ void uniform(int n, SamplerRng& rng, float* out, Stream stream) {
     CUDA_CHECK(cudaGetLastError());
 }
 
-void verify_accept_greedy(const int32_t* target_argmax, int m, const draft::Proposal& proposal,
-                          AcceptResult* out, Stream stream) {
+void verify_accept_greedy(const int32_t* target_argmax, int m, const spec::Proposal& proposal,
+                          Acceptance* out, Stream stream) {
     SEPPIA_CHECK(m >= 1 && m <= k_fast_max_rows,
                  "head::verify_accept_greedy: m must be in 1..64");
     SEPPIA_CHECK(target_argmax != nullptr && out != nullptr,
@@ -701,8 +701,8 @@ void verify_accept_greedy(const int32_t* target_argmax, int m, const draft::Prop
 }
 
 void verify_accept(const float* target_logits, int m, int vocab, int64_t target_stride_elems,
-                   const draft::Proposal& proposal, const SamplingParams& params, SamplerRng& rng,
-                   const VerifyScratch& scratch, AcceptResult* out, const Workspace& ws,
+                   const spec::Proposal& proposal, const SamplingParams& params, SamplerRng& rng,
+                   const VerifyScratch& scratch, Acceptance* out, const Workspace& ws,
                    Stream stream) {
     SEPPIA_CHECK(m >= 1 && m <= k_fast_max_rows, "head::verify_accept: m must be in 1..64");
     SEPPIA_CHECK(vocab > 0 && target_stride_elems >= vocab, "head::verify_accept: invalid vocab");
@@ -752,7 +752,7 @@ void verify_accept(const float* target_logits, int m, int vocab, int64_t target_
             proposal.sparse_ids_dev, proposal.sparse_probs_dev, proposal.sparse_stride_elems,
             proposal.sparse_k_elems, wv.verify.uniforms, wv.verify.residual_ws,
             scratch.resid_f32, out);
-    } else if (proposal.mode == draft::Mode::distribution) {
+    } else if (proposal.mode == spec::Mode::distribution) {
         if (n_cap > 0) {
             SEPPIA_CHECK(proposal.logits_dev != nullptr,
                          "head::verify_accept: distribution mode requires proposal.logits_dev");
@@ -821,8 +821,8 @@ void sample_topk(const int32_t* topk_ids, const float* topk_vals, int rows, int 
 }
 
 void verify_accept_topk(const int32_t* topk_ids, const float* topk_vals, int m, int top_k,
-                        const draft::Proposal& proposal, const SamplingParams& params,
-                        SamplerRng& rng, AcceptResult* out, Stream stream) {
+                        const spec::Proposal& proposal, const SamplingParams& params,
+                        SamplerRng& rng, Acceptance* out, Stream stream) {
     SEPPIA_CHECK(topk_ids != nullptr && topk_vals != nullptr && out != nullptr,
                  "head::verify_accept_topk: null pointer");
     SEPPIA_CHECK(m >= 1 && m <= k_fast_max_rows && top_k >= 1 && top_k <= k_max_pruned_topk,
@@ -848,7 +848,7 @@ void verify_accept_topk(const int32_t* topk_ids, const float* topk_vals, int m, 
 }
 
 void verify_accept_tree_greedy(const int32_t* target_argmax, const TreeSpec* tree_spec,
-                               AcceptResult* accept_out, TreeCommit* commit_out,
+                               Acceptance* accept_out, TreeCommit* commit_out,
                                int32_t* emitted_out, Stream stream) {
     SEPPIA_CHECK(target_argmax && tree_spec && accept_out && commit_out && emitted_out,
                  "head::verify_accept_tree_greedy: null pointer");
@@ -876,7 +876,7 @@ apply_logit_softcap_kernel(float* __restrict__ logits, std::size_t elems, float 
 
 void verify_accept_tree_topk(const int32_t* topk_ids, const float* topk_vals, int top_k,
                              const TreeSpec* tree_spec, const SamplingParams& params,
-                             uint64_t rng_seed, uint64_t rng_counter, AcceptResult* accept_out,
+                             uint64_t rng_seed, uint64_t rng_counter, Acceptance* accept_out,
                              TreeCommit* commit_out, int32_t* emitted_out, Stream stream) {
     SEPPIA_CHECK(topk_ids && topk_vals && tree_spec && accept_out && commit_out && emitted_out,
                  "head::verify_accept_tree_topk: null pointer");

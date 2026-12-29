@@ -1,6 +1,6 @@
 #pragma once
 
-#include "models/common/batch.h"
+#include "nn/batch.h"
 #include "seppia/engine.h"
 
 #include <array>
@@ -16,7 +16,7 @@
 
 namespace seppia::engine {
 
-inline constexpr int k_grammar_async_max_slots = models::k_max_active_slots;
+inline constexpr int k_grammar_async_max_slots = nn::k_max_active_slots;
 inline constexpr int k_grammar_async_max_workers = 4;
 inline constexpr int k_grammar_async_max_bitmask_words = 1 << 20;
 

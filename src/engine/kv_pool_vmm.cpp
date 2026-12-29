@@ -62,7 +62,7 @@ bool KvPool::needs_eviction_park(int extra_pages, bool allow_active_pinned) cons
     std::lock_guard lock(mu_);
     const int reclaimable_free = free_page_count_ + retiring_page_count_;
     if (extra_pages <= reclaimable_free || cached_unpinned_page_count_ <= 0) return false;
-    if (cfg_.branch_mode != models::BranchMode::checkpointed) return true;
+    if (cfg_.branch_mode != nn::BranchMode::checkpointed) return true;
 
     std::vector<uint8_t> ckpt_node(nodes_.size(), 0);
     auto mark_ancestors = [&](int32_t nid) noexcept {

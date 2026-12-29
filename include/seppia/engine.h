@@ -1,9 +1,11 @@
 #pragma once
 
-#include "seppia/draft.h"
 #include "seppia/edit.h"
 #include "seppia/gpu.h"
 #include "seppia/kv.h"
+#include "seppia/mem.h"
+#include "seppia/sampling.h"
+#include "seppia/spec.h"
 #include "seppia/tier.h"
 #include "seppia/types.h"
 #include "seppia/vision.h"
@@ -26,54 +28,6 @@
 #include <vector>
 
 namespace seppia {
-
-class TokenConstraint {
-  public:
-    virtual ~TokenConstraint() = default;
-
-    virtual bool is_active() const noexcept = 0;
-    virtual bool may_activate_mid_round() const noexcept { return false; }
-    virtual bool may_activate_within(int /*tokens*/) const noexcept {
-        return may_activate_mid_round();
-    }
-    virtual int remaining_before_forced_close() const noexcept { return -1; }
-    virtual std::span<const int32_t> pending_forced_tokens() const noexcept { return {}; }
-    virtual bool fill_bitmask(uint32_t* dst_words, int word_count) = 0;
-    virtual bool try_accept(int32_t token) = 0;
-    virtual void accept(int32_t token) = 0;
-    virtual int checkpoint() const = 0;
-    virtual void rollback_to(int mark) = 0;
-    virtual void commit() {}
-};
-
-inline constexpr int k_max_logit_bias = 1024;
-
-struct Sampling {
-    float temperature = 1.0f;
-    float top_p = 1.0f;
-    std::optional<int> top_k;
-    float min_p = 0.0f;
-    float presence_penalty = 0.0f;
-    float frequency_penalty = 0.0f;
-    float repeat_penalty = 1.0f;
-    int repeat_last_n = 0;
-    std::vector<std::pair<int32_t, float>> logit_bias;
-    std::optional<uint64_t> seed;
-    // Per-token log-probabilities; `top` holds at most logprobs_top_k
-    // alternatives sorted by descending log-probability (empty when 0).
-    bool logprobs = false;
-    int logprobs_top_k = 0;
-    std::span<const int32_t> forced;
-    std::shared_ptr<TokenConstraint> constraint;
-
-    bool has_penalties() const noexcept {
-        return presence_penalty != 0.0f || frequency_penalty != 0.0f || repeat_penalty != 1.0f;
-    }
-
-    bool has_logit_modifiers() const noexcept {
-        return has_penalties() || !logit_bias.empty();
-    }
-};
 
 struct PromptImageDigest {
     vision::GridSpec grid{};
@@ -119,22 +73,6 @@ inline constexpr auto k_reuse_names = std::to_array<std::pair<std::string_view, 
 
 constexpr std::string_view name_of(ReuseMode m) noexcept { return lookup_name(k_reuse_names, m); }
 
-enum class FinishReason : uint8_t {
-    stop,
-    length,
-    ctx_limit,
-    cancelled,
-};
-
-inline constexpr auto k_finish_names = std::to_array<std::pair<std::string_view, FinishReason>>({
-    {"stop", FinishReason::stop},
-    {"length", FinishReason::length},
-    {"ctx_limit", FinishReason::ctx_limit},
-    {"cancelled", FinishReason::cancelled},
-});
-
-constexpr std::string_view name_of(FinishReason r) noexcept { return lookup_name(k_finish_names, r); }
-
 struct GenerateStats {
     int prompt_tokens = 0;
     int reused_tokens = 0;
@@ -150,18 +88,6 @@ struct GenerateStats {
     ReuseMode reuse = ReuseMode::none;
     tier::Location reuse_location = tier::Location::host_ram;
     FinishReason finish = FinishReason::stop;
-};
-
-// Per-token log-probability captured during decode; `top` is empty when
-// logprobs_top_k is 0 and otherwise sorted by descending log-probability.
-struct TokenLogprob {
-    struct Alt {
-        int32_t token_id = 0;
-        float logprob = 0.0f;
-    };
-    int32_t token_id = 0;
-    float logprob = 0.0f;
-    std::vector<Alt> top;
 };
 
 struct WarmStats {
@@ -319,7 +245,7 @@ struct LiveStats {
     int prefill_chunk_tokens = 0;
     int active_slots = 0;
     int max_slots = 1;
-    draft::Kind drafter = draft::Kind::none;
+    spec::Kind drafter = spec::Kind::none;
     std::string drafter_label;
     bool drafter_is_auto = true;
     float drafter_min_confidence = 0.0f;
@@ -368,11 +294,11 @@ struct Options {
     std::vector<std::pair<int, std::size_t>> plan_reclaim_bytes;
     std::optional<int> kv_pool_tokens;
     int kv_pool_floor_tokens = 0;
-    gpu::Preset preset = gpu::Preset::auto_pick;
-    gpu::Overrides overrides{};
+    mem::Preset preset = mem::Preset::auto_pick;
+    mem::Overrides overrides{};
     std::optional<std::string> layer_policy_spec;
     weights::LayerOverrides weight_overrides{};
-    draft::Settings drafter{};
+    spec::Settings drafter{};
     tier::Settings tier{};
     weights::edit::Settings edit{};
     std::vector<std::filesystem::path> extra_weights;
@@ -435,9 +361,6 @@ class Engine {
     int device_index_ = 0;
 };
 
-#if defined(SEPPIA_HAS_CUDA)
 std::unique_ptr<Engine> open_engine(const Options& options);
-std::optional<std::filesystem::path> find_dflash2(const std::filesystem::path& model_path);
-#endif
 
 }  // namespace seppia

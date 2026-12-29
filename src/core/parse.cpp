@@ -1,5 +1,9 @@
 #include "core/parse.h"
 
+#include "seppia/sampling.h"
+
+#include <random>
+
 namespace seppia::parse {
 
 bool check_json_depth(std::string_view raw, int max_depth) noexcept {
@@ -31,3 +35,17 @@ bool check_json_depth(std::string_view raw, int max_depth) noexcept {
 }
 
 }  // namespace seppia::parse
+
+namespace seppia {
+
+uint64_t resolve_seed(std::optional<uint64_t> seed) {
+    if (seed.has_value()) return *seed;
+    thread_local std::mt19937_64 rng([] {
+        std::random_device rd;
+        std::seed_seq seq{rd(), rd(), rd(), rd()};
+        return std::mt19937_64(seq);
+    }());
+    return rng();
+}
+
+}  // namespace seppia

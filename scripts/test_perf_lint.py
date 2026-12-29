@@ -2274,7 +2274,7 @@ def test_c1a_family_collapse_rules() -> None:
         p1_ok = write_case(
             root,
             "src/models/alpha/ok_key.h",
-            "model::GraphCache<model::StepKey, std::monostate, 8> step_graphs_;\n",
+            "cuda::GraphCache<nn::StepKey, std::monostate> step_graphs_{8};\n",
         )
         assert not any(f.rule == "step-key-incomplete" for f in perf_lint.scan_file(p1_ok, root=root))
 

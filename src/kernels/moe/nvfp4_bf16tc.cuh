@@ -24,6 +24,8 @@
 
 namespace seppia::kernels::moe {
 
+namespace detail {
+
 namespace nvfp4_epilogue {
 
 struct StoreF32 {
@@ -174,8 +176,6 @@ struct Conv4Residual {
 };
 
 }  // namespace nvfp4_epilogue
-
-namespace detail {
 
 struct alignas(16) Nvfp4Worklist {
     int32_t n_chunks;

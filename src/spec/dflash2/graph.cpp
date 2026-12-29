@@ -1261,7 +1261,7 @@ void DFlash2::emit_graph_context_proj(const uint16_t* taps_dev, int rows, Stream
     run_commit_proj(c, reinterpret_cast<const __nv_bfloat16*>(taps_dev), rows);
 }
 
-bool DFlash2::emit_graph_draft_step(const draft::GraphStepIo& io, Stream stream) {
+bool DFlash2::emit_graph_draft_step(const spec::GraphStepIo& io, Stream stream) {
     const cuda::ActivityFence activity(activity_done_, activity_armed_, stream);
     if (io.active_slots <= 1) {
         nn::Ctx c = nn::Ctx::over(scratch_base_, scratch_bytes_, stream, {},
@@ -1412,7 +1412,7 @@ void DFlash2::ensure_graph(Stream stream, std::size_t vram_floor_bytes) {
 
     for (int r = 1; r <= cfg_.block_size; ++r) {
         const DFlashGraphKey key{.kind = DFlashGraphKind::solo_commit, .rows = r};
-        (void)models::prepare_graph(graphs_, key, stream, [this, stream, r]() {
+        (void)cuda::prepare_graph(graphs_, key, stream, [this, stream, r]() {
             nn::Ctx c = nn::Ctx::over(scratch_base_, scratch_bytes_, stream, {},
                                       {shared_.q8_workspace_dev, shared_.q8_workspace_bytes});
             run_commit(c, commit_taps_stage_dev_, r, &params_dev_->commit_start_pos, 0);
@@ -1421,7 +1421,7 @@ void DFlash2::ensure_graph(Stream stream, std::size_t vram_floor_bytes) {
 
     auto capture_draft_tier = [&](int t) {
         const DFlashGraphKey key{.kind = DFlashGraphKind::solo_draft, .tier_idx = t};
-        (void)models::prepare_graph(graphs_, key, stream, [this, stream, t]() {
+        (void)cuda::prepare_graph(graphs_, key, stream, [this, stream, t]() {
             nn::Ctx c = nn::Ctx::over(scratch_base_, scratch_bytes_, stream, {},
                                       {shared_.q8_workspace_dev, shared_.q8_workspace_bytes});
             run_draft_pass(c, t, false);
@@ -1467,7 +1467,7 @@ void DFlash2::ensure_tree_graph(Stream stream, int max_nodes_tier, bool& warm_mi
     auto capture_tree_tier = [&](int t) {
         const DFlashGraphKey key{
             .kind = DFlashGraphKind::solo_tree, .tier_idx = t, .target_nodes = tier_nodes};
-        (void)models::prepare_graph(graphs_, key, stream, [this, stream, t, tier_nodes]() {
+        (void)cuda::prepare_graph(graphs_, key, stream, [this, stream, t, tier_nodes]() {
             nn::Ctx c = nn::Ctx::over(scratch_base_, scratch_bytes_, stream, {},
                                       {shared_.q8_workspace_dev, shared_.q8_workspace_bytes});
             run_draft_pass(c, t, true, 0, 0, tier_nodes);

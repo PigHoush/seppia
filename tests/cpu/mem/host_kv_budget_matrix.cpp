@@ -1,5 +1,5 @@
 #include "core/perf.h"
-#include "models/common/pruned_head.h"
+#include "nn/pruned_head.h"
 #include "seppia/kv.h"
 #include "cli/plan_format.h"
 #include "mem/plan.h"
@@ -163,7 +163,7 @@ void verify_matrix_pass(const mem::ModelFootprint& moe_fp, const mem::ModelFootp
             make_host(row.ram_total_gib, row.ram_avail_gib, row.pre_pinned_gib, row.is_windows);
 
         mem::PlanRequest req{};
-        req.ctx = gpu::CtxLimit{gpu::CtxMode::fixed, row.ctx_tokens};
+        req.ctx = mem::CtxLimit{mem::CtxMode::fixed, row.ctx_tokens};
         req.kv_format = kv::Format::k8v4;
         req.is_kv_format_explicit = true;
         req.kv_grow = true;
@@ -301,7 +301,7 @@ void test_host_kv_budget_matrix() {
         mem::HostSnapshot win_commit_tight = make_host(32, 24, 0, true);
         win_commit_tight.mem.commit_available_bytes = 4 * k_gib;
         mem::PlanRequest req{};
-        req.ctx = gpu::CtxLimit{gpu::CtxMode::fixed, 8192};
+        req.ctx = mem::CtxLimit{mem::CtxMode::fixed, 8192};
         req.kv_format = kv::Format::k8v4;
         req.is_kv_format_explicit = true;
         req.kv_grow = true;
@@ -355,10 +355,10 @@ void test_pruned_head_ordering_and_non_silent_oom() {
     constexpr std::size_t k_free_before_pool = 1280 * k_mib;
     constexpr std::size_t k_batch_and_scratch = 460 * k_mib;
 
-    SEPPIA_TEST_CHECK(models::PrunedHead::fits_vram(
+    SEPPIA_TEST_CHECK(nn::PrunedHead::fits_vram(
         k_free_before_pool, k_free_before_pool, true, k_vram_floor, k_headroom, k_idx_bytes,
         k_ws_bytes));
-    SEPPIA_TEST_CHECK(!models::PrunedHead::fits_vram(
+    SEPPIA_TEST_CHECK(!nn::PrunedHead::fits_vram(
         k_free_before_pool - k_batch_and_scratch, k_free_before_pool - k_batch_and_scratch, true,
         k_vram_floor, k_headroom, k_idx_bytes, k_ws_bytes));
 
@@ -366,7 +366,7 @@ void test_pruned_head_ordering_and_non_silent_oom() {
     perf::Metrics engine_perf{};
     {
         perf::RequestScope init_scope(&engine_perf);
-        models::PrunedHead::report_oom("test: pruned unembed OOM inside init_scope");
+        nn::PrunedHead::report_oom("test: pruned unembed OOM inside init_scope");
     }
     SEPPIA_TEST_EQ(engine_perf.engine_note_count("pruned_unembed_oom"), std::size_t{1});
     {
@@ -378,7 +378,7 @@ void test_pruned_head_ordering_and_non_silent_oom() {
                           std::string::npos);
     }
     SEPPIA_TEST_EQ(test::perf_engine_note_count("pruned_unembed_oom"), std::size_t{0});
-    models::PrunedHead::report_oom("test: pruned unembed OOM outside scope");
+    nn::PrunedHead::report_oom("test: pruned unembed OOM outside scope");
     SEPPIA_TEST_EQ(test::perf_engine_note_count("pruned_unembed_oom"), std::size_t{1});
     SEPPIA_TEST_CHECK(test::perf_engine_note_reason("pruned_unembed_oom").find("outside scope") !=
                       std::string::npos);

@@ -16,14 +16,14 @@
 #include "kernels/moe/cache.h"
 #include "kernels/moe/moe.h"
 #include "models/common/elastic.h"
-#include "models/common/graph.h"
+#include "nn/step_graph_cache.h"
 #include "nn/dispatch.h"
 #include "models/common/kv_lifecycle.h"
 #include "models/common/kv_resident.h"
 #include "models/common/model.h"
-#include "models/common/pruned_head.h"
+#include "nn/pruned_head.h"
 #include "models/common/registry.h"
-#include "models/common/sampler.h"
+#include "nn/sampler.h"
 #include "spec/pending_commits.h"
 #include "spec/gate.h"
 #include "spec/verify.h"
@@ -40,7 +40,7 @@
 #include "nn/mlp.h"
 #include "nn/moe.h"
 #include "nn/norm.h"
-#include "seppia/draft.h"
+#include "seppia/spec.h"
 #include "seppia/kv.h"
 #include "seppia/model_config.h"
 #include "seppia/weights.h"
@@ -70,7 +70,7 @@ inline constexpr int k_kv_grow_init_tokens = 16384;
 inline constexpr int k_kv_grow_step_tokens = 8192;
 inline constexpr int k_nemochonk_max_tree_nodes = 8;
 inline constexpr int k_max_step_rows = 128;
-static_assert(k_max_step_rows == models::k_max_spec_verify_rows);
+static_assert(k_max_step_rows == nn::k_max_spec_verify_rows);
 inline constexpr int k_step_graph_cache_cap = 256;
 inline constexpr int k_dsa_select_subchunk = 64;
 
@@ -334,7 +334,7 @@ struct State {
     int32_t* dev_argmax = nullptr;
     int32_t* dev_topk_ids = nullptr;
     float* dev_topk_vals = nullptr;
-    seppia::kernels::head::AcceptResult* dev_accept = nullptr;
+    seppia::kernels::head::Acceptance* dev_accept = nullptr;
     void* head_scratch = nullptr;
     std::size_t head_scratch_bytes = 0;
     uint32_t* head_counters = nullptr;
@@ -368,7 +368,7 @@ struct State {
     int32_t* host_out_token_pinned = nullptr;
     int32_t* host_batch_tokens_pinned = nullptr;
     int32_t* host_special_ids_pinned = nullptr;
-    seppia::kernels::head::AcceptResult* host_accept_pinned = nullptr;
+    seppia::kernels::head::Acceptance* host_accept_pinned = nullptr;
     seppia::kernels::TreeCommit* host_tree_commit_pinned = nullptr;
     int32_t* host_tree_emitted_pinned = nullptr;
     uint32_t* host_bitmask_pinned = nullptr;
@@ -395,10 +395,6 @@ struct State {
     int cur_pos = 0;
     std::array<int32_t, k_max_step_rows> last_set_tokens{};
 };
-
-using LayerDumpCallback =
-    std::function<void(int block_idx, std::string_view tag, const void* dev_ptr, std::size_t bytes,
-                       bool is_f32)>;
 
 class Model final : public models::Model {
   public:
@@ -437,18 +433,18 @@ class Model final : public models::Model {
     bool has_width(int m) const noexcept override { return m >= 1 && m <= k_max_decode_m; }
     std::span<const int> verify_widths() const noexcept override { return verify_widths_; }
 
-    draft::SharedWeights shared_drafter_weights() const noexcept override;
-    std::unique_ptr<draft::Drafter> make_native_drafter(draft::Kind kind,
-                                                        const draft::Settings& settings,
+    spec::SharedWeights shared_drafter_weights() const noexcept override;
+    std::unique_ptr<spec::Drafter> make_native_drafter(spec::Kind kind,
+                                                        const spec::Settings& settings,
                                                         int max_ctx_tokens) override;
-    void bind_drafter(draft::Drafter* drafter) override;
+    void bind_drafter(spec::Drafter* drafter) override;
 
-    BatchSpec batch_spec() const noexcept override;
+    nn::BatchSpec batch_spec() const noexcept override;
     std::vector<mem::Backing> working_arenas() const override {
         return arena_backings(state_->decode_scratch, state_->prefill_scratch,
                               state_->prefill_io_arena, state_->prefill_taps_arena);
     }
-    void init_batch_pool(const PoolConfig& cfg) override;
+    void init_batch_pool(const mem::PoolConfig& cfg) override;
     void warm_batch_graphs(std::span<const int> slot_buckets,
                            std::span<const int> verify_row_buckets,
                            std::size_t vram_floor_bytes = 0) override;
@@ -468,7 +464,7 @@ class Model final : public models::Model {
     void commit_slot_tokens(int32_t slot_id, std::span<const int32_t> tokens) override {
         if (sampler_.is_initialized()) sampler_.commit_slot_tokens(slot_id, tokens, stream_.get());
     }
-    void copy_slot(SlotRef dst, SlotRef src) override;
+    void copy_slot(nn::SlotRef dst, nn::SlotRef src) override;
     void copy_kv_pages(std::span<const int32_t> dst_pages,
                        std::span<const int32_t> src_pages) override;
     void invalidate_kv_pages(std::span<const int32_t> page_ids) override;
@@ -478,21 +474,21 @@ class Model final : public models::Model {
     void unpack_host_kv_pages(std::span<const int32_t> page_ids, std::size_t offset_bytes,
                               std::size_t len_bytes, const std::byte* src) override;
     KvResidentStats kv_resident_stats() const noexcept override;
-    SlotSampleResult sample_slot_logits(int32_t slot_id, const SlotSampling& sampling,
+    nn::SlotSample sample_slot_logits(int32_t slot_id, const nn::SlotSampling& sampling,
                                         const uint32_t* bitmask_host = nullptr,
                                         int bitmask_stride_words = 0) override;
-    SlotSampleResult sample_logits_row(int32_t slot_id, const float* logits_dev,
+    nn::SlotSample sample_logits_row(int32_t slot_id, const float* logits_dev,
                                        int64_t logits_stride_elems, int row_idx,
-                                       const SlotSampling& sampling,
+                                       const nn::SlotSampling& sampling,
                                        const uint32_t* bitmask_host = nullptr,
                                        int bitmask_stride_words = 0) override;
-    BatchResult step_batch(const BatchRequest& req) override;
-    void prepare_transfer(Stream stream, std::optional<SlotRef> state_slot) override;
+    nn::BatchOut step_batch(const nn::BatchRequest& req) override;
+    void prepare_transfer(Stream stream, std::optional<nn::SlotRef> state_slot) override;
     bool describe_state_bundle(std::span<const int32_t> page_ids,
-                               std::optional<SlotRef> state_slot,
+                               std::optional<nn::SlotRef> state_slot,
                                StateBundle& out_bundle) const override;
-    void finalize_unpack(Stream stream, std::optional<SlotRef> state_slot) override;
-    bool apply_slot_metadata(SlotRef state_slot, std::span<const int32_t> metadata) override;
+    void finalize_unpack(Stream stream, std::optional<nn::SlotRef> state_slot) override;
+    bool apply_slot_metadata(nn::SlotRef state_slot, std::span<const int32_t> metadata) override;
 
     void set_inputs(std::span<const int32_t> tokens, int position) override;
     const float* run_step(int m) override;
@@ -500,15 +496,15 @@ class Model final : public models::Model {
     void run_greedy_step1() override;
     const float* decode_logits(int32_t token, int position) override;
 
-    PrefillResult prefill(const PrefillRequest& req, draft::Drafter* drafter = nullptr) override;
+    PrefillOut prefill(const PrefillRequest& req, spec::Drafter* drafter = nullptr) override;
     bool supports_paged_solo_spec() const noexcept override { return !kv_.resident.is_active(); }
 
-    SpecStats run_spec_decode(const float* first_logits_dev, int start_pos, int max_new_tokens,
-                              const Sampling& sampling, std::span<const int32_t> stop_ids,
-                              draft::Drafter& drafter,
-                              const std::function<bool(std::span<const int32_t>)>& on_tokens,
-                              CancelToken cancel, std::span<const int32_t> prompt_ids = {},
-                              SpecRoundSink* sink = nullptr) override;
+    spec::Stats run_spec_decode(const float* first_logits_dev, int start_pos, int max_new_tokens,
+                                const Sampling& sampling, std::span<const int32_t> stop_ids,
+                                spec::Drafter& drafter,
+                                FunctionRef<bool(std::span<const int32_t>)> on_tokens,
+                                CancelToken cancel, std::span<const int32_t> prompt_ids = {},
+                                spec::RoundSink* sink = nullptr) override;
 
     void copy_logits_to_host(const float* logits_dev, std::span<float> out_host) const override;
     bool can_sleep_to_ram() const noexcept override {
@@ -537,24 +533,22 @@ class Model final : public models::Model {
         return ceil > 0 ? std::min(base, ceil) : base;
     }
 
-    void set_layer_dump_callback(LayerDumpCallback cb) { layer_dump_cb_ = std::move(cb); }
-
     Weights& weights_mut() noexcept { return *weights_; }
     const Weights& weights() const noexcept { return *weights_; }
     State& state_mut() noexcept { return *state_; }
     const State& state() const noexcept { return *state_; }
     const models::PagedKv& kv() const noexcept { return kv_; }
     const models::KvSlots& slots() const noexcept { return slots_; }
-    const models::PrunedHead& pruned_head() const noexcept { return pruned_head_; }
+    const nn::PrunedHead& pruned_head() const noexcept { return pruned_head_; }
     const RuntimeConfig& runtime_cfg() const noexcept { return cfg_; }
     bool graphs_enabled() const noexcept { return graphs_enabled_; }
     uint64_t step_graph_captures() const noexcept { return step_graph_captures_; }
-    std::size_t step_graph_cache_size() const noexcept { return step_graphs_.entries.size(); }  // dead-wiring-ok: test-hook
+    std::size_t step_graph_cache_size() const noexcept { return step_graphs_.size(); }  // dead-wiring-ok: test-hook
 
-    models::StepKey make_step_key(int bucket_rows, int bucket_slots, uint8_t head_kind,
+    nn::StepKey make_step_key(int bucket_rows, int bucket_slots, uint8_t head_kind,
                                  uint8_t step_kind, uint8_t flags,
                                  uint64_t family_bits = 0) const noexcept {
-        return models::StepKey{
+        return nn::StepKey{
             .bucket_rows = static_cast<uint16_t>(bucket_rows),
             .bucket_slots = static_cast<uint16_t>(bucket_slots),
             .head_kind = head_kind,
@@ -608,7 +602,7 @@ class Model final : public models::Model {
         step_graphs_.clear(stream_.get());
     }
 
-    void emit_step_body(nn::Ctx& c, const models::StepKey& key, int rows, int pos0,
+    void emit_step_body(nn::Ctx& c, const nn::StepKey& key, int rows, int pos0,
                         const int64_t* pos_dev, const int32_t* tok_dev,
                         const __nv_bfloat16* embed_override, const seppia::kernels::SlotInput* slots_dev,
                         int bucket_slots, bool is_prefill, bool defer_gdp,
@@ -617,8 +611,8 @@ class Model final : public models::Model {
                         __nv_bfloat16* taps_out = nullptr,
                         const seppia::kernels::TreeSpec* tree_spec_dev = nullptr);
 
-    void run_or_replay_step(const models::StepKey& key, bool emit_step_io,
-                            const std::function<void(nn::Ctx&)>& emit);
+    void run_or_replay_step(const nn::StepKey& key, bool emit_step_io,
+                            FunctionRef<void(nn::Ctx&)> emit);
 
     void stage_step_in(Stream s);
 
@@ -677,8 +671,6 @@ class Model final : public models::Model {
                        const seppia::kernels::SlotInput* slots_dev, int bucket_slots, int slot_id,
                        const seppia::kernels::dense::Q8Scratch* x_q8 = nullptr,
                        const seppia::kernels::TreeSpec* tree_spec_dev = nullptr);
-    void maybe_dump(int block_idx, std::string_view tag, const void* dev_ptr, std::size_t bytes,
-                    bool is_f32, Stream s) const;
 
     friend class NemochonkVerify;
 
@@ -690,20 +682,19 @@ class Model final : public models::Model {
     std::unique_ptr<VisionEncoder> vision_;
     models::PagedKv kv_;
     models::KvSlots slots_;
-    mutable models::Sampler sampler_;
-    models::PrunedHead pruned_head_;
+    mutable nn::SlotSampler sampler_;
+    nn::PrunedHead pruned_head_;
     models::StepIo<StepInDev, StepOutDev> step_io_;
     std::unique_ptr<State> state_;
-    draft::Drafter* drafter_ = nullptr;
+    spec::Drafter* drafter_ = nullptr;
     spec::DraftCostModel solo_draft_cost_{};
     spec::DraftHostIo draft_host_io_;
     std::vector<int> tap_slot_;
     int num_taps_ = 0;
     bool graphs_enabled_ = true;
     std::array<int, 8> verify_widths_{1, 2, 3, 4, 5, 6, 7, 8};
-    models::StepGraphCache<std::monostate, 2 * k_step_graph_cache_cap> step_graphs_;
+    nn::StepGraphCache<> step_graphs_{2 * k_step_graph_cache_cap};
     uint64_t step_graph_captures_ = 0;
-    LayerDumpCallback layer_dump_cb_;
 };
 
 }  // namespace seppia::models::nemochonk

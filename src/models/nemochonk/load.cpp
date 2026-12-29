@@ -422,15 +422,7 @@ std::shared_ptr<RepackedMxfp4Owner> open_or_build_repacked_mxfp4_mmap(
                   spilled_blocks.size());
     log::info(start_msg);
 
-    struct TempFileGuard {
-        std::filesystem::path path;
-        ~TempFileGuard() noexcept {
-            if (!path.empty()) {
-                std::error_code ec;
-                std::filesystem::remove(path, ec);
-            }
-        }
-    } tmp_guard{tmp_path};
+    os::TempFile tmp_file(tmp_path);
 
     {
         os::DirectWriter writer(tmp_path, total_file_bytes);
@@ -526,11 +518,11 @@ std::shared_ptr<RepackedMxfp4Owner> open_or_build_repacked_mxfp4_mmap(
     auto owner = std::make_shared<RepackedMxfp4Owner>();
     if (qc.enabled) {
         os::atomic_replace(tmp_path, final_path, true);
-        tmp_guard.path.clear();
+        tmp_file.dismiss();
         owner->file = os::MappedFile(final_path);
     } else {
         owner->unlink_on_close = tmp_path;
-        tmp_guard.path.clear();
+        tmp_file.dismiss();
         owner->file = os::MappedFile(tmp_path);
     }
     SEPPIA_CHECK(validate_repacked_mxfp4_header(owner->file, hdr),
@@ -1650,8 +1642,7 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
 
     auto init_spilled_expert_cache =
         [&](LayerWeights& lw, weights::Expert& exp, std::size_t w1_stride, std::size_t w2_stride,
-            int layer_slots, int fetch_scratch_slots,
-            const std::function<void(std::byte*, std::byte*, std::byte*, std::byte*)>& fill_host,
+            int layer_slots, int fetch_scratch_slots, auto&& fill_host,
             bool force_gpu_cache = false, std::size_t w1_sc_stride = 0,
             std::size_t w2_sc_stride = 0, std::span<const float> w1_factors = {},
             std::span<const float> w2_factors = {}) {

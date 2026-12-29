@@ -104,7 +104,7 @@ void append_segments(MemoryMap& map, const MemoryMapInput& in, const LiveStats& 
                 non_neg(stats.kv_reserved_pages));
     }
     if (stats.drafter_workspace_bytes > 0) {
-        add_seg(MemoryTier::vram, "drafter", "draft." + std::string(draft::name_of(stats.drafter)),
+        add_seg(MemoryTier::vram, "drafter", "draft." + std::string(spec::name_of(stats.drafter)),
                 stats.drafter_label.empty() ? "Speculative Drafter" : stats.drafter_label,
                 stats.drafter_workspace_bytes, stats.drafter_workspace_bytes, 0, 0);
     }

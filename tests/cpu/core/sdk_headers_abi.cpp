@@ -33,19 +33,20 @@
 #endif
 
 #include "seppia/admission.h"
-#include "seppia/draft.h"
 #include "seppia/edit.h"
 #include "seppia/edit_visit.h"
 #include "seppia/engine.h"
+#include "seppia/function_ref.h"
 #include "seppia/gpu.h"
 #include "seppia/gpu_facts.h"
 #include "seppia/kv.h"
 #include "seppia/mem.h"
 #include "seppia/memory_plan.h"
 #include "seppia/model_config.h"
+#include "seppia/sampling.h"
+#include "seppia/spec.h"
 #include "seppia/tier.h"
 #include "seppia/types.h"
-#include "seppia/mem.h"
 #include "seppia/weights.h"
 #include "seppia/weights_policy.h"
 
@@ -137,14 +138,66 @@ void test_gpu_facts_and_weights_abi() {
     SEPPIA_TEST_CHECK(facts.has_fp8);
     SEPPIA_TEST_CHECK(!facts.has_block_scaled_mma);
 
-    const auto bytes = seppia::weights::storage_bytes(seppia::weights::Storage::q8_0, 256, 4);
-    SEPPIA_TEST_CHECK(bytes.has_value() && *bytes == std::size_t{4} * 8 * 34);
+    const auto spec = seppia::weights::format_spec(seppia::weights::QuantFormat::q8_0);
+    SEPPIA_TEST_CHECK(spec.qk == 32 && spec.block_bytes == 34);
+    SEPPIA_TEST_CHECK(
+        seppia::weights::expert_scale_plane_bytes(seppia::weights::QuantFormat::nvfp4, 128, 256) ==
+        128u * 16u);
 
     const auto cfg = seppia::ModelConfig::qwen4_35b_a3b();
-    const auto prof = seppia::gpu::pick(facts, seppia::gpu::Preset::auto_pick, {}, cfg);
+    const auto prof = seppia::mem::pick(facts, seppia::mem::Preset::auto_pick, {}, cfg);
     const auto pol =
         seppia::weights::resolve(prof.precision.dense, false, seppia::weights::LayerOverrides{}, cfg);
     SEPPIA_TEST_CHECK(seppia::weights::hash(pol) != 0);
+}
+
+int add_one(int x) noexcept { return x + 1; }
+
+void test_function_ref_contracts() {
+    seppia::FunctionRef<int(int)> empty;
+    SEPPIA_TEST_CHECK(!empty);
+
+    int (*null_fp)(int) = nullptr;
+    seppia::FunctionRef<int(int)> from_null_fp(null_fp);
+    SEPPIA_TEST_CHECK(!from_null_fp);
+
+    seppia::FunctionRef<int(int)> from_fp(&add_one);
+    SEPPIA_TEST_CHECK(static_cast<bool>(from_fp));
+    SEPPIA_TEST_CHECK(from_fp(41) == 42);
+
+    seppia::FunctionRef<int(int)> from_bare_fn(add_one);
+    SEPPIA_TEST_CHECK(static_cast<bool>(from_bare_fn));
+    SEPPIA_TEST_CHECK(from_bare_fn(9) == 10);
+
+    int side = 0;
+    auto ret_nonvoid = [&side]() -> int {
+        side += 3;
+        return side;
+    };
+    seppia::FunctionRef<void()> void_ref(ret_nonvoid);
+    void_ref();
+    SEPPIA_TEST_CHECK(side == 3);
+
+    int base = 10;
+    auto cap = [&base](int x) { return base + x; };
+    static_assert(!std::is_constructible_v<seppia::FunctionRef<int(int)>, decltype(cap)&&>);
+    seppia::FunctionRef<int(int)> from_cap(cap);
+    SEPPIA_TEST_CHECK(from_cap(5) == 15);
+    base = 20;
+    SEPPIA_TEST_CHECK(from_cap(5) == 25);
+
+    seppia::FunctionRef<int(int)> copy(from_cap);
+    SEPPIA_TEST_CHECK(copy(7) == 27);
+
+    std::function<int(int)> empty_fn;
+    seppia::FunctionRef<int(int)> from_empty_fn(empty_fn);
+    SEPPIA_TEST_CHECK(!from_empty_fn);
+    SEPPIA_TEST_CHECK(from_empty_fn == nullptr);
+
+    std::function<int(int)> live_fn = [](int x) { return x * 3; };
+    seppia::FunctionRef<int(int)> from_live_fn(live_fn);
+    SEPPIA_TEST_CHECK(static_cast<bool>(from_live_fn));
+    SEPPIA_TEST_CHECK(from_live_fn(6) == 18);
 }
 
 }  // namespace
@@ -154,5 +207,6 @@ int main() {
         test_grid_spec_under_minmax_macros();
         test_vram_and_host_mem_helpers();
         test_gpu_facts_and_weights_abi();
+        test_function_ref_contracts();
     });
 }

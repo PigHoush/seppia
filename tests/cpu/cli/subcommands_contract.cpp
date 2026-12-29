@@ -68,32 +68,32 @@ void write_minimal_gguf(const std::filesystem::path& path, bool with_tokenizer =
 void test_validate_and_ppl_option_shaping() {
     Options base{};
     base.model_path = "/tmp/fake-model";
-    base.overrides.drafter = draft::Kind::hybrid;
+    base.overrides.drafter = spec::Kind::hybrid;
     base.drafter.weights_path = "/tmp/fake-drafter";
     base.drafter.suffix_corpus_path = "/tmp/fake-corpus.jsonl";
-    base.overrides.ctx = gpu::CtxLimit{gpu::CtxMode::auto_fit, 0};
+    base.overrides.ctx = mem::CtxLimit{mem::CtxMode::auto_fit, 0};
 
     const Options phase2 = cli::make_phase2_logits_options(base);
     SEPPIA_TEST_CHECK(phase2.overrides.drafter.has_value());
-    SEPPIA_TEST_EQ(*phase2.overrides.drafter, draft::Kind::none);
+    SEPPIA_TEST_EQ(*phase2.overrides.drafter, spec::Kind::none);
     SEPPIA_TEST_CHECK(!phase2.drafter.weights_path.has_value());
     SEPPIA_TEST_CHECK(!phase2.drafter.suffix_corpus_path.has_value());
     SEPPIA_TEST_CHECK(phase2.overrides.ctx.has_value());
-    SEPPIA_TEST_EQ(phase2.overrides.ctx->mode, gpu::CtxMode::auto_fit);
+    SEPPIA_TEST_EQ(phase2.overrides.ctx->mode, mem::CtxMode::auto_fit);
 
-    const gpu::CtxLimit auto_ctx = cli::plan_path_ctx(base, 512, 64);
-    SEPPIA_TEST_EQ(auto_ctx.mode, gpu::CtxMode::auto_fit);
+    const mem::CtxLimit auto_ctx = cli::plan_path_ctx(base, 512, 64);
+    SEPPIA_TEST_EQ(auto_ctx.mode, mem::CtxMode::auto_fit);
     SEPPIA_TEST_EQ(auto_ctx.tokens, 4096);
 
     Options fixed_base = base;
-    fixed_base.overrides.ctx = gpu::CtxLimit{gpu::CtxMode::fixed, 256};
-    const gpu::CtxLimit expanded_ctx = cli::plan_path_ctx(fixed_base, 512, 64);
-    SEPPIA_TEST_EQ(expanded_ctx.mode, gpu::CtxMode::fixed);
+    fixed_base.overrides.ctx = mem::CtxLimit{mem::CtxMode::fixed, 256};
+    const mem::CtxLimit expanded_ctx = cli::plan_path_ctx(fixed_base, 512, 64);
+    SEPPIA_TEST_EQ(expanded_ctx.mode, mem::CtxMode::fixed);
     SEPPIA_TEST_EQ(expanded_ctx.tokens, 4096);
 
     const Options ppl_default = cli::ppl_eval::make_ppl_options(base, false, false);
     SEPPIA_TEST_CHECK(ppl_default.overrides.drafter.has_value());
-    SEPPIA_TEST_EQ(*ppl_default.overrides.drafter, draft::Kind::none);
+    SEPPIA_TEST_EQ(*ppl_default.overrides.drafter, spec::Kind::none);
     SEPPIA_TEST_EQ(ppl_default.overrides.vision_preference, gpu::VisionPreference::off);
 
     Options with_vp = base;
@@ -117,7 +117,7 @@ void test_validate_logits_bounds_and_binary_header() {
             {"top_logits", {1.0f, 2.0f, 3.0f}},
         };
         const std::vector<float> logits = {1.0f, 2.0f, 3.0f, 4.0f};
-        SEPPIA_TEST_THROWS((void)cli::compare_golden_logits(golden, logits), std::out_of_range);
+        SEPPIA_TEST_THROWS((void)cli::logits::compare_logits(golden, logits), std::out_of_range);
     }
     {
         const Json golden = {
@@ -126,7 +126,7 @@ void test_validate_logits_bounds_and_binary_header() {
             {"top_logits", {1.0f, 2.0f}},
         };
         const std::vector<float> logits = {1.0f, 2.0f, 3.0f};
-        SEPPIA_TEST_THROWS((void)cli::compare_golden_logits(golden, logits), std::out_of_range);
+        SEPPIA_TEST_THROWS((void)cli::logits::compare_logits(golden, logits), std::out_of_range);
     }
     {
         const std::vector<float> logits = {1.0f, 4.0f, 2.0f, 0.5f};
@@ -137,7 +137,7 @@ void test_validate_logits_bounds_and_binary_header() {
             {"top_ids", {1, 2, 0}},
             {"top_logits", {4.0f, 2.0f, 1.0f}},
         };
-        const cli::StageMetrics m = cli::compare_golden_logits(golden, logits);
+        const cli::StageMetrics m = cli::logits::compare_logits(golden, logits);
         SEPPIA_TEST_CHECK(m.top1);
         SEPPIA_TEST_CHECK(m.max_diff < 1e-6);
     }

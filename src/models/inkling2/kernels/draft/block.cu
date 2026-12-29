@@ -689,27 +689,27 @@ __global__ void __launch_bounds__(32 * SplitK)
 }  // namespace
 
 void set_inputs(Params* p, int32_t anchor, int32_t pos, float temperature, Stream stream) {
-    SEPPIA_CHECK(p != nullptr, "draft::set_inputs: null params");
+    SEPPIA_CHECK(p != nullptr, "spec::set_inputs: null params");
     set_inputs_kernel<<<1, 1, 0, stream>>>(p, anchor, pos, temperature);
     CUDA_CHECK(cudaGetLastError());
 }
 
 void set_commit_start(Params* p, int32_t start, Stream stream) {
-    SEPPIA_CHECK(p != nullptr, "draft::set_commit_start: null params");
+    SEPPIA_CHECK(p != nullptr, "spec::set_commit_start: null params");
     set_commit_start_kernel<<<1, 1, 0, stream>>>(p, start);
     CUDA_CHECK(cudaGetLastError());
 }
 
 void set_seed(Params* p, uint64_t seed, Stream stream) {
-    SEPPIA_CHECK(p != nullptr, "draft::set_seed: null params");
+    SEPPIA_CHECK(p != nullptr, "spec::set_seed: null params");
     set_seed_kernel<<<1, 1, 0, stream>>>(p, seed);
     CUDA_CHECK(cudaGetLastError());
 }
 
 void set_commit(Params* p, const uint16_t* taps_bf16, int rows, int32_t start, Stream stream) {
-    SEPPIA_CHECK(p != nullptr, "draft::set_commit: null params");
-    SEPPIA_CHECK(rows >= 1 && rows <= k_block_tokens, "draft::set_commit: rows must be in 1..8");
-    require_aligned16(taps_bf16, "draft::set_commit: taps_bf16 must be 16B-aligned");
+    SEPPIA_CHECK(p != nullptr, "spec::set_commit: null params");
+    SEPPIA_CHECK(rows >= 1 && rows <= k_block_tokens, "spec::set_commit: rows must be in 1..8");
+    require_aligned16(taps_bf16, "spec::set_commit: taps_bf16 must be 16B-aligned");
     set_commit_kernel<<<1, 1, 0, stream>>>(p, taps_bf16, rows, start);
     CUDA_CHECK(cudaGetLastError());
 }
@@ -717,10 +717,10 @@ void set_commit(Params* p, const uint16_t* taps_bf16, int rows, int32_t start, S
 void mix_rmsnorm(const uint16_t* taps_bf16, int rows, const uint16_t* alpha_bf16,
                  const uint16_t* weight_bf16, uint16_t* out_bf16, Stream stream, bool enable_pdl) {
     if (rows <= 0) return;
-    require_aligned16(taps_bf16, "draft::mix_rmsnorm: taps_bf16 must be 16B-aligned");
-    require_aligned16(weight_bf16, "draft::mix_rmsnorm: weight_bf16 must be 16B-aligned");
-    require_aligned16(out_bf16, "draft::mix_rmsnorm: out_bf16 must be 16B-aligned");
-    SEPPIA_CHECK(alpha_bf16 != nullptr, "draft::mix_rmsnorm: null alpha_bf16");
+    require_aligned16(taps_bf16, "spec::mix_rmsnorm: taps_bf16 must be 16B-aligned");
+    require_aligned16(weight_bf16, "spec::mix_rmsnorm: weight_bf16 must be 16B-aligned");
+    require_aligned16(out_bf16, "spec::mix_rmsnorm: out_bf16 must be 16B-aligned");
+    SEPPIA_CHECK(alpha_bf16 != nullptr, "spec::mix_rmsnorm: null alpha_bf16");
     launch_pdl(mix_rmsnorm_kernel, dim3(rows), dim3(k_row_threads), stream, enable_pdl, taps_bf16,
                alpha_bf16, weight_bf16, out_bf16);
 }
@@ -728,12 +728,12 @@ void mix_rmsnorm(const uint16_t* taps_bf16, int rows, const uint16_t* alpha_bf16
 void ctx_kv_store(const uint16_t* kv_bf16, int rows, const Params* p, int row0, int keep_from,
                   const uint16_t* k_norm_bf16, void* k_cache, void* v_cache, bool is_fp8,
                   int ring_slots, int32_t* ctx_pos, Stream stream, bool enable_pdl) {
-    SEPPIA_CHECK(keep_from >= 0 && ring_slots > 0, "draft::ctx_kv_store: invalid keep_from/ring_slots");
+    SEPPIA_CHECK(keep_from >= 0 && ring_slots > 0, "spec::ctx_kv_store: invalid keep_from/ring_slots");
     const int n_rows = rows - keep_from;
     if (n_rows <= 0) return;
     SEPPIA_CHECK(kv_bf16 != nullptr && p != nullptr && k_norm_bf16 != nullptr &&
                      k_cache != nullptr && v_cache != nullptr,
-                 "draft::ctx_kv_store: null pointer");
+                 "spec::ctx_kv_store: null pointer");
     const unsigned blocks = static_cast<unsigned>((n_rows * k_kv_heads + k_rope_cta_warps - 1) /
                                                   k_rope_cta_warps);
     launch_pdl(ctx_kv_store_kernel, dim3(blocks), dim3(32 * k_rope_cta_warps), stream, enable_pdl,
@@ -744,13 +744,13 @@ void ctx_kv_store(const uint16_t* kv_bf16, int rows, const Params* p, int row0, 
 void commit_mix(const Params* p, const uint16_t* alpha_bf16, const CtxLayers& layers,
                 const uint16_t* f_norm_bf16, uint16_t* xin_bf16, uint16_t* f_rnn_bf16,
                 Stream stream, bool enable_pdl) {
-    SEPPIA_CHECK(p != nullptr, "draft::commit_mix: null params");
-    require_aligned16(alpha_bf16, "draft::commit_mix: alpha_bf16 must be 16B-aligned");
-    require_aligned16(f_norm_bf16, "draft::commit_mix: f_norm_bf16 must be 16B-aligned");
-    require_aligned16(xin_bf16, "draft::commit_mix: xin_bf16 must be 16B-aligned");
-    require_aligned16(f_rnn_bf16, "draft::commit_mix: f_rnn_bf16 must be 16B-aligned");
+    SEPPIA_CHECK(p != nullptr, "spec::commit_mix: null params");
+    require_aligned16(alpha_bf16, "spec::commit_mix: alpha_bf16 must be 16B-aligned");
+    require_aligned16(f_norm_bf16, "spec::commit_mix: f_norm_bf16 must be 16B-aligned");
+    require_aligned16(xin_bf16, "spec::commit_mix: xin_bf16 must be 16B-aligned");
+    require_aligned16(f_rnn_bf16, "spec::commit_mix: f_rnn_bf16 must be 16B-aligned");
     for (int l = 0; l < k_layers; ++l) {
-        require_aligned16(layers.ctx_norm_bf16[l], "draft::commit_mix: ctx_norm must be 16B-aligned");
+        require_aligned16(layers.ctx_norm_bf16[l], "spec::commit_mix: ctx_norm must be 16B-aligned");
     }
     const RowWeights w{alpha_bf16, f_norm_bf16, nullptr, nullptr, nullptr, nullptr};
     const RowOutputs out{xin_bf16, f_rnn_bf16, nullptr, nullptr, nullptr};
@@ -760,13 +760,13 @@ void commit_mix(const Params* p, const uint16_t* alpha_bf16, const CtxLayers& la
 
 void commit_store(const float* kv_f32, const Params* p, const CtxLayers& layers, Stream stream,
                   bool enable_pdl) {
-    SEPPIA_CHECK(kv_f32 != nullptr && p != nullptr, "draft::commit_store: null pointer");
+    SEPPIA_CHECK(kv_f32 != nullptr && p != nullptr, "spec::commit_store: null pointer");
     for (int l = 0; l < k_layers; ++l) {
         SEPPIA_CHECK(layers.ring_slots[l] >= k_block_tokens,
-                     "draft::commit_store: ring_slots must hold a block");
+                     "spec::commit_store: ring_slots must hold a block");
         SEPPIA_CHECK(layers.k_norm_ctx_bf16[l] != nullptr && layers.k_cache[l] != nullptr &&
                          layers.v_cache[l] != nullptr,
-                     "draft::commit_store: null layer pointer");
+                     "spec::commit_store: null layer pointer");
     }
     static_assert((k_block_tokens * k_kv_heads * k_layers) % k_rope_cta_warps == 0);
     launch_pdl(commit_store_kernel,
@@ -778,13 +778,13 @@ void embed_block(const uint16_t* embed_bf16, const float* embed_norm_f32,
                  const uint16_t* mask_embed_bf16, const uint16_t* in_norm_bf16, const Params* p,
                  uint16_t* res_bf16, uint16_t* xn_bf16, uint64_t* picks, Stream stream,
                  bool enable_pdl) {
-    SEPPIA_CHECK(p != nullptr && picks != nullptr, "draft::embed_block: null params/picks");
-    require_aligned16(embed_bf16, "draft::embed_block: embed_bf16 must be 16B-aligned");
-    require_aligned16(embed_norm_f32, "draft::embed_block: embed_norm_f32 must be 16B-aligned");
-    require_aligned16(mask_embed_bf16, "draft::embed_block: mask_embed_bf16 must be 16B-aligned");
-    require_aligned16(in_norm_bf16, "draft::embed_block: in_norm_bf16 must be 16B-aligned");
-    require_aligned16(res_bf16, "draft::embed_block: res_bf16 must be 16B-aligned");
-    require_aligned16(xn_bf16, "draft::embed_block: xn_bf16 must be 16B-aligned");
+    SEPPIA_CHECK(p != nullptr && picks != nullptr, "spec::embed_block: null params/picks");
+    require_aligned16(embed_bf16, "spec::embed_block: embed_bf16 must be 16B-aligned");
+    require_aligned16(embed_norm_f32, "spec::embed_block: embed_norm_f32 must be 16B-aligned");
+    require_aligned16(mask_embed_bf16, "spec::embed_block: mask_embed_bf16 must be 16B-aligned");
+    require_aligned16(in_norm_bf16, "spec::embed_block: in_norm_bf16 must be 16B-aligned");
+    require_aligned16(res_bf16, "spec::embed_block: res_bf16 must be 16B-aligned");
+    require_aligned16(xn_bf16, "spec::embed_block: xn_bf16 must be 16B-aligned");
     const RowWeights w{nullptr, nullptr, embed_bf16, embed_norm_f32, mask_embed_bf16, in_norm_bf16};
     const RowOutputs out{nullptr, nullptr, res_bf16, xn_bf16, picks};
     launch_pdl(round_rows_kernel<false>, dim3(k_block_tokens, 1), dim3(k_row_threads), stream,
@@ -797,27 +797,27 @@ void round_begin(Params* p, const RoundInputs& in, const uint16_t* alpha_bf16,
                  const uint16_t* in_norm_bf16, uint16_t* xin_bf16, uint16_t* f_rnn_bf16,
                  uint16_t* res_bf16, uint16_t* xn_bf16, uint64_t* picks, Stream stream,
                  bool enable_pdl) {
-    SEPPIA_CHECK(p != nullptr && picks != nullptr, "draft::round_begin: null params/picks");
+    SEPPIA_CHECK(p != nullptr && picks != nullptr, "spec::round_begin: null params/picks");
     SEPPIA_CHECK(in.num_widths >= 1 && in.num_widths <= k_max_round_widths && in.width_dev != nullptr &&
                      in.accepted_dev != nullptr && in.next_greedy_dev != nullptr &&
                      in.next_sampled_dev != nullptr,
-                 "draft::round_begin: incomplete RoundInputs");
+                 "spec::round_begin: incomplete RoundInputs");
     for (int i = 0; i < in.num_widths; ++i) {
-        require_aligned16(in.taps_bf16[i], "draft::round_begin: taps_bf16 must be 16B-aligned");
+        require_aligned16(in.taps_bf16[i], "spec::round_begin: taps_bf16 must be 16B-aligned");
     }
     for (int l = 0; l < k_layers; ++l) {
-        require_aligned16(layers.ctx_norm_bf16[l], "draft::round_begin: ctx_norm must be 16B-aligned");
+        require_aligned16(layers.ctx_norm_bf16[l], "spec::round_begin: ctx_norm must be 16B-aligned");
     }
-    require_aligned16(alpha_bf16, "draft::round_begin: alpha_bf16 must be 16B-aligned");
-    require_aligned16(f_norm_bf16, "draft::round_begin: f_norm_bf16 must be 16B-aligned");
-    require_aligned16(embed_bf16, "draft::round_begin: embed_bf16 must be 16B-aligned");
-    require_aligned16(embed_norm_f32, "draft::round_begin: embed_norm_f32 must be 16B-aligned");
-    require_aligned16(mask_embed_bf16, "draft::round_begin: mask_embed_bf16 must be 16B-aligned");
-    require_aligned16(in_norm_bf16, "draft::round_begin: in_norm_bf16 must be 16B-aligned");
-    require_aligned16(xin_bf16, "draft::round_begin: xin_bf16 must be 16B-aligned");
-    require_aligned16(f_rnn_bf16, "draft::round_begin: f_rnn_bf16 must be 16B-aligned");
-    require_aligned16(res_bf16, "draft::round_begin: res_bf16 must be 16B-aligned");
-    require_aligned16(xn_bf16, "draft::round_begin: xn_bf16 must be 16B-aligned");
+    require_aligned16(alpha_bf16, "spec::round_begin: alpha_bf16 must be 16B-aligned");
+    require_aligned16(f_norm_bf16, "spec::round_begin: f_norm_bf16 must be 16B-aligned");
+    require_aligned16(embed_bf16, "spec::round_begin: embed_bf16 must be 16B-aligned");
+    require_aligned16(embed_norm_f32, "spec::round_begin: embed_norm_f32 must be 16B-aligned");
+    require_aligned16(mask_embed_bf16, "spec::round_begin: mask_embed_bf16 must be 16B-aligned");
+    require_aligned16(in_norm_bf16, "spec::round_begin: in_norm_bf16 must be 16B-aligned");
+    require_aligned16(xin_bf16, "spec::round_begin: xin_bf16 must be 16B-aligned");
+    require_aligned16(f_rnn_bf16, "spec::round_begin: f_rnn_bf16 must be 16B-aligned");
+    require_aligned16(res_bf16, "spec::round_begin: res_bf16 must be 16B-aligned");
+    require_aligned16(xn_bf16, "spec::round_begin: xn_bf16 must be 16B-aligned");
     const RowWeights w{alpha_bf16, f_norm_bf16, embed_bf16, embed_norm_f32, mask_embed_bf16,
                        in_norm_bf16};
     const RowOutputs out{xin_bf16, f_rnn_bf16, res_bf16, xn_bf16, picks};
@@ -831,8 +831,8 @@ void qkv_rope(const float* qkv_f32, const uint16_t* q_norm_bf16, const uint16_t*
     SEPPIA_CHECK(qkv_f32 != nullptr && q_norm_bf16 != nullptr && k_norm_bf16 != nullptr &&
                      p != nullptr && q_out_bf16 != nullptr && k_cache != nullptr &&
                      v_cache != nullptr,
-                 "draft::qkv_rope: null pointer");
-    SEPPIA_CHECK(is_local || ctx_slots >= k_block_tokens, "draft::qkv_rope: ctx_slots too small");
+                 "spec::qkv_rope: null pointer");
+    SEPPIA_CHECK(is_local || ctx_slots >= k_block_tokens, "spec::qkv_rope: ctx_slots too small");
     launch_pdl(
         qkv_rope_kernel,
         dim3(static_cast<unsigned>((k_block_tokens * (k_q_heads + 2 * k_kv_heads)) / k_rope_cta_warps)),
@@ -843,10 +843,10 @@ void qkv_rope(const float* qkv_f32, const uint16_t* q_norm_bf16, const uint16_t*
 void add_rmsnorm(uint16_t* res_bf16, const float* delta_f32, const uint16_t* weight_bf16,
                  uint16_t* xn_bf16, int rows, Stream stream, bool enable_pdl) {
     if (rows <= 0) return;
-    require_aligned16(res_bf16, "draft::add_rmsnorm: res_bf16 must be 16B-aligned");
-    require_aligned16(delta_f32, "draft::add_rmsnorm: delta_f32 must be 16B-aligned");
-    require_aligned16(weight_bf16, "draft::add_rmsnorm: weight_bf16 must be 16B-aligned");
-    require_aligned16(xn_bf16, "draft::add_rmsnorm: xn_bf16 must be 16B-aligned");
+    require_aligned16(res_bf16, "spec::add_rmsnorm: res_bf16 must be 16B-aligned");
+    require_aligned16(delta_f32, "spec::add_rmsnorm: delta_f32 must be 16B-aligned");
+    require_aligned16(weight_bf16, "spec::add_rmsnorm: weight_bf16 must be 16B-aligned");
+    require_aligned16(xn_bf16, "spec::add_rmsnorm: xn_bf16 must be 16B-aligned");
     launch_pdl(add_rmsnorm_kernel, dim3(rows), dim3(k_row_threads), stream, enable_pdl, res_bf16,
                delta_f32, weight_bf16, xn_bf16);
 }
@@ -854,7 +854,7 @@ void add_rmsnorm(uint16_t* res_bf16, const float* delta_f32, const uint16_t* wei
 void silu_mul(const float* gu_f32, int rows, int inter_cols, uint16_t* out_bf16, Stream stream,
               bool enable_pdl) {
     if (rows <= 0 || inter_cols <= 0) return;
-    SEPPIA_CHECK(gu_f32 != nullptr && out_bf16 != nullptr, "draft::silu_mul: null pointer");
+    SEPPIA_CHECK(gu_f32 != nullptr && out_bf16 != nullptr, "spec::silu_mul: null pointer");
     const std::size_t total = std::size_t(rows) * inter_cols;
     launch_pdl(silu_mul_kernel, dim3(static_cast<unsigned>((total + 255) / 256)), dim3(256), stream,
                enable_pdl, gu_f32, rows, inter_cols, out_bf16);
@@ -862,7 +862,7 @@ void silu_mul(const float* gu_f32, int rows, int inter_cols, uint16_t* out_bf16,
 
 void fill_f32(float* dst, std::size_t elems, float value, Stream stream) {
     if (elems == 0) return;
-    SEPPIA_CHECK(dst != nullptr, "draft::fill_f32: null dst");
+    SEPPIA_CHECK(dst != nullptr, "spec::fill_f32: null dst");
     const unsigned blocks = static_cast<unsigned>(std::min<std::size_t>((elems + 255) / 256, 4096));
     fill_f32_kernel<<<blocks, 256, 0, stream>>>(dst, elems, value);
     CUDA_CHECK(cudaGetLastError());
@@ -873,14 +873,14 @@ void bf16_gemm(const uint16_t* a_bf16, int rows, const uint16_t* w_bf16, int out
                Stream stream) {
     if (rows <= 0 || out_cols <= 0 || in_cols <= 0) return;
     SEPPIA_CHECK(a_bf16 != nullptr && w_bf16 != nullptr && c_bf16 != nullptr,
-                 "draft::bf16_gemm: null matrix pointer");
+                 "spec::bf16_gemm: null matrix pointer");
     blas::bf16_gemm(a_bf16, in_cols, w_bf16, in_cols, c_bf16, out_cols, false, rows, out_cols,
                     in_cols, blas_workspace, blas_workspace_bytes, stream);
 }
 
 void scatter_tok_rows(const int32_t* ids, int row0, int count, int32_t* tok_to_row, Stream stream) {
     if (count <= 0) return;
-    SEPPIA_CHECK(ids != nullptr && tok_to_row != nullptr, "draft::scatter_tok_rows: null pointer");
+    SEPPIA_CHECK(ids != nullptr && tok_to_row != nullptr, "spec::scatter_tok_rows: null pointer");
     scatter_tok_rows_kernel<<<static_cast<unsigned>((count + 255) / 256), 256, 0, stream>>>(
         ids, row0, count, tok_to_row);
     CUDA_CHECK(cudaGetLastError());
@@ -888,7 +888,7 @@ void scatter_tok_rows(const int32_t* ids, int row0, int count, int32_t* tok_to_r
 
 void clear_tok_rows(const int32_t* ids, int count, int32_t* tok_to_row, Stream stream) {
     if (count <= 0) return;
-    SEPPIA_CHECK(ids != nullptr && tok_to_row != nullptr, "draft::clear_tok_rows: null pointer");
+    SEPPIA_CHECK(ids != nullptr && tok_to_row != nullptr, "spec::clear_tok_rows: null pointer");
     clear_tok_rows_kernel<<<static_cast<unsigned>((count + 255) / 256), 256, 0, stream>>>(
         ids, count, tok_to_row);
     CUDA_CHECK(cudaGetLastError());
@@ -897,10 +897,10 @@ void clear_tok_rows(const int32_t* ids, int count, int32_t* tok_to_row, Stream s
 void quantize_int4_g64(const uint16_t* src_bf16, int rows, int cols, void* nibbles,
                        uint16_t* scales_f16, Stream stream) {
     if (rows <= 0) return;
-    SEPPIA_CHECK(cols > 0 && (cols % 128) == 0, "draft::quantize_int4_g64: cols must be % 128");
-    require_aligned16(src_bf16, "draft::quantize_int4_g64: src_bf16 must be 16B-aligned");
-    require_aligned16(nibbles, "draft::quantize_int4_g64: nibbles must be 16B-aligned");
-    SEPPIA_CHECK(scales_f16 != nullptr, "draft::quantize_int4_g64: null scales_f16");
+    SEPPIA_CHECK(cols > 0 && (cols % 128) == 0, "spec::quantize_int4_g64: cols must be % 128");
+    require_aligned16(src_bf16, "spec::quantize_int4_g64: src_bf16 must be 16B-aligned");
+    require_aligned16(nibbles, "spec::quantize_int4_g64: nibbles must be 16B-aligned");
+    SEPPIA_CHECK(scales_f16 != nullptr, "spec::quantize_int4_g64: null scales_f16");
     const std::size_t total_pairs = std::size_t(rows) * static_cast<std::size_t>(cols / 128);
     const unsigned blocks = static_cast<unsigned>((total_pairs + 15) / 16);
     quantize_int4_g64_kernel<<<blocks, 256, 0, stream>>>(
@@ -912,7 +912,7 @@ void quantize_int4_g64_at(const uint16_t* src_bf16, int dst_row, int count, int 
                           const Int4Matrix& dst, Stream stream) {
     if (count <= 0) return;
     SEPPIA_CHECK(dst_row >= 0 && dst_row + count <= dst.rows && cols == dst.cols,
-                 "draft::quantize_int4_g64_at: bad slice");
+                 "spec::quantize_int4_g64_at: bad slice");
     auto* nib = static_cast<uint8_t*>(dst.nibbles) + std::size_t(dst_row) * (cols / 2);
     auto* sc = dst.scales_f16 + std::size_t(dst_row) * (cols / k_int4_group);
     quantize_int4_g64(src_bf16, count, cols, nib, sc, stream);
@@ -922,10 +922,10 @@ void dequant_int4_g64_rows(const Int4Matrix& w, int row0, int count, uint16_t* d
                            Stream stream) {
     if (count <= 0) return;
     SEPPIA_CHECK(row0 >= 0 && row0 + count <= w.rows && (w.cols % 128) == 0,
-                 "draft::dequant_int4_g64_rows: bad slice");
-    require_aligned16(w.nibbles, "draft::dequant_int4_g64_rows: nibbles must be 16B-aligned");
-    require_aligned16(dst_bf16, "draft::dequant_int4_g64_rows: dst_bf16 must be 16B-aligned");
-    SEPPIA_CHECK(w.scales_f16 != nullptr, "draft::dequant_int4_g64_rows: null scales_f16");
+                 "spec::dequant_int4_g64_rows: bad slice");
+    require_aligned16(w.nibbles, "spec::dequant_int4_g64_rows: nibbles must be 16B-aligned");
+    require_aligned16(dst_bf16, "spec::dequant_int4_g64_rows: dst_bf16 must be 16B-aligned");
+    SEPPIA_CHECK(w.scales_f16 != nullptr, "spec::dequant_int4_g64_rows: null scales_f16");
     const std::size_t total_pairs = std::size_t(count) * static_cast<std::size_t>(w.cols / 128);
     const unsigned blocks = static_cast<unsigned>((total_pairs + 15) / 16);
     dequant_int4_g64_rows_kernel<<<blocks, 256, 0, stream>>>(
@@ -936,12 +936,12 @@ void dequant_int4_g64_rows(const Int4Matrix& w, int row0, int count, uint16_t* d
 void gemv_int4_g64(const uint16_t* x_bf16, const Int4Matrix& w, float* out_f32, int x_inputs,
                    Stream stream, bool enable_pdl) {
     SEPPIA_CHECK(w.rows > 0 && (w.rows % 16) == 0 && (w.cols % 128) == 0,
-                 "draft::gemv_int4_g64: bad matrix shape");
+                 "spec::gemv_int4_g64: bad matrix shape");
     SEPPIA_CHECK(x_inputs == 1 || (x_inputs == 3 && (w.rows % 48) == 0),
-                 "draft::gemv_int4_g64: unsupported x_inputs");
-    require_aligned16(x_bf16, "draft::gemv_int4_g64: x_bf16 must be 16B-aligned");
-    require_aligned16(w.nibbles, "draft::gemv_int4_g64: nibbles must be 16B-aligned");
-    SEPPIA_CHECK(w.scales_f16 != nullptr && out_f32 != nullptr, "draft::gemv_int4_g64: null ptr");
+                 "spec::gemv_int4_g64: unsupported x_inputs");
+    require_aligned16(x_bf16, "spec::gemv_int4_g64: x_bf16 must be 16B-aligned");
+    require_aligned16(w.nibbles, "spec::gemv_int4_g64: nibbles must be 16B-aligned");
+    SEPPIA_CHECK(w.scales_f16 != nullptr && out_f32 != nullptr, "spec::gemv_int4_g64: null ptr");
     const dim3 grid(static_cast<unsigned>(w.rows / 16));
     const auto* nib = static_cast<const uint8_t*>(w.nibbles);
     const int32_t* no_active = nullptr;
@@ -953,17 +953,17 @@ void gemv_int4_g64(const uint16_t* x_bf16, const Int4Matrix& w, float* out_f32, 
     else if (w.cols == 2304 && x_inputs == 3) run.template operator()<2304, 3, 3>();
     else if (w.cols == 3072 && x_inputs == 1) run.template operator()<3072, 8, 1>();
     else if (w.cols == 9216 && x_inputs == 1) run.template operator()<9216, 12, 1>();
-    else SEPPIA_CHECK(false, "draft::gemv_int4_g64: unsupported K dimension");
+    else SEPPIA_CHECK(false, "spec::gemv_int4_g64: unsupported K dimension");
 }
 
 void gemv_int4_g64_silu(const uint16_t* x_bf16, const Int4Matrix& gate_up, uint16_t* act_bf16,
                         Stream stream, bool enable_pdl) {
     SEPPIA_CHECK(gate_up.rows > 0 && (gate_up.rows % 32) == 0 && gate_up.cols == k_hidden,
-                 "draft::gemv_int4_g64_silu: bad gate_up shape");
-    require_aligned16(x_bf16, "draft::gemv_int4_g64_silu: x_bf16 must be 16B-aligned");
-    require_aligned16(gate_up.nibbles, "draft::gemv_int4_g64_silu: nibbles must be 16B-aligned");
+                 "spec::gemv_int4_g64_silu: bad gate_up shape");
+    require_aligned16(x_bf16, "spec::gemv_int4_g64_silu: x_bf16 must be 16B-aligned");
+    require_aligned16(gate_up.nibbles, "spec::gemv_int4_g64_silu: nibbles must be 16B-aligned");
     SEPPIA_CHECK(gate_up.scales_f16 != nullptr && act_bf16 != nullptr,
-                 "draft::gemv_int4_g64_silu: null ptr");
+                 "spec::gemv_int4_g64_silu: null ptr");
     const int inter = gate_up.rows / 2;
     launch_pdl(gemv_int4_g64_silu_kernel<k_hidden, 6>, dim3(static_cast<unsigned>(inter / 16)),
                dim3(192), stream, enable_pdl, x_bf16, static_cast<const uint8_t*>(gate_up.nibbles),
@@ -974,10 +974,10 @@ void gemv_int4_g64_m7(const uint16_t* x_bf16, const Int4Matrix& w, const int32_t
                       int out_stride_cols, float* out_f32, Stream stream, bool enable_pdl) {
     SEPPIA_CHECK(w.rows > 0 && (w.rows % 16) == 0 && w.cols == k_hidden &&
                      out_stride_cols > 0 && out_stride_cols <= w.rows,
-                 "draft::gemv_int4_g64_m7: bad matrix shape");
-    require_aligned16(x_bf16, "draft::gemv_int4_g64_m7: x_bf16 must be 16B-aligned");
-    require_aligned16(w.nibbles, "draft::gemv_int4_g64_m7: nibbles must be 16B-aligned");
-    SEPPIA_CHECK(w.scales_f16 != nullptr && out_f32 != nullptr, "draft::gemv_int4_g64_m7: null ptr");
+                 "spec::gemv_int4_g64_m7: bad matrix shape");
+    require_aligned16(x_bf16, "spec::gemv_int4_g64_m7: x_bf16 must be 16B-aligned");
+    require_aligned16(w.nibbles, "spec::gemv_int4_g64_m7: nibbles must be 16B-aligned");
+    SEPPIA_CHECK(w.scales_f16 != nullptr && out_f32 != nullptr, "spec::gemv_int4_g64_m7: null ptr");
     launch_pdl(gemv_int4_g64_kernel<k_hidden, 6, 1, k_gamma, true>,
                dim3(static_cast<unsigned>(w.rows / 16)), dim3(192), stream, enable_pdl, x_bf16,
                static_cast<const uint8_t*>(w.nibbles), w.scales_f16, active_rows_dev,

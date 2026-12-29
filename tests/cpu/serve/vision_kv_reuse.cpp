@@ -174,7 +174,7 @@ text::ChatFormat make_deepseek_test_format() {
 
 class SnapFakeRuntime final : public models::Model {
   public:
-    explicit SnapFakeRuntime(models::BatchSpec spec, vision::GridSpec grid, int max_ctx = 16384)
+    explicit SnapFakeRuntime(nn::BatchSpec spec, vision::GridSpec grid, int max_ctx = 16384)
         : spec_(spec), grid_(grid), max_ctx_(max_ctx) {
         cfg_ = ModelConfig::inkling2_mini();
         cfg_.vocab_size = 1024;
@@ -199,13 +199,13 @@ class SnapFakeRuntime final : public models::Model {
     bool has_drafter() const noexcept override { return false; }
     bool has_width(int m) const noexcept override { return m == 1; }
     std::span<const int> verify_widths() const noexcept override { return widths_; }
-    draft::SharedWeights shared_drafter_weights() const noexcept override { return {}; }
-    void bind_drafter(draft::Drafter*) override {}
-    models::BatchSpec batch_spec() const noexcept override { return spec_; }
+    spec::SharedWeights shared_drafter_weights() const noexcept override { return {}; }
+    void bind_drafter(spec::Drafter*) override {}
+    nn::BatchSpec batch_spec() const noexcept override { return spec_; }
     void warm_batch_graphs(std::span<const int>, std::span<const int>, std::size_t = 0) override {}
     void clear_caches() override {}
     models::KvMemoryStats kv_memory_stats() const noexcept override { return {}; }
-    void init_batch_pool(const models::PoolConfig& cfg) override {
+    void init_batch_pool(const mem::PoolConfig& cfg) override {
         spec_.max_slots = cfg.max_slots;
         spec_.max_kv_pages = cfg.reserved_kv_pages;
         spec_.mapped_kv_pages = cfg.initial_kv_pages;
@@ -228,9 +228,9 @@ class SnapFakeRuntime final : public models::Model {
     }
     void recover() override {}
     void set_slot_pages(int32_t, std::span<const int32_t>) override {}
-    void copy_slot(models::SlotRef dst, models::SlotRef src) override {
-        const auto idx = [&](models::SlotRef ref) -> std::size_t {
-            return static_cast<std::size_t>(ref.kind == models::SlotKind::checkpoint
+    void copy_slot(nn::SlotRef dst, nn::SlotRef src) override {
+        const auto idx = [&](nn::SlotRef ref) -> std::size_t {
+            return static_cast<std::size_t>(ref.kind == nn::SlotKind::checkpoint
                                                 ? spec_.max_slots + ref.id
                                                 : ref.id);
         };
@@ -238,14 +238,14 @@ class SnapFakeRuntime final : public models::Model {
         const std::size_t si = idx(src);
         if (di < slot_pos_.size() && si < slot_pos_.size()) {
             slot_pos_[di] = slot_pos_[si];
-            if (dst.kind == models::SlotKind::checkpoint) {
+            if (dst.kind == nn::SlotKind::checkpoint) {
                 saved_splits.push_back(slot_pos_[si]);
             }
         }
     }
     void copy_kv_pages(std::span<const int32_t>, std::span<const int32_t>) override {}
     void set_slot_modifiers(int32_t, const Sampling&, std::span<const int32_t>) override {}
-    models::PrefillResult prefill(const models::PrefillRequest& req, draft::Drafter*) override {
+    models::PrefillOut prefill(const models::PrefillRequest& req, spec::Drafter*) override {
         prefill_chunks.emplace_back(req.start_pos, req.total_seq_tokens);
         if (!allow_sliced_vision) {
             for (const PromptImage& img : req.images) {
@@ -256,21 +256,21 @@ class SnapFakeRuntime final : public models::Model {
         if (req.slot_id >= 0 && static_cast<std::size_t>(req.slot_id) < slot_pos_.size()) {
             slot_pos_[static_cast<std::size_t>(req.slot_id)] = req.total_seq_tokens;
         }
-        return models::PrefillResult{
+        return models::PrefillOut{
             .last_logits_dev = req.wants_logits ? dummy_logits_.data() : nullptr,
             .processed_tokens = static_cast<int>(req.tokens.size()),
             .cancelled = false,
         };
     }
-    models::SlotSampleResult sample_slot_logits(int32_t, const models::SlotSampling&,
+    nn::SlotSample sample_slot_logits(int32_t, const nn::SlotSampling&,
                                                 const uint32_t*, int) override {
-        return models::SlotSampleResult{42, models::SlotError::none, std::nullopt};
+        return nn::SlotSample{42, nn::SlotError::none, std::nullopt};
     }
-    models::BatchResult step_batch(const models::BatchRequest& req) override {
+    nn::BatchOut step_batch(const nn::BatchRequest& req) override {
         sampled_out_.assign(static_cast<std::size_t>(req.total_rows), 42);
         accepted_out_.assign(static_cast<std::size_t>(req.active_slots), 1);
-        errors_out_.assign(static_cast<std::size_t>(req.active_slots), models::SlotError::none);
-        return models::BatchResult{
+        errors_out_.assign(static_cast<std::size_t>(req.active_slots), nn::SlotError::none);
+        return nn::BatchOut{
             .sampled_tokens = sampled_out_,
             .slot_accepted_tokens = accepted_out_,
             .slot_errors = errors_out_,
@@ -287,11 +287,11 @@ class SnapFakeRuntime final : public models::Model {
     const float* run_step_eager(int) override { return dummy_logits_.data(); }
     void run_greedy_step1() override {}
     const float* decode_logits(int32_t, int) override { return dummy_logits_.data(); }
-    models::SpecStats run_spec_decode(const float*, int, int, const Sampling&,
-                                      std::span<const int32_t>, draft::Drafter&,
-                                      const std::function<bool(std::span<const int32_t>)>&,
+    spec::Stats run_spec_decode(const float*, int, int, const Sampling&,
+                                      std::span<const int32_t>, spec::Drafter&,
+                                      FunctionRef<bool(std::span<const int32_t>)>,
                                       CancelToken, std::span<const int32_t>,
-                                      models::SpecRoundSink*) override {
+                                      spec::RoundSink*) override {
         return {};
     }
     void copy_logits_to_host(const float*, std::span<float> out_host) const override {
@@ -308,7 +308,7 @@ class SnapFakeRuntime final : public models::Model {
     gpu::Paths paths_{};
     weights::edit::Plan edit_{};
     weights::Policy policy_{};
-    models::BatchSpec spec_{};
+    nn::BatchSpec spec_{};
     vision::GridSpec grid_{};
     int max_ctx_ = 16384;
     std::array<int, 1> widths_{1};
@@ -316,7 +316,7 @@ class SnapFakeRuntime final : public models::Model {
     std::vector<int> slot_pos_;
     std::vector<int32_t> sampled_out_;
     std::vector<int> accepted_out_;
-    std::vector<models::SlotError> errors_out_;
+    std::vector<nn::SlotError> errors_out_;
 };
 
 void seal_and_checkpoint(KvPool& pool, int32_t slot_id, std::span<const int32_t> tokens,
@@ -478,14 +478,14 @@ void test_multiturn_vision_prefix_splits_and_kv_match() {
             t4_bp.prompt_ids.begin() + static_cast<std::ptrdiff_t>(t4_bp.checkpoint_splits[2]),
             t3.prompt_ids.begin()));
 
-        for (const models::BranchMode mode : {models::BranchMode::any_page, models::BranchMode::checkpointed}) {
+        for (const nn::BranchMode mode : {nn::BranchMode::any_page, nn::BranchMode::checkpointed}) {
             KvPoolConfig cfg{};
             cfg.page_tokens = 16;
             cfg.min_prefix_align_tokens = 16;
             cfg.max_slots = 2;
             cfg.reserved_max_pages = 256;
             cfg.mapped_pages = 256;
-            cfg.checkpoint_slots = (mode == models::BranchMode::checkpointed) ? 8 : 0;
+            cfg.checkpoint_slots = (mode == nn::BranchMode::checkpointed) ? 8 : 0;
             cfg.branch_mode = mode;
             KvPool pool(cfg);
 
@@ -513,7 +513,7 @@ void test_multiturn_vision_prefix_splits_and_kv_match() {
             const std::array<int, 2> t2_splits = {t2.checkpoint_splits[0], t4_bp.checkpoint_splits[1]};
             seal_and_checkpoint(
                 pool, s_t2, t2.prompt_ids, dig_t2,
-                mode == models::BranchMode::checkpointed ? std::span<const int>(t2_splits)
+                mode == nn::BranchMode::checkpointed ? std::span<const int>(t2_splits)
                                                          : std::span<const int>{});
             pool.release_slot(s_t2);
 
@@ -526,7 +526,7 @@ void test_multiturn_vision_prefix_splits_and_kv_match() {
             const std::array<int, 2> t3_splits = {t3.checkpoint_splits[0], t4_bp.checkpoint_splits[2]};
             seal_and_checkpoint(
                 pool, s_t3, t3.prompt_ids, dig_t3,
-                mode == models::BranchMode::checkpointed ? std::span<const int>(t3_splits)
+                mode == nn::BranchMode::checkpointed ? std::span<const int>(t3_splits)
                                                          : std::span<const int>{});
             pool.release_slot(s_t3);
 
@@ -633,8 +633,8 @@ void test_plan_prefill_split_snapping_matrix() {
     auto run_loop_case = [&](int prompt_len, std::span<const PromptImage> imgs,
                              std::array<int, 4> splits, int split_count, bool allow_sliced,
                              int prefill_chunk = 2048, int max_new_tokens = 2) {
-        models::BatchSpec spec{};
-        spec.branch_mode = models::BranchMode::checkpointed;
+        nn::BatchSpec spec{};
+        spec.branch_mode = nn::BranchMode::checkpointed;
         spec.page_tokens = 16;
         spec.min_prefix_align_tokens = 16;
         spec.max_slots = 2;
@@ -723,8 +723,8 @@ void test_plan_prefill_split_snapping_matrix() {
     }
 
     {
-        models::BatchSpec spec{};
-        spec.branch_mode = models::BranchMode::checkpointed;
+        nn::BatchSpec spec{};
+        spec.branch_mode = nn::BranchMode::checkpointed;
         spec.page_tokens = 16;
         spec.min_prefix_align_tokens = 16;
         spec.max_slots = 2;

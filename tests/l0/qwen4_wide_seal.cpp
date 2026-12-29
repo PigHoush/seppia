@@ -229,11 +229,11 @@ void kernels_by_width(const GpuContext& gpu, kv::Format fmt, bool graph) {
     constexpr std::array<int, 8> buckets{7, 8, 16, 20, 24, 32, 48, 64};
     for (int live = 7; live <= 64; ++live) {
         const int bucket = *std::lower_bound(buckets.begin(), buckets.end(), live);
-        const models::StepKey key{
+        const nn::StepKey key{
             .bucket_rows = static_cast<uint16_t>(q4::pick_solo_verify_rows(live)),
             .bucket_slots = 1,
-            .head_kind = static_cast<uint8_t>(models::StepHeadKind::pruned_argmax),
-            .step_kind = static_cast<uint8_t>(models::StepKind::solo_verify_only),
+            .head_kind = static_cast<uint8_t>(nn::StepHeadKind::pruned_argmax),
+            .step_kind = static_cast<uint8_t>(nn::StepKind::solo_verify_only),
             .flags = q4::k_step_flag_paged,
         };
         SEPPIA_TEST_EQ(key.bucket_rows, bucket);
@@ -286,10 +286,10 @@ models::RuntimeConfig config(const GpuContext& gpu, const std::filesystem::path&
     m.indexer_budget = k_indexer_budget;
     cfg.model_path = path;
     cfg.facts = gpu.facts;
-    gpu::Overrides o{};
+    mem::Overrides o{};
     o.dense = weights::QuantFormat::bf16;
     o.kv = fmt;
-    cfg.profile = gpu::pick(cfg.facts, gpu::Preset::auto_pick, o, m);
+    cfg.profile = mem::pick(cfg.facts, mem::Preset::auto_pick, o, m);
     cfg.profile.prefill_chunk_tokens = 128;
     cfg.policy.wproj.assign(1, weights::QuantFormat::bf16);
     cfg.policy.wo = cfg.policy.wproj;
@@ -303,7 +303,7 @@ models::RuntimeConfig config(const GpuContext& gpu, const std::filesystem::path&
     return cfg;
 }
 
-void run_round(q4::Model& rt, draft::Drafter& drafter, DeviceArray<float>& first,
+void run_round(q4::Model& rt, spec::Drafter& drafter, DeviceArray<float>& first,
                const Trial& t, bool graph, bool repeat, bool stop) {
     const auto stream = rt.stream();
     std::vector<int32_t> pages(32);
@@ -311,7 +311,7 @@ void run_round(q4::Model& rt, draft::Drafter& drafter, DeviceArray<float>& first
     rt.reset_slot(0);
     rt.set_slot_pages(0, pages);
     models::StateBundle bundle{};
-    SEPPIA_TEST_CHECK(rt.describe_state_bundle({}, models::SlotRef{0}, bundle));
+    SEPPIA_TEST_CHECK(rt.describe_state_bundle({}, nn::SlotRef{0}, bundle));
     SEPPIA_TEST_EQ(bundle.vram_segments.segments.size(), 5u);
     for (int i = 0; i < 4; ++i) {
         const auto seg = bundle.vram_segments.segments[i];
@@ -332,12 +332,13 @@ void run_round(q4::Model& rt, draft::Drafter& drafter, DeviceArray<float>& first
     sample.seed = 1;
     std::vector<int32_t> ids;
     const std::array<int32_t, 1> stops{t.anchor + t.keep};
+    const auto collect_ids = [&](std::span<const int32_t> out) {
+        ids.insert(ids.end(), out.begin(), out.end());
+        return ids.size() == 1;
+    };
     const auto stats = rt.run_spec_decode(
         first.get(), t.pos, t.live + 1, sample, std::span(stops).first(stop ? 1 : 0), drafter,
-        [&](std::span<const int32_t> out) {
-            ids.insert(ids.end(), out.begin(), out.end());
-            return ids.size() == 1;
-        }, CancelToken{});
+        collect_ids, CancelToken{});
     cuda::sync_download(stream);
     SEPPIA_TEST_EQ(stats.rounds, 1);
     SEPPIA_TEST_EQ(stats.draft_tokens, t.live - 1);
@@ -362,11 +363,11 @@ void run_round(q4::Model& rt, draft::Drafter& drafter, DeviceArray<float>& first
 void runtime(const GpuContext& gpu, const std::filesystem::path& path,
              const std::filesystem::path& corpus, kv::Format fmt, bool graph) {
     q4::Model rt(config(gpu, path, fmt, graph), weights::edit::Plan{});
-    rt.init_batch_pool(models::PoolConfig{
+    rt.init_batch_pool(mem::PoolConfig{
         .max_slots = 2, .reserved_kv_pages = 64, .initial_kv_pages = 64,
         .checkpoint_slots = 1, .max_spec_verify_rows = 64});
     SEPPIA_TEST_CHECK(rt.pruned_unembed_active());
-    draft::Settings settings{};
+    spec::Settings settings{};
     settings.suffix_corpus_path = corpus;
     auto drafter = spec::make_suffix_drafter(settings, 1024, rt.stream(), k_vocab);
     DeviceArray<float> first(k_vocab);

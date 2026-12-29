@@ -189,7 +189,7 @@ std::vector<int> fit_cache_prefix(const mem::Snapshot& snapshot, int device,
                                   std::span<const MoePlaneSpec> planes) {
     const mem::CacheSchedule schedule(layers);
     const mem::Interval range{0, checked::narrow<int>(schedule.extra_slots()), true};
-    const auto best = mem::largest_fitting(std::span(&range, 1), [&](int n) {
+    const auto fits_prefix = [&](int n) {
         const auto counts = schedule.prefix(static_cast<std::size_t>(n));
         mem::PhaseCost cost{mem::Phase::fill, 1, {mem::ResourceKind::device, device}};
         for (const auto& plane : planes) {
@@ -207,7 +207,8 @@ std::vector<int> fit_cache_prefix(const mem::Snapshot& snapshot, int device,
         if (fit.status == mem::FitStatus::exhausted) return false;
         if (!fit) throw std::runtime_error("invalid expert cache constraints");
         return true;
-    });
+    };
+    const auto best = mem::largest_fitting(std::span(&range, 1), fits_prefix);
     if (!best) {
         throw mem::Exhausted({mem::ResourceKind::device, device}, "expert cache floor");
     }
@@ -246,10 +247,11 @@ MoeBorrowPlan plan_moe_borrow_counts(std::span<const mem::CacheLayer> layers,
     };
 
     const mem::Interval range{0, checked::narrow<int>(live_prefix), true};
-    const auto best = mem::largest_fitting(std::span(&range, 1), [&](int prefix) {
+    const auto fits_borrow = [&](int prefix) {
         const auto counts = schedule.prefix(static_cast<std::size_t>(prefix));
         return freed_for_counts(counts) >= need_bytes;
-    });
+    };
+    const auto best = mem::largest_fitting(std::span(&range, 1), fits_borrow);
     const std::size_t chosen = best ? static_cast<std::size_t>(*best) : std::size_t{0};
     out.counts = schedule.prefix(chosen);
     out.freed_bytes = freed_for_counts(out.counts);
@@ -290,9 +292,10 @@ std::vector<int> plan_moe_restore_counts(std::span<const mem::CacheLayer> layers
         return total;
     };
     const mem::Interval range{0, checked::narrow<int>(schedule.extra_slots()), true};
-    const auto best = mem::largest_fitting(std::span(&range, 1), [&](int prefix) {
+    const auto fits_restore = [&](int prefix) {
         return mapped_for(schedule.prefix(static_cast<std::size_t>(prefix))) <= max_bytes;
-    });
+    };
+    const auto best = mem::largest_fitting(std::span(&range, 1), fits_restore);
     const auto target = schedule.prefix(static_cast<std::size_t>(best.value_or(0)));
     for (std::size_t i = 0; i < out.size(); ++i) {
         out[i] = std::max(out[i], target[i]);
@@ -483,9 +486,10 @@ ElasticStepPlan plan_elastic_step(const ElasticRequest& in,
                 *lim->account.cap_bytes =
                     mem::sat_sub(*lim->account.cap_bytes, in.elastic_headroom_bytes);
             }
-            best = mem::largest_fitting(std::span(&range, 1), [&](int prefix) {
+            const auto fits_headroom = [&](int prefix) {
                 return price(prefix, false, headroom_budget, true);
-            });
+            };
+            best = mem::largest_fitting(std::span(&range, 1), fits_headroom);
             if (best) {
                 chosen_budget = &headroom_budget;
                 chosen_enforce_balance = true;
@@ -493,14 +497,16 @@ ElasticStepPlan plan_elastic_step(const ElasticRequest& in,
         }
     }
     if (!best) {
-        best = mem::largest_fitting(std::span(&range, 1), [&](int prefix) {
+        const auto fits_base = [&](int prefix) {
             return price(prefix, false, in.budget, false);
-        });
+        };
+        best = mem::largest_fitting(std::span(&range, 1), fits_base);
     }
     if (!best) {
-        best = mem::largest_fitting(std::span(&range, 1), [&](int prefix) {
+        const auto fits_zero = [&](int prefix) {
             return price(prefix, true, in.budget, false);
-        });
+        };
+        best = mem::largest_fitting(std::span(&range, 1), fits_zero);
         used_zero_cold = best.has_value();
     }
     if (best && !out.fit) price(*best, used_zero_cold, *chosen_budget, chosen_enforce_balance);

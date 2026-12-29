@@ -3,11 +3,20 @@
 #include <cstddef>
 
 #if __cplusplus >= 202002L
+#include "seppia/gpu.h"
+#include "seppia/kv.h"
+#include "seppia/model_config.h"
+#include "seppia/spec.h"
 #include "seppia/types.h"
+#include "seppia/weights.h"
 
 #include <algorithm>
+#include <array>
 #include <limits>
 #include <optional>
+#include <string>
+#include <string_view>
+#include <utility>
 #endif
 
 namespace seppia {
@@ -651,6 +660,139 @@ constexpr std::size_t pick_vram_park_bounce_bytes(std::size_t full_snapshot_byte
     const std::size_t cap_bytes =
         clamp_size(vram_headroom_bytes / 64, k_min_bounce_bytes, k_max_bounce_bytes);
     return (std::min)(full_snapshot_bytes, cap_bytes);
+}
+
+enum class Support : uint8_t {
+    tested,
+    untested,
+};
+
+enum class Preset : uint8_t {
+    auto_pick,
+    rtx_3090,
+    rtx_4090,
+    rtx_5090,
+    none,
+};
+
+inline constexpr auto k_preset_names = std::to_array<std::pair<std::string_view, Preset>>({
+    {"auto", Preset::auto_pick},
+    {"3090", Preset::rtx_3090},
+    {"4090", Preset::rtx_4090},
+    {"5090", Preset::rtx_5090},
+    {"none", Preset::none},
+});
+static_assert(k_preset_names.size() == static_cast<std::size_t>(Preset::none) + 1);
+
+enum class CtxMode : uint8_t {
+    fixed,
+    auto_fit,
+    auto_uncapped,
+};
+
+struct CtxLimit {
+    CtxMode mode = CtxMode::fixed;
+    int tokens = 65536;
+
+    static constexpr CtxLimit auto_uncapped() noexcept {
+        return CtxLimit{CtxMode::auto_uncapped, 0};
+    }
+
+    constexpr bool is_uncapped_auto() const noexcept {
+        return mode == CtxMode::auto_uncapped;
+    }
+
+    constexpr bool is_auto() const noexcept {
+        return mode == CtxMode::auto_fit || mode == CtxMode::auto_uncapped;
+    }
+
+    constexpr bool operator==(const CtxLimit&) const noexcept = default;
+};
+
+struct PathOverrides {
+    std::optional<gpu::AttnPath> attn;
+    std::optional<gpu::DenseM1Path> dense_m1;
+    std::optional<gpu::DenseMmaPath> dense_mma;
+    std::optional<gpu::MoeDownPath> moe_down;
+    std::optional<gpu::MoeMmaPath> moe_mma;
+    std::optional<gpu::PrefillGemmPath> prefill_gemm;
+    std::optional<gpu::SlidingPrefillPath> sliding_prefill;
+    std::optional<gpu::GatesRouterPath> gates_router;
+    std::optional<bool> l2_evict_first;
+    std::optional<bool> pdl;
+};
+
+struct Precision {
+    weights::QuantFormat dense = weights::QuantFormat::bf16;
+    weights::QuantFormat w13_expert = weights::QuantFormat::nvfp4;
+    weights::QuantFormat w2_expert = weights::QuantFormat::nvfp4;
+    kv::Format kv = kv::Format::int8;
+    std::optional<weights::QuantFormat> vision;
+    weights::Exl3DenseMode exl3_dense = weights::Exl3DenseMode::native;
+    std::optional<weights::QuantFormat> draft;
+    gpu::Paths paths{};
+
+    constexpr bool operator==(const Precision&) const noexcept = default;
+};
+
+enum class DenseRepackMode : uint8_t {
+    auto_pick = 0,
+    native = 1,
+    fp8 = 2,
+};
+
+struct Overrides {
+    std::optional<weights::QuantFormat> dense;
+    DenseRepackMode dense_repack = DenseRepackMode::auto_pick;
+    std::optional<weights::QuantFormat> draft;
+    std::optional<kv::Format> kv;
+    std::optional<weights::QuantFormat> vision;
+    std::optional<weights::Exl3DenseMode> exl3_dense;
+    std::optional<CtxLimit> ctx;
+    std::optional<int> prefill_chunk_tokens;
+    std::optional<spec::Kind> drafter;
+    std::optional<bool> is_embed_host;
+    gpu::VisionPreference vision_preference = gpu::VisionPreference::auto_pick;
+    PathOverrides paths{};
+};
+
+struct Profile {
+    Support support = Support::untested;
+    Precision precision{};
+    CtxLimit ctx{};
+    int prefill_chunk_tokens = 2048;
+    spec::Kind drafter = spec::Kind::none;
+    bool is_embed_host = false;
+    gpu::VisionMode vision_mode = gpu::VisionMode::resident;
+};
+
+Profile pick(const gpu::Facts& facts, Preset preset, const Overrides& overrides = {},
+             const ModelConfig& model = {});
+std::string describe(const Precision& p);
+
+constexpr std::string_view name_of(Preset preset) noexcept {
+    return lookup_name(k_preset_names, preset);
+}
+constexpr std::optional<Preset> parse(std::string_view s) noexcept {
+    return lookup_value(k_preset_names, s);
+}
+constexpr std::string_view name_of_vision(std::optional<weights::QuantFormat> fmt) noexcept {
+    return fmt.has_value() ? weights::name_of(*fmt) : "auto";
+}
+
+struct VisionQuant {
+    std::optional<weights::QuantFormat> format;
+
+    constexpr bool is_auto() const noexcept { return !format.has_value(); }
+    constexpr bool operator==(const VisionQuant&) const noexcept = default;
+};
+
+constexpr std::optional<VisionQuant> parse_vision(std::string_view s) noexcept {
+    if (s == "auto") return VisionQuant{std::nullopt};
+    if (s == "w4a8") return VisionQuant{weights::QuantFormat::int4};
+    const auto fmt = weights::parse_quant_format(s);
+    if (!fmt.has_value() || !weights::has_cap(*fmt, weights::QuantCap::vision)) return std::nullopt;
+    return VisionQuant{fmt};
 }
 
 #endif  // __cplusplus >= 202002L

@@ -1,15 +1,9 @@
 #pragma once
 
-#include "seppia/weights.h"
-
 #include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
-#include <stdexcept>
-#include <string>
-#include <string_view>
-#include <vector>
 
 #ifdef __CUDACC__
 #define SEPPIA_CONVERT_HD __host__ __device__ __forceinline__
@@ -19,7 +13,7 @@
 
 namespace seppia {
 
-namespace convert_detail {
+namespace detail {
 
 SEPPIA_CONVERT_HD float u32_to_f32(uint32_t u) noexcept {
 #ifdef __CUDA_ARCH__
@@ -37,20 +31,20 @@ SEPPIA_CONVERT_HD uint32_t f32_to_u32(float v) noexcept {
 #endif
 }
 
-}  // namespace convert_detail
+}  // namespace detail
 
 SEPPIA_CONVERT_HD float ue8m0_to_f32(uint8_t bits) noexcept {
     const uint32_t u = (bits == 0xFFu) ? 0x7FC00000u
                      : (bits == 0x00u) ? 0x00400000u
                                        : (static_cast<uint32_t>(bits) << 23);
-    return convert_detail::u32_to_f32(u);
+    return detail::u32_to_f32(u);
 }
 
 SEPPIA_CONVERT_HD float ue8m0_to_f32_half(uint8_t bits) noexcept {
     const uint32_t u = (bits == 0xFFu) ? 0x7FC00000u
                      : (bits < 2u)     ? (0x00200000u << bits)
                                        : (static_cast<uint32_t>(bits - 1u) << 23);
-    return convert_detail::u32_to_f32(u);
+    return detail::u32_to_f32(u);
 }
 
 SEPPIA_CONVERT_HD float e2m1_nibble_to_f32(uint8_t nib) noexcept {
@@ -58,7 +52,7 @@ SEPPIA_CONVERT_HD float e2m1_nibble_to_f32(uint8_t nib) noexcept {
     const uint32_t abs_u = (mag == 0u) ? 0u
                          : (mag == 1u) ? 0x3F000000u
                                        : (((126u + (mag >> 1)) << 23) | ((mag & 1u) << 22));
-    return convert_detail::u32_to_f32(((static_cast<uint32_t>(nib) & 8u) << 28) | abs_u);
+    return detail::u32_to_f32(((static_cast<uint32_t>(nib) & 8u) << 28) | abs_u);
 }
 
 SEPPIA_CONVERT_HD float fp8_e5m2_to_f32(uint8_t bits) noexcept {
@@ -67,7 +61,7 @@ SEPPIA_CONVERT_HD float fp8_e5m2_to_f32(uint8_t bits) noexcept {
     const uint32_t mant = bits & 0x03u;
 
     if (exp == 0) {
-        if (mant == 0) return convert_detail::u32_to_f32(sign);
+        if (mant == 0) return detail::u32_to_f32(sign);
         uint32_t m = mant;
         uint32_t e = 127u - 14u;
         while ((m & 0x04u) == 0u) {
@@ -75,13 +69,13 @@ SEPPIA_CONVERT_HD float fp8_e5m2_to_f32(uint8_t bits) noexcept {
             --e;
         }
         m &= 0x03u;
-        return convert_detail::u32_to_f32(sign | (e << 23) | (m << 21));
+        return detail::u32_to_f32(sign | (e << 23) | (m << 21));
     }
     if (exp == 31u) {
         const uint32_t nan_payload = mant != 0u ? (0x00400000u | (mant << 21)) : 0u;
-        return convert_detail::u32_to_f32(sign | 0x7F800000u | nan_payload);
+        return detail::u32_to_f32(sign | 0x7F800000u | nan_payload);
     }
-    return convert_detail::u32_to_f32(sign | ((exp + (127u - 15u)) << 23) | (mant << 21));
+    return detail::u32_to_f32(sign | ((exp + (127u - 15u)) << 23) | (mant << 21));
 }
 
 inline float bf16_to_f32(uint16_t bits) noexcept {
@@ -185,20 +179,20 @@ SEPPIA_CONVERT_HD uint32_t e4m3x2_to_f16x2_bits(uint32_t u) noexcept {  // dead-
 }
 
 SEPPIA_CONVERT_HD float fp8_e4m3_to_f32(uint8_t bits) noexcept {
-    return convert_detail::u32_to_f32(static_cast<uint32_t>(e4m3_to_bf16_bits(bits)) << 16);
+    return detail::u32_to_f32(static_cast<uint32_t>(e4m3_to_bf16_bits(bits)) << 16);
 }
 
 SEPPIA_CONVERT_HD float e4m3_pos_to_f32(uint32_t u) noexcept {
     const uint32_t mag = u & 0x7Fu;
-    const float norm = convert_detail::u32_to_f32(
+    const float norm = detail::u32_to_f32(
         (mag == 0x7Fu) ? 0x7FC00000u : ((mag << 20) + 0x3C000000u));
-    const float sub = convert_detail::u32_to_f32(0x3C800000u | (mag << 20)) -
-                      convert_detail::u32_to_f32(0x3C800000u);
+    const float sub = detail::u32_to_f32(0x3C800000u | (mag << 20)) -
+                      detail::u32_to_f32(0x3C800000u);
     return mag >= 8u ? norm : sub;
 }
 
 SEPPIA_CONVERT_HD uint8_t f32_to_fp8_e4m3(float value) noexcept {
-    const uint32_t u = convert_detail::f32_to_u32(value);
+    const uint32_t u = detail::f32_to_u32(value);
     const uint8_t sign = static_cast<uint8_t>((u >> 24) & 0x80u);
     const uint32_t abs_u = u & 0x7FFFFFFFu;
 
@@ -225,58 +219,6 @@ SEPPIA_CONVERT_HD uint8_t f32_to_fp8_e4m3(float value) noexcept {
         return static_cast<uint8_t>(sign | 0x7Eu);
     }
     return static_cast<uint8_t>(sign | (e_fp8 << 3) | m_fp8);
-}
-
-inline std::vector<float> decode_scalar_f32(weights::Storage storage, const std::byte* data,
-                                            std::size_t bytes, std::size_t numel,
-                                            std::string_view context, bool allow_fp8 = true) {
-    std::vector<float> out(numel);
-    switch (storage) {
-        case weights::Storage::f32:
-            if (bytes != numel * 4) throw std::runtime_error(std::string(context) + ": f32 byte mismatch");
-            if (numel > 0) std::memcpy(out.data(), data, bytes);
-            return out;
-        case weights::Storage::bf16:
-            if (bytes != numel * 2) throw std::runtime_error(std::string(context) + ": bf16 byte mismatch");
-            for (std::size_t i = 0; i < numel; ++i) {
-                uint16_t bits = 0;
-                std::memcpy(&bits, data + i * 2, 2);
-                out[i] = bf16_to_f32(bits);
-            }
-            return out;
-        case weights::Storage::f16:
-            if (bytes != numel * 2) throw std::runtime_error(std::string(context) + ": f16 byte mismatch");
-            for (std::size_t i = 0; i < numel; ++i) {
-                uint16_t bits = 0;
-                std::memcpy(&bits, data + i * 2, 2);
-                out[i] = f16_to_f32(bits);
-            }
-            return out;
-        case weights::Storage::fp8_e4m3:
-            if (!allow_fp8) break;
-            if (bytes != numel) throw std::runtime_error(std::string(context) + ": fp8 byte mismatch");
-            for (std::size_t i = 0; i < numel; ++i) {
-                out[i] = fp8_e4m3_to_f32(static_cast<uint8_t>(data[i]));
-            }
-            return out;
-        case weights::Storage::fp8_e5m2:
-            if (!allow_fp8) break;
-            if (bytes != numel) throw std::runtime_error(std::string(context) + ": fp8_e5m2 byte mismatch");
-            for (std::size_t i = 0; i < numel; ++i) {
-                out[i] = fp8_e5m2_to_f32(static_cast<uint8_t>(data[i]));
-            }
-            return out;
-        case weights::Storage::fp8_e8m0:
-            if (!allow_fp8) break;
-            if (bytes != numel) throw std::runtime_error(std::string(context) + ": fp8_e8m0 byte mismatch");
-            for (std::size_t i = 0; i < numel; ++i) {
-                out[i] = ue8m0_to_f32(static_cast<uint8_t>(data[i]));
-            }
-            return out;
-        default:
-            break;
-    }
-    throw std::runtime_error(std::string(context) + ": cannot be decoded as scalar f32");
 }
 
 }  // namespace seppia

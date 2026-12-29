@@ -3,6 +3,7 @@
 #include "core/os.h"
 #include "core/string_map.h"
 #include "seppia/weights.h"
+#include "weights/io/wire_type.h"
 
 #include <cstddef>
 #include <cstdint>

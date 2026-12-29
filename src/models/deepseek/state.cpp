@@ -331,7 +331,7 @@ void RuntimeState::ensure_default_pages(int32_t slot_id, int needed_tokens, Stre
     slots.set_slot_pages(slot_id, pages, stream);
 }
 
-void RuntimeState::copy_slot(SlotRef dst_ref, SlotRef src_ref, Stream stream) {
+void RuntimeState::copy_slot(nn::SlotRef dst_ref, nn::SlotRef src_ref, Stream stream) {
     const int dst = resolve_phys_slot(dst_ref);
     const int src = resolve_phys_slot(src_ref);
     if (dst == src) return;
@@ -372,21 +372,21 @@ void RuntimeState::copy_slot(SlotRef dst_ref, SlotRef src_ref, Stream stream) {
 
     const std::size_t logits_row_bytes =
         static_cast<std::size_t>(cfg.vocab_size) * sizeof(float);
-    if (dst_ref.kind == SlotKind::checkpoint && src_ref.kind == SlotKind::active) {
+    if (dst_ref.kind == nn::SlotKind::checkpoint && src_ref.kind == nn::SlotKind::active) {
         CUDA_CHECK(cudaMemcpyAsync(
             static_cast<std::byte*>(ckpt_logits_dev.data()) +
                 static_cast<std::size_t>(dst_ref.id) * logits_row_bytes,
             static_cast<const std::byte*>(logits_dev.data()) +
                 static_cast<std::size_t>(src_ref.id) * logits_row_bytes,
             logits_row_bytes, cudaMemcpyDeviceToDevice, stream));
-    } else if (dst_ref.kind == SlotKind::active && src_ref.kind == SlotKind::checkpoint) {
+    } else if (dst_ref.kind == nn::SlotKind::active && src_ref.kind == nn::SlotKind::checkpoint) {
         CUDA_CHECK(cudaMemcpyAsync(
             static_cast<std::byte*>(logits_dev.data()) +
                 static_cast<std::size_t>(dst_ref.id) * logits_row_bytes,
             static_cast<const std::byte*>(ckpt_logits_dev.data()) +
                 static_cast<std::size_t>(src_ref.id) * logits_row_bytes,
             logits_row_bytes, cudaMemcpyDeviceToDevice, stream));
-    } else if (dst_ref.kind == SlotKind::active && src_ref.kind == SlotKind::active) {
+    } else if (dst_ref.kind == nn::SlotKind::active && src_ref.kind == nn::SlotKind::active) {
         CUDA_CHECK(cudaMemcpyAsync(
             static_cast<std::byte*>(logits_dev.data()) +
                 static_cast<std::size_t>(dst_ref.id) * logits_row_bytes,
@@ -514,7 +514,7 @@ void RuntimeState::rollback_draft_checkpoint(int slot_id, int start_pos, int tot
     for (std::size_t i = 0; i < kv_sources.size(); ++i) {
         auto& s = kv_sources[i];
         const int saved_len = ckpt.saved_compress_lens[i];
-        const RollbackCompressResult rb =
+        const CompressCursor rb =
             compute_rollback_compress_state(start_pos, saved_len, n_accepted, s.ratio);
         s.compress_lens[su] = rb.compress_len;
         if (rb.state_valid == 0) {
@@ -569,7 +569,7 @@ void RuntimeState::rollback_draft_checkpoint(int slot_id, int start_pos, int tot
 int RuntimeState::grow_kv_pages(int target_pages, int min_target_pages,
                                 std::size_t vram_floor_bytes,
                                 std::optional<std::size_t> retry_vram_floor_bytes, bool is_wddm,
-                                models::Model* model, draft::Drafter* drafter, Stream stream) {
+                                models::Model* model, spec::Drafter* drafter, Stream stream) {
     const int clamped = std::clamp(target_pages, 1, max_kv_pages);
     if (kv_sources.empty()) {
         mapped_kv_pages = std::max(mapped_kv_pages, clamped);
@@ -632,7 +632,7 @@ int RuntimeState::grow_kv_pages(int target_pages, int min_target_pages,
 int RuntimeState::shrink_kv_pages(int target_pages, bool release_to_driver,
                                   std::size_t vram_floor_bytes,
                                   std::optional<std::size_t> retry_vram_floor_bytes, bool is_wddm,
-                                  models::Model* model, draft::Drafter* drafter, Stream stream) {
+                                  models::Model* model, spec::Drafter* drafter, Stream stream) {
     const int min_pages = std::max(1, init_mapped_pages);
     const int clamped = std::clamp(target_pages, min_pages, max_kv_pages);
     if (kv_sources.empty()) {
@@ -677,7 +677,7 @@ int RuntimeState::shrink_kv_pages(int target_pages, bool release_to_driver,
 }
 
 bool RuntimeState::describe_state_bundle(std::span<const int32_t> page_ids,
-                                         std::optional<SlotRef> state_slot,
+                                         std::optional<nn::SlotRef> state_slot,
                                          std::size_t host_mirror_bytes,
                                          StateBundle& out_bundle) const {
     out_bundle = StateBundle{};
@@ -733,7 +733,7 @@ bool RuntimeState::describe_state_bundle(std::span<const int32_t> page_ids,
     return !out_bundle.empty();
 }
 
-bool RuntimeState::apply_slot_metadata(SlotRef state_slot, std::span<const int32_t> metadata,
+bool RuntimeState::apply_slot_metadata(nn::SlotRef state_slot, std::span<const int32_t> metadata,
                                        Stream stream) {
     constexpr std::size_t k_header_words = 4u;
     if (metadata.size() < k_header_words + 1u) return false;

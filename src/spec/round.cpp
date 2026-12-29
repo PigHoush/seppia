@@ -4,7 +4,7 @@
 
 namespace seppia::spec {
 
-BatchStepPlan plan_batch_step(const models::BatchRequest& req, int max_slots, int max_logits_rows,
+BatchStepPlan plan_batch_step(const nn::BatchRequest& req, int max_slots, int max_logits_rows,
                               bool supports_batch_trees, bool supports_device_drafts,
                               std::span<const uint8_t> row_buckets) noexcept {
     const int req_rows =
@@ -22,12 +22,12 @@ BatchStepPlan plan_batch_step(const models::BatchRequest& req, int max_slots, in
             }
         }
     } else {
-        exec_rows = models::pick_verify_bucket_rows(clamped);
+        exec_rows = nn::pick_verify_bucket_rows(clamped);
     }
     if (max_logits_rows > 0) exec_rows = std::min(exec_rows, max_logits_rows);
     const int req_slots = std::max({1, req.active_slots, req.bucket_slots});
     const int capture_slots =
-        std::min(exec_rows, models::pick_slot_bucket(req_slots, std::max(1, max_slots)));
+        std::min(exec_rows, nn::pick_slot_bucket(req_slots, std::max(1, max_slots)));
     const bool use_batch_tree = req.has_batch_trees() && supports_batch_trees &&
                                 capture_slots <= kernels::k_max_batch_tree_slots;
     const bool use_device_trees =
@@ -50,11 +50,11 @@ BatchStepPlan plan_batch_step(const models::BatchRequest& req, int max_slots, in
 
 bool fill_batch_step_host_inputs(const BatchStepPlan& plan, int32_t* host_tokens,
                                  kernels::TreeSpec* host_trees, int max_tree_nodes) noexcept {
-    const models::BatchRequest& req = plan.effective_req;
+    const nn::BatchRequest& req = plan.effective_req;
     if (host_tokens != nullptr && plan.exec_rows > 0) {
         std::fill_n(host_tokens, plan.exec_rows, 0);
         for (int b = 0; b < req.active_slots; ++b) {
-            const models::SlotInput& sl = req.slots[static_cast<std::size_t>(b)];
+            const nn::SlotInput& sl = req.slots[static_cast<std::size_t>(b)];
             const int off = sl.offset_rows;
             if (sl.slot_id < 0 || off < 0 || off >= plan.exec_rows) continue;
             host_tokens[off] = sl.token_id;
@@ -100,7 +100,7 @@ bool fill_batch_step_host_inputs(const BatchStepPlan& plan, int32_t* host_tokens
             ts.tokens[0] = req.slots[static_cast<std::size_t>(b)].token_id;
             host_trees[b] = ts;
         } else if (b < req.active_slots) {
-            const models::SlotInput& sl = req.slots[static_cast<std::size_t>(b)];
+            const nn::SlotInput& sl = req.slots[static_cast<std::size_t>(b)];
             const int nodes = std::clamp(1 + std::max(0, sl.draft_tokens), 1, tree_cap);
             kernels::TreeSpec linear = kernels::make_linear_tree_spec(nodes);
             linear.tokens[0] = sl.token_id;

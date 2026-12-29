@@ -1198,7 +1198,6 @@ std::unique_ptr<Weights> load_weights(
     w->resolved_policy.head = w->unembed.format;
 
     base_ld.flush();
-    uploader.drain();
     for (Layer& lw : w->layers) {
         models::repack_moe_s8tc_layer(lw.experts, nullptr, nullptr, arch.experts, arch.inter, h,
                                       stream);

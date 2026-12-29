@@ -4,7 +4,7 @@
 #include "core/math.h"
 #include "core/os.h"
 #include "core/parse.h"
-#include "seppia/draft.h"
+#include "seppia/spec.h"
 #include "seppia/kv.h"
 #include "seppia/types.h"
 #include "test_support.h"
@@ -162,12 +162,12 @@ void test_check_and_log() {
     SEPPIA_CHECK(1 + 1 == 2, "basic arithmetic");
     SEPPIA_TEST_THROWS(SEPPIA_CHECK(false, "expected failure"), std::runtime_error);
 
-    static_assert(draft::parse("mtp") == draft::Kind::mtp);
-    static_assert(draft::parse("suffix") == draft::Kind::suffix);
-    static_assert(draft::parse("hybrid") == draft::Kind::hybrid);
-    static_assert(!draft::parse("ngram").has_value());
-    static_assert(draft::name_of(draft::Kind::dspark) == "dspark");
-    static_assert(draft::name_of(draft::Kind::mtp) == "mtp");
+    static_assert(spec::parse("mtp") == spec::Kind::mtp);
+    static_assert(spec::parse("suffix") == spec::Kind::suffix);
+    static_assert(spec::parse("hybrid") == spec::Kind::hybrid);
+    static_assert(!spec::parse("ngram").has_value());
+    static_assert(spec::name_of(spec::Kind::dspark) == "dspark");
+    static_assert(spec::name_of(spec::Kind::mtp) == "mtp");
 
     DeviceSpan empty{};
     SEPPIA_TEST_CHECK(empty.rows == 0 && empty.packed_bytes() == 0);

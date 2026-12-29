@@ -3,25 +3,25 @@
 #include "cuda/dma.h"
 #include "core/perf.h"
 #include "lora/lora.h"
-#include "models/common/batch.h"
+#include "mem/plan.h"
 #include "models/common/kv_slabs.h"
-#include "vision/layout.h"
-#include "seppia/draft.h"
+#include "nn/batch.h"
 #include "seppia/edit.h"
 #include "seppia/engine.h"
+#include "seppia/function_ref.h"
 #include "seppia/gpu.h"
 #include "seppia/kv.h"
-#include "mem/plan.h"
 #include "seppia/model_config.h"
+#include "seppia/spec.h"
 #include "seppia/types.h"
 #include "seppia/weights_policy.h"
+#include "vision/layout.h"
 
 #include <array>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
-#include <functional>
 #include <optional>
 #include <random>
 #include <span>
@@ -33,8 +33,9 @@
 #include <vector>
 
 namespace seppia::spec {
+struct RoundSink;
 class SpecGate;
-}
+}  // namespace seppia::spec
 
 namespace seppia::models {
 
@@ -71,14 +72,14 @@ constexpr std::string_view name_of(ArchFamily family) noexcept {
 }
 
 static_assert(kv::k_format_count < 64u);
-static_assert(draft::k_kind_names.size() < 64u);
+static_assert(spec::k_kind_names.size() < 64u);
 
 constexpr uint64_t kv_mask_bit(kv::Format fmt) noexcept {
     const auto idx = static_cast<unsigned>(fmt);
     return idx < 64u ? (uint64_t{1} << idx) : uint64_t{0};
 }
 
-constexpr uint64_t drafter_mask_bit(draft::Kind kind) noexcept {
+constexpr uint64_t drafter_mask_bit(spec::Kind kind) noexcept {
     const auto idx = static_cast<unsigned>(kind);
     return idx < 64u ? (uint64_t{1} << idx) : uint64_t{0};
 }
@@ -106,7 +107,7 @@ struct FamilyCaps {
     bool has_runtime = false;
     bool supports_lora = false;
     bool supports_logprobs = false;
-    draft::Kind default_drafter = draft::Kind::none;
+    spec::Kind default_drafter = spec::Kind::none;
     bool default_drafter_requires_mtp = false;
     uint64_t supported_kv_mask = 0;
     uint64_t supported_drafter_mask = 0;
@@ -120,13 +121,13 @@ struct FamilyCaps {
     bool supports_quant_override_dir = false;
     int max_verify_nodes = 16;
     int max_dflash2_cascade_passes = 1;
-    BatchSpec batch{};
+    nn::BatchSpec batch{};
 
     constexpr bool supports_kv(kv::Format fmt) const noexcept {
         return (supported_kv_mask & kv_mask_bit(fmt)) != 0;
     }
 
-    constexpr bool supports_drafter(draft::Kind kind) const noexcept {
+    constexpr bool supports_drafter(spec::Kind kind) const noexcept {
         return (supported_drafter_mask & drafter_mask_bit(kind)) != 0;
     }
 
@@ -156,7 +157,7 @@ struct RuntimeConfig {
     std::optional<vision::Layout> vision_layout;
     ModelConfig model{};
     gpu::Facts facts{};
-    gpu::Profile profile{};
+    mem::Profile profile{};
     weights::Policy policy{};
     mem::MemoryPlan memory_plan{};
     std::size_t vram_floor_bytes = 0;
@@ -201,20 +202,7 @@ struct PrefillRequest {
     bool wants_logits = true;
 };
 
-struct SpecRoundSink {
-    virtual ~SpecRoundSink() = default;
-    virtual bool before_round(int /*pos_tokens*/, int /*max_verify_tokens*/) { return true; }
-    virtual bool after_round(int /*new_pos_tokens*/,
-                             std::span<const int32_t> /*committed_tokens*/) {
-        return true;
-    }
-    virtual std::chrono::steady_clock::time_point now() {
-        return std::chrono::steady_clock::now();
-    }
-    virtual spec::SpecGate* gate() noexcept { return nullptr; }
-};
-
-struct PrefillResult {
+struct PrefillOut {
     const float* last_logits_dev = nullptr;
     int processed_tokens = 0;
     bool cancelled = false;
@@ -254,24 +242,6 @@ struct ElasticCacheState {
         return partial || (max_slots > 0 && live_slots < max_slots) || spill_lent_bytes > 0;
     }
 };
-
-struct SpecStats {
-    int generated_tokens = 0;
-    int rounds = 0;
-    int draft_tokens = 0;
-    int accepted_tokens = 0;
-    FinishReason finish = FinishReason::stop;
-    bool drafter_synced = true;
-};
-
-constexpr FinishReason finish_reason_of(bool cancel, bool stop, bool len,
-                                        bool ctx = false) noexcept {
-    return stop   ? FinishReason::stop
-         : len    ? FinishReason::length
-         : ctx    ? FinishReason::ctx_limit
-         : cancel ? FinishReason::cancelled
-                  : FinishReason::ctx_limit;
-}
 
 inline void init_perf_gates(const gpu::Facts& facts, const gpu::Paths& paths, bool graphs_enabled,
                             bool has_s8tc_moe, bool is_moe = true) {
@@ -341,10 +311,10 @@ class Model {
     virtual std::string_view family_name() const noexcept = 0;
     virtual std::string_view default_model_id() const noexcept = 0;
     virtual FamilyCaps family_caps() const noexcept { return {}; }
-    draft::Kind default_drafter_kind() const noexcept {
+    spec::Kind default_drafter_kind() const noexcept {
         const FamilyCaps caps = family_caps();
-        if (caps.default_drafter == draft::Kind::none) return draft::Kind::none;
-        if (caps.default_drafter_requires_mtp && !has_native_mtp()) return draft::Kind::none;
+        if (caps.default_drafter == spec::Kind::none) return spec::Kind::none;
+        if (caps.default_drafter_requires_mtp && !has_native_mtp()) return spec::Kind::none;
         return caps.default_drafter;
     }
     virtual int vocab_size() const noexcept = 0;
@@ -373,15 +343,15 @@ class Model {
     virtual bool has_width(int m) const noexcept = 0;
     virtual std::span<const int> verify_widths() const noexcept = 0;
 
-    virtual draft::SharedWeights shared_drafter_weights() const noexcept = 0;
-    virtual std::unique_ptr<draft::Drafter> make_native_drafter(
-        draft::Kind, const draft::Settings&, int) {
+    virtual spec::SharedWeights shared_drafter_weights() const noexcept = 0;
+    virtual std::unique_ptr<spec::Drafter> make_native_drafter(
+        spec::Kind, const spec::Settings&, int) {
         return nullptr;
     }
-    virtual void bind_drafter(draft::Drafter* drafter) = 0;
-    virtual BatchSpec batch_spec() const noexcept = 0;
+    virtual void bind_drafter(spec::Drafter* drafter) = 0;
+    virtual nn::BatchSpec batch_spec() const noexcept = 0;
     virtual std::vector<mem::Backing> working_arenas() const { return {}; }
-    virtual void init_batch_pool(const PoolConfig& cfg) = 0;
+    virtual void init_batch_pool(const mem::PoolConfig& cfg) = 0;
     virtual void warm_batch_graphs(std::span<const int> slot_buckets,
                                    std::span<const int> verify_row_buckets,
                                    std::size_t vram_floor_bytes = 0) = 0;
@@ -403,7 +373,7 @@ class Model {
     virtual bool slot_has_modifiers(int32_t /*slot_id*/) const noexcept { return false; }
     virtual void commit_slot_tokens(int32_t /*slot_id*/,
                                     std::span<const int32_t> /*tokens*/) {}
-    virtual void copy_slot(SlotRef dst, SlotRef src) = 0;
+    virtual void copy_slot(nn::SlotRef dst, nn::SlotRef src) = 0;
     virtual void copy_kv_pages(std::span<const int32_t> /*dst_pages*/,
                                std::span<const int32_t> /*src_pages*/) {}
     virtual void invalidate_kv_pages(std::span<const int32_t> /*page_ids*/) {}
@@ -417,26 +387,26 @@ class Model {
                                       std::size_t /*offset_bytes*/, std::size_t /*len_bytes*/,
                                       const std::byte* /*src*/) {}
     virtual KvResidentStats kv_resident_stats() const noexcept { return {}; }
-    virtual SlotSampleResult sample_slot_logits(int32_t slot_id, const SlotSampling& sampling,
-                                                const uint32_t* bitmask_host = nullptr,
-                                                int bitmask_stride_words = 0) = 0;
-    virtual SlotSampleResult sample_logits_row(int32_t /*slot_id*/, const float* /*logits_dev*/,
-                                               int64_t /*logits_stride_elems*/, int /*row_idx*/,
-                                               const SlotSampling& /*sampling*/,
-                                               const uint32_t* /*bitmask_host*/ = nullptr,
-                                               int /*bitmask_stride_words*/ = 0) {
+    virtual nn::SlotSample sample_slot_logits(int32_t slot_id, const nn::SlotSampling& sampling,
+                                              const uint32_t* bitmask_host = nullptr,
+                                              int bitmask_stride_words = 0) = 0;
+    virtual nn::SlotSample sample_logits_row(int32_t /*slot_id*/, const float* /*logits_dev*/,
+                                             int64_t /*logits_stride_elems*/, int /*row_idx*/,
+                                             const nn::SlotSampling& /*sampling*/,
+                                             const uint32_t* /*bitmask_host*/ = nullptr,
+                                             int /*bitmask_stride_words*/ = 0) {
         return {};
     }
-    virtual BatchResult step_batch(const BatchRequest& req) = 0;
-    virtual void prepare_transfer(Stream /*stream*/, std::optional<SlotRef> /*state_slot*/) {}
+    virtual nn::BatchOut step_batch(const nn::BatchRequest& req) = 0;
+    virtual void prepare_transfer(Stream /*stream*/, std::optional<nn::SlotRef> /*state_slot*/) {}
     virtual bool describe_state_bundle(std::span<const int32_t> /*page_ids*/,
-                                       std::optional<SlotRef> /*state_slot*/,
+                                       std::optional<nn::SlotRef> /*state_slot*/,
                                        StateBundle& out_bundle) const {
         out_bundle = StateBundle{};
         return false;
     }
-    virtual void finalize_unpack(Stream /*stream*/, std::optional<SlotRef> /*state_slot*/) {}
-    virtual bool apply_slot_metadata(SlotRef /*state_slot*/,
+    virtual void finalize_unpack(Stream /*stream*/, std::optional<nn::SlotRef> /*state_slot*/) {}
+    virtual bool apply_slot_metadata(nn::SlotRef /*state_slot*/,
                                      std::span<const int32_t> metadata) {
         return metadata.empty();
     }
@@ -447,10 +417,10 @@ class Model {
     virtual void run_greedy_step1() = 0;
     virtual const float* decode_logits(int32_t token, int position) = 0;
 
-    virtual PrefillResult prefill(const PrefillRequest& req, draft::Drafter* drafter = nullptr) = 0;
-    virtual std::vector<PrefillResult> prefill_batch(std::span<const PrefillRequest> reqs,
-                                                     draft::Drafter* drafter = nullptr) {
-        std::vector<PrefillResult> out;
+    virtual PrefillOut prefill(const PrefillRequest& req, spec::Drafter* drafter = nullptr) = 0;
+    virtual std::vector<PrefillOut> prefill_batch(std::span<const PrefillRequest> reqs,
+                                                     spec::Drafter* drafter = nullptr) {
+        std::vector<PrefillOut> out;
         out.reserve(reqs.size());
         for (const PrefillRequest& req : reqs) {
             out.push_back(prefill(req, drafter));
@@ -460,12 +430,13 @@ class Model {
     bool supports_logprobs() const noexcept { return family_caps().supports_logprobs; }
     virtual bool supports_paged_solo_spec() const noexcept { return false; }
 
-    virtual SpecStats run_spec_decode(const float* first_logits_dev, int start_pos,
-                                      int max_new_tokens, const Sampling& sampling,
-                                      std::span<const int32_t> stop_ids, draft::Drafter& drafter,
-                                      const std::function<bool(std::span<const int32_t>)>& on_tokens,
-                                      CancelToken cancel, std::span<const int32_t> prompt_ids = {},
-                                      SpecRoundSink* sink = nullptr) = 0;
+    virtual spec::Stats run_spec_decode(const float* first_logits_dev, int start_pos,
+                                        int max_new_tokens, const Sampling& sampling,
+                                        std::span<const int32_t> stop_ids, spec::Drafter& drafter,
+                                        FunctionRef<bool(std::span<const int32_t>)> on_tokens,
+                                        CancelToken cancel,
+                                        std::span<const int32_t> prompt_ids = {},
+                                        spec::RoundSink* sink = nullptr) = 0;
 
     virtual void copy_logits_to_host(const float* logits_dev, std::span<float> out_host) const = 0;
 
@@ -483,15 +454,5 @@ class Model {
     virtual ElasticCacheState elastic_cache_state() const noexcept { return {}; }
     virtual int effective_prefill_chunk_tokens() const noexcept { return 0; }
 };
-
-inline uint64_t resolve_seed(std::optional<uint64_t> seed) {
-    if (seed.has_value()) return *seed;
-    thread_local std::mt19937_64 rng([] {
-        std::random_device rd;
-        std::seed_seq seq{rd(), rd(), rd(), rd()};
-        return std::mt19937_64(seq);
-    }());
-    return rng();
-}
 
 }

@@ -336,14 +336,14 @@ __global__ void __launch_bounds__(k_head_dim)
 void block_attention(const uint16_t* q_bf16, const void* k_cache, const void* v_cache, int num_keys,
                      const int32_t* ctx_pos, bool is_fp8, const Params* p, float* attn_scratch,
                      uint16_t* out_bf16, Stream stream, bool enable_pdl) {
-    SEPPIA_CHECK(num_keys > 0, "draft::block_attention: num_keys must be positive");
+    SEPPIA_CHECK(num_keys > 0, "spec::block_attention: num_keys must be positive");
     SEPPIA_CHECK(ctx_pos == nullptr || (num_keys == k_window + k_block_tokens && !is_fp8),
-                 "draft::block_attention: local layers attend to k_window + 8 BF16 keys");
-    require_aligned16(q_bf16, "draft::block_attention: q_bf16 must be 16B-aligned");
-    require_aligned16(k_cache, "draft::block_attention: k_cache must be 16B-aligned");
-    require_aligned16(v_cache, "draft::block_attention: v_cache must be 16B-aligned");
+                 "spec::block_attention: local layers attend to k_window + 8 BF16 keys");
+    require_aligned16(q_bf16, "spec::block_attention: q_bf16 must be 16B-aligned");
+    require_aligned16(k_cache, "spec::block_attention: k_cache must be 16B-aligned");
+    require_aligned16(v_cache, "spec::block_attention: v_cache must be 16B-aligned");
     SEPPIA_CHECK(p != nullptr && attn_scratch != nullptr && out_bf16 != nullptr,
-                 "draft::block_attention: null pointer");
+                 "spec::block_attention: null pointer");
 
     const int chunks = attention_chunks(num_keys);
     const int chunk_keys = k_attn_tile * attention_tiles_per_chunk(num_keys);

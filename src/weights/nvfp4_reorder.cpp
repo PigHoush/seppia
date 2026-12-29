@@ -1066,7 +1066,7 @@ std::vector<float> read_tensor_f32(const checkpoint::Bundle& bundle,
             bundle.read_bytes(info.name, owned.data(), owned.size());
             src = owned.data();
         }
-        return seppia::decode_scalar_f32(info.storage, src, info.bytes, numel,
+        return decode_scalar_f32(info.storage, src, info.bytes, numel,
                                          "read_tensor_f32: " + info.name, true);
     }
 

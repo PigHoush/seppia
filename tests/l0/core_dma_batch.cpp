@@ -243,9 +243,9 @@ void test_dma_batch_and_pinned_freshness() {
         for (std::size_t count : {std::size_t{0}, std::size_t{1}, std::size_t{2}, std::size_t{16},
                                   std::size_t{128}, std::size_t{129}}) {
             d_dst.zero_async(ctx.stream.get());
-            std::vector<dma::Copy> ops(count);
+            std::vector<core::Copy> ops(count);
             for (std::size_t i = 0; i < count; ++i) {
-                ops[i] = dma::Copy{
+                ops[i] = core::Copy{
                     static_cast<std::byte*>(d_dst.data()) + i * k_stride,
                     moved_assign.data() + i * k_stride,
                     k_slot_bytes,
@@ -266,10 +266,10 @@ void test_dma_batch_and_pinned_freshness() {
 
         {
             std::vector<uint8_t> pageable(k_slot_bytes, 0x7A);
-            const std::array<dma::Copy, 3> edge_ops{
-                dma::Copy{nullptr, nullptr, 0},
-                dma::Copy{d_dst.data(), nullptr, 0},
-                dma::Copy{d_dst.data(), pageable.data(), k_slot_bytes},
+            const std::array<core::Copy, 3> edge_ops{
+                core::Copy{nullptr, nullptr, 0},
+                core::Copy{d_dst.data(), nullptr, 0},
+                core::Copy{d_dst.data(), pageable.data(), k_slot_bytes},
             };
             d_dst.zero_async(ctx.stream.get());
             batch.copy_async(edge_ops, ctx.stream.get());
@@ -278,15 +278,15 @@ void test_dma_batch_and_pinned_freshness() {
             CUDA_CHECK(cudaMemcpy(got.data(), d_dst.data(), k_slot_bytes, cudaMemcpyDeviceToHost));
             SEPPIA_TEST_CHECK(got == pageable);
 
-            const std::array<dma::Copy, 2> zero_only{
-                dma::Copy{nullptr, nullptr, 0},
-                dma::Copy{d_dst.data(), nullptr, 0},
+            const std::array<core::Copy, 2> zero_only{
+                core::Copy{nullptr, nullptr, 0},
+                core::Copy{d_dst.data(), nullptr, 0},
             };
             batch.copy_async(zero_only, ctx.stream.get());
             ctx.sync();
 
-            const dma::Copy bad_dst{nullptr, pageable.data(), 16};
-            const dma::Copy bad_src{d_dst.data(), nullptr, 16};
+            const core::Copy bad_dst{nullptr, pageable.data(), 16};
+            const core::Copy bad_src{d_dst.data(), nullptr, 16};
             SEPPIA_TEST_THROWS(batch.copy_async(std::span(&bad_dst, 1), ctx.stream.get()),
                                std::invalid_argument);
             SEPPIA_TEST_THROWS(batch.copy_async(std::span(&bad_src, 1), ctx.stream.get()),
@@ -306,9 +306,9 @@ void test_dma_batch_and_pinned_freshness() {
             d_mid.zero_async(ctx.stream.get());
             ctx.sync();
 
-            const std::array<dma::Copy, 2> raw_chain{
-                dma::Copy{d_mid.data(), h_in.data(), k_slot_bytes},
-                dma::Copy{h_out.data(), d_mid.data(), k_slot_bytes},
+            const std::array<core::Copy, 2> raw_chain{
+                core::Copy{d_mid.data(), h_in.data(), k_slot_bytes},
+                core::Copy{h_out.data(), d_mid.data(), k_slot_bytes},
             };
             batch.copy_async(raw_chain, ctx.stream.get());
             ctx.sync();
@@ -320,9 +320,9 @@ void test_dma_batch_and_pinned_freshness() {
                 overwrite_bytes[i] = static_cast<uint8_t>((i * 29 + 3) & 0xFF);
                 out_bytes[i] = 0;
             }
-            const std::array<dma::Copy, 2> war_chain{
-                dma::Copy{h_out.data(), d_mid.data(), k_slot_bytes},
-                dma::Copy{d_mid.data(), h_overwrite.data(), k_slot_bytes},
+            const std::array<core::Copy, 2> war_chain{
+                core::Copy{h_out.data(), d_mid.data(), k_slot_bytes},
+                core::Copy{d_mid.data(), h_overwrite.data(), k_slot_bytes},
             };
             batch.copy_async(war_chain, ctx.stream.get());
             ctx.sync();
@@ -333,7 +333,7 @@ void test_dma_batch_and_pinned_freshness() {
             SEPPIA_TEST_CHECK(std::memcmp(d_after.data(), overwrite_bytes, k_slot_bytes) == 0);
 
             cuda::DmaBatch null_stream_batch;
-            const dma::Copy null_op{d_mid.data(), h_in.data(), k_slot_bytes};
+            const core::Copy null_op{d_mid.data(), h_in.data(), k_slot_bytes};
             null_stream_batch.copy_async(std::span(&null_op, 1), nullptr);
             CUDA_CHECK(cudaStreamSynchronize(nullptr));
             SEPPIA_TEST_CHECK(!null_stream_batch.is_batch_disabled());
@@ -343,7 +343,7 @@ void test_dma_batch_and_pinned_freshness() {
             perf::state().reset();
             cuda::DmaBatch fail_batch;
             fail_batch.force_batch_failure_for_test(true);
-            const dma::Copy op{d_dst.data(), moved_assign.data(), k_slot_bytes};
+            const core::Copy op{d_dst.data(), moved_assign.data(), k_slot_bytes};
             for (int r = 0; r < 10; ++r) {
                 fail_batch.copy_async(std::span(&op, 1), ctx.stream.get());
             }
@@ -365,13 +365,13 @@ void test_dma_batch_and_pinned_freshness() {
             constexpr std::size_t k_chunk = 1537;
             SEPPIA_TEST_CHECK(k_interior_off + 2 * k_chunk <= total_bytes);
             d_dst.zero_async(ctx.stream.get());
-            const std::array<dma::Copy, 2> h2d_ops{
-                dma::Copy{
+            const std::array<core::Copy, 2> h2d_ops{
+                core::Copy{
                     static_cast<std::byte*>(d_dst.data()) + k_interior_off,
                     moved_assign.data() + k_interior_off,
                     k_chunk,
                 },
-                dma::Copy{
+                core::Copy{
                     static_cast<std::byte*>(d_dst.data()) + k_interior_off + k_chunk,
                     moved_assign.data() + k_interior_off + k_chunk,
                     k_chunk,
@@ -382,13 +382,13 @@ void test_dma_batch_and_pinned_freshness() {
             auto d2h_pinned = cuda::try_pin(total_bytes);
             SEPPIA_TEST_CHECK(d2h_pinned.has_value());
             std::memset(d2h_pinned->data(), 0, total_bytes);
-            const std::array<dma::Copy, 2> d2h_ops{
-                dma::Copy{
+            const std::array<core::Copy, 2> d2h_ops{
+                core::Copy{
                     d2h_pinned->data() + k_interior_off,
                     static_cast<const std::byte*>(d_dst.data()) + k_interior_off,
                     k_chunk,
                 },
-                dma::Copy{
+                core::Copy{
                     d2h_pinned->data() + k_interior_off + k_chunk,
                     static_cast<const std::byte*>(d_dst.data()) + k_interior_off + k_chunk,
                     k_chunk,
@@ -403,8 +403,8 @@ void test_dma_batch_and_pinned_freshness() {
             std::vector<uint8_t> pageable_src(k_chunk, 0x5Cu);
             std::vector<uint8_t> pageable_dst(k_chunk, 0x00u);
             d_dst.zero_async(ctx.stream.get());
-            const dma::Copy pageable_h2d{d_dst.data(), pageable_src.data(), k_chunk};
-            const dma::Copy pageable_d2h{pageable_dst.data(), d_dst.data(), k_chunk};
+            const core::Copy pageable_h2d{d_dst.data(), pageable_src.data(), k_chunk};
+            const core::Copy pageable_d2h{pageable_dst.data(), d_dst.data(), k_chunk};
             alias_batch.copy_async(std::span(&pageable_h2d, 1), ctx.stream.get());
             alias_batch.copy_async(std::span(&pageable_d2h, 1), ctx.stream.get());
             ctx.sync();
@@ -418,7 +418,7 @@ void test_dma_batch_and_pinned_freshness() {
             d_dst.zero_async(ctx.stream.get());
             ctx.sync();
             CUDA_CHECK(cudaStreamBeginCapture(ctx.stream.get(), cudaStreamCaptureModeThreadLocal));
-            const dma::Copy op{d_dst.data(), moved_assign.data(), k_slot_bytes};
+            const core::Copy op{d_dst.data(), moved_assign.data(), k_slot_bytes};
             batch.copy_async(std::span(&op, 1), ctx.stream.get());
             CUDA_CHECK(cudaStreamEndCapture(ctx.stream.get(), &graph));
             CUDA_CHECK(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
@@ -495,7 +495,7 @@ void test_pack_plan_coalesced_and_segment_cursor() {
 
             cuda::DeviceBuffer full_stage(plan.total_bytes);
             cuda::SegmentCursor cur(plan.segments);
-            std::vector<dma::Copy> ops;
+            std::vector<core::Copy> ops;
             const std::size_t n = cur.next_pack_ops(full_stage.data(), plan.total_bytes, ops);
             SEPPIA_TEST_EQ(n, plan.total_bytes);
             SEPPIA_TEST_CHECK(ops.size() <= static_cast<std::size_t>(k_planes));
@@ -537,7 +537,7 @@ void test_pack_plan_coalesced_and_segment_cursor() {
             cuda::DeviceBuffer stage(k_odd_chunk);
             cuda::SegmentCursor pack_cur(src_plan.segments);
             cuda::SegmentCursor unpack_cur(dst_plan.segments);
-            std::vector<dma::Copy> ops;
+            std::vector<core::Copy> ops;
             std::size_t moved = 0;
             while (moved < src_plan.total_bytes) {
                 const std::size_t take = std::min(k_odd_chunk, src_plan.total_bytes - moved);
@@ -591,7 +591,7 @@ void test_dma_batch_shared_src_broadcast() {
         d_dst_c.zero_async(ctx.stream.get());
 
         cuda::DmaBatch batch;
-        const std::array<dma::Copy, 3> ops{{
+        const std::array<core::Copy, 3> ops{{
             {d_dst_a.data(), d_src0.data(), k_bytes},
             {d_dst_b.data(), d_src0.data(), k_bytes},
             {d_dst_c.data(), d_src1.data(), k_bytes},

@@ -4,10 +4,10 @@
 #include "cuda/buffer.h"
 #include "cuda/stream.h"
 #include "kernels/attn/mla.h"
-#include "models/common/pruned_head.h"
+#include "nn/pruned_head.h"
 #include "models/deepseek/arch.h"
 #include "models/deepseek/load.h"
-#include "seppia/draft.h"
+#include "seppia/spec.h"
 #include "seppia/gpu_facts.h"
 #include "seppia/model_config.h"
 #include "seppia/types.h"
@@ -120,33 +120,33 @@ std::vector<int32_t> load_expert_profile(const std::filesystem::path& path, int 
 
 std::unique_ptr<DSparkWeights> load_dspark_weights(const std::filesystem::path& weights_path,
                                                    const ModelConfig& cfg,
-                                                   const draft::Settings& settings,
+                                                   const spec::Settings& settings,
                                                    const gpu::Facts& facts, Stream stream);
 
-class Dspark final : public draft::Drafter {
+class Dspark final : public spec::Drafter {
   public:
-    Dspark(std::unique_ptr<DSparkWeights> weights, const draft::SharedWeights& shared,
-                   const draft::Settings& settings, const gpu::Facts& facts,
+    Dspark(std::unique_ptr<DSparkWeights> weights, const spec::SharedWeights& shared,
+                   const spec::Settings& settings, const gpu::Facts& facts,
                    const gpu::Paths& paths, Stream stream);
     ~Dspark() noexcept override;
 
     Dspark(const Dspark&) = delete;
     Dspark& operator=(const Dspark&) = delete;
 
-    draft::Kind kind() const noexcept override { return draft::Kind::dspark; }
+    spec::Kind kind() const noexcept override { return spec::Kind::dspark; }
     std::string_view display_name() const noexcept override { return "deepseek-dspark"; }
     bool has_taps() const noexcept override { return true; }
     std::span<const int> requested_tap_layers() const noexcept override { return tap_layers_; }
     int max_tokens() const noexcept override { return max_draft_tokens_; }
     uint64_t fingerprint_hash() const noexcept override { return fingerprint_; }
-    draft::Proposal proposal_buffers() const noexcept override;
+    spec::Proposal proposal_buffers() const noexcept override;
 
     void reset(Stream stream) override;
     void note_prompt(std::span<const int32_t> tokens, const uint16_t* taps_bf16_dev,
                      int start_token_pos, Stream stream) override;
-    draft::Proposal propose(int32_t anchor_token, int token_pos, float temperature, uint64_t seed,
+    spec::Proposal propose(int32_t anchor_token, int token_pos, float temperature, uint64_t seed,
                             Stream stream) override;
-    draft::Proposal advance(std::span<const int32_t> verified_tokens,
+    spec::Proposal advance(std::span<const int32_t> verified_tokens,
                             const int32_t* verified_tokens_dev,
                             const uint16_t* verified_taps_bf16_dev, int first_verified_pos,
                             float temperature, uint64_t seed, Stream stream) override;
@@ -157,7 +157,7 @@ class Dspark final : public draft::Drafter {
     void stage_taps(const __nv_bfloat16* taps_bf16_dev, int n_rows, int base_pos, Stream stream);
     void commit_taps(int pos0, int n_acc, Stream stream);
     void forget_from(int pos) noexcept;
-    draft::Proposal override_proposal(std::span<const int32_t> tokens, Stream stream);
+    spec::Proposal override_proposal(std::span<const int32_t> tokens, Stream stream);
 
     bool uses_mapped_meta() const noexcept { return static_cast<bool>(mapped_meta_); }
     const DSparkWeights& weights() const noexcept { return *weights_; }
@@ -168,8 +168,8 @@ class Dspark final : public draft::Drafter {
     std::vector<DeviceSpan> checkpoint_write_spans() override;
     std::span<const int32_t> context_tokens() const noexcept override { return ctx_tokens_; }
     bool adopt_checkpoint(std::span<const int32_t> ctx_tokens, Stream stream) override;
-    draft::SlotCaps slot_caps() const noexcept override {
-        return draft::SlotCaps{.max_neural_slots = 1, .max_suffix_slots = 0, .neural_slot_bytes = 0};
+    spec::SlotCaps slot_caps() const noexcept override {
+        return spec::SlotCaps{.max_neural_slots = 1, .max_suffix_slots = 0, .neural_slot_bytes = 0};
     }
     void clear_caches() override;
     void commit_verified_kv(std::span<const int32_t> verified_tokens,
@@ -184,8 +184,8 @@ class Dspark final : public draft::Drafter {
     void run_block_head(int pos_base, int n_out, float temperature, uint64_t seed, Stream stream);
 
     std::unique_ptr<DSparkWeights> weights_;
-    draft::SharedWeights shared_{};
-    draft::Settings settings_{};
+    spec::SharedWeights shared_{};
+    spec::Settings settings_{};
     gpu::Facts facts_{};
     gpu::Paths paths_{};
     int max_draft_tokens_ = k_dspark_max_draft;
@@ -234,9 +234,9 @@ class Dspark final : public draft::Drafter {
     int ckpt_committed_pos_ = 0;
 };
 
-std::unique_ptr<draft::Drafter> make_hybrid_dspark(std::unique_ptr<DSparkWeights> weights,
-                                                   const draft::SharedWeights& shared,
-                                                   const draft::Settings& settings,
+std::unique_ptr<spec::Drafter> make_hybrid_dspark(std::unique_ptr<DSparkWeights> weights,
+                                                   const spec::SharedWeights& shared,
+                                                   const spec::Settings& settings,
                                                    const gpu::Facts& facts,
                                                    const gpu::Paths& paths, int max_ctx_tokens,
                                                    Stream stream);

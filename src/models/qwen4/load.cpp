@@ -571,7 +571,6 @@ std::unique_ptr<Weights> load_checkpoint_weights(const RuntimeConfig& cfg, const
     }
 
     ld.flush();
-    uploader.drain();
     cuda::sync_setup(stream);
     SEPPIA_CHECK(ld.read_exl3_bad_count() == 0u,
                  "qwen4 load: nonfinite or FP16-overflow weight during q8_0 quantization");
@@ -592,7 +591,7 @@ std::unique_ptr<Weights> load_checkpoint_weights(const RuntimeConfig& cfg, const
         w->has_ple_table = load_ple_table(w->ple_table, ple_params, bundle, false);
     }
 
-    w->has_mtp_tensors = native_drafter(bundle, model) == draft::Kind::mtp;
+    w->has_mtp_tensors = native_drafter(bundle, model) == spec::Kind::mtp;
     if (!ld.is_gguf() && !w->has_mtp_tensors && exl3_moe_layers > 0) {
         for (const auto& tensor : bundle.tensors()) {
             const auto& name = tensor.name;
@@ -876,7 +875,6 @@ std::unique_ptr<MtpWeights> load_mtp_weights(const RuntimeConfig& cfg, const Mod
     }
 
     ld.flush();
-    uploader.drain();
     cuda::sync_setup(stream);
     SEPPIA_CHECK(ld.read_exl3_bad_count() == 0u,
                  "qwen4 mtp load: nonfinite or FP16-overflow weight during q8_0 quantization");

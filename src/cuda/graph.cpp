@@ -123,7 +123,7 @@ void trim_pools_on_device(int device) {
 
 void trim_device_mem_pools(Stream stream) noexcept { release_graphs_and_trim(stream, {}); }
 
-void release_graphs_and_trim(Stream stream, const std::function<void()>& close_graphs) noexcept {
+void release_graphs_and_trim(Stream stream, FunctionRef<void()> close_graphs) noexcept {
     try {
         require_uncaptured(stream);
         int device = -1;
@@ -189,7 +189,7 @@ Graph Graph::create(Stream stream) {
     return result;
 }
 
-void Graph::capture(Stream stream, const std::function<void()>& body) {
+void Graph::capture(Stream stream, FunctionRef<void()> body) {
     Graph next = create(stream);
     record(stream, next.graph_, body);
     release();
@@ -362,8 +362,8 @@ void Graph::reset() noexcept {
 
 #if CUDART_VERSION >= 12080
 Graph Graph::capture_switch(Stream capture_stream, Stream upload_stream, int branch_count,
-                            const std::function<void(Stream, ConditionalHandle)>& head,
-                            const std::function<void(Stream, int)>& branch) {
+                            FunctionRef<void(Stream, ConditionalHandle)> head,
+                            FunctionRef<void(Stream, int)> branch) {
     if (branch_count <= 0) {
         throw std::invalid_argument("cuda::Graph::capture_switch: branch_count must be positive");
     }

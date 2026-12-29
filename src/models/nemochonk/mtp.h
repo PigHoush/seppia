@@ -2,7 +2,7 @@
 
 #include "cuda/heap.h"
 #include "models/nemochonk/internal.h"
-#include "seppia/draft.h"
+#include "seppia/spec.h"
 
 #include <cstdint>
 #include <filesystem>
@@ -29,13 +29,13 @@ struct MtpWeights {
     uint64_t hash = 0;
 };
 
-std::unique_ptr<MtpWeights> load_mtp_weights(const Model& rt, const draft::Settings& settings,
+std::unique_ptr<MtpWeights> load_mtp_weights(const Model& rt, const spec::Settings& settings,
                                              Stream stream);
 
-std::unique_ptr<draft::Drafter> make_mtp_drafter(Model& rt, const draft::Settings& settings,
+std::unique_ptr<spec::Drafter> make_mtp_drafter(Model& rt, const spec::Settings& settings,
                                                  int max_ctx_tokens);
 
-std::unique_ptr<draft::Drafter> make_mtp_hybrid_drafter(Model& rt, const draft::Settings& settings,
+std::unique_ptr<spec::Drafter> make_mtp_hybrid_drafter(Model& rt, const spec::Settings& settings,
                                                         int max_ctx_tokens);
 
 }  // namespace seppia::models::nemochonk

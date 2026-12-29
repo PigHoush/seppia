@@ -7,8 +7,8 @@
 #include "l0_harness.h"
 #include "matrix_ledger.h"
 #include "models/common/kv_resident.h"
-#include "models/common/logprob.h"
-#include "models/common/sampler.h"
+#include "nn/logprob.h"
+#include "nn/sampler.h"
 #include "spec/suffix.h"
 #include "spec/verify.h"
 
@@ -274,10 +274,11 @@ void test_doorbell_gpu_roundtrip_and_abort_recover(MatrixLedger& ledger) {
     std::atomic<uint32_t> observed_meta{0};
     std::atomic<int> rings_served{0};
 
-    cuda::Doorbell<kernels::moe::MoeBell> bell(0, [&](const kernels::moe::MoeBell& b) {
+    auto on_ring = [&](const kernels::moe::MoeBell& b) {
         observed_meta.store(b.meta, std::memory_order_release);
         rings_served.fetch_add(1, std::memory_order_relaxed);
-    });
+    };
+    cuda::Doorbell<kernels::moe::MoeBell, decltype(on_ring)> bell(0, on_ring);
 
     constexpr uint32_t k_ticket = 1u;
     constexpr uint32_t k_meta = (4u << 16) | (2u << 8) | 1u;
@@ -369,13 +370,13 @@ void test_skewed_multistream_live_owners(MatrixLedger& ledger) {
 
     {
         constexpr int k_vocab = 256;
-        models::Sampler sampler;
+        nn::SlotSampler sampler;
         sampler.init(k_vocab, 2, 2, compute_stream.get());
         std::vector<float> logits_host(static_cast<std::size_t>(k_vocab), -10.0f);
         logits_host[42] = 10.0f;
         DeviceArray<float> logits_dev(logits_host);
         launch_clock_delay(k_delay_cycles / 2, sink.get(), compute_stream.get());
-        models::SlotSampling sc{};
+        nn::SlotSampling sc{};
         const auto res = sampler.sample_single_logits(0, logits_dev.get(), k_vocab, sc, nullptr, 0,
                                                       compute_stream.get());
         SEPPIA_TEST_EQ(res.token_id, 42);
@@ -383,7 +384,7 @@ void test_skewed_multistream_live_owners(MatrixLedger& ledger) {
 
     {
         constexpr int k_vocab = 64;
-        models::LogprobCapture cap;
+        nn::LogprobCapture cap;
         std::string err;
         SEPPIA_TEST_CHECK(cap.init(k_vocab, 3, 2, k_vocab, &err));
         std::vector<float> logits_host(static_cast<std::size_t>(k_vocab), 0.0f);
@@ -427,7 +428,7 @@ void test_skewed_multistream_live_owners(MatrixLedger& ledger) {
     }
 
     {
-        draft::Settings ds{};
+        spec::Settings ds{};
         ds.max_tokens = 8;
         auto drafter = spec::make_suffix_drafter(ds, 1024, compute_stream.get(), 1024);
         const std::vector<int32_t> prompt{10, 20, 30, 40, 50, 60, 70, 10, 20, 30};

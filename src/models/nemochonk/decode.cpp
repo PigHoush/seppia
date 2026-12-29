@@ -14,7 +14,7 @@
 #include "kernels/head/head.h"
 #include "kernels/head/pruned_unembed.h"
 #include "kernels/norm/norm.h"
-#include "models/common/graph.h"
+#include "nn/step_graph_cache.h"
 #include "models/nemochonk/kernels.h"
 
 #include <cuda_bf16.h>
@@ -193,13 +193,6 @@ void Model::stage_step_in(Stream s) {
     } else {
         step_io_.stage_in(state_->step_in_dev, s);
     }
-}
-
-void Model::maybe_dump(int block_idx, std::string_view tag, const void* dev_ptr, std::size_t bytes,
-                       bool is_f32, Stream s) const {
-    if (!layer_dump_cb_ || dev_ptr == nullptr || bytes == 0) return;
-    cuda::sync_setup(s);
-    layer_dump_cb_(block_idx, tag, dev_ptr, bytes, is_f32);
 }
 
 void Model::embed_tokens_to_bf16(nn::Ctx& c, const int32_t* tok_dev,
@@ -1416,11 +1409,7 @@ void Model::emit_transformer_block(
 
     if (lw.ffn == FfnKind::none) {
         if (!c.is_measuring()) {
-            maybe_dump(block_idx, "mixer_out", mixer_out.data, mixer_out.numel() * sizeof(uint16_t),
-                       false, c.stream);
             emit_post_block_write(mixer_out.data, nullptr, nullptr);
-            maybe_dump(block_idx, "streams", streams.data, streams.numel() * sizeof(float), true,
-                       c.stream);
         }
         return;
     }
@@ -1431,8 +1420,6 @@ void Model::emit_transformer_block(
                               rows <= k_max_decode_m &&
                               seppia::kernels::dense::can_prepare_q8_1(ffn_w1, rows));
     if (!c.is_measuring()) {
-        maybe_dump(block_idx, "mixer_out", mixer_out.data, mixer_out.numel() * sizeof(uint16_t),
-                   false, c.stream);
         const kernels::WideResOutSpec ffn_o0{
             .read_w3 = lw.hc_ffn.read,
             .norm_w = lw.ffn_norm,
@@ -1453,8 +1440,6 @@ void Model::emit_transformer_block(
         const weights::edit::Visit mlp_edit = edit_plan_.mlp_at(block_idx);
         const float* steer_f32 = mlp_edit.has_steer() ? mlp_edit.steer_vec : nullptr;
         if (!c.is_measuring()) {
-            maybe_dump(block_idx, "ffn_out", ffn_out.data, ffn_out.numel() * sizeof(uint16_t),
-                       false, c.stream);
             emit_post_block_write(ffn_out.data, nullptr, steer_f32);
         }
     } else if (lw.ffn == FfnKind::moe) {
@@ -1466,20 +1451,12 @@ void Model::emit_transformer_block(
         const weights::edit::Visit mlp_edit = edit_plan_.mlp_at(block_idx);
         const float* steer_f32 = mlp_edit.has_steer() ? mlp_edit.steer_vec : nullptr;
         if (!c.is_measuring()) {
-            maybe_dump(block_idx, "moe_shared_out", ffn_out.data,
-                       ffn_out.numel() * sizeof(uint16_t), false, c.stream);
-            maybe_dump(block_idx, "moe_routed_out", moe_routed_out.data,
-                       moe_routed_out.numel() * sizeof(uint16_t), false, c.stream);
             emit_post_block_write(ffn_out.data, moe_routed_out.data, steer_f32);
         }
     }
-    if (!c.is_measuring()) {
-        maybe_dump(block_idx, "streams", streams.data, streams.numel() * sizeof(float), true,
-                   c.stream);
-    }
 }
 
-void Model::emit_step_body(nn::Ctx& c, const models::StepKey& key, int rows, int pos0,
+void Model::emit_step_body(nn::Ctx& c, const nn::StepKey& key, int rows, int pos0,
                            const int64_t* pos_dev, const int32_t* tok_dev,
                            const __nv_bfloat16* embed_override, const seppia::kernels::SlotInput* slots_dev,
                            int bucket_slots, bool is_prefill, bool defer_gdp,
@@ -1504,9 +1481,6 @@ void Model::emit_step_body(nn::Ctx& c, const models::StepKey& key, int rows, int
         }
     } else {
         embed_tokens_to_bf16(c, tok_dev, {}, rows, emb);
-    }
-    if (!c.is_measuring()) {
-        maybe_dump(-1, "embed", emb.data, emb.numel() * sizeof(uint16_t), false, c.stream);
     }
 
     auto streams = c.alloc<float>(rows * model_.hc_count, dim);
@@ -1554,14 +1528,9 @@ void Model::emit_step_body(nn::Ctx& c, const models::StepKey& key, int rows, int
                               block_table, max_pages, c.stream);
     }
 
-    if (!c.is_measuring()) {
-        if (n_blocks == 0) {
-            kernels::wide_res_read_norm(streams.data, weights_->hc_head_read,
-                                           weights_->output_norm, y_final.data, rows, dim,
-                                           model_.rms_norm_eps, c.stream);
-        }
-        maybe_dump(n_blocks, "y_final", y_final.data, y_final.numel() * sizeof(uint16_t), false,
-                   c.stream);
+    if (!c.is_measuring() && n_blocks == 0) {
+        kernels::wide_res_read_norm(streams.data, weights_->hc_head_read, weights_->output_norm,
+                                    y_final.data, rows, dim, model_.rms_norm_eps, c.stream);
     }
 
     if (key.head_kind == k_head_none) return;
@@ -1610,10 +1579,10 @@ void Model::measure_and_alloc_decode_scratch() {
                 const nn::HeadSamplePath hp = (r > k_max_decode_m && !paged && pruned_head_.ready)
                                                   ? nn::HeadSamplePath::pruned_argmax
                                                   : nn::HeadSamplePath::dense_logits;
-                const models::StepKind sk =
-                    paged ? models::StepKind::batch_verify
-                          : (r > 1 ? models::StepKind::wide_verify : models::StepKind::linear_decode);
-                const models::StepKey key = make_step_key(
+                const nn::StepKind sk =
+                    paged ? nn::StepKind::batch_verify
+                          : (r > 1 ? nn::StepKind::wide_verify : nn::StepKind::linear_decode);
+                const nn::StepKey key = make_step_key(
                     r, b_slots, static_cast<uint8_t>(hp), static_cast<uint8_t>(sk),
                     sp ? static_cast<uint8_t>(k_step_sparse_dsa) : uint8_t{0});
                 nn::Ctx m = nn::Ctx::measure();
@@ -1630,15 +1599,15 @@ void Model::measure_and_alloc_decode_scratch() {
     }
 }
 
-void Model::run_or_replay_step(const models::StepKey& key, bool emit_step_io,
-                               const std::function<void(nn::Ctx&)>& emit) {
+void Model::run_or_replay_step(const nn::StepKey& key, bool emit_step_io,
+                               FunctionRef<void(nn::Ctx&)> emit) {
     Stream s = stream_.get();
     const bool is_spec_metric =
-        (key.step_kind == static_cast<uint8_t>(models::StepKind::wide_verify));
+        (key.step_kind == static_cast<uint8_t>(nn::StepKind::wide_verify));
     const bool use_spill = (weights_->spill_moe != nullptr);
     const models::StepRunConfig run_cfg{
         .stream = s,
-        .allow_graph = !layer_dump_cb_,
+        .allow_graph = true,
         .graphs_enabled = graphs_enabled_,
         .is_spec_metric = is_spec_metric,
         .q8_workspace = state_->q8_workspace.data(),
@@ -1650,24 +1619,25 @@ void Model::run_or_replay_step(const models::StepKey& key, bool emit_step_io,
         .fallback_note_tag = "decode_graph_fallback",
         .fallback_reason = "nemochonk: step graph capture failed",
     };
-    const models::GraphCaptureResult res =
+    const auto emit_with_io = [&] {
+        step_io_.emit_mapped_in(state_->step_in_dev, s);
+        nn::Ctx c = nn::Ctx::over(
+            state_->decode_scratch.data(), state_->decode_scratch.capacity_bytes(), s, {},
+            {state_->q8_workspace.data(), state_->q8_workspace.bytes()});
+        emit(c);
+    };
+    const auto emit_plain = [&] {
+        nn::Ctx c = nn::Ctx::over(
+            state_->decode_scratch.data(), state_->decode_scratch.capacity_bytes(), s, {},
+            {state_->q8_workspace.data(), state_->q8_workspace.bytes()});
+        emit(c);
+    };
+    const cuda::GraphOutcome res =
         emit_step_io
-            ? models::run_step_graph(
-                  step_graphs_, key, run_cfg, step_io_, state_->step_in_dev,
-                  static_cast<const StepOutDev*>(nullptr), [&] {
-                      step_io_.emit_mapped_in(state_->step_in_dev, s);
-                      nn::Ctx c = nn::Ctx::over(
-                          state_->decode_scratch.data(), state_->decode_scratch.capacity_bytes(), s,
-                          {}, {state_->q8_workspace.data(), state_->q8_workspace.bytes()});
-                      emit(c);
-                  })
-            : models::run_step_graph(step_graphs_, key, run_cfg, [&] {
-                  nn::Ctx c = nn::Ctx::over(
-                      state_->decode_scratch.data(), state_->decode_scratch.capacity_bytes(), s, {},
-                      {state_->q8_workspace.data(), state_->q8_workspace.bytes()});
-                  emit(c);
-              });
-    if (res.status == models::GraphReplay::captured) ++step_graph_captures_;
+            ? models::run_step_graph(step_graphs_, key, run_cfg, step_io_, state_->step_in_dev,
+                                     static_cast<const StepOutDev*>(nullptr), emit_with_io)
+            : models::run_step_graph(step_graphs_, key, run_cfg, emit_plain);
+    if (res.status == cuda::GraphReplay::captured) ++step_graph_captures_;
 }
 
 void Model::set_inputs(std::span<const int32_t> tokens, int position) {
@@ -1712,17 +1682,18 @@ const float* Model::run_step(int m) {
         (bt != nullptr ? static_cast<uint8_t>(k_step_paged_kv) : uint8_t{0}) |
         (sparse ? static_cast<uint8_t>(k_step_sparse_dsa) : uint8_t{0}) |
         (edit_plan_.is_active() ? static_cast<uint8_t>(k_step_has_edit) : uint8_t{0});
-    const models::StepKey key = make_step_key(
+    const nn::StepKey key = make_step_key(
         m, 1, static_cast<uint8_t>(nn::HeadSamplePath::dense_logits),
-        static_cast<uint8_t>(models::StepKind::linear_decode), flags);
+        static_cast<uint8_t>(nn::StepKind::linear_decode), flags);
 
-    run_or_replay_step(key, true, [&](nn::Ctx& c) {
+    const auto emit_step = [&](nn::Ctx& c) {
         emit_step_body(c, key, m, state_->cur_pos, state_->step_in_dev->pos,
                        state_->step_in_dev->tokens,
                        weights_->embed_on_host ? state_->dev_embed_stage : nullptr, nullptr, 1,
                        false, false, bt, bt != nullptr ? slots_.max_pages_per_slot : 0,
                        state_->dev_logits, state_->dev_y_final, 0);
-    });
+    };
+    run_or_replay_step(key, true, emit_step);
     return state_->dev_logits;
 }
 
@@ -1759,17 +1730,18 @@ void Model::run_greedy_step1() {
         (bt != nullptr ? static_cast<uint8_t>(k_step_paged_kv) : uint8_t{0}) |
         (sparse ? static_cast<uint8_t>(k_step_sparse_dsa) : uint8_t{0}) |
         (edit_plan_.is_active() ? static_cast<uint8_t>(k_step_has_edit) : uint8_t{0});
-    const models::StepKey key = make_step_key(
+    const nn::StepKey key = make_step_key(
         1, 1, static_cast<uint8_t>(head_path),
-        static_cast<uint8_t>(models::StepKind::linear_decode), flags);
+        static_cast<uint8_t>(nn::StepKind::linear_decode), flags);
 
-    run_or_replay_step(key, true, [&](nn::Ctx& c) {
+    const auto emit_step = [&](nn::Ctx& c) {
         emit_step_body(c, key, 1, state_->cur_pos, state_->step_in_dev->pos,
                        state_->step_in_dev->tokens,
                        weights_->embed_on_host ? state_->dev_embed_stage : nullptr, nullptr, 1,
                        false, false, bt, bt != nullptr ? slots_.max_pages_per_slot : 0,
                        state_->dev_logits, state_->dev_y_final, 0);
-    });
+    };
+    run_or_replay_step(key, true, emit_step);
     if (!fast_greedy) {
         nn::Ctx c = nn::Ctx::over(state_->decode_scratch.data(),
                                   state_->decode_scratch.capacity_bytes(), s);

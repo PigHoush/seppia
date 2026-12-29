@@ -59,7 +59,31 @@ struct FactsFlagInput {
 
 static_assert(std::is_trivially_copyable_v<FactsFlagInput>);
 
-void fill_facts_flags(Facts& facts, const FactsFlagInput& in) noexcept;
+inline void fill_facts_flags(Facts& facts, const FactsFlagInput& in) noexcept {
+    constexpr int k_min_cluster_size = 16;
+    constexpr int k_graph_cond_min_cuda = 12080;
+    facts.cc_major = in.cc_major;
+    facts.cc_minor = in.cc_minor;
+    const int cc = facts.cc();
+    facts.cuda_toolkit_version = in.cuda_toolkit_version;
+    facts.cuda_runtime_version = in.cuda_runtime_version;
+    facts.cuda_driver_version = in.cuda_driver_version;
+    facts.has_coop_launch = in.has_coop_launch;
+    facts.has_fp8 = (cc >= 89);
+    facts.has_pdl = (cc >= 90);
+    facts.has_l2_hints_compiled = in.has_l2_hints_compiled;
+    facts.has_l2_evict_first = in.has_l2_hints_compiled && (cc >= 80) &&
+                               (in.cuda_runtime_version >= k_l2_hints_min_runtime) &&
+                               (in.cuda_driver_version >= k_l2_hints_min_runtime);
+    const int max_cluster =
+        (cc >= 90 && in.has_cluster_attr) ? (in.max_potential_cluster_size > 1 ? in.max_potential_cluster_size : 1) : 1;
+    facts.max_cluster_size = max_cluster;
+    facts.has_clusters = (max_cluster >= k_min_cluster_size);
+    facts.has_graph_conditionals = in.has_graph_conditionals_compiled &&
+                                   (in.cuda_runtime_version >= k_graph_cond_min_cuda) &&
+                                   (in.cuda_driver_version >= k_graph_cond_min_cuda);
+    facts.has_block_scaled_mma = in.has_sm120a_image;
+}
 
 constexpr bool is_wddm_driver(bool is_windows, bool is_wsl, bool is_integrated,
                               int tcc_driver) noexcept {

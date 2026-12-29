@@ -1445,10 +1445,10 @@ void test_qwen4_164k_int8_runtime_scratch_and_step(const GpuContext& gpu) {
     cfg.model_path = gguf_path;
     cfg.model = m;
     cfg.facts = gpu.facts;
-    gpu::Overrides overrides{};
+    mem::Overrides overrides{};
     overrides.dense = weights::QuantFormat::q8_0;
     overrides.kv = kv::Format::int8;
-    cfg.profile = gpu::pick(cfg.facts, gpu::Preset::auto_pick, overrides, m);
+    cfg.profile = mem::pick(cfg.facts, mem::Preset::auto_pick, overrides, m);
     cfg.profile.prefill_chunk_tokens = 256;
     const auto n_layers = static_cast<std::size_t>(m.num_layers);
     cfg.policy.wproj.assign(n_layers, weights::QuantFormat::q8_0);
@@ -1464,7 +1464,7 @@ void test_qwen4_164k_int8_runtime_scratch_and_step(const GpuContext& gpu) {
     cfg.enable_spec = true;
 
     q4::Model rt(cfg, weights::edit::Plan{});
-    rt.init_batch_pool(models::PoolConfig{
+    rt.init_batch_pool(mem::PoolConfig{
         .max_slots = 2,
         .reserved_kv_pages = k_pages_164k,
         .initial_kv_pages = 32,
@@ -1473,18 +1473,18 @@ void test_qwen4_164k_int8_runtime_scratch_and_step(const GpuContext& gpu) {
     });
 
     for (const uint16_t rows : {uint16_t{16}, uint16_t{32}, uint16_t{48}}) {
-        const models::StepKey b_dense{
+        const nn::StepKey b_dense{
             .bucket_rows = rows,
             .bucket_slots = 2,
-            .head_kind = static_cast<uint8_t>(models::StepHeadKind::dense_logits),
-            .step_kind = static_cast<uint8_t>(models::StepKind::batch_verify),
+            .head_kind = static_cast<uint8_t>(nn::StepHeadKind::dense_logits),
+            .step_kind = static_cast<uint8_t>(nn::StepKind::batch_verify),
             .flags = q4::k_step_flag_paged,
         };
-        const models::StepKey b_sparse{
+        const nn::StepKey b_sparse{
             .bucket_rows = rows,
             .bucket_slots = 2,
-            .head_kind = static_cast<uint8_t>(models::StepHeadKind::dense_logits),
-            .step_kind = static_cast<uint8_t>(models::StepKind::batch_verify),
+            .head_kind = static_cast<uint8_t>(nn::StepHeadKind::dense_logits),
+            .step_kind = static_cast<uint8_t>(nn::StepKind::batch_verify),
             .flags = static_cast<uint8_t>(q4::k_step_flag_paged | q4::k_step_flag_sparse_qsa),
         };
         const std::size_t sz_bd = rt.measure_step_scratch_bytes(b_dense);
@@ -1492,18 +1492,18 @@ void test_qwen4_164k_int8_runtime_scratch_and_step(const GpuContext& gpu) {
         SEPPIA_TEST_CHECK(sz_bd > 0);
         SEPPIA_TEST_EQ(sz_bd, sz_bs);
 
-        const models::StepKey w_dense{
+        const nn::StepKey w_dense{
             .bucket_rows = rows,
             .bucket_slots = 1,
-            .head_kind = static_cast<uint8_t>(models::StepHeadKind::dense_logits),
-            .step_kind = static_cast<uint8_t>(models::StepKind::solo_verify_only),
+            .head_kind = static_cast<uint8_t>(nn::StepHeadKind::dense_logits),
+            .step_kind = static_cast<uint8_t>(nn::StepKind::solo_verify_only),
             .flags = q4::k_step_flag_paged,
         };
-        const models::StepKey w_sparse{
+        const nn::StepKey w_sparse{
             .bucket_rows = rows,
             .bucket_slots = 1,
-            .head_kind = static_cast<uint8_t>(models::StepHeadKind::dense_logits),
-            .step_kind = static_cast<uint8_t>(models::StepKind::solo_verify_only),
+            .head_kind = static_cast<uint8_t>(nn::StepHeadKind::dense_logits),
+            .step_kind = static_cast<uint8_t>(nn::StepKind::solo_verify_only),
             .flags = static_cast<uint8_t>(q4::k_step_flag_paged | q4::k_step_flag_sparse_qsa),
         };
         const std::size_t sz_wd = rt.measure_step_scratch_bytes(w_dense);
@@ -1528,9 +1528,9 @@ void test_qwen4_164k_int8_runtime_scratch_and_step(const GpuContext& gpu) {
     std::array<kernels::SlotInput, 1> slot_in{{
         {.slot_id = 0, .token_id = 17, .seq_tokens = 32, .draft_tokens = 0, .offset_rows = 0},
     }};
-    std::array<models::SlotSampling, 1> samp{};
+    std::array<nn::SlotSampling, 1> samp{};
     samp[0].params.temperature = 0.0f;
-    models::BatchRequest breq{};
+    nn::BatchRequest breq{};
     breq.bucket_slots = 1;
     breq.active_slots = 1;
     breq.total_rows = 1;

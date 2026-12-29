@@ -648,7 +648,7 @@ void test_dflash2_host_codebooks_load_and_fallback(GpuContext& ctx) {
 
     DeviceArray<uint16_t> emb_d(to_bf16(randn(rng, k_v * k_h, 0.2))),
         unemb_d(to_bf16(randn(rng, k_v * k_h, 0.2))), taps_d(to_bf16(randn(rng, 4 * k_h, 0.2)));
-    draft::SharedWeights shared{};
+    spec::SharedWeights shared{};
     shared.embed = {emb_d.get(), nullptr, nullptr, nullptr, k_v, k_h, 0, weights::QuantFormat::bf16};
     shared.unembed = {unemb_d.get(), nullptr, nullptr, nullptr, k_v, k_h, 0, weights::QuantFormat::bf16};
     shared.valid_vocab_size = k_v;
@@ -660,7 +660,7 @@ void test_dflash2_host_codebooks_load_and_fallback(GpuContext& ctx) {
         df.warm_slots(slots, 8, ctx.stream.get());
         SEPPIA_TEST_EQ(df.length(), 0);
         df.reset(ctx.stream.get());
-        df.set_tree_config(draft::TreeConfig{
+        df.set_tree_config(spec::TreeConfig{
             .enabled = tree_mode,
             .target_nodes = tree_mode ? 8 : 0,
             .evict_nodes = tree_mode ? 5 : 0,
@@ -669,7 +669,7 @@ void test_dflash2_host_codebooks_load_and_fallback(GpuContext& ctx) {
             .max_width = 4,
         });
         df.note_prompt(prompt_toks, taps_d.get(), 0, ctx.stream.get());
-        const draft::Proposal p = df.propose(99, static_cast<int>(prompt_toks.size()), 0.0f, 42ULL, ctx.stream.get());
+        const spec::Proposal p = df.propose(99, static_cast<int>(prompt_toks.size()), 0.0f, 42ULL, ctx.stream.get());
         ctx.sync();
         ProposeOut out{};
         out.toks.resize(static_cast<std::size_t>(p.max_tokens));
@@ -685,9 +685,9 @@ void test_dflash2_host_codebooks_load_and_fallback(GpuContext& ctx) {
     std::size_t vram_i8_heap = 0;
     ProposeOut vram_i8_out{};
     for (weights::QuantFormat fmt : {weights::QuantFormat::bf16, weights::QuantFormat::int8, weights::QuantFormat::int4}) {
-        draft::Settings vs{};
+        spec::Settings vs{};
         vs.weights_path = tmp.path(); vs.weight_format = fmt; vs.host_codebooks = false;
-        draft::Settings hs = vs; hs.host_codebooks = true;
+        spec::Settings hs = vs; hs.host_codebooks = true;
         perf::state().reset();
         DFlash2 vdf(vs, ctx.facts, true, tmp.path(), shared, 64, ctx.stream.get());
         SEPPIA_TEST_EQ(test::perf_note_count("dflash2_codebook_vram"), std::size_t{0});
@@ -707,7 +707,7 @@ void test_dflash2_host_codebooks_load_and_fallback(GpuContext& ctx) {
     {
         perf::state().reset();
         test::ScopedEnv pin_env("SEPPIA_HOST_PIN_LIMIT_MB", "1");
-        draft::Settings s{}; s.weights_path = tmp.path(); s.weight_format = weights::QuantFormat::int8; s.host_codebooks = true;
+        spec::Settings s{}; s.weights_path = tmp.path(); s.weight_format = weights::QuantFormat::int8; s.host_codebooks = true;
         DFlash2 df(s, ctx.facts, true, tmp.path(), shared, 64, ctx.stream.get());
         SEPPIA_TEST_CHECK(!df.codebooks_on_host() && df.heap_bytes() == vram_i8_heap &&
                           test::perf_note_count("dflash2_codebook_vram") == 1);
@@ -716,7 +716,7 @@ void test_dflash2_host_codebooks_load_and_fallback(GpuContext& ctx) {
     }
     {
         perf::state().reset();
-        draft::Settings s{}; s.weights_path = tmp.path(); s.weight_format = weights::QuantFormat::int8;
+        spec::Settings s{}; s.weights_path = tmp.path(); s.weight_format = weights::QuantFormat::int8;
         DFlash2 adf(s, ctx.facts, true, tmp.path(), shared, 64, ctx.stream.get());
         SEPPIA_TEST_CHECK(!adf.codebooks_on_host() && adf.heap_bytes() == vram_i8_heap &&
                           test::perf_note_count("dflash2_host_codebooks") == 0);
@@ -729,10 +729,10 @@ void test_dflash2_host_codebooks_load_and_fallback(GpuContext& ctx) {
         SEPPIA_TEST_CHECK(to.cnt == vram_i8_out.cnt && to.toks == vram_i8_out.toks);
     }
     {
-        draft::Settings hs{}; hs.weights_path = tmp.path(); hs.weight_format = weights::QuantFormat::bf16; hs.host_codebooks = false;
+        spec::Settings hs{}; hs.weights_path = tmp.path(); hs.weight_format = weights::QuantFormat::bf16; hs.host_codebooks = false;
         auto hybrid = make_hybrid_dflash2(hs, ctx.facts, true, tmp.path(), shared, 256, ctx.stream.get());
         hybrid->reset(ctx.stream.get());
-        hybrid->set_tree_config(draft::TreeConfig{
+        hybrid->set_tree_config(spec::TreeConfig{
             .enabled = true,
             .target_nodes = 8,
             .evict_nodes = 5,
@@ -745,7 +745,7 @@ void test_dflash2_host_codebooks_load_and_fallback(GpuContext& ctx) {
         for (int i = 0; i < 12; ++i) rp.push_back(100 + i);
         DeviceArray<uint16_t> rep_taps(to_bf16(randn(rng, rp.size() * k_h, 0.2)));
         hybrid->note_prompt(rp, rep_taps.get(), 0, ctx.stream.get());
-        const draft::Proposal pw = hybrid->propose(112, static_cast<int>(rp.size()), 0.0f, 7ULL, ctx.stream.get());
+        const spec::Proposal pw = hybrid->propose(112, static_cast<int>(rp.size()), 0.0f, 7ULL, ctx.stream.get());
         ctx.sync();
         SEPPIA_TEST_CHECK(pw.tree_spec_dev == nullptr && pw.count_dev == nullptr && pw.host_count == hybrid->max_tokens());
         std::vector<int32_t> got_toks(static_cast<std::size_t>(pw.host_count));
@@ -753,7 +753,7 @@ void test_dflash2_host_codebooks_load_and_fallback(GpuContext& ctx) {
         for (int i = 0; i < pw.host_count; ++i) SEPPIA_TEST_EQ(got_toks[i], 113 + i);
 
         const std::array<int32_t, 2> non_match = {3001, 3002};
-        const draft::Proposal pt = hybrid->advance(non_match, nullptr, rep_taps.get(),
+        const spec::Proposal pt = hybrid->advance(non_match, nullptr, rep_taps.get(),
                                                    static_cast<int>(rp.size()) + 1, 0.0f, 8ULL, ctx.stream.get());
         ctx.sync();
         SEPPIA_TEST_CHECK(pt.tree_spec_dev != nullptr);
@@ -1410,7 +1410,7 @@ void test_compact_q4_vram_reserve_and_tiers(GpuContext& ctx) {
     DeviceArray<uint16_t> emb_d(to_bf16(randn(rng, static_cast<std::size_t>(k_v) * k_h, 0.15)));
     DeviceArray<uint16_t> unemb_d(to_bf16(randn(rng, static_cast<std::size_t>(k_v) * k_h, 0.15)));
     DeviceArray<uint16_t> taps_d(to_bf16(randn(rng, 4 * k_h, 0.2)));
-    draft::SharedWeights shared{};
+    spec::SharedWeights shared{};
     shared.embed = {emb_d.get(), nullptr, nullptr, nullptr, k_v, k_h, 0, weights::QuantFormat::bf16};
     shared.unembed = {unemb_d.get(), nullptr, nullptr, nullptr, k_v, k_h, 0,
                       weights::QuantFormat::bf16};
@@ -1418,7 +1418,7 @@ void test_compact_q4_vram_reserve_and_tiers(GpuContext& ctx) {
     const std::array<int32_t, 4> prompt_toks = {10, 20, 30, 40};
 
     perf::state().reset();
-    draft::Settings ok_s{};
+    spec::Settings ok_s{};
     ok_s.weights_path = tmp.path();
     ok_s.weight_format = weights::QuantFormat::bf16;
     ok_s.host_codebooks = false;
@@ -1436,7 +1436,7 @@ void test_compact_q4_vram_reserve_and_tiers(GpuContext& ctx) {
                        mem::Exhausted);
     ok_df.reset(ctx.stream.get());
     ok_df.note_prompt(prompt_toks, taps_d.get(), 0, ctx.stream.get());
-    const draft::Proposal p_ok = ok_df.propose(55, 4, 0.0f, 1ULL, ctx.stream.get());
+    const spec::Proposal p_ok = ok_df.propose(55, 4, 0.0f, 1ULL, ctx.stream.get());
     ctx.sync();
     std::vector<int32_t> ok_toks(static_cast<std::size_t>(p_ok.max_tokens));
     CUDA_CHECK(cudaMemcpy(ok_toks.data(), p_ok.tokens_dev, ok_toks.size() * sizeof(int32_t),
@@ -1446,7 +1446,7 @@ void test_compact_q4_vram_reserve_and_tiers(GpuContext& ctx) {
     perf::state().reset();
     std::size_t free_b = 0, total_b = 0;
     CUDA_CHECK(cudaMemGetInfo(&free_b, &total_b));
-    draft::Settings tight_s = ok_s;
+    spec::Settings tight_s = ok_s;
     tight_s.vram_reserve_bytes = free_b;
     DFlash2 tight_df(tight_s, ctx.facts, true, tmp.path(), shared, 64, ctx.stream.get());
     SEPPIA_TEST_EQ(tight_df.num_shortlist_tiers(), 2);
@@ -1455,7 +1455,7 @@ void test_compact_q4_vram_reserve_and_tiers(GpuContext& ctx) {
     tight_df.warm_slots(std::span(buckets).first(1), 8, ctx.stream.get());
     tight_df.reset(ctx.stream.get());
     tight_df.note_prompt(prompt_toks, taps_d.get(), 0, ctx.stream.get());
-    const draft::Proposal p_tight = tight_df.propose(55, 4, 0.0f, 1ULL, ctx.stream.get());
+    const spec::Proposal p_tight = tight_df.propose(55, 4, 0.0f, 1ULL, ctx.stream.get());
     ctx.sync();
     std::vector<int32_t> tight_toks(static_cast<std::size_t>(p_tight.max_tokens));
     CUDA_CHECK(cudaMemcpy(tight_toks.data(), p_tight.tokens_dev, tight_toks.size() * sizeof(int32_t),
@@ -2374,8 +2374,8 @@ void test_slot_tau_slope_and_f64_residual(GpuContext& ctx) {
     const std::vector<float> sprobs = {p0 - 2.0e-6f, 1.0f, p2, 0.0f};
     DeviceArray<int32_t> d_tids(tids), d_drafts(drafts), d_sids(sids);
     DeviceArray<float> d_tvals(tvals), d_sprobs(sprobs);
-    DeviceArray<seppia::kernels::head::AcceptResult> d_acc(1);
-    draft::Proposal prop{};
+    DeviceArray<seppia::kernels::head::Acceptance> d_acc(1);
+    spec::Proposal prop{};
     prop.tokens_dev = d_drafts.get();
     prop.max_tokens = 1;
     prop.host_count = 1;
@@ -2656,7 +2656,7 @@ void test_selector_tree_flexible_64_and_guards(GpuContext& ctx) {
                 out.tree_spec_evict, evict_nodes, evict_stack));
         }
         SEPPIA_TEST_CHECK(out.tree_meta.probe_count >= 1 &&
-                          out.tree_meta.probe_count <= draft::k_max_tree_probes);
+                          out.tree_meta.probe_count <= spec::k_max_tree_probes);
         SEPPIA_TEST_EQ(static_cast<int>(out.tree_meta.probe_nodes[out.tree_meta.probe_count - 1]),
                        target_nodes);
         for (int pi = 1; pi < out.tree_meta.probe_count; ++pi) {
@@ -2804,7 +2804,7 @@ void test_selector_tree_flexible_64_and_guards(GpuContext& ctx) {
                                        sizeof(seppia::kernels::TreeSpec)),
                            0);
             SEPPIA_TEST_EQ(std::memcmp(&graph_out.tree_meta, &eager_out.tree_meta,
-                                       sizeof(draft::TreeDraftMeta)),
+                                       sizeof(spec::TreeDraftMeta)),
                            0);
         }
     }
@@ -2868,7 +2868,7 @@ void test_dflash2_clear_caches_and_recapture(GpuContext& ctx) {
     DeviceArray<uint16_t> unemb_d(to_bf16(randn(rng, k_v * k_h, 0.2)));
     DeviceArray<uint16_t> taps_d(to_bf16(randn(rng, 4 * k_h, 0.2)));
     DeviceArray<uint16_t> adv_taps_d(to_bf16(randn(rng, 2 * k_h, 0.2)));
-    draft::SharedWeights shared{};
+    spec::SharedWeights shared{};
     shared.embed = {emb_d.get(), nullptr, nullptr, nullptr, k_v, k_h, 0, weights::QuantFormat::bf16};
     shared.unembed = {unemb_d.get(), nullptr, nullptr, nullptr, k_v, k_h, 0,
                       weights::QuantFormat::bf16};
@@ -2883,9 +2883,9 @@ void test_dflash2_clear_caches_and_recapture(GpuContext& ctx) {
         int32_t advance_cnt = 0;
         seppia::kernels::TreeSpec tree{};
     };
-    auto run_solo_round = [&](draft::Drafter& df, bool tree_mode) {
+    auto run_solo_round = [&](spec::Drafter& df, bool tree_mode) {
         df.reset(ctx.stream.get());
-        df.set_tree_config(draft::TreeConfig{
+        df.set_tree_config(spec::TreeConfig{
             .enabled = tree_mode,
             .target_nodes = tree_mode ? 8 : 0,
             .evict_nodes = tree_mode ? 5 : 0,
@@ -2894,7 +2894,7 @@ void test_dflash2_clear_caches_and_recapture(GpuContext& ctx) {
             .max_width = 4,
         });
         df.note_prompt(prompt_toks, taps_d.get(), 0, ctx.stream.get());
-        const draft::Proposal p =
+        const spec::Proposal p =
             df.propose(77, static_cast<int>(prompt_toks.size()), 0.0f, 19ULL, ctx.stream.get());
         ctx.sync();
         RoundOut out{};
@@ -2912,7 +2912,7 @@ void test_dflash2_clear_caches_and_recapture(GpuContext& ctx) {
             CUDA_CHECK(cudaMemcpy(&out.tree, p.tree_spec_dev, sizeof(out.tree),
                                   cudaMemcpyDeviceToHost));
         }
-        const draft::Proposal adv = df.advance(verified_toks, nullptr, adv_taps_d.get(),
+        const spec::Proposal adv = df.advance(verified_toks, nullptr, adv_taps_d.get(),
                                                static_cast<int>(prompt_toks.size()) + 1, 0.0f,
                                                23ULL, ctx.stream.get());
         ctx.sync();
@@ -2933,14 +2933,14 @@ void test_dflash2_clear_caches_and_recapture(GpuContext& ctx) {
         df.reset_slot(1, ctx.stream.get());
         df.observe_slot(0, 0, prompt_toks, taps_d.get(), ctx.stream.get());
         df.observe_slot(1, 0, prompt_toks, taps_d.get(), ctx.stream.get());
-        const std::array<draft::ProposeSlot, 2> reqs = {
-            draft::ProposeSlot{.slot_id = 0,
+        const std::array<spec::ProposeSlot, 2> reqs = {
+            spec::ProposeSlot{.slot_id = 0,
                                .anchor_token_id = 77,
                                .token_pos = 4,
                                .max_draft_tokens = df.max_tokens(),
                                .temperature = 0.0f,
                                .rng_seed = 101ULL},
-            draft::ProposeSlot{.slot_id = 1,
+            spec::ProposeSlot{.slot_id = 1,
                                .anchor_token_id = 88,
                                .token_pos = 4,
                                .max_draft_tokens = df.max_tokens(),
@@ -2948,7 +2948,7 @@ void test_dflash2_clear_caches_and_recapture(GpuContext& ctx) {
                                .rng_seed = 202ULL},
         };
         const auto handle =
-            df.propose_slots_begin(draft::Source::neural, reqs, 8, ctx.stream.get());
+            df.propose_slots_begin(spec::Source::neural, reqs, 8, ctx.stream.get());
         std::vector<int32_t> out_toks(static_cast<std::size_t>(2 * df.max_tokens()), -1);
         std::vector<float> out_confs(static_cast<std::size_t>(2 * df.max_tokens()), 0.0f);
         std::vector<int32_t> out_cnts(2, -1);
@@ -2957,7 +2957,7 @@ void test_dflash2_clear_caches_and_recapture(GpuContext& ctx) {
         return std::pair{out_toks, out_cnts};
     };
 
-    draft::Settings settings{};
+    spec::Settings settings{};
     settings.weights_path = tmp.path();
     settings.weight_format = weights::QuantFormat::bf16;
     settings.host_codebooks = false;
@@ -3083,7 +3083,7 @@ void test_dflash2_owned_q8_workspace_fallback(GpuContext& ctx) {
     DeviceArray<uint16_t> unemb_d(to_bf16(randn(rng, k_v * k_h, 0.2)));
     DeviceArray<uint16_t> taps_d(to_bf16(randn(rng, 4 * k_h, 0.2)));
     DeviceArray<uint16_t> adv_taps_d(to_bf16(randn(rng, 2 * k_h, 0.2)));
-    draft::SharedWeights shared{};
+    spec::SharedWeights shared{};
     shared.embed = {emb_d.get(), nullptr, nullptr, nullptr, k_v, k_h, 0, weights::QuantFormat::bf16};
     shared.unembed = {unemb_d.get(), nullptr, nullptr, nullptr, k_v, k_h, 0,
                       weights::QuantFormat::bf16};
@@ -3094,7 +3094,7 @@ void test_dflash2_owned_q8_workspace_fallback(GpuContext& ctx) {
     const std::array<int32_t, 4> prompt_toks = {11, 22, 33, 44};
     const std::array<int32_t, 2> verified_toks = {55, 66};
     for (weights::QuantFormat fmt : {weights::QuantFormat::int8, weights::QuantFormat::int4}) {
-        draft::Settings settings{};
+        spec::Settings settings{};
         settings.weights_path = tmp.path();
         settings.weight_format = fmt;
         settings.host_codebooks = false;
@@ -3102,7 +3102,7 @@ void test_dflash2_owned_q8_workspace_fallback(GpuContext& ctx) {
         DFlash2 df(settings, ctx.facts, true, tmp.path(), shared, 64, ctx.stream.get());
         df.reset(ctx.stream.get());
         df.note_prompt(prompt_toks, taps_d.get(), 0, ctx.stream.get());
-        const draft::Proposal p =
+        const spec::Proposal p =
             df.propose(77, static_cast<int>(prompt_toks.size()), 0.0f, 19ULL, ctx.stream.get());
         ctx.sync();
         int32_t draft_count = -1;
@@ -3110,7 +3110,7 @@ void test_dflash2_owned_q8_workspace_fallback(GpuContext& ctx) {
                               cudaMemcpyDeviceToHost));
         SEPPIA_TEST_CHECK(draft_count >= 0 && draft_count <= p.max_tokens);
 
-        const draft::Proposal adv =
+        const spec::Proposal adv =
             df.advance(verified_toks, nullptr, adv_taps_d.get(),
                        static_cast<int>(prompt_toks.size()) + 1, 0.0f, 23ULL, ctx.stream.get());
         ctx.sync();
@@ -3121,14 +3121,14 @@ void test_dflash2_owned_q8_workspace_fallback(GpuContext& ctx) {
         df.init_slots(2, 0, ctx.stream.get());
         df.observe_slot(0, 0, prompt_toks, taps_d.get(), ctx.stream.get());
         df.observe_slot(1, 0, prompt_toks, taps_d.get(), ctx.stream.get());
-        const std::array<draft::ProposeSlot, 2> reqs = {
-            draft::ProposeSlot{.slot_id = 0,
+        const std::array<spec::ProposeSlot, 2> reqs = {
+            spec::ProposeSlot{.slot_id = 0,
                                .anchor_token_id = 77,
                                .token_pos = 4,
                                .max_draft_tokens = df.max_tokens(),
                                .temperature = 0.0f,
                                .rng_seed = 101ULL},
-            draft::ProposeSlot{.slot_id = 1,
+            spec::ProposeSlot{.slot_id = 1,
                                .anchor_token_id = 88,
                                .token_pos = 4,
                                .max_draft_tokens = df.max_tokens(),
@@ -3136,7 +3136,7 @@ void test_dflash2_owned_q8_workspace_fallback(GpuContext& ctx) {
                                .rng_seed = 202ULL},
         };
         const auto handle =
-            df.propose_slots_begin(draft::Source::neural, reqs, 8, ctx.stream.get());
+            df.propose_slots_begin(spec::Source::neural, reqs, 8, ctx.stream.get());
         std::vector<int32_t> out_toks(static_cast<std::size_t>(2 * df.max_tokens()), -1);
         std::vector<float> out_confs(static_cast<std::size_t>(2 * df.max_tokens()), 0.0f);
         std::vector<int32_t> out_counts(2, -1);
@@ -3157,13 +3157,13 @@ void test_dflash2_batched_commit_zero_pageable_h2d(GpuContext& ctx) {
     DeviceArray<uint16_t> emb_d(emb_host);
     DeviceArray<uint16_t> unemb_d(to_bf16(randn(rng, k_v * k_h, 0.2)));
     DeviceArray<uint16_t> taps_d(to_bf16(randn(rng, 8 * k_h, 0.2)));
-    draft::SharedWeights shared{};
+    spec::SharedWeights shared{};
     shared.embed = {emb_d.get(), nullptr, nullptr, nullptr, k_v, k_h, 0, weights::QuantFormat::bf16};
     shared.unembed = {unemb_d.get(), nullptr, nullptr, nullptr, k_v, k_h, 0,
                       weights::QuantFormat::bf16};
     shared.valid_vocab_size = k_v;
 
-    draft::Settings settings{};
+    spec::Settings settings{};
     settings.weights_path = tmp.path();
     settings.weight_format = weights::QuantFormat::bf16;
     settings.host_codebooks = false;
@@ -3188,12 +3188,12 @@ void test_dflash2_batched_commit_zero_pageable_h2d(GpuContext& ctx) {
             df.observe_slot(s, 0, prompt_toks, taps_d.get(), ctx.stream.get());
         }
 
-        const std::array<draft::ObserveSlot, 2> obs = {
-            draft::ObserveSlot{.slot_id = 1,
+        const std::array<spec::ObserveSlot, 2> obs = {
+            spec::ObserveSlot{.slot_id = 1,
                                .start_pos = 4,
                                .offset_rows = 0,
                                .accepted_tokens = 2},
-            draft::ObserveSlot{.slot_id = 2,
+            spec::ObserveSlot{.slot_id = 2,
                                .start_pos = 4,
                                .offset_rows = 3,
                                .accepted_tokens = 2},
@@ -3211,14 +3211,14 @@ void test_dflash2_batched_commit_zero_pageable_h2d(GpuContext& ctx) {
         }
     }
 
-    draft::SharedWeights host_embed_shared = shared;
+    spec::SharedWeights host_embed_shared = shared;
     host_embed_shared.embed.data = emb_host.data();
     host_embed_shared.embed_on_host = true;
     DFlash2 host_emb_df(settings, ctx.facts, false, tmp.path(), host_embed_shared, 64,
                         ctx.stream.get());
     host_emb_df.note_prompt(prompt_toks, taps_d.get(), 0, ctx.stream.get());
-    const std::array<draft::ProposeSlot, 1> lazy_req = {
-        draft::ProposeSlot{.slot_id = 0,
+    const std::array<spec::ProposeSlot, 1> lazy_req = {
+        spec::ProposeSlot{.slot_id = 0,
                            .anchor_token_id = 77,
                            .token_pos = 4,
                            .max_draft_tokens = host_emb_df.max_tokens(),
@@ -3226,7 +3226,7 @@ void test_dflash2_batched_commit_zero_pageable_h2d(GpuContext& ctx) {
                            .rng_seed = 303ULL},
     };
     const auto lazy_handle =
-        host_emb_df.propose_slots_begin(draft::Source::neural, lazy_req, 8, ctx.stream.get());
+        host_emb_df.propose_slots_begin(spec::Source::neural, lazy_req, 8, ctx.stream.get());
     std::vector<int32_t> lazy_toks(static_cast<std::size_t>(host_emb_df.max_tokens()), -1);
     std::vector<float> lazy_confs(static_cast<std::size_t>(host_emb_df.max_tokens()), 0.0f);
     std::vector<int32_t> lazy_counts(1, -1);

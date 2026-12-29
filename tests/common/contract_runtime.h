@@ -93,32 +93,32 @@ class ContractRuntime : public models::Model {
     bool has_drafter() const noexcept override { return false; }
     bool has_width(int m) const noexcept override { return m == 1; }
     std::span<const int> verify_widths() const noexcept override { return widths_; }
-    draft::SharedWeights shared_drafter_weights() const noexcept override { return {}; }
-    void bind_drafter(draft::Drafter*) override {}
-    models::BatchSpec batch_spec() const noexcept override { return spec_; }
-    void init_batch_pool(const models::PoolConfig&) override {}
+    spec::SharedWeights shared_drafter_weights() const noexcept override { return {}; }
+    void bind_drafter(spec::Drafter*) override {}
+    nn::BatchSpec batch_spec() const noexcept override { return spec_; }
+    void init_batch_pool(const mem::PoolConfig&) override {}
     void warm_batch_graphs(std::span<const int>, std::span<const int>, std::size_t = 0) override {}
     int grow_kv_pages(int target, int min_target_pages = 0) override;
     int shrink_kv_pages(int target, bool release_to_driver = false) override;
     void reset_state() override {}
     void reset_slot(int32_t) override {}
     void set_slot_modifiers(int32_t, const Sampling&, std::span<const int32_t>) override {}
-    void copy_slot(models::SlotRef, models::SlotRef) override {}
-    models::SlotSampleResult sample_slot_logits(int32_t, const models::SlotSampling& s, const uint32_t* = nullptr, int = 0) override;
-    models::BatchResult step_batch(const models::BatchRequest& req) override;
+    void copy_slot(nn::SlotRef, nn::SlotRef) override {}
+    nn::SlotSample sample_slot_logits(int32_t, const nn::SlotSampling& s, const uint32_t* = nullptr, int = 0) override;
+    nn::BatchOut step_batch(const nn::BatchRequest& req) override;
     void set_inputs(std::span<const int32_t>, int) override {}
     const float* run_step(int) override { return &dummy_logit_; }
     const float* run_step_eager(int) override { return &dummy_logit_; }
     void run_greedy_step1() override {}
     const float* decode_logits(int32_t, int) override { return &dummy_logit_; }
-    models::PrefillResult prefill(const models::PrefillRequest& req, draft::Drafter* = nullptr) override;
+    models::PrefillOut prefill(const models::PrefillRequest& req, spec::Drafter* = nullptr) override;
     models::FamilyCaps family_caps() const noexcept override {
         models::FamilyCaps caps{};
         caps.has_runtime = true;
         caps.supports_logprobs = supports_logprobs_.load(std::memory_order_acquire);
         return caps;
     }
-    models::SpecStats run_spec_decode(const float*, int, int, const Sampling&, std::span<const int32_t>, draft::Drafter&, const std::function<bool(std::span<const int32_t>)>&, CancelToken, std::span<const int32_t>, models::SpecRoundSink*) override { return {}; }
+    spec::Stats run_spec_decode(const float*, int, int, const Sampling&, std::span<const int32_t>, spec::Drafter&, FunctionRef<bool(std::span<const int32_t>)>, CancelToken, std::span<const int32_t>, spec::RoundSink*) override { return {}; }
     void copy_logits_to_host(const float*, std::span<float> out) const override { std::fill(out.begin(), out.end(), 0.0f); }
     void clear_caches() override {}
     models::KvMemoryStats kv_memory_stats() const noexcept override { return {}; }
@@ -132,12 +132,12 @@ class ContractRuntime : public models::Model {
     bool wait_decode_delay();
     uint64_t add_cancel(CancelToken c);
     void remove_cancel(uint64_t id) noexcept;
-    models::SlotSampleResult make_sample(const models::SlotSampling& s);
+    nn::SlotSample make_sample(const nn::SlotSampling& s);
     ContractConfig opt_; ModelConfig cfg_{}; gpu::Facts facts_{}; gpu::Paths paths_{};
-    weights::edit::Plan edit_{}; weights::Policy policy_{}; models::BatchSpec spec_{};
+    weights::edit::Plan edit_{}; weights::Policy policy_{}; nn::BatchSpec spec_{};
     std::array<int, 1> widths_{1}; float dummy_logit_ = 0.0f;
     std::vector<int32_t> batch_tokens_;
-    std::vector<models::SlotError> batch_errors_;
+    std::vector<nn::SlotError> batch_errors_;
     std::vector<TokenLogprob> batch_logprobs_;
     std::atomic<bool> supports_logprobs_{true}, in_prefill_{false}, in_decode_{false}, stopping_{false};
     std::mutex delay_mu_; std::condition_variable delay_cv_;

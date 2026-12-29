@@ -509,7 +509,7 @@ CheckpointPaths qwen4_write_checkpoint(const std::filesystem::path& out_dir,
         cp.dflash2_drafter_path = df_path;
         if (opts.with_quantized_drafter) {
             cp.quantized_drafter_path = df_path;
-            cp.quantized_drafter_kind = draft::Kind::dflash2;
+            cp.quantized_drafter_kind = spec::Kind::dflash2;
         }
     }
     if (opts.with_lora) {

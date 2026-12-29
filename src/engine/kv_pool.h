@@ -1,7 +1,7 @@
 #pragma once
 
 #include "engine/kv_state.h"
-#include "models/common/batch.h"
+#include "nn/batch.h"
 #include "seppia/engine.h"
 #include "seppia/kv.h"
 #include "seppia/tier.h"
@@ -29,7 +29,7 @@ struct KvPoolConfig {
     int mapped_pages = 0;
     int grow_step_pages = 512;
     int checkpoint_slots = 0;
-    models::BranchMode branch_mode = models::BranchMode::any_page;
+    nn::BranchMode branch_mode = nn::BranchMode::any_page;
     tier::CacheIsolation isolation = tier::CacheIsolation::global;
     kv::Format kv_format = kv::Format::fp8;
 };

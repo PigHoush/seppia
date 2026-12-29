@@ -1,7 +1,7 @@
 #pragma once
 
-#include "models/common/batch.h"
-#include "seppia/draft.h"
+#include "nn/batch.h"
+#include "seppia/spec.h"
 #include "seppia/weights.h"
 
 #include <algorithm>
@@ -16,7 +16,7 @@
 namespace seppia::spec {
 
 inline constexpr int k_spec_min_draft_tokens = 2;
-inline constexpr int k_batch_max_verify_rows = models::k_max_spec_verify_rows;
+inline constexpr int k_batch_max_verify_rows = nn::k_max_spec_verify_rows;
 inline constexpr int k_offloaded_max_verify_rows = 32;
 
 constexpr int offloaded_slot_block_size(int active_slots) noexcept {
@@ -34,7 +34,7 @@ constexpr int batch_tree_nodes(int active_slots, int verify_row_cap, int max_dra
         return 0;
     }
     const int eff_cap =
-        (verify_row_cap > 0) ? std::min(verify_row_cap, models::k_max_spec_verify_rows) : 32;
+        (verify_row_cap > 0) ? std::min(verify_row_cap, nn::k_max_spec_verify_rows) : 32;
     int nodes = eff_cap / active_slots;
     if (has_offloaded_experts) {
         const int off_cap = (active_slots == 4) ? 5 : 6;
@@ -67,7 +67,7 @@ constexpr CanonicalBatchTreeWidths canonical_batch_tree_widths(int active_slots,
     if (active_slots < 2 || verify_row_cap <= 0 || max_nodes < 4) return out;
     for (const int k : {4, 5, 6, 8}) {
         if (k > max_nodes || active_slots * k > verify_row_cap) continue;
-        const int b = models::pick_verify_bucket_rows(active_slots * k);
+        const int b = nn::pick_verify_bucket_rows(active_slots * k);
         if (out.count > 0 && out.buckets[static_cast<std::size_t>(out.count - 1)] == b) {
             out.widths[static_cast<std::size_t>(out.count - 1)] = k;
         } else if (out.count == 0 || out.widths[static_cast<std::size_t>(out.count - 1)] != k) {
@@ -84,7 +84,7 @@ constexpr int effective_verify_row_cap(int active_slots, int max_verify_rows,
     if (active_slots <= 0 || max_verify_rows <= active_slots) {
         return std::max(0, active_slots);
     }
-    int capped_rows = std::min(max_verify_rows, models::k_max_spec_verify_rows);
+    int capped_rows = std::min(max_verify_rows, nn::k_max_spec_verify_rows);
     if (active_slots > 1) {
         capped_rows = std::min(capped_rows, k_batch_max_verify_rows);
     }
@@ -94,7 +94,7 @@ constexpr int effective_verify_row_cap(int active_slots, int max_verify_rows,
                      active_slots * offloaded_slot_block_size(active_slots));
         capped_rows = std::min(capped_rows, offloaded_cap);
     }
-    return models::floor_verify_bucket_rows(capped_rows);
+    return nn::floor_verify_bucket_rows(capped_rows);
 }
 
 struct WarmVerifyCaps {
@@ -105,7 +105,7 @@ static_assert(std::is_trivially_copyable_v<WarmVerifyCaps>);
 
 constexpr WarmVerifyCaps plan_warm_verify_caps(int max_slots, int max_verify_rows,
                                                bool has_offloaded_experts) noexcept {
-    const int clamped = models::floor_verify_bucket_rows(max_verify_rows);
+    const int clamped = nn::floor_verify_bucket_rows(max_verify_rows);
     const int solo = std::min(clamped, effective_verify_row_cap(1, clamped, has_offloaded_experts));
     const int batch_slots = std::min(4, std::max(1, max_slots));
     const int batch =
@@ -124,7 +124,7 @@ struct SlotDraftCandidate {
 static_assert(std::is_trivially_copyable_v<SlotDraftCandidate>);
 
 struct BatchWindowPlan {
-    std::array<int32_t, models::k_max_active_slots> chosen_drafts{};
+    std::array<int32_t, nn::k_max_active_slots> chosen_drafts{};
     int total_rows = 0;
     int verify_bucket_rows = 0;
     bool use_spec = false;
@@ -133,7 +133,7 @@ static_assert(std::is_trivially_copyable_v<BatchWindowPlan>);
 
 class DraftCostModel {
   public:
-    static constexpr int k_max_rows = models::k_max_spec_verify_rows;
+    static constexpr int k_max_rows = nn::k_max_spec_verify_rows;
     static constexpr int k_chance_bins = 9;
     static constexpr int k_evict_tree_rows = 5;
     static constexpr int k_full_tree_rows = 8;
@@ -216,7 +216,7 @@ static_assert(std::is_trivially_copyable_v<DraftCostModel>);
 
 BatchWindowPlan plan_batch_window(std::span<const SlotDraftCandidate> slots, int max_verify_rows,
                                   bool has_offloaded_experts = false, float min_cum_prob = 0.15f,
-                                  int max_slots = models::k_max_active_slots,
+                                  int max_slots = nn::k_max_active_slots,
                                   const DraftCostModel* policy = nullptr) noexcept;
 
 inline constexpr int k_spec_min_warm_rounds = 8;
@@ -345,8 +345,8 @@ class BatchSpecGate {
     void capture_lone_anchor(int32_t slot_id) noexcept;
 
     SpecGateConfig cfg_{};
-    std::array<SpecGate, models::k_max_active_slots> slots_{};
-    std::array<uint64_t, models::k_max_active_slots> slot_req_ids_{};
+    std::array<SpecGate, nn::k_max_active_slots> slots_{};
+    std::array<uint64_t, nn::k_max_active_slots> slot_req_ids_{};
     uint64_t lone_req_id_ = 0;
     int32_t lone_slot_id_ = -1;
     double lone_plain_anchor_tok_s_ = 0.0;
@@ -444,7 +444,7 @@ class MleDepthEstimator {
 static_assert(std::is_trivially_copyable_v<MleDepthEstimator>);
 
 struct AutoSpecInput {
-    draft::Kind drafter_kind = draft::Kind::none;
+    spec::Kind drafter_kind = spec::Kind::none;
     bool has_dflash2_checkpoint = false;
     int checkpoint_block_size = 8;
     int max_dflash2_cascade_passes = 1;

@@ -326,8 +326,8 @@ void test_env_precedence_and_cache_isolation(MatrixLedger& ledger) {
          [](const Options& o) { return o.device_index == 2; },
          [](const Options& o) { return o.device_index == 3; }},
         {"SEPPIA_PROFILE", "4090", {"--profile", "5090"},
-         [](const Options& o) { return o.preset == gpu::Preset::rtx_4090; },
-         [](const Options& o) { return o.preset == gpu::Preset::rtx_5090; }},
+         [](const Options& o) { return o.preset == mem::Preset::rtx_4090; },
+         [](const Options& o) { return o.preset == mem::Preset::rtx_5090; }},
         {"SEPPIA_QUANT", "kv=k8v4", {"--quant", "kv=bf16"},
          [](const Options& o) { return o.overrides.kv == kv::Format::k8v4; },
          [](const Options& o) { return o.overrides.kv == kv::Format::bf16; }},
@@ -342,8 +342,8 @@ void test_env_precedence_and_cache_isolation(MatrixLedger& ledger) {
          [](const Options& o) { return o.overrides.prefill_chunk_tokens == 256; },
          [](const Options& o) { return o.overrides.prefill_chunk_tokens == 512; }},
         {"SEPPIA_DRAFTER", "suffix", {"--drafter", "none"},
-         [](const Options& o) { return o.overrides.drafter == draft::Kind::suffix; },
-         [](const Options& o) { return o.overrides.drafter == draft::Kind::none; }},
+         [](const Options& o) { return o.overrides.drafter == spec::Kind::suffix; },
+         [](const Options& o) { return o.overrides.drafter == spec::Kind::none; }},
         {"SEPPIA_DRAFTER_PATH", env_draft, {"--drafter-path", cli_draft},
          [&](const Options& o) {
              return o.drafter.weights_path.has_value() &&
@@ -628,7 +628,7 @@ void test_env_precedence_and_cache_isolation(MatrixLedger& ledger) {
         ScopedEnv e_prof("SEPPIA_PROFILE", "4090");
         ScopedEnv e_kv("SEPPIA_KV", "bf16");
         const Options opt = engine::options_from_env();
-        SEPPIA_TEST_EQ(opt.preset, gpu::Preset::rtx_4090);
+        SEPPIA_TEST_EQ(opt.preset, mem::Preset::rtx_4090);
         SEPPIA_TEST_CHECK(opt.overrides.kv == kv::Format::bf16);
         ledger.record_positive("M3", "env:SEPPIA_KV", "env_gt_profile_precedence", "roundtrip", 2);
     }

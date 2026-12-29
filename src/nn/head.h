@@ -73,8 +73,8 @@ struct Sampler {
                 std::int32_t* out, std::int64_t stride_elems = 0,
                 const kernels::head::Workspace& ws = {}) const;
 
-    void verify(Ctx& c, Tensor<const float> target_logits, const draft::Proposal& proposal,
-                kernels::head::SamplerRng& rng, kernels::head::AcceptResult* out,
+    void verify(Ctx& c, Tensor<const float> target_logits, const spec::Proposal& proposal,
+                kernels::head::SamplerRng& rng, kernels::head::Acceptance* out,
                 std::int64_t stride_elems = 0,
                 const kernels::head::VerifyScratch& verify_scratch = {},
                 const kernels::head::Workspace& ws = {}) const;

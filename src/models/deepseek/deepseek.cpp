@@ -135,12 +135,12 @@ std::size_t Model::estimate_checkpoint_slot_bytes(bool bf16_kv) const noexcept {
 std::size_t Model::estimate_slot_state_bytes(bool bf16_kv) const noexcept {
     if (!weights_) return 0;
     const std::size_t ckpt_b = estimate_checkpoint_slot_bytes(bf16_kv);
-    const std::size_t sampler_b = models::Sampler::per_slot_state_bytes(weights_->cfg.vocab_size);
+    const std::size_t sampler_b = nn::SlotSampler::per_slot_state_bytes(weights_->cfg.vocab_size);
     return mem::sat_add(ckpt_b, sampler_b);
 }
 
-draft::SharedWeights Model::shared_drafter_weights() const noexcept {
-    return draft::SharedWeights{
+spec::SharedWeights Model::shared_drafter_weights() const noexcept {
+    return spec::SharedWeights{
         .embed = weights_->embed,
         .embed_norm_dev = nullptr,
         .unembed = weights_->lm_head,
@@ -156,7 +156,7 @@ void Model::ensure_state() {
     if (state_ != nullptr) return;
     const int page_tokens = schedule_.page_tokens();
     const int chunk_tokens = resolve_prefill_chunk_tokens(cfg_.profile.prefill_chunk_tokens);
-    const int req_slots = std::clamp(max_slots_, 1, k_max_active_slots);
+    const int req_slots = std::clamp(max_slots_, 1, nn::k_max_active_slots);
     const int max_step_rows = std::max(k_step_batch_tokens, req_slots);
     const int max_pages = reserved_kv_pages_ > 0
                               ? reserved_kv_pages_
@@ -186,7 +186,7 @@ void Model::ensure_state() {
     mapped_kv_pages_ = state_->mapped_kv_pages;
 }
 
-BatchSpec Model::batch_spec() const noexcept {
+nn::BatchSpec Model::batch_spec() const noexcept {
     const int pt = schedule_.page_tokens();
     const int max_pages =
         state_ ? state_->max_kv_pages
@@ -194,12 +194,12 @@ BatchSpec Model::batch_spec() const noexcept {
                                                     : math::ceil_div(max_ctx_, pt));
     const int mapped = state_ ? state_->mapped_kv_pages : mapped_kv_pages_;
     const int slots =
-        state_ ? state_->max_slots : (batch_pool_initialized_ ? max_slots_ : k_max_active_slots);
+        state_ ? state_->max_slots : (batch_pool_initialized_ ? max_slots_ : nn::k_max_active_slots);
     const int ckpts = state_ ? state_->checkpoint_slots
-                             : (batch_pool_initialized_ ? checkpoint_slots_ : k_max_checkpoint_slots);
+                             : (batch_pool_initialized_ ? checkpoint_slots_ : nn::k_max_checkpoint_slots);
     const bool bf16_kv = (kv_format_ == kv::Format::bf16);
-    BatchSpec s{};
-    s.branch_mode = BranchMode::checkpointed;
+    nn::BatchSpec s{};
+    s.branch_mode = nn::BranchMode::checkpointed;
     s.page_tokens = pt;
     s.min_prefix_align_tokens = pt;
     s.max_slots = slots;
@@ -216,11 +216,11 @@ BatchSpec Model::batch_spec() const noexcept {
     return s;
 }
 
-void Model::init_batch_pool(const PoolConfig& cfg) {
+void Model::init_batch_pool(const mem::PoolConfig& cfg) {
     const int pt = schedule_.page_tokens();
-    const ElasticCtxBounds bounds = resolve_elastic_ctx_bounds(cfg, pt);
-    const int req_slots = std::clamp(cfg.max_slots > 0 ? cfg.max_slots : 1, 1, k_max_active_slots);
-    const int req_ckpts = std::clamp(cfg.checkpoint_slots, 0, k_max_checkpoint_slots);
+    const nn::ElasticCtxBounds bounds = nn::resolve_elastic_ctx_bounds(cfg, pt);
+    const int req_slots = std::clamp(cfg.max_slots > 0 ? cfg.max_slots : 1, 1, nn::k_max_active_slots);
+    const int req_ckpts = std::clamp(cfg.checkpoint_slots, 0, nn::k_max_checkpoint_slots);
     const int target_ctx = bounds.reserved_ctx_tokens > 0 ? bounds.reserved_ctx_tokens : max_ctx_;
     const int prev_chunk = resolve_prefill_chunk_tokens(cfg_.profile.prefill_chunk_tokens);
     const int next_chunk = resolve_prefill_chunk_tokens(
@@ -245,7 +245,7 @@ void Model::init_batch_pool(const PoolConfig& cfg) {
         ensure_state();
     }
     mapped_kv_pages_ = state_->mapped_kv_pages;
-    const int sampler_rows = models::resolve_sampler_max_rows(
+    const int sampler_rows = nn::resolve_sampler_max_rows(
         max_slots_, cfg.max_spec_verify_rows, k_step_batch_tokens, drafter_ != nullptr);
     if (!sampler_.is_initialized() || sampler_.max_slots() != max_slots_ ||
         sampler_.max_rows() < sampler_rows) {
@@ -314,10 +314,10 @@ void Model::set_slot_modifiers(int32_t slot_id, const Sampling& sampling,
     models::set_slot_modifiers(sampler_, slot_id, sampling, history_tokens, stream_.get());
 }
 
-void Model::copy_slot(SlotRef dst, SlotRef src) {
+void Model::copy_slot(nn::SlotRef dst, nn::SlotRef src) {
     ensure_state();
     state_->copy_slot(dst, src, stream_.get());
-    if (dst.kind == SlotKind::active && src.kind == SlotKind::active && sampler_.is_initialized()) {
+    if (dst.kind == nn::SlotKind::active && src.kind == nn::SlotKind::active && sampler_.is_initialized()) {
         sampler_.copy_slot(dst.id, src.id, stream_.get());
     }
 }
@@ -364,7 +364,7 @@ KvResidentStats Model::kv_resident_stats() const noexcept {
     return state_->kv_resident->cached_stats();
 }
 
-void Model::prepare_transfer(Stream stream, std::optional<SlotRef> /*state_slot*/) {
+void Model::prepare_transfer(Stream stream, std::optional<nn::SlotRef> /*state_slot*/) {
     if (state_ && state_->kv_resident_active()) {
         state_->kv_resident->drain_d2h_host();
         cuda::sync_download(stream != nullptr ? stream : stream_.get());
@@ -372,7 +372,7 @@ void Model::prepare_transfer(Stream stream, std::optional<SlotRef> /*state_slot*
 }
 
 bool Model::describe_state_bundle(std::span<const int32_t> page_ids,
-                                  std::optional<SlotRef> state_slot,
+                                  std::optional<nn::SlotRef> state_slot,
                                   StateBundle& out_bundle) const {
     out_bundle = StateBundle{};
     if (!state_) return false;
@@ -380,9 +380,9 @@ bool Model::describe_state_bundle(std::span<const int32_t> page_ids,
                                          out_bundle);
 }
 
-void Model::finalize_unpack(Stream /*stream*/, std::optional<SlotRef> /*state_slot*/) {}
+void Model::finalize_unpack(Stream /*stream*/, std::optional<nn::SlotRef> /*state_slot*/) {}
 
-bool Model::apply_slot_metadata(SlotRef state_slot, std::span<const int32_t> metadata) {
+bool Model::apply_slot_metadata(nn::SlotRef state_slot, std::span<const int32_t> metadata) {
     ensure_state();
     return state_->apply_slot_metadata(state_slot, metadata, stream_.get());
 }
@@ -465,7 +465,7 @@ void Model::reserve_state_engram_stages() {
     state_->reserve_engram_stages(rbytes);
 }
 
-models::StepKey Model::make_step_key(int m, bool record_taps, bool record_verify_history,
+nn::StepKey Model::make_step_key(int m, bool record_taps, bool record_verify_history,
                                      int island, int batch_bucket_slots, bool is_paged,
                                      bool is_multi_slot) const noexcept {
     const int l2_thresh =
@@ -493,15 +493,15 @@ models::StepKey Model::make_step_key(int m, bool record_taps, bool record_verify
         (is_multi_slot ? 16u : 0u));
     const uint8_t step_kind =
         static_cast<uint8_t>((!is_multi_slot && batch_bucket_slots <= 1 && m > 1)
-                                 ? models::StepKind::solo_verify_only
-                                 : models::StepKind::linear_decode);
+                                 ? nn::StepKind::solo_verify_only
+                                 : nn::StepKind::linear_decode);
     const uint64_t family_bits =
         static_cast<uint64_t>(source_mode_mask) | (static_cast<uint64_t>(pos_mode) << 32u) |
         (static_cast<uint64_t>(static_cast<uint16_t>(island + 1)) << 48u);
-    return models::StepKey{
+    return nn::StepKey{
         .bucket_rows = static_cast<uint16_t>(m),
         .bucket_slots = static_cast<uint16_t>(batch_bucket_slots),
-        .head_kind = static_cast<uint8_t>(models::StepHeadKind::dense_logits),
+        .head_kind = static_cast<uint8_t>(nn::StepHeadKind::dense_logits),
         .step_kind = step_kind,
         .kv_format = static_cast<uint8_t>(state_->kv_fmt),
         .flags = flags,
@@ -590,7 +590,7 @@ const float* Model::run_step_impl(int m, bool allow_graph, bool record_verify_hi
     };
 
     if (can_graph && active_engrams.empty()) {
-        const models::StepKey key =
+        const nn::StepKey key =
             make_step_key(m, record_taps, record_verify_history, -1, 1, true);
         auto launch = [&]() {
             state_->step_io.emit_mapped_in(step_in_dev, s);
@@ -645,7 +645,7 @@ const float* Model::run_step_impl(int m, bool allow_graph, bool record_verify_hi
 
         auto run_island = [&](int island_id, int l0, int l1, bool do_embed, bool do_head,
                               bool use_preuploaded) {
-            const models::StepKey key =
+            const nn::StepKey key =
                 make_step_key(m, record_taps, record_verify_history, island_id, 1, true);
             auto launch = [&]() {
                 if (island_id == 0) state_->step_io.emit_mapped_in(step_in_dev, s);
@@ -717,7 +717,7 @@ const float* Model::run_step_impl(int m, bool allow_graph, bool record_verify_hi
         return static_cast<const float*>(state_->logits_dev.data());
     }
 
-    const models::StepKey eager_key =
+    const nn::StepKey eager_key =
         make_step_key(m, record_taps, record_verify_history, -1, 1, true);
     auto eager_launch = [&]() {
         state_->step_io.emit_mapped_in(step_in_dev, s);
@@ -778,9 +778,9 @@ const float* Model::decode_logits(int32_t token, int position) {
     return run_step(1);
 }
 
-PrefillResult Model::prefill_layer_major(const PrefillRequest& req,
+PrefillOut Model::prefill_layer_major(const PrefillRequest& req,
                                          const std::vector<vision::EncodedImage>& img_embs) {
-    PrefillResult res{};
+    PrefillOut res{};
     const int total = static_cast<int>(req.tokens.size());
     const int slot_id = req.slot_id;
     const auto su = static_cast<std::size_t>(slot_id);
@@ -1063,9 +1063,9 @@ std::size_t Model::vision_encode_scratch_bytes(std::span<const PromptImage> imag
     return vision::measure_vision_request(images, vision_.get());
 }
 
-PrefillResult Model::prefill(const PrefillRequest& req, draft::Drafter* drafter) {
+PrefillOut Model::prefill(const PrefillRequest& req, spec::Drafter* drafter) {
     ensure_state();
-    PrefillResult res{};
+    PrefillOut res{};
     const int total = static_cast<int>(req.tokens.size());
     if (total == 0) return res;
     const int slot_id = req.slot_id;

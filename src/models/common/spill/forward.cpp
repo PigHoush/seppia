@@ -299,7 +299,7 @@ struct SpillMoe::Impl final : weights::PrefillWaveSource {
         std::vector<int> pe128_cursor;
         std::vector<int> restore_slots;
         cuda::DmaBatch dma_batch;
-        std::vector<dma::Copy> dma_ops;
+        std::vector<core::Copy> dma_ops;
     };
 
     SpillMoeConfig cfg{};
@@ -335,8 +335,15 @@ struct SpillMoe::Impl final : weights::PrefillWaveSource {
     cuda::PinnedHost h_log_all;
     bool log_in_flight = false;
 
-    std::unique_ptr<cuda::Doorbell<kernels::moe::MoeBell>> doorbell;
-    cuda::DoorbellScope<kernels::moe::MoeBell> active_window;
+    struct RingFn {
+        Impl* impl = nullptr;
+        void operator()(const kernels::moe::MoeBell& bell) const { impl->handle_ring(bell); }
+    };
+    using BellServer = cuda::Doorbell<kernels::moe::MoeBell, RingFn>;
+    using BellScope = cuda::DoorbellScope<kernels::moe::MoeBell, RingFn>;
+
+    std::unique_ptr<BellServer> doorbell;
+    BellScope active_window;
     cuda::MappedHost ids_mapped;
     cuda::MappedHost x_mapped;
     cuda::MappedHost out_mapped;
@@ -706,7 +713,7 @@ struct SpillMoe::Impl final : weights::PrefillWaveSource {
                 const auto* src_p =
                     static_cast<const std::byte*>(expert_plane_ptr(lr.desc.host_experts, p));
                 for_each_contiguous_run(slice, [&](const ContiguousRun& run) {
-                    prefill.dma_ops.push_back(dma::Copy{
+                    prefill.dma_ops.push_back(core::Copy{
                         dst_p + run.dst_offset * stride,
                         src_p + run.src_offset * stride,
                         run.count * stride,
@@ -1439,8 +1446,8 @@ std::unique_ptr<SpillMoe> SpillMoe::create(const SpillMoeConfig& cfg, const gpu:
         impl.h_log_all = std::move(*pin);
     }
 
-    impl.doorbell = std::make_unique<cuda::Doorbell<kernels::moe::MoeBell>>(
-        cfg.device_id, [&impl](const kernels::moe::MoeBell& bell) { impl.handle_ring(bell); });
+    impl.doorbell = std::make_unique<SpillMoe::Impl::BellServer>(
+        cfg.device_id, SpillMoe::Impl::RingFn{&impl});
 
     const std::size_t ids_bytes =
         static_cast<std::size_t>(cfg.max_decode_rows) * static_cast<std::size_t>(impl.max_top_k) *
@@ -1812,9 +1819,10 @@ SpillMoe::PrefillScope SpillMoe::start_prefill(int prompt_tokens, std::size_t ne
                            ? prompt_tokens : 0;
     const auto span_budget = [&](std::size_t returned) {
         const mem::Interval range{0, tokens, true};
-        return mem::largest_fitting(std::span(&range, 1), [&](int n) {
+        const auto fits_n = [&](int n) {
             return fits(returned, checked::mul(n, per_token_state_bytes));
-        });
+        };
+        return mem::largest_fitting(std::span(&range, 1), fits_n);
     };
     const auto available = span_budget(0);
     const auto maximum = lendable ? span_budget(lendable) : available;
@@ -1850,10 +1858,11 @@ SpillMoe::PrefillScope SpillMoe::start_prefill(int prompt_tokens, std::size_t ne
     } loan_rollback{this, compute_stream};
     if (!fits(0, final_span.state_bytes)) {
         const mem::Interval range{0, checked::narrow<int>(schedule.extra_slots()), true};
-        const auto best = mem::largest_fitting(std::span(&range, 1), [&](int n) {
+        const auto fits_prefix = [&](int n) {
             const auto counts = schedule.prefix(static_cast<std::size_t>(n));
             return fits(current - cache_bytes(view, counts), final_span.state_bytes);
-        });
+        };
+        const auto best = mem::largest_fitting(std::span(&range, 1), fits_prefix);
         if (!best) throw std::logic_error("unbacked hybrid prefill span");
         const auto counts = schedule.prefix(static_cast<std::size_t>(*best));
         impl.prefill.restore_slots = view.live;
@@ -2242,9 +2251,10 @@ std::size_t SpillMoe::set_kv_lend_bytes(std::size_t target_lent_bytes, Stream st
     const mem::CacheSchedule schedule(view.layers);
     const mem::Interval range{0, checked::narrow<int>(schedule.extra_slots()), true};
     const auto max_bytes = impl_->initial_vmm_bytes - std::min(target_lent_bytes, impl_->initial_vmm_bytes);
-    const auto best = mem::largest_fitting(std::span(&range, 1), [&](int n) {
+    const auto fits_cap = [&](int n) {
         return cache_bytes(view, schedule.prefix(static_cast<std::size_t>(n))) <= max_bytes;
-    });
+    };
+    const auto best = mem::largest_fitting(std::span(&range, 1), fits_cap);
     const auto counts = schedule.prefix(static_cast<std::size_t>(best.value_or(0)));
     if (counts == view.live) return lent_bytes();
     if (target_lent_bytes > lent_bytes()) lend_slots(view, counts, stream, impl_->reservoir);

@@ -4,16 +4,16 @@
 #include "core/checked.h"
 #include "lora/lora.h"
 
-#if defined(SEPPIA_HAS_CUDA)
-#include "cuda/buffer.h"
-#include "cuda/check.h"
-#endif
-
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <span>
 #include <stdexcept>
+
+namespace seppia::cuda {
+class DeviceBuffer;
+}  // namespace seppia::cuda
 
 namespace seppia::lora {
 
@@ -92,35 +92,22 @@ struct FoldLayout {
 FoldLayout fold_layout(const Stack& stack, std::string_view key,
                         std::size_t supplied_scratch = 0);
 
-#if defined(SEPPIA_HAS_CUDA)
 class FoldArena {
   public:
-    FoldLayout::Buffers bind(const FoldLayout& layout, Stream stream) {
-        const auto bytes = layout.bytes();
-        if (storage_.bytes() < bytes) {
-            if (storage_) {
-                cuda::sync_setup(stream);
-                storage_.reset();
-            }
-            storage_ = cuda::DeviceBuffer(bytes);
-        }
-        auto bump = Bump::over(storage_.data(), bytes);
-        return layout.bind(bump);
-    }
+    FoldArena() noexcept;
+    ~FoldArena() noexcept;
+    FoldArena(const FoldArena&) = delete;
+    FoldArena& operator=(const FoldArena&) = delete;
+    FoldArena(FoldArena&&) noexcept;
+    FoldArena& operator=(FoldArena&&) noexcept;
 
-    void finish(const FoldLayout& layout, std::size_t retain_limit, Stream stream) {
-        if (std::max({layout.bf16_bytes, layout.raw_bytes, layout.factor_bytes}) > retain_limit) {
-            cuda::sync_setup(stream);
-            reset();
-        }
-    }
-
-    explicit operator bool() const noexcept { return bool(storage_); }
-    void reset() noexcept { storage_.reset(); }
+    FoldLayout::Buffers bind(const FoldLayout& layout, Stream stream);
+    void finish(const FoldLayout& layout, std::size_t retain_limit, Stream stream);
+    explicit operator bool() const noexcept;
+    void reset() noexcept;
 
   private:
-    cuda::DeviceBuffer storage_;
+    std::unique_ptr<cuda::DeviceBuffer> storage_;
 };
-#endif
 
 }  // namespace seppia::lora

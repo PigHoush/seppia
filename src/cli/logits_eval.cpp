@@ -486,34 +486,22 @@ namespace seppia::cli {
 
 Options make_phase2_logits_options(const Options& base) {
     Options out = base;
-    out.overrides.drafter = draft::Kind::none;
+    out.overrides.drafter = spec::Kind::none;
     out.drafter.weights_path.reset();
     out.drafter.suffix_corpus_path.reset();
     return out;
 }
 
-gpu::CtxLimit plan_path_ctx(const Options& opt, std::size_t longest_prompt, int path_tokens) {
+mem::CtxLimit plan_path_ctx(const Options& opt, std::size_t longest_prompt, int path_tokens) {
     const std::size_t total =
         longest_prompt + static_cast<std::size_t>(std::max(0, path_tokens)) + 64u;
     const int needed = static_cast<int>(((total + 4095u) / 4096u) * 4096u);
     if (opt.overrides.ctx.has_value() && opt.overrides.ctx->is_auto()) {
-        if (opt.overrides.ctx->is_uncapped_auto()) return gpu::CtxLimit::auto_uncapped();
-        return gpu::CtxLimit{gpu::CtxMode::auto_fit, std::max(opt.overrides.ctx->tokens, needed)};
+        if (opt.overrides.ctx->is_uncapped_auto()) return mem::CtxLimit::auto_uncapped();
+        return mem::CtxLimit{mem::CtxMode::auto_fit, std::max(opt.overrides.ctx->tokens, needed)};
     }
     const int cur = opt.overrides.ctx.has_value() ? opt.overrides.ctx->tokens : 8192;
-    return gpu::CtxLimit{gpu::CtxMode::fixed, std::max(cur, needed)};
-}
-
-int32_t argmax_token(std::span<const float> logits) {
-    return logits::argmax_token(logits);
-}
-
-double argmax_logit_gap(std::span<const float> logits, int32_t token_id) {
-    return logits::argmax_logit_gap(logits, token_id);
-}
-
-StageMetrics compare_golden_logits(const nlohmann::json& golden, std::span<const float> logits) {
-    return logits::compare_logits(golden, logits);
+    return mem::CtxLimit{mem::CtxMode::fixed, std::max(cur, needed)};
 }
 
 LogitsBinaryHeader read_logits_binary_header(std::istream& in) {

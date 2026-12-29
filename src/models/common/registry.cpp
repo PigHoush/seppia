@@ -150,13 +150,13 @@ std::optional<std::filesystem::path> scan_sidecar_drafter_dir(
                                 : (os::path_utf8(a.filename()) < os::path_utf8(b.filename()));
     });
     for (const fs::path& candidate : matches) {
-        draft::Kind kind = draft::Kind::none;
+        spec::Kind kind = spec::Kind::none;
         try {
             kind = family.drafter_for_path(candidate);
         } catch (const std::runtime_error&) {
             continue;
         }
-        if (kind != draft::Kind::none && kind != draft::Kind::dflash2) {
+        if (kind != spec::Kind::none && kind != spec::Kind::dflash2) {
             return candidate;
         }
     }
@@ -382,7 +382,7 @@ void validate_family_plan(ArchFamily family, const mem::MemoryPlan& plan) {
         throw std::invalid_argument(
             "models::validate_family_plan: family '" + std::string(fam->name) +
             "' does not support drafter '" +
-            std::string(draft::name_of(plan.spec_plan->kind)) + "'");
+            std::string(spec::name_of(plan.spec_plan->kind)) + "'");
     }
 }
 
@@ -435,12 +435,12 @@ std::unique_ptr<Model> open_model(const RuntimeConfig& cfg, weights::edit::Plan 
             "' does not support KV format '" +
             std::string(kv::name_of(effective.profile.precision.kv)) + "'");
     }
-    if (effective.profile.drafter != draft::Kind::none && fam->caps.supported_drafter_mask != 0 &&
+    if (effective.profile.drafter != spec::Kind::none && fam->caps.supported_drafter_mask != 0 &&
         !fam->caps.supports_drafter(effective.profile.drafter)) {
         throw std::invalid_argument(
             "models::open_model: family '" + std::string(fam->name) +
             "' does not support drafter '" +
-            std::string(draft::name_of(effective.profile.drafter)) + "'");
+            std::string(spec::name_of(effective.profile.drafter)) + "'");
     }
     if (effective.vision_mode != gpu::VisionMode::off && !effective.vision_layout) {
         FootprintProbeInput in{};

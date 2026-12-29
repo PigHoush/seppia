@@ -263,6 +263,7 @@ seppia_link(seppia_nvml PUBLIC seppia_core)
 seppia_static_library(seppia_weights_io
   src/weights/edit.cpp
   src/weights/exl3.cpp
+  src/weights/format.cpp
   src/weights/host_table.cpp
   src/weights/io/checkpoint.cpp
   src/weights/io/gguf.cpp
@@ -290,9 +291,6 @@ seppia_static_library(seppia_nn_dispatch
   src/nn/dispatch.cpp
 )
 seppia_link(seppia_nn_dispatch PUBLIC seppia_weights_io seppia_mem_core)
-if(SEPPIA_ENABLE_CUDA)
-  target_compile_definitions(seppia_nn_dispatch PUBLIC SEPPIA_HAS_CUDA=1)
-endif()
 if(SEPPIA_HAS_SM120A_ENABLED)
   target_compile_definitions(seppia_nn_dispatch PUBLIC ${_seppia_120_defs})
 endif()
@@ -388,7 +386,7 @@ set(_seppia_spec_cpu_sources
   src/spec/suffix_hybrid.cpp
 )
 seppia_static_library(seppia_spec_cpu ${_seppia_spec_cpu_sources})
-target_link_libraries(seppia_spec_cpu PUBLIC seppia_models_common_host)
+target_link_libraries(seppia_spec_cpu PUBLIC seppia_core seppia_mem_plan seppia_weights_io seppia_nn_dispatch)
 target_link_libraries(seppia_spec_cpu PRIVATE nlohmann_json::nlohmann_json)
 
 seppia_static_library(seppia_model_inkling2_host
@@ -584,7 +582,6 @@ seppia_static_library(seppia_cli_cpu
   src/cli/models_preset.cpp
   src/cli/opencode.cpp
   src/cli/plan_format.cpp
-  src/cli/plan_run.cpp
   src/cli/ppl_eval.cpp
   src/cli/sampling_defaults.cpp
   src/cli/serve_args.cpp
@@ -614,6 +611,7 @@ if(SEPPIA_ENABLE_CUDA)
     src/cuda/device_probe.cu
     src/cuda/dma.cpp
     src/cuda/graph.cpp
+    src/cuda/graph_cache.cpp
     src/cuda/heap.cpp
     src/cuda/probe.cpp
     src/cuda/uploader.cpp
@@ -690,7 +688,7 @@ if(SEPPIA_ENABLE_CUDA)
     src/kernels/dense/small_gemm.cu
     src/kernels/dense/w8a8_gemm.cu
   )
-  seppia_link(seppia_kernels_dense PUBLIC seppia_kernels_common seppia_cuda)
+  seppia_link(seppia_kernels_dense PUBLIC seppia_kernels_common seppia_cuda seppia_weights_io)
 
   seppia_static_library(seppia_kernels_control
     src/kernels/control/ops.cu
@@ -726,7 +724,7 @@ if(SEPPIA_ENABLE_CUDA)
     src/kernels/moe/wgemm_int8.cu
     src/kernels/moe/wgemm_q8.cu
   )
-  seppia_link(seppia_kernels_moe PUBLIC seppia_kernels_common seppia_cuda)
+  seppia_link(seppia_kernels_moe PUBLIC seppia_kernels_common seppia_cuda seppia_weights_io)
 
   seppia_static_library(seppia_kernels_head
     src/kernels/head/bitmask.cu
@@ -820,10 +818,12 @@ if(SEPPIA_ENABLE_CUDA)
     src/nn/embedding.cpp
     src/nn/head.cpp
     src/nn/linear.cpp
+    src/nn/logprob.cpp
     src/nn/mla.cpp
     src/nn/mlp.cpp
     src/nn/moe.cpp
     src/nn/norm.cpp
+    src/nn/sampler.cpp
   )
   target_link_libraries(seppia_nn PUBLIC
     seppia_nn_dispatch
@@ -852,19 +852,17 @@ if(SEPPIA_ENABLE_CUDA)
   seppia_static_library(seppia_models_common
     src/models/common/elastic.cpp
     src/models/common/expert_tier.cpp
-    src/models/common/graph.cpp
     src/models/common/kv_lifecycle.cpp
     src/models/common/kv_resident.cpp
     src/models/common/loader.cpp
-    src/models/common/logprob.cpp
     src/models/common/reclaim.cpp
-    src/models/common/sampler.cpp
     src/models/common/spill/forward.cpp
     src/models/common/step_graph.cpp
   )
   target_compile_definitions(seppia_models_common PUBLIC SEPPIA_HAS_CUDA=1)
   target_link_libraries(seppia_models_common PUBLIC
     seppia_models_common_host
+    seppia_spec_gpu
     seppia_vision_gpu
     seppia_cuda
     seppia_weights_gpu
@@ -892,7 +890,6 @@ if(SEPPIA_ENABLE_CUDA)
   target_compile_definitions(seppia_spec_gpu PUBLIC SEPPIA_HAS_CUDA=1)
   target_link_libraries(seppia_spec_gpu PUBLIC
     seppia_spec_cpu
-    seppia_models_common
     seppia_cuda
     seppia_weights_gpu
     seppia_nn
@@ -1228,7 +1225,7 @@ if(SEPPIA_BUILD_TESTS)
   seppia_add_test(cpu core_dma_batch_alias tests/cpu/core/dma_batch_alias.cpp seppia_core MT)
   seppia_add_test(cpu cuda_nvml_fault tests/cpu/cuda/nvml_fault.cpp seppia_nvml MT)
   seppia_add_test(cpu core_parse_math tests/cpu/core/parse_math.cpp seppia_core)
-  seppia_add_test(cpu core_convert tests/cpu/core/convert.cpp seppia_core)
+  seppia_add_test(cpu core_convert tests/cpu/core/convert.cpp seppia_core seppia_weights_io)
   seppia_add_test(cpu weights_safetensors tests/cpu/weights/safetensors.cpp seppia_weights_io)
   seppia_add_test(cpu weights_gguf tests/cpu/weights/gguf.cpp seppia_weights_io)
   seppia_add_test(cpu weights_pack_v3 tests/cpu/weights/pack_v3.cpp seppia_weights_io)

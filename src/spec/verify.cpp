@@ -13,8 +13,7 @@
 #include "cuda/stream.h"
 #include "kernels/control/spec.h"
 #include "mem/admission.h"
-#include "models/common/sampler.h"
-#include "models/common/spill_moe.h"
+#include "nn/sampler.h"
 #include "seppia/mem.h"
 #include "spec/dflash2/dflash2.h"
 #include "spec/suffix.h"
@@ -35,8 +34,9 @@
 namespace seppia::spec {
 namespace {
 
-int query_max_ctx(const VerifyConfig& cfg) noexcept {
-    return cfg.model != nullptr ? cfg.model->max_ctx_tokens() : cfg.max_ctx_tokens;
+int query_max_ctx(const VerifyModel& vm, const VerifyConfig& cfg) noexcept {
+    const int live_ctx = vm.max_ctx_tokens();
+    return live_ctx > 0 ? live_ctx : cfg.max_ctx_tokens;
 }
 
 nn::HeadSamplePath pick_tree_head_path(VerifyCaps caps, float temperature) noexcept {
@@ -57,24 +57,9 @@ void update_slot0_positions(const VerifyConfig& cfg, int pos) noexcept {
 int32_t sample_single_slot0(const VerifyConfig& cfg, const float* logits_dev,
                             const kernels::head::SamplingParams& sp, kernels::head::SamplerRng& rng,
                             TokenConstraint* constraint, bool has_modifiers) {
-    if (cfg.sampler != nullptr) {
-        return sample_slot0_single(*cfg.sampler, cfg.vocab_size, cfg.logits_stride_elems,
-                                   logits_dev, sp, rng, constraint, has_modifiers, cfg.stream);
-    }
-    SEPPIA_CHECK(cfg.model != nullptr, "spec::run_verify: missing model/sampler for sampling");
-    models::SlotSampling ss{};
-    ss.params = sp;
-    ss.rng_seed = rng.seed;
-    ss.rng_counter = rng.counter;
-    ss.has_bitmask = (constraint != nullptr && constraint->is_active());
-    ss.has_modifiers = has_modifiers;
-    const int64_t stride =
-        cfg.logits_stride_elems > 0 ? cfg.logits_stride_elems : static_cast<int64_t>(cfg.vocab_size);
-    const models::SlotSampleResult sr =
-        cfg.model->sample_logits_row(0, logits_dev, stride, 0, ss, nullptr, 0);
-    if (sp.temperature > 0.0f) rng.counter += 1ULL;
-    if (sr.error != models::SlotError::none) throw std::runtime_error("invalid_logits");
-    return sr.token_id;
+    SEPPIA_CHECK(cfg.sampler != nullptr, "spec::run_verify: missing sampler for sampling");
+    return sample_slot0_single(*cfg.sampler, cfg.vocab_size, cfg.logits_stride_elems, logits_dev,
+                               sp, rng, constraint, has_modifiers, cfg.stream);
 }
 
 void start_slot0_modifiers(const VerifyConfig& cfg, const Sampling& sampling,
@@ -83,23 +68,18 @@ void start_slot0_modifiers(const VerifyConfig& cfg, const Sampling& sampling,
         (sampling.repeat_last_n == -1) ? prompt_ids : std::span<const int32_t>{};
     if (cfg.sampler != nullptr) {
         cfg.sampler->set_slot_modifiers(0, sampling, seed_hist, cfg.stream);
-        return;
     }
-    if (cfg.model != nullptr) cfg.model->set_slot_modifiers(0, sampling, seed_hist);
 }
 
 bool slot0_has_modifiers(const VerifyConfig& cfg) noexcept {
-    if (cfg.sampler != nullptr) return cfg.sampler->slot_has_modifiers(0);
-    return cfg.model != nullptr && cfg.model->slot_has_modifiers(0);
+    return cfg.sampler != nullptr && cfg.sampler->slot_has_modifiers(0);
 }
 
 void commit_slot0_modifiers(const VerifyConfig& cfg, std::span<const int32_t> tokens) {
     if (tokens.empty()) return;
     if (cfg.sampler != nullptr) {
         cfg.sampler->commit_slot_tokens(0, tokens, cfg.stream);
-        return;
     }
-    if (cfg.model != nullptr) cfg.model->commit_slot_tokens(0, tokens);
 }
 
 }  // namespace
@@ -115,7 +95,7 @@ void DraftHostIo::ensure_pinned() {
     block_ = reinterpret_cast<Block*>(pinned_.data());
 }
 
-int DraftHostIo::download_draft(const draft::Proposal& prop, int max_tokens,
+int DraftHostIo::download_draft(const spec::Proposal& prop, int max_tokens,
                                 std::span<int32_t> out_tokens, Stream stream) {
     const int lim = std::min({max_tokens, static_cast<int>(out_tokens.size()), k_max_spec_step_rows});
     if (lim <= 0 || prop.tokens_dev == nullptr) return 0;
@@ -182,7 +162,7 @@ void DraftHostIo::drain_tree_meta() noexcept {
     tree_meta_in_flight_ = false;
 }
 
-void DraftHostIo::queue_tree_meta(const draft::Proposal& prop, Stream stream) {
+void DraftHostIo::queue_tree_meta(const spec::Proposal& prop, Stream stream) {
     tree_meta_queued_ = false;
     last_tree_meta_dev_ = prop.tree_meta_dev;
     if (prop.tree_meta_dev == nullptr) return;
@@ -190,7 +170,7 @@ void DraftHostIo::queue_tree_meta(const draft::Proposal& prop, Stream stream) {
         ensure_pinned();
         if (!tree_meta_done_) tree_meta_done_ = cuda::Event::create(cudaEventDisableTiming);
         CUDA_CHECK(cudaMemcpyAsync(&block_->tree_meta, prop.tree_meta_dev,
-                                   sizeof(draft::TreeDraftMeta), cudaMemcpyDeviceToHost,
+                                   sizeof(spec::TreeDraftMeta), cudaMemcpyDeviceToHost,
                                    static_cast<cudaStream_t>(stream)));
         try {
             tree_meta_done_.record(stream);
@@ -205,13 +185,13 @@ void DraftHostIo::queue_tree_meta(const draft::Proposal& prop, Stream stream) {
     tree_meta_queued_ = true;
 }
 
-bool DraftHostIo::sync_and_read_tree_meta(draft::TreeDraftMeta& out, Stream stream) {
+bool DraftHostIo::sync_and_read_tree_meta(spec::TreeDraftMeta& out, Stream stream) {
     if (last_tree_meta_dev_ == nullptr) return false;
     if (stream != nullptr) {
         ensure_pinned();
         if (!tree_meta_queued_) {
             CUDA_CHECK(cudaMemcpyAsync(&block_->tree_meta, last_tree_meta_dev_,
-                                       sizeof(draft::TreeDraftMeta), cudaMemcpyDeviceToHost,
+                                       sizeof(spec::TreeDraftMeta), cudaMemcpyDeviceToHost,
                                        static_cast<cudaStream_t>(stream)));
         }
         cuda::sync_download(stream);
@@ -225,13 +205,11 @@ bool DraftHostIo::sync_and_read_tree_meta(draft::TreeDraftMeta& out, Stream stre
     return true;
 }
 
-models::SpecStats run_verify(VerifyModel& vm, const VerifyConfig& cfg,
-                             const float* first_logits_dev, int start_pos, int max_new_tokens,
-                             const Sampling& sampling, std::span<const int32_t> stop_ids,
-                             draft::Drafter& drafter,
-                             const std::function<bool(std::span<const int32_t>)>& on_tokens,
-                             CancelToken cancel, std::span<const int32_t> prompt_ids,
-                             models::SpecRoundSink* sink, DraftHostIo* host_io) {
+Stats run_verify(VerifyModel& vm, const VerifyConfig& cfg, const float* first_logits_dev,
+                 int start_pos, int max_new_tokens, const Sampling& sampling,
+                 std::span<const int32_t> stop_ids, spec::Drafter& drafter,
+                 FunctionRef<bool(std::span<const int32_t>)> on_tokens, CancelToken cancel,
+                 std::span<const int32_t> prompt_ids, RoundSink* sink, DraftHostIo* host_io) {
     SEPPIA_CHECK(cfg.vocab_size > 0 && cfg.max_decode_m >= 1,
                  "spec::run_verify: invalid VerifyConfig");
 
@@ -246,7 +224,7 @@ models::SpecStats run_verify(VerifyModel& vm, const VerifyConfig& cfg,
     }
     update_slot0_positions(cfg, start_pos);
 
-    models::SpecStats stats{};
+    Stats stats{};
     if (max_new_tokens <= 0) {
         stats.finish = FinishReason::length;
         return stats;
@@ -254,7 +232,7 @@ models::SpecStats run_verify(VerifyModel& vm, const VerifyConfig& cfg,
 
     const bool forced_mode = !sampling.forced.empty();
     kernels::head::SamplingParams sp = to_sampling_params(sampling);
-    kernels::head::SamplerRng rng{models::resolve_seed(sampling.seed), 0ULL};
+    kernels::head::SamplerRng rng{resolve_seed(sampling.seed), 0ULL};
     start_slot0_modifiers(cfg, sampling, prompt_ids);
     const bool has_modifiers = slot0_has_modifiers(cfg);
 
@@ -276,15 +254,15 @@ models::SpecStats run_verify(VerifyModel& vm, const VerifyConfig& cfg,
     stats.generated_tokens = 1;
 
     const bool go_initial = !on_tokens || on_tokens(std::span<const int32_t>(&anchor, 1));
-    if (cfg.model != nullptr) cfg.model->sync_pending_draft_prompt();
+    vm.sync_pending_draft_prompt();
 
     const bool hit_stop0 = is_stop_token(anchor, stop_ids);
     const bool hit_forced_done0 = forced_mode && sampling.forced.size() <= 1u;
     const bool hit_len0 = stats.generated_tokens >= max_new_tokens || hit_forced_done0;
-    const bool hit_ctx0 = start_pos >= query_max_ctx(cfg);
+    const bool hit_ctx0 = start_pos >= query_max_ctx(vm, cfg);
     const bool hit_cancel0 = !go_initial || cancel.is_requested();
     if (hit_stop0 || hit_len0 || hit_ctx0 || hit_cancel0) {
-        stats.finish = models::finish_reason_of(hit_cancel0, hit_stop0, hit_len0, hit_ctx0);
+        stats.finish = finish_reason_of(hit_cancel0, hit_stop0, hit_len0, hit_ctx0);
         return stats;
     }
 
@@ -331,7 +309,7 @@ models::SpecStats run_verify(VerifyModel& vm, const VerifyConfig& cfg,
             want = vm.mode(sampling, has_modifiers, drafter, next_pos, 0).allow_branching_tree;
         }
         if (want == tree_mode_enabled) return;
-        drafter.set_tree_config(draft::TreeConfig{
+        drafter.set_tree_config(spec::TreeConfig{
             .enabled = want,
             .target_nodes = want ? full_tree_nodes : 0,
             .evict_nodes = want ? evict_tree_nodes : 0,
@@ -344,10 +322,10 @@ models::SpecStats run_verify(VerifyModel& vm, const VerifyConfig& cfg,
 
     sync_tree_mode(pos);
     drafter.set_sampling(sp.top_k, sp.top_p);
-    draft::Proposal prop =
+    spec::Proposal prop =
         drafter.propose(anchor, pos, sp.temperature, next_draft_seed(), cfg.stream);
     bool tree_meta_queued = false;
-    auto queue_proposal_sidecars = [&](const draft::Proposal& p) {
+    auto queue_proposal_sidecars = [&](const spec::Proposal& p) {
         tree_meta_queued = false;
         if (supports_tree && p.tree_meta_dev != nullptr) {
             io.queue_tree_meta(p, cfg.stream);
@@ -368,7 +346,7 @@ models::SpecStats run_verify(VerifyModel& vm, const VerifyConfig& cfg,
             stats.finish = FinishReason::cancelled;
             break;
         }
-        const int live_max_ctx = query_max_ctx(cfg);
+        const int live_max_ctx = query_max_ctx(vm, cfg);
         if (pos >= live_max_ctx) {
             stats.finish = FinishReason::ctx_limit;
             break;
@@ -413,10 +391,6 @@ models::SpecStats run_verify(VerifyModel& vm, const VerifyConfig& cfg,
                     take_pending_forced_tokens(constraint, anchor, rem_gen, rem_ctx, stop_ids);
                 if (!pf.emitted.empty()) {
                     const int n_f = static_cast<int>(pf.emitted.size());
-                    SEPPIA_CHECK(cfg.model != nullptr,
-                                 "spec::run_verify: model required for forced tokens");
-                    const std::vector<int32_t> slot0_pages_copy =
-                        cfg.slot0_pages != nullptr ? *cfg.slot0_pages : std::vector<int32_t>{};
                     std::vector<int32_t> prefill_tokens;
                     if (sample_post) {
                         prefill_tokens.reserve(static_cast<std::size_t>(n_f + 1));
@@ -427,19 +401,9 @@ models::SpecStats run_verify(VerifyModel& vm, const VerifyConfig& cfg,
                     const std::span<const int32_t> feed_span =
                         sample_post ? std::span<const int32_t>(prefill_tokens)
                                     : std::span<const int32_t>(pf.feed);
-                    const models::PrefillResult pr = cfg.model->prefill(
-                        models::PrefillRequest{
-                            .tokens = feed_span,
-                            .start_pos = round_pos,
-                            .record_taps = cfg.has_taps,
-                            .cancel = cancel,
-                            .slot_id = 0,
-                            .page_ids = slot0_pages_copy,
-                            .total_seq_tokens = round_pos + static_cast<int>(feed_span.size()),
-                            .wants_logits = sample_post,
-                        },
-                        &drafter);
-                    if (pr.cancelled) {
+                    const float* prefill_last_logits_dev = nullptr;
+                    if (!vm.prefill_forced(feed_span, round_pos, cfg.has_taps, cancel, drafter,
+                                           sample_post ? &prefill_last_logits_dev : nullptr)) {
                         stats.drafter_synced = false;
                         stats.finish = FinishReason::cancelled;
                         break;
@@ -449,10 +413,10 @@ models::SpecStats run_verify(VerifyModel& vm, const VerifyConfig& cfg,
                     bool hit_stop = pf.hit_stop;
                     int n_emitted = n_f;
                     if (sample_post) {
-                        SEPPIA_CHECK(pr.last_logits_dev != nullptr,
+                        SEPPIA_CHECK(prefill_last_logits_dev != nullptr,
                                      "spec::run_verify: prefill returned null logits for sample_post");
                         const int32_t post_tok = sample_single_slot0(
-                            cfg, pr.last_logits_dev, sp, rng, constraint, has_modifiers);
+                            cfg, prefill_last_logits_dev, sp, rng, constraint, has_modifiers);
                         validate_sampled_token(post_tok, cfg.vocab_size);
                         constraint->accept(post_tok);
                         constraint->commit();
@@ -460,21 +424,21 @@ models::SpecStats run_verify(VerifyModel& vm, const VerifyConfig& cfg,
                         hit_stop = is_stop_token(post_tok, stop_ids);
                         n_emitted = n_f + 1;
                     }
-                    cfg.model->sync_pending_draft_prompt();
+                    vm.sync_pending_draft_prompt();
                     pos = round_pos + n_emitted;
                     update_slot0_positions(cfg, pos);
                     anchor = emitted_forced.back();
                     stats.generated_tokens += n_emitted;
                     ++stats.rounds;
                     const bool hit_len = stats.generated_tokens >= max_new_tokens;
-                    const bool hit_ctx = pos >= query_max_ctx(cfg);
+                    const bool hit_ctx = pos >= query_max_ctx(vm, cfg);
                     const bool pre_cancel = cancel.is_requested();
                     if (pre_cancel || hit_stop || hit_len || hit_ctx) {
                         const bool hit_cancel =
                             pre_cancel || (on_tokens && !on_tokens(emitted_forced));
                         stats.drafter_synced = !hit_cancel;
                         stats.finish =
-                            models::finish_reason_of(hit_cancel, hit_stop, hit_len, hit_ctx);
+                            finish_reason_of(hit_cancel, hit_stop, hit_len, hit_ctx);
                         break;
                     }
                     sync_tree_mode(pos);
@@ -499,7 +463,7 @@ models::SpecStats run_verify(VerifyModel& vm, const VerifyConfig& cfg,
             break;
         }
 
-        const int post_hook_rem_ctx = query_max_ctx(cfg) - round_pos;
+        const int post_hook_rem_ctx = query_max_ctx(vm, cfg) - round_pos;
         if (post_hook_rem_ctx <= 0) {
             stats.finish = FinishReason::ctx_limit;
             break;
@@ -567,12 +531,12 @@ models::SpecStats run_verify(VerifyModel& vm, const VerifyConfig& cfg,
             cost_model->should_try_solo_cascade(tree_meta.ema_depth7, tree_meta.ema_exp_8,
                                                 greedy_det);
         if (want_cascade_probe) {
-            draft::TreeDraftMeta fresh{};
+            spec::TreeDraftMeta fresh{};
             if (io.sync_and_read_tree_meta(fresh, cfg.stream)) {
                 tree_meta_queued = false;
                 tree_meta.harvest(fresh);
             }
-            const draft::TreeDraftMeta& meta = tree_meta.last;
+            const spec::TreeDraftMeta& meta = tree_meta.last;
             const float meta_full = TreeMetaEma::meta_full_exp(meta);
             const int pass1_depth = meta.spine_len - 1;
             if (meta.spine_len >= 6 && meta.spine_len <= cfg.max_decode_m &&
@@ -669,9 +633,13 @@ models::SpecStats run_verify(VerifyModel& vm, const VerifyConfig& cfg,
         }
 
         const auto round_t0 = clock_now();
-        if (!is_tree && !is_wide && !is_cascade && !use_device_overlap && k_draft == 0 &&
-            cfg.use_decode_logits_for_m1 && cfg.model != nullptr) {
-            const float* logits = cfg.model->decode_logits(anchor, round_pos);
+        const float* const m1_logits =
+            (!is_tree && !is_wide && !is_cascade && !use_device_overlap && k_draft == 0 &&
+             cfg.use_decode_logits_for_m1)
+                ? vm.decode_logits(anchor, round_pos)
+                : nullptr;
+        if (m1_logits != nullptr) {
+            const float* logits = m1_logits;
             int32_t single_tok = 0;
             if (forced_mode) {
                 single_tok = sampling.forced[static_cast<std::size_t>(stats.generated_tokens)];
@@ -704,14 +672,14 @@ models::SpecStats run_verify(VerifyModel& vm, const VerifyConfig& cfg,
                 forced_mode &&
                 static_cast<std::size_t>(stats.generated_tokens) >= sampling.forced.size();
             const bool hit_len = stats.generated_tokens >= max_new_tokens || forced_done;
-            const bool hit_ctx = pos >= query_max_ctx(cfg);
+            const bool hit_ctx = pos >= query_max_ctx(vm, cfg);
             const bool pre_cancel = cancel.is_requested();
             const uint16_t* const taps = cfg.taps_dev;
             if (pre_cancel || hit_stop || hit_len || hit_ctx) {
                 drafter.finish_round({}, nullptr, taps, round_pos + 1, cfg.stream);
                 const bool hit_cancel = pre_cancel || (on_tokens && !on_tokens(verified));
                 stats.drafter_synced = !hit_cancel;
-                stats.finish = models::finish_reason_of(hit_cancel, hit_stop, hit_len, hit_ctx);
+                stats.finish = finish_reason_of(hit_cancel, hit_stop, hit_len, hit_ctx);
                 break;
             }
             anchor = single_tok;
@@ -730,7 +698,7 @@ models::SpecStats run_verify(VerifyModel& vm, const VerifyConfig& cfg,
         }
 
         const int m = is_tree ? tree_m : (k_draft + 1);
-        const int exec_rows = is_tree ? tree_m : models::pick_verify_bucket_rows(m);
+        const int exec_rows = is_tree ? tree_m : nn::pick_verify_bucket_rows(m);
         batch_tokens[0] = anchor;
         if (!is_tree && !use_device_handoff && !use_device_overlap) {
             for (int i = 0; i < k_draft; ++i) {
@@ -787,7 +755,7 @@ models::SpecStats run_verify(VerifyModel& vm, const VerifyConfig& cfg,
             tree_meta_queued = false;
             tree_meta.harvest(out.tree_meta);
         } else if (tree_meta_queued) {
-            draft::TreeDraftMeta fresh{};
+            spec::TreeDraftMeta fresh{};
             if (io.sync_and_read_tree_meta(fresh, cfg.stream)) {
                 tree_meta.harvest(fresh);
             }
@@ -831,7 +799,7 @@ models::SpecStats run_verify(VerifyModel& vm, const VerifyConfig& cfg,
             static_cast<std::size_t>(stats.generated_tokens + kept) >= sampling.forced.size();
         const bool will_terminate =
             rc.hit_stop || forced_done || (stats.generated_tokens + kept >= max_new_tokens) ||
-            (round_pos + kept >= query_max_ctx(cfg));
+            (round_pos + kept >= query_max_ctx(vm, cfg));
         const int keep_rows = will_terminate ? std::max(1, kept) : std::max(1, committed_rows);
         const bool truncated = (keep_rows < raw_acc_rows);
         if (truncated && sp.temperature > 0.0f &&
@@ -878,14 +846,9 @@ models::SpecStats run_verify(VerifyModel& vm, const VerifyConfig& cfg,
         const std::span<const int32_t> emit_span(committed.data(), static_cast<std::size_t>(kept));
         if (kept > 0) commit_slot0_modifiers(cfg, emit_span);
 
-        if (cfg.spill_moe != nullptr) {
-            cfg.spill_moe->settle_accepted(raw_acc_rows);
-            if (cfg.pending_spill_settle_rows != nullptr) *cfg.pending_spill_settle_rows = 0;
-            const float miss_ema = cfg.spill_moe->stats().miss_frac_ema;
-            if (miss_ema >= 0.0f) {
-                if (cost_model != nullptr) cost_model->observe_spill_miss_rate(miss_ema);
-                if (spec_gate != nullptr) spec_gate->observe_spill_miss_rate(miss_ema);
-            }
+        if (const float miss_ema = vm.settle_spill_accepted(raw_acc_rows); miss_ema >= 0.0f) {
+            if (cost_model != nullptr) cost_model->observe_spill_miss_rate(miss_ema);
+            if (spec_gate != nullptr) spec_gate->observe_spill_miss_rate(miss_ema);
         }
 
         const double raw_round_ms =
@@ -939,9 +902,9 @@ models::SpecStats run_verify(VerifyModel& vm, const VerifyConfig& cfg,
             }
             const bool hit_cancel = pre_cancel || (on_tokens && !on_tokens(emit_span));
             const bool hit_len = stats.generated_tokens >= max_new_tokens || forced_done;
-            const bool hit_ctx = pos >= query_max_ctx(cfg);
+            const bool hit_ctx = pos >= query_max_ctx(vm, cfg);
             stats.drafter_synced = !hit_cancel;
-            stats.finish = models::finish_reason_of(hit_cancel, rc.hit_stop, hit_len, hit_ctx);
+            stats.finish = finish_reason_of(hit_cancel, rc.hit_stop, hit_len, hit_ctx);
             break;
         }
 
@@ -967,7 +930,7 @@ models::SpecStats run_verify(VerifyModel& vm, const VerifyConfig& cfg,
     return stats;
 }
 
-int32_t sample_slot0_single(models::Sampler& sampler, int vocab_size, int64_t logits_stride_elems,
+int32_t sample_slot0_single(nn::SlotSampler& sampler, int vocab_size, int64_t logits_stride_elems,
                             const float* logits_dev, const kernels::head::SamplingParams& sp,
                             kernels::head::SamplerRng& rng, TokenConstraint* constraint,
                             bool has_modifiers, Stream stream) {
@@ -977,12 +940,12 @@ int32_t sample_slot0_single(models::Sampler& sampler, int vocab_size, int64_t lo
     if (constraint != nullptr && constraint->is_active()) {
         stride_words = sampler.bitmask_stride_words();
         mask_words.assign(static_cast<std::size_t>(stride_words), 0u);
-        if (models::fill_constrained_bitmasks(constraint, {}, mask_words.data(),
-                                              sampler.bitmask_words(), stride_words)) {
+        if (nn::fill_constrained_bitmasks(constraint, {}, mask_words.data(),
+                                          sampler.bitmask_words(), stride_words)) {
             mask_ptr = mask_words.data();
         }
     }
-    models::SlotSampling ss{};
+    nn::SlotSampling ss{};
     ss.params = sp;
     ss.rng_seed = rng.seed;
     ss.rng_counter = rng.counter;
@@ -990,10 +953,10 @@ int32_t sample_slot0_single(models::Sampler& sampler, int vocab_size, int64_t lo
     ss.has_modifiers = has_modifiers;
     const int64_t stride =
         logits_stride_elems > 0 ? logits_stride_elems : static_cast<int64_t>(vocab_size);
-    const models::SlotSampleResult sr =
+    const nn::SlotSample sr =
         sampler.sample_single_logits(0, logits_dev, stride, ss, mask_ptr, stride_words, stream);
     if (sp.temperature > 0.0f) rng.counter += 1ULL;
-    if (sr.error != models::SlotError::none) throw std::runtime_error("invalid_logits");
+    if (sr.error != nn::SlotError::none) throw std::runtime_error("invalid_logits");
     return sr.token_id;
 }
 
@@ -1109,8 +1072,8 @@ void commit_gqa_batch(const GqaCommitTarget& tgt, const kernels::SlotInput* slot
 }
 
 int init_wide_verify(const WideVerifyPlan& plan, Stream stream, cuda::DeviceBuffer& out_buf,
-                     const std::function<void(nn::Ctx&, int)>& measure_fn,
-                     const std::function<void(int, nn::Ctx&)>& bind_fn) {
+                     FunctionRef<void(nn::Ctx&, int)> measure_fn,
+                     FunctionRef<void(int, nn::Ctx&)> bind_fn) {
     SEPPIA_CHECK(measure_fn && bind_fn, "spec::init_wide_verify: measure_fn and bind_fn required");
     const std::size_t avail_bytes = cuda::available_vram_above_floor(-1, plan.vram_floor_bytes);
     const std::size_t align_bytes = std::max<std::size_t>(256u, plan.align_bytes);
@@ -1183,12 +1146,11 @@ void emit_batch_step_patch(const BatchStepPlan& plan, const BatchStepStage& stag
     }
 }
 
-models::BatchResult finalize_batch_step(const BatchStepPlan& plan, models::Sampler& sampler,
-                                        nn::HeadSamplePath head_path, const int32_t* argmax_dev,
-                                        const int32_t* topk_ids_dev, const float* topk_vals_dev,
-                                        int top_k, float* logits_dev, int64_t logits_stride_elems,
-                                        bool has_modifiers,
-                                        const kernels::TreeSpec* slot_trees_dev, Stream stream) {
+nn::BatchOut finalize_batch_step(const BatchStepPlan& plan, nn::SlotSampler& sampler,
+                                 nn::HeadSamplePath head_path, const int32_t* argmax_dev,
+                                 const int32_t* topk_ids_dev, const float* topk_vals_dev, int top_k,
+                                 float* logits_dev, int64_t logits_stride_elems, bool has_modifiers,
+                                 const kernels::TreeSpec* slot_trees_dev, Stream stream) {
     const kernels::TreeSpec* const trees = plan.use_batch_tree ? slot_trees_dev : nullptr;
     switch (head_path) {
         case nn::HeadSamplePath::pruned_argmax:
@@ -1213,9 +1175,9 @@ models::BatchResult finalize_batch_step(const BatchStepPlan& plan, models::Sampl
 
 namespace {
 
-class SuffixDrafter final : public draft::Drafter {
+class SuffixDrafter final : public spec::Drafter {
   public:
-    SuffixDrafter(const draft::Settings& settings, int max_ctx_tokens, Stream stream,
+    SuffixDrafter(const spec::Settings& settings, int max_ctx_tokens, Stream stream,
                   int vocab_size)
         : max_tokens_(std::clamp(settings.max_tokens, 1, k_suffix_max_tokens)),
           wide_max_tokens_(wide_max_tokens(settings.max_tokens_explicit, settings.max_tokens)),
@@ -1239,7 +1201,7 @@ class SuffixDrafter final : public draft::Drafter {
         activity_armed_ = true;
 
         uint64_t fp = math::fnv1a64("seppia.draft.suffix.v1");
-        fp = math::hash_combine(fp, static_cast<uint64_t>(draft::Kind::suffix));
+        fp = math::hash_combine(fp, static_cast<uint64_t>(spec::Kind::suffix));
         fp = math::hash_combine(fp, static_cast<uint64_t>(max_tokens_));
         fp = math::hash_combine(fp, slot_pool_.slot(0).corpus_fingerprint());
         fingerprint_hash_ = fp;
@@ -1250,16 +1212,16 @@ class SuffixDrafter final : public draft::Drafter {
         if (activity_armed_ && activity_done_) cuda::drain_teardown(activity_done_);
     }
 
-    draft::Kind kind() const noexcept override { return draft::Kind::suffix; }
+    spec::Kind kind() const noexcept override { return spec::Kind::suffix; }
     bool has_taps() const noexcept override { return false; }
     int max_tokens() const noexcept override { return max_tokens_; }
     uint64_t fingerprint_hash() const noexcept override { return fingerprint_hash_; }
-    draft::Proposal proposal_buffers() const noexcept override { return make_proposal(-1); }
+    spec::Proposal proposal_buffers() const noexcept override { return make_proposal(-1); }
 
-    draft::SlotCaps slot_caps() const noexcept override {
+    spec::SlotCaps slot_caps() const noexcept override {
         const int suffix_max = slot_pool_.multi_slot_initialized() ? slot_pool_.slot_count()
-                                                                   : models::k_max_active_slots;
-        return draft::SlotCaps{0, suffix_max, 0};
+                                                                   : nn::k_max_active_slots;
+        return spec::SlotCaps{0, suffix_max, 0};
     }
 
     void init_slots(int /*neural_slots*/, int suffix_slots, Stream /*stream*/) override {
@@ -1281,11 +1243,11 @@ class SuffixDrafter final : public draft::Drafter {
         if (!tokens.empty()) slot_pool_.observe_slot(slot_id, start_pos, tokens);
     }
 
-    void propose_slots(draft::Source source, std::span<const draft::ProposeSlot> slots,
+    void propose_slots(spec::Source source, std::span<const spec::ProposeSlot> slots,
                        std::span<int32_t> out_tokens, std::span<float> out_confs,
                        std::span<int32_t> out_counts, int slot_stride_tokens,
                        Stream /*stream*/) override {
-        if (source != draft::Source::suffix) {
+        if (source != spec::Source::suffix) {
             for (int32_t& c : out_counts) c = 0;
             return;
         }
@@ -1312,14 +1274,14 @@ class SuffixDrafter final : public draft::Drafter {
         slot_pool_.slot(0).append(start_token_pos, tokens);
     }
 
-    draft::Proposal propose(int32_t anchor_token, int token_pos, float /*temperature*/,
+    spec::Proposal propose(int32_t anchor_token, int token_pos, float /*temperature*/,
                             uint64_t /*seed*/, Stream stream) override {
         const int32_t safe = sanitize_token_id(anchor_token, k_suffix_placeholder_sentinel);
         slot_pool_.slot(0).append(token_pos, std::span<const int32_t>(&safe, 1));
         return match_and_upload(stream);
     }
 
-    draft::Proposal advance(std::span<const int32_t> verified_tokens,
+    spec::Proposal advance(std::span<const int32_t> verified_tokens,
                             const int32_t* /*verified_tokens_dev*/,
                             const uint16_t* /*verified_taps_bf16_dev*/, int first_verified_pos,
                             float /*temperature*/, uint64_t /*seed*/, Stream stream) override {
@@ -1357,10 +1319,10 @@ class SuffixDrafter final : public draft::Drafter {
     }
 
   private:
-    draft::Proposal make_proposal(int host_count) const noexcept {
+    spec::Proposal make_proposal(int host_count) const noexcept {
         const auto* base = static_cast<const int32_t*>(buf_dev_.data());
-        return draft::Proposal{
-            .mode = draft::Mode::greedy_only,
+        return spec::Proposal{
+            .mode = spec::Mode::greedy_only,
             .tokens_dev = base,
             .logits_dev = nullptr,
             .confidences_dev = nullptr,
@@ -1371,7 +1333,7 @@ class SuffixDrafter final : public draft::Drafter {
         };
     }
 
-    draft::Proposal match_and_upload(Stream stream) {
+    spec::Proposal match_and_upload(Stream stream) {
         const SuffixMatch m = slot_pool_.slot(0).lookup(max_tokens_);
         const int min_ml = m.from_corpus ? 5 : 3;
         if (m.count <= 0 || m.match_len < min_ml) return make_proposal(0);
@@ -1401,7 +1363,7 @@ class SuffixDrafter final : public draft::Drafter {
 
 }  // namespace
 
-std::unique_ptr<draft::Drafter> make_suffix_drafter(const draft::Settings& settings,
+std::unique_ptr<spec::Drafter> make_suffix_drafter(const spec::Settings& settings,
                                                     int max_ctx_tokens, Stream stream,
                                                     int vocab_size) {
     return std::make_unique<SuffixDrafter>(settings, max_ctx_tokens, stream, vocab_size);
@@ -1409,7 +1371,7 @@ std::unique_ptr<draft::Drafter> make_suffix_drafter(const draft::Settings& setti
 
 }  // namespace seppia::spec
 
-namespace seppia::draft {
+namespace seppia::spec {
 
 std::unique_ptr<Drafter> make(Kind kind, const Settings& settings, const gpu::Facts& facts,
                               bool use_cuda_graphs, const std::filesystem::path& model_path,
@@ -1420,10 +1382,10 @@ std::unique_ptr<Drafter> make(Kind kind, const Settings& settings, const gpu::Fa
             return nullptr;
         case Kind::dspark:
             throw std::invalid_argument(
-                "draft::make: family-native drafter must be created via Model::make_native_drafter");
+                "spec::make: family-native drafter must be created via Model::make_native_drafter");
         case Kind::dflash2:
             SEPPIA_CHECK(shared_weights != nullptr,
-                         "draft::make: DFlash2 requires shared target weights");
+                         "spec::make: DFlash2 requires shared target weights");
             if (spec::dflash2::wants_hybrid_dflash2(kind, settings, model_path)) {
                 return spec::dflash2::make_hybrid_dflash2(
                     settings, facts, use_cuda_graphs, model_path, *shared_weights, max_ctx_tokens,
@@ -1432,7 +1394,7 @@ std::unique_ptr<Drafter> make(Kind kind, const Settings& settings, const gpu::Fa
             return spec::dflash2::make_dflash2(settings, facts, use_cuda_graphs, model_path,
                                                *shared_weights, max_ctx_tokens, stream);
         case Kind::mtp:
-            throw std::invalid_argument("draft::make: mtp requires a model with native MTP weights");
+            throw std::invalid_argument("spec::make: mtp requires a model with native MTP weights");
         case Kind::suffix: {
             const int vocab_size =
                 (shared_weights != nullptr)
@@ -1443,16 +1405,16 @@ std::unique_ptr<Drafter> make(Kind kind, const Settings& settings, const gpu::Fa
         }
         case Kind::hybrid:
             SEPPIA_CHECK(shared_weights != nullptr,
-                         "draft::make: hybrid requires shared target weights");
+                         "spec::make: hybrid requires shared target weights");
             if (spec::dflash2::wants_hybrid_dflash2(kind, settings, model_path)) {
                 return spec::dflash2::make_hybrid_dflash2(
                     settings, facts, use_cuda_graphs, model_path, *shared_weights, max_ctx_tokens,
                     stream);
             }
             throw std::invalid_argument(
-                "draft::make: non-DFlash2 hybrid requires Model::make_native_drafter");
+                "spec::make: non-DFlash2 hybrid requires Model::make_native_drafter");
     }
-    throw std::invalid_argument("draft::make: unknown drafter kind");
+    throw std::invalid_argument("spec::make: unknown drafter kind");
 }
 
-}  // namespace seppia::draft
+}  // namespace seppia::spec

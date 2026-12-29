@@ -133,10 +133,10 @@ void test_growth_and_pool_boundaries() {
                         for (const int p : {1, 2, 3, 5, 8, 15, 16, 17, 32, 63, 64, 65}) {
                             for (const auto budget : {sizes[p] - 1, sizes[p], sizes[p] + 1}) {
                                 dev.cuda_free_bytes = weights + budget;
-                                for (const auto mode : {gpu::CtxMode::fixed, gpu::CtxMode::auto_fit}) {
-                                    req.ctx = {mode, mode == gpu::CtxMode::fixed ? p * 16 : k_pages * 16};
-                                    int expected = mode == gpu::CtxMode::fixed ? p : k_pages;
-                                    if (mode == gpu::CtxMode::auto_fit) {
+                                for (const auto mode : {mem::CtxMode::fixed, mem::CtxMode::auto_fit}) {
+                                    req.ctx = {mode, mode == mem::CtxMode::fixed ? p * 16 : k_pages * 16};
+                                    int expected = mode == mem::CtxMode::fixed ? p : k_pages;
+                                    if (mode == mem::CtxMode::auto_fit) {
                                         while (expected && sizes[expected] > budget) --expected;
                                     }
                                     const auto mp = mem::plan(std::span(&dev, 1), host, fp, req);

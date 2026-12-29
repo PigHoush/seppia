@@ -436,10 +436,9 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
         }
     }
 
-    w->has_mtp_tensors = native_drafter(bundle, model) == draft::Kind::mtp;
+    w->has_mtp_tensors = native_drafter(bundle, model) == spec::Kind::mtp;
 
     ld.flush();
-    uploader.drain();
     cuda::sync_setup(stream);
     ld.release_scratch();
     if (lora_stack) {
@@ -605,7 +604,6 @@ std::unique_ptr<MtpWeights> load_mtp_weights(const RuntimeConfig& cfg, const Mod
     }
 
     ld.flush();
-    uploader.drain();
     cuda::sync_setup(stream);
     ld.release_scratch();
     models::repack_moe_s8tc_layer(w->layer.moe.experts, nullptr, nullptr, experts, moe_inter,

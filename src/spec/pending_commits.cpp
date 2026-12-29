@@ -18,7 +18,7 @@
 namespace seppia::spec {
 
 void PendingCommits::init(int max_slots, Stream stream) {
-    const int capped = std::clamp(max_slots, 1, models::k_max_active_slots);
+    const int capped = std::clamp(max_slots, 1, nn::k_max_active_slots);
     if (max_slots_ >= capped) return;
 
     Bump b = Bump::measure();
@@ -99,9 +99,9 @@ std::optional<PendingBatchUpload> PendingCommits::take_batch(Stream stream) {
     const int bucket_slots = batch_bucket_slots_;
     const int active_count = batch_active_count_;
     const int max_rows = batch_max_rows_;
-    std::array<kernels::SlotInput, models::k_max_active_slots> slots{};
-    std::array<int32_t, models::k_max_active_slots> accepted{};
-    std::array<kernels::SlotTreeCommit, models::k_max_active_slots> commits{};
+    std::array<kernels::SlotInput, nn::k_max_active_slots> slots{};
+    std::array<int32_t, nn::k_max_active_slots> accepted{};
+    std::array<kernels::SlotTreeCommit, nn::k_max_active_slots> commits{};
     if (bucket_slots > 0) {
         const auto n = static_cast<std::size_t>(bucket_slots);
         for (std::size_t i = 0; i < n; ++i) {
@@ -151,16 +151,16 @@ std::optional<PendingBatchUpload> PendingCommits::take_batch(Stream stream) {
 }
 
 void PendingCommits::arm_or_copy_batch_gdn(
-    const models::BatchRequest& req, const models::BatchResult& result, int capture_slots,
+    const nn::BatchRequest& req, const nn::BatchOut& result, int capture_slots,
     int max_rows, int next_gdn_bank, bool use_batch_tree, int max_tree_nodes,
     std::span<float* const> conv_bank0, std::span<float* const> conv_bank1,
     std::size_t conv_slot_stride_elems, std::size_t conv_copy_bytes, Stream stream) {
     if (conv_bank0.empty()) return;
-    std::array<kernels::SlotInput, models::k_max_active_slots> p_slots{};
-    std::array<int32_t, models::k_max_active_slots> p_acc{};
-    std::array<kernels::SlotTreeCommit, models::k_max_active_slots> p_commits{};
+    std::array<kernels::SlotInput, nn::k_max_active_slots> p_slots{};
+    std::array<int32_t, nn::k_max_active_slots> p_acc{};
+    std::array<kernels::SlotTreeCommit, nn::k_max_active_slots> p_commits{};
     bool any_accepted = false;
-    const int capped_slots = std::clamp(capture_slots, 0, models::k_max_active_slots);
+    const int capped_slots = std::clamp(capture_slots, 0, nn::k_max_active_slots);
     for (int b = 0; b < capped_slots; ++b) {
         const auto bu = static_cast<std::size_t>(b);
         if (b < req.active_slots) {

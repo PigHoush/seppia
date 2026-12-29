@@ -1,6 +1,7 @@
 #include "core/convert.h"
 #include "kernels/attn/gqa_qsa.h"
 #include "test_support.h"
+#include "weights/io/wire_type.h"
 
 #include <bit>
 #include <cmath>
@@ -133,6 +134,7 @@ void test_f16_and_bf16_exhaustive() {
 }
 
 void test_decode_scalar_f32_contracts() {
+    using weights::decode_scalar_f32;
     {
         const float vals[2] = {-1.25f, 3.5f};
         std::byte raw[8];

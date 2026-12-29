@@ -1,7 +1,7 @@
 #include "core/os.h"
 #include "weights/io/checkpoint.h"
 
-#include "seppia/draft.h"
+#include "seppia/spec.h"
 
 #include "core/check.h"
 #include "core/convert.h"
@@ -359,11 +359,11 @@ bool is_mtp_sidecar_gguf(std::string_view lower_filename) noexcept {
 }
 
 bool matches_neural_drafter_prefix(std::string_view lower_filename, bool include_dflash) noexcept {
-    for (const auto& [name, kind] : draft::k_kind_names) {
-        if (kind == draft::Kind::none || kind == draft::Kind::suffix || kind == draft::Kind::hybrid) {
+    for (const auto& [name, kind] : spec::k_kind_names) {
+        if (kind == spec::Kind::none || kind == spec::Kind::suffix || kind == spec::Kind::hybrid) {
             continue;
         }
-        if (kind == draft::Kind::dflash2) {
+        if (kind == spec::Kind::dflash2) {
             if (include_dflash && lower_filename.starts_with("dflash")) return true;
             continue;
         }

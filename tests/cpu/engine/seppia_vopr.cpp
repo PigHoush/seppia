@@ -898,13 +898,13 @@ void test_real_hardware_vram_tier_planner_matrix() {
             for (int ctx : {8192, 65536, 262144}) {
                 for (bool kv_grow : {false, true}) {
                     mem::PlanRequest req{};
-                    req.ctx = gpu::CtxLimit{gpu::CtxMode::auto_fit, ctx};
+                    req.ctx = mem::CtxLimit{mem::CtxMode::auto_fit, ctx};
                     req.kv_format = kv::Format::fp8;
                     req.is_kv_format_explicit = true;
                     req.kv_grow = kv_grow;
                     req.is_embed_host = true;
                     req.vision_preference = gpu::VisionPreference::off;
-                    req.dense_repack = gpu::DenseRepackMode::native;
+                    req.dense_repack = mem::DenseRepackMode::native;
                     req.max_batch_slots = 1;
                     req.is_max_batch_explicit = true;
                     req.max_decode_m = 8;
@@ -943,16 +943,16 @@ void test_vopr_kv_01_through_14() {
     struct WorldSpec {
         const char* name = "";
         kv::Format fmt = kv::Format::fp8;
-        models::BranchMode branch = models::BranchMode::any_page;
+        nn::BranchMode branch = nn::BranchMode::any_page;
         int ckpt_slots = 0;
         bool kv_resident = false;
     };
     constexpr std::array<WorldSpec, 5> k_worlds{{
-        {"PagedGqa", kv::Format::fp8, models::BranchMode::any_page, 0, false},
-        {"SealKv", kv::Format::seal4, models::BranchMode::checkpointed, 2, false},
-        {"HybridRecurrent", kv::Format::fp8, models::BranchMode::checkpointed, 2, false},
-        {"MlaBundle", kv::Format::bf16, models::BranchMode::any_page, 0, false},
-        {"KvResidentHostMirror", kv::Format::fp8, models::BranchMode::any_page, 0, true},
+        {"PagedGqa", kv::Format::fp8, nn::BranchMode::any_page, 0, false},
+        {"SealKv", kv::Format::seal4, nn::BranchMode::checkpointed, 2, false},
+        {"HybridRecurrent", kv::Format::fp8, nn::BranchMode::checkpointed, 2, false},
+        {"MlaBundle", kv::Format::bf16, nn::BranchMode::any_page, 0, false},
+        {"KvResidentHostMirror", kv::Format::fp8, nn::BranchMode::any_page, 0, true},
     }};
 
     for (const WorldSpec& world : k_worlds) {
@@ -1215,12 +1215,12 @@ void test_butcher_c3_l2_restore_any_page_metadata_and_sealkv_fence() {
         bool has_drafter() const noexcept override { return inner_.has_drafter(); }
         bool has_width(int m) const noexcept override { return inner_.has_width(m); }
         std::span<const int> verify_widths() const noexcept override { return inner_.verify_widths(); }
-        draft::SharedWeights shared_drafter_weights() const noexcept override {
+        spec::SharedWeights shared_drafter_weights() const noexcept override {
             return inner_.shared_drafter_weights();
         }
-        void bind_drafter(draft::Drafter* d) override { inner_.bind_drafter(d); }
-        models::BatchSpec batch_spec() const noexcept override { return inner_.batch_spec(); }
-        void init_batch_pool(const models::PoolConfig& c) override { inner_.init_batch_pool(c); }
+        void bind_drafter(spec::Drafter* d) override { inner_.bind_drafter(d); }
+        nn::BatchSpec batch_spec() const noexcept override { return inner_.batch_spec(); }
+        void init_batch_pool(const mem::PoolConfig& c) override { inner_.init_batch_pool(c); }
         void warm_batch_graphs(std::span<const int> a, std::span<const int> b, std::size_t m = 0) override {
             inner_.warm_batch_graphs(a, b, m);
         }
@@ -1231,26 +1231,26 @@ void test_butcher_c3_l2_restore_any_page_metadata_and_sealkv_fence() {
         void set_slot_modifiers(int32_t s, const Sampling& sm, std::span<const int32_t> h) override {
             inner_.set_slot_modifiers(s, sm, h);
         }
-        void copy_slot(models::SlotRef a, models::SlotRef b) override { inner_.copy_slot(a, b); }
-        models::SlotSampleResult sample_slot_logits(int32_t s, const models::SlotSampling& sm,
+        void copy_slot(nn::SlotRef a, nn::SlotRef b) override { inner_.copy_slot(a, b); }
+        nn::SlotSample sample_slot_logits(int32_t s, const nn::SlotSampling& sm,
                                                     const uint32_t* p = nullptr, int n = 0) override {
             return inner_.sample_slot_logits(s, sm, p, n);
         }
-        models::BatchResult step_batch(const models::BatchRequest& req) override { return inner_.step_batch(req); }
+        nn::BatchOut step_batch(const nn::BatchRequest& req) override { return inner_.step_batch(req); }
         void set_inputs(std::span<const int32_t> t, int p) override { inner_.set_inputs(t, p); }
         const float* run_step(int p) override { return inner_.run_step(p); }
         const float* run_step_eager(int p) override { return inner_.run_step_eager(p); }
         void run_greedy_step1() override { inner_.run_greedy_step1(); }
         const float* decode_logits(int32_t s, int p) override { return inner_.decode_logits(s, p); }
-        models::PrefillResult prefill(const models::PrefillRequest& req, draft::Drafter* d = nullptr) override {
+        models::PrefillOut prefill(const models::PrefillRequest& req, spec::Drafter* d = nullptr) override {
             return inner_.prefill(req, d);
         }
         models::FamilyCaps family_caps() const noexcept override { return inner_.family_caps(); }
-        models::SpecStats run_spec_decode(const float* l, int a, int b, const Sampling& sm,
-                                          std::span<const int32_t> h, draft::Drafter& d,
-                                          const std::function<bool(std::span<const int32_t>)>& cb,
+        spec::Stats run_spec_decode(const float* l, int a, int b, const Sampling& sm,
+                                          std::span<const int32_t> h, spec::Drafter& d,
+                                          FunctionRef<bool(std::span<const int32_t>)> cb,
                                           CancelToken c, std::span<const int32_t> e,
-                                          models::SpecRoundSink* hk) override {
+                                          spec::RoundSink* hk) override {
             return inner_.run_spec_decode(l, a, b, sm, h, d, cb, c, e, hk);
         }
         void copy_logits_to_host(const float* l, std::span<float> out) const override {
@@ -1268,7 +1268,7 @@ void test_butcher_c3_l2_restore_any_page_metadata_and_sealkv_fence() {
           public:
             explicit StrictAnyPageRuntime(const test::ContractConfig& cfg)
                 : ForwardingContractRuntime(cfg) {}
-            bool apply_slot_metadata(models::SlotRef, std::span<const int32_t>) override {
+            bool apply_slot_metadata(nn::SlotRef, std::span<const int32_t>) override {
                 apply_calls.fetch_add(1, std::memory_order_relaxed);
                 return false;
             }
@@ -1345,9 +1345,9 @@ void test_butcher_c3_l2_restore_any_page_metadata_and_sealkv_fence() {
             explicit SealFenceRuntime(const test::ContractConfig& cfg)
                 : ForwardingContractRuntime(cfg) {}
             kv::Format kv_format() const noexcept override { return kv::Format::seal4; }
-            models::BatchSpec batch_spec() const noexcept override {
-                models::BatchSpec s = inner_.batch_spec();
-                s.branch_mode = models::BranchMode::checkpointed;
+            nn::BatchSpec batch_spec() const noexcept override {
+                nn::BatchSpec s = inner_.batch_spec();
+                s.branch_mode = nn::BranchMode::checkpointed;
                 s.page_tokens = 16;
                 s.min_prefix_align_tokens = 16;
                 s.max_slots = 2;
@@ -1358,13 +1358,13 @@ void test_butcher_c3_l2_restore_any_page_metadata_and_sealkv_fence() {
                 return s;
             }
             bool describe_state_bundle(std::span<const int32_t>,
-                                       std::optional<models::SlotRef> state_slot,
+                                       std::optional<nn::SlotRef> state_slot,
                                        models::StateBundle& out_bundle) const override {
                 out_bundle = models::StateBundle{};
                 if (state_slot.has_value()) out_bundle.slot_metadata = {0x5EA1, 1};
                 return state_slot.has_value();
             }
-            bool apply_slot_metadata(models::SlotRef, std::span<const int32_t> meta) override {
+            bool apply_slot_metadata(nn::SlotRef, std::span<const int32_t> meta) override {
                 return meta.size() == 2u && meta[0] == 0x5EA1 && meta[1] == 1;
             }
             void copy_kv_pages(std::span<const int32_t> dst,

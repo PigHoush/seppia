@@ -431,7 +431,6 @@ void test_packed_swiglu_mlp_measure_parity() {
                                           .paths = paths}),
                        nn::SplitMlpPath::separate_linear_swiglu);
     }
-#ifdef SEPPIA_HAS_SM120A
     for (bool packed : {false, true}) {
         auto make_wide_mlp = [&](bool null_data) {
             nn::Mlp mlp{};
@@ -475,7 +474,6 @@ void test_packed_swiglu_mlp_measure_parity() {
                        nn::SplitMlpPath::separate_linear_swiglu);
         SEPPIA_TEST_EQ(measure_mlp(null_mlp, 40), measure_mlp(live_mlp, 40));
     }
-#endif
 }
 #endif
 

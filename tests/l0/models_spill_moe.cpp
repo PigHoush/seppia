@@ -46,7 +46,7 @@ struct GpuCtx {
         CUDA_CHECK(cudaSetDevice(0));
         stream = cuda::OwnedStream::create(false);
         facts = gpu::read(0);
-        paths = gpu::pick(facts, gpu::Preset::auto_pick, {}).precision.paths;
+        paths = mem::pick(facts, mem::Preset::auto_pick, {}).precision.paths;
     }
 };
 

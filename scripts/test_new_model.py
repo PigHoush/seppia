@@ -115,7 +115,7 @@ def assert_template_invariants(
     )
     for field in (".supports_lora =", ".supports_logprobs =", ".supported_kv_mask =", ".supported_drafter_mask ="):
         assert field in probe_cpp, f"{family}: probe.cpp must emit {field}"
-    assert ".batch =" in probe_cpp and "BatchSpec{" in probe_cpp, (
+    assert ".batch =" in probe_cpp and "nn::BatchSpec{" in probe_cpp, (
         f"{family}: probe.cpp must emit FamilyCaps::batch"
     )
     assert "standard_tensor_schema()" in probe_cpp, (
@@ -123,23 +123,23 @@ def assert_template_invariants(
     )
     internal_h = (fam_dir / "internal.h").read_text(encoding="utf-8")
     assert "nn::RmsNorm<__nv_bfloat16>" in internal_h, f"{family}: RmsNorm must specify template arg"
-    assert '#include "models/common/batch.h"' in internal_h, f"{family}: must use shared models/common/batch.h"
+    assert '#include "nn/batch.h"' in internal_h, f"{family}: must use shared nn/batch.h"
     assert f'#include "models/{family}/probe.h"' in internal_h, f"{family}: internal.h must include probe.h"
     assert "FamilyCaps family_caps() const noexcept override { return family().caps; }" in internal_h
     assert "pick_step_row_bucket" not in internal_h, f"{family}: must not define per-family pick_step_row_bucket"
-    assert "BatchSpec batch_spec() const noexcept override;" in internal_h
+    assert "nn::BatchSpec batch_spec() const noexcept override;" in internal_h
     assert "void warm_batch_graphs(" in internal_h
     assert "std::string_view default_model_id() const noexcept override" in internal_h
     assert "finalize_reserve_bytes" not in internal_h
     assert "void clear_caches() override" in internal_h
     assert "KvMemoryStats kv_memory_stats() const noexcept override" in internal_h
     assert "class Model final : public models::Model" in internal_h, f"{family}: must use flat Model final : public models::Model"
-    assert "models::StepGraphCache<" in internal_h, f"{family}: must use models::StepGraphCache"
+    assert "nn::StepGraphCache<" in internal_h, f"{family}: must use nn::StepGraphCache"
     assert "models::PagedKv kv;" in internal_h and "models::KvSlots slots{};" in internal_h, (
         f"{family}: must hold flat PagedKv + KvSlots"
     )
     assert "StepGraphKey" not in internal_h, f"{family}: must not define legacy StepGraphKey"
-    assert "PrefillResult prefill(const PrefillRequest& req, draft::Drafter* drafter = nullptr) override;" in internal_h
+    assert "PrefillOut prefill(const PrefillRequest& req, spec::Drafter* drafter = nullptr) override;" in internal_h
     assert "const float* decode_logits(int32_t token_id, int pos_tokens) override;" in internal_h
     load_cpp = (fam_dir / "load.cpp").read_text(encoding="utf-8")
     assert '#include "models/common/loader.h"' in load_cpp, f"{family}: load.cpp must include shared loader.h"

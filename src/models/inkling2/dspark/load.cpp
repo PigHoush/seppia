@@ -31,7 +31,7 @@
 #include <vector>
 
 namespace seppia::models::inkling2 {
-using namespace seppia::draft;
+using namespace seppia::spec;
 namespace {
 
 constexpr uint32_t k_shortlist_ranks[] = {
@@ -73,11 +73,11 @@ std::filesystem::path resolve_weights_file(const Settings& settings,
         const fs::path& explicit_path = *settings.weights_path;
         if (fs::is_directory(explicit_path)) {
             if (fs::path found = find_dspark_in_dir(explicit_path); !found.empty()) return found;
-            throw std::runtime_error("draft::dspark: no mtp.safetensors or dspark-*.gguf in " +
+            throw std::runtime_error("spec::dspark: no mtp.safetensors or dspark-*.gguf in " +
                                      os::path_utf8(explicit_path));
         }
         if (!fs::is_regular_file(explicit_path)) {
-            throw std::runtime_error("draft::dspark: weights file not found: " +
+            throw std::runtime_error("spec::dspark: weights file not found: " +
                                      os::path_utf8(explicit_path));
         }
         return explicit_path;
@@ -93,7 +93,7 @@ std::filesystem::path resolve_weights_file(const Settings& settings,
         }
     }
     throw std::runtime_error(
-        "draft::dspark: unable to locate mtp.safetensors or dspark-*.gguf near " +
+        "spec::dspark: unable to locate mtp.safetensors or dspark-*.gguf near " +
         os::path_utf8(model_path));
 }
 
@@ -104,13 +104,13 @@ bool shape_matches(const weights::checkpoint::Bundle&, const weights::checkpoint
 
 int64_t tensor_rows(const weights::checkpoint::Bundle&, const weights::checkpoint::TensorInfo& info) {
     const std::span<const int64_t> shape = weights::effective_tensor_shape(info, 2);
-    SEPPIA_CHECK(shape.size() == 2, "draft::dspark: expected 2D tensor");
+    SEPPIA_CHECK(shape.size() == 2, "spec::dspark: expected 2D tensor");
     return info.source_container == weights::Container::gguf ? shape[1] : shape[0];
 }
 
 int64_t tensor_cols(const weights::checkpoint::Bundle&, const weights::checkpoint::TensorInfo& info) {
     const std::span<const int64_t> shape = weights::effective_tensor_shape(info, 2);
-    SEPPIA_CHECK(shape.size() == 2, "draft::dspark: expected 2D tensor");
+    SEPPIA_CHECK(shape.size() == 2, "spec::dspark: expected 2D tensor");
     return info.source_container == weights::Container::gguf ? shape[0] : shape[1];
 }
 
@@ -174,31 +174,31 @@ Dspark::Dspark(const Settings& settings, const gpu::Facts& facts, bool use_cuda_
       ctx_(max_ctx_tokens),
       max_tokens_(std::clamp(settings.max_tokens, 1, k_gamma)),
       shared_(shared_weights) {
-    SEPPIA_CHECK(max_ctx_tokens >= 2 * k_block, "draft::dspark: max_ctx_tokens must be >= 16");
+    SEPPIA_CHECK(max_ctx_tokens >= 2 * k_block, "spec::dspark: max_ctx_tokens must be >= 16");
     SEPPIA_CHECK(shared_.embed.data != nullptr && shared_.embed_norm_dev != nullptr &&
                      shared_.unembed.data != nullptr,
-                 "draft::dspark: missing shared target weights");
+                 "spec::dspark: missing shared target weights");
     SEPPIA_CHECK(shared_.embed.format == weights::QuantFormat::bf16 &&
                      shared_.embed.cols == hidden_,
-                 "draft::dspark: shared embed must be BF16 [vocab, hidden]");
+                 "spec::dspark: shared embed must be BF16 [vocab, hidden]");
     SEPPIA_CHECK(shared_.unembed.cols == hidden_ &&
                      shared_.unembed.rows >= kd::k_candidates &&
                      shared_.unembed.rows <= logits_stride_,
-                 "draft::dspark: shared unembed has invalid dimensions");
+                 "spec::dspark: shared unembed has invalid dimensions");
 
     vocab_ = (shared_.valid_vocab_size > 0) ? shared_.valid_vocab_size : shared_.unembed.rows;
     SEPPIA_CHECK(vocab_ >= kd::k_candidates && vocab_ <= shared_.unembed.rows &&
                      vocab_ <= logits_stride_,
-                 "draft::dspark: invalid valid_vocab_size");
+                 "spec::dspark: invalid valid_vocab_size");
     context_rows_ = arch_.is_prod() ? k_context_rows : std::min(k_context_rows, 16);
     compact_vram_ = shared_.unembed.format != weights::QuantFormat::bf16 &&
                     shared_.unembed.format != weights::QuantFormat::fp8;
     if (arch_.is_prod()) {
         SEPPIA_CHECK(facts_.has_coop_launch,
-                     "draft::dspark: cooperative launch required for markov_decode");
+                     "spec::dspark: cooperative launch required for markov_decode");
         markov_grid_ctas_ = kd::markov_decode_grid_ctas(facts_.sms);
         SEPPIA_CHECK(markov_grid_ctas_ >= 32,
-                     "draft::dspark: insufficient SM occupancy for markov_decode");
+                     "spec::dspark: insufficient SM occupancy for markov_decode");
     }
     paths_.l2_evict_first = facts_.has_l2_evict_first;
     paths_.pdl = facts_.has_pdl;
@@ -267,19 +267,19 @@ void Dspark::load_weights(const std::filesystem::path& weights_file, Stream stre
     const weights::checkpoint::TensorInfo& gate0 = bundle.require("layers.0.mlp.gate_proj.weight");
     inter_ = static_cast<int>(tensor_rows(bundle, gate0));
     SEPPIA_CHECK(inter_ > 0 && tensor_cols(bundle, gate0) == hidden_,
-                 "draft::dspark: invalid layers.0.mlp.gate_proj.weight shape");
+                 "spec::dspark: invalid layers.0.mlp.gate_proj.weight shape");
     use_int4_ = arch_.is_prod() && (inter_ == 9216);
 
     const weights::checkpoint::TensorInfo& w1_probe = bundle.require("markov_head.markov_w1.weight");
     rank_ = static_cast<int>(tensor_cols(bundle, w1_probe));
-    SEPPIA_CHECK(rank_ > 0 && rank_ <= kd::k_rank, "draft::dspark: invalid markov rank");
+    SEPPIA_CHECK(rank_ > 0 && rank_ <= kd::k_rank, "spec::dspark: invalid markov rank");
     rnn_in_ = 2 * rank_ + 2 * hidden_;
     rnn_out_ = 3 * rank_;
 
     const auto require_checked = [&](const std::string& name,
                                      const std::vector<int64_t>& shape) -> const weights::checkpoint::TensorInfo& {
         const weights::checkpoint::TensorInfo& t = bundle.require(name);
-        SEPPIA_CHECK(shape_matches(bundle, t, shape), "draft::dspark: shape mismatch for " + name);
+        SEPPIA_CHECK(shape_matches(bundle, t, shape), "spec::dspark: shape mismatch for " + name);
         return t;
     };
 
@@ -470,12 +470,12 @@ void Dspark::load_weights(const std::filesystem::path& weights_file, Stream stre
         const weights::checkpoint::TensorInfo& w1 = bundle.require(mh + "markov_w1.weight");
         SEPPIA_CHECK(weights::effective_tensor_shape(w1, 2).size() == 2 &&
                          tensor_cols(bundle, w1) == rank_ && tensor_rows(bundle, w1) >= vocab_,
-                     "draft::dspark: invalid markov_w1.weight shape");
+                     "spec::dspark: invalid markov_w1.weight shape");
         const std::size_t w1_bytes =
             std::size_t(vocab_) * static_cast<std::size_t>(rank_) * sizeof(uint16_t);
         std::optional<cuda::MappedHost> mapped = cuda::try_map(w1_bytes);
         if (!mapped.has_value()) {
-            throw std::runtime_error("draft::dspark: unable to map markov_w1 within host RAM budget");
+            throw std::runtime_error("spec::dspark: unable to map markov_w1 within host RAM budget");
         }
         w1_host_ = std::move(*mapped);
         if (w1.storage == weights::Storage::bf16) {
@@ -799,13 +799,16 @@ void Dspark::capture_graphs(Stream stream) {
     for (int b : buckets) {
         BucketGraphs bg{};
         bg.bucket = b;
-        bg.draft.capture(stream, [&] { run_draft(b, false, stream); });
+        const auto emit_draft = [&] { run_draft(b, false, stream); };
+        bg.draft.capture(stream, emit_draft);
         bg.draft.instantiate(stream);
-        bg.draft_tree.capture(stream, [&] { run_draft(b, true, stream); });
+        const auto emit_tree = [&] { run_draft(b, true, stream); };
+        bg.draft_tree.capture(stream, emit_tree);
         bg.draft_tree.instantiate(stream);
         bucket_graphs_.push_back(std::move(bg));
     }
-    commit_graph_.capture(stream, [&] { run_small_commit(stream); });
+    const auto emit_commit = [&] { run_small_commit(stream); };
+    commit_graph_.capture(stream, emit_commit);
     commit_graph_.instantiate(stream);
 
     reset(stream);

@@ -6,9 +6,9 @@
 #include "cuda/buffer.h"
 #include "core/perf.h"
 #include "cuda/stream.h"
-#include "models/common/graph.h"
-#include "models/common/logprob.h"
-#include "models/common/sampler.h"
+#include "nn/step_graph_cache.h"
+#include "nn/logprob.h"
+#include "nn/sampler.h"
 #include "vision/encode.h"
 #include "seppia/gpu.h"
 
@@ -68,36 +68,37 @@ void test_graph_capture_exception_and_cache_bind(const GpuContext& ctx) {
     SEPPIA_TEST_CHECK(cuda::memory_ledger().snapshot().healthy);
 
     perf::state().reset();
-    models::GraphCache<int> cache;
-    const auto res = models::capture_or_replay(cache, 1, ctx.stream.get(), [&] {
+    nn::StepGraphCache<> cache;
+    const nn::StepKey k1{.bucket_rows = 1};
+    const auto res = nn::capture_or_replay(cache, k1, ctx.stream.get(), [&] {
         CUDA_CHECK(cudaMemsetAsync(buf.data(), 0x22, buf.bytes(), ctx.stream.get()));
     });
-    SEPPIA_TEST_CHECK(res.status == models::GraphReplay::captured);
+    SEPPIA_TEST_CHECK(res.status == cuda::GraphReplay::captured);
     SEPPIA_TEST_EQ(perf::state().live_graph_instantiations.load(std::memory_order_relaxed),
                    uint64_t{1});
-    SEPPIA_TEST_EQ(cache.entries.size(), std::size_t{1});
+    SEPPIA_TEST_EQ(cache.size(), std::size_t{1});
     cache.bind_experts(true, ctx.stream.get());
-    SEPPIA_TEST_EQ(cache.entries.size(), std::size_t{1});
-    SEPPIA_TEST_CHECK(!cache.contains(1));
-    const auto res_direct = models::capture_or_replay(cache, 1, ctx.stream.get(), [&] {
+    SEPPIA_TEST_EQ(cache.size(), std::size_t{1});
+    SEPPIA_TEST_CHECK(!cache.contains(k1));
+    const auto res_direct = nn::capture_or_replay(cache, k1, ctx.stream.get(), [&] {
         CUDA_CHECK(cudaMemsetAsync(buf.data(), 0x33, buf.bytes(), ctx.stream.get()));
     });
-    SEPPIA_TEST_CHECK(res_direct.status == models::GraphReplay::captured);
-    SEPPIA_TEST_EQ(cache.entries.size(), std::size_t{2});
+    SEPPIA_TEST_CHECK(res_direct.status == cuda::GraphReplay::captured);
+    SEPPIA_TEST_EQ(cache.size(), std::size_t{2});
     SEPPIA_TEST_EQ(perf::state().live_graph_instantiations.load(std::memory_order_relaxed),
                    uint64_t{2});
     cache.bind_experts(false, ctx.stream.get());
-    const auto res_hit = models::capture_or_replay(cache, 1, ctx.stream.get(), [] {
+    const auto res_hit = nn::capture_or_replay(cache, k1, ctx.stream.get(), [] {
         throw std::logic_error("unexpected recapture");
     });
-    SEPPIA_TEST_EQ(res_hit.status, models::GraphReplay::hit);
+    SEPPIA_TEST_EQ(res_hit.status, cuda::GraphReplay::hit);
     SEPPIA_TEST_EQ(perf::state().live_graph_instantiations.load(std::memory_order_relaxed),
                    uint64_t{2});
     cache.bind_experts(true, ctx.stream.get(), true);
-    SEPPIA_TEST_EQ(cache.entries.size(), std::size_t{1});
-    SEPPIA_TEST_CHECK(cache.contains(1));
+    SEPPIA_TEST_EQ(cache.size(), std::size_t{1});
+    SEPPIA_TEST_CHECK(cache.contains(k1));
     cache.bind_experts(false, ctx.stream.get(), true);
-    SEPPIA_TEST_EQ(cache.entries.size(), std::size_t{0});
+    SEPPIA_TEST_EQ(cache.size(), std::size_t{0});
     ctx.sync();
 }
 
@@ -106,7 +107,7 @@ void test_logprob_capture_abort_and_reinit(const GpuContext& ctx) {
     cuda::DeviceBuffer logits(static_cast<std::size_t>(k_vocab) * sizeof(float));
     logits.zero_async(ctx.stream.get());
     {
-        models::LogprobCapture cap;
+        nn::LogprobCapture cap;
         std::string err;
         SEPPIA_TEST_CHECK(cap.init(k_vocab, 4, 2, k_vocab, &err));
         cap.capture(static_cast<const float*>(logits.data()), ctx.stream.get());
@@ -119,13 +120,13 @@ void test_logprob_capture_abort_and_reinit(const GpuContext& ctx) {
 
 void test_sampler_stage_fence_and_unwind(const GpuContext& ctx) {
     {
-        models::Sampler sampler;
+        nn::SlotSampler sampler;
         sampler.init(256, 2, 4, ctx.stream.get());
         sampler.stage_prefill_slot(0, 10, 1, ctx.stream.get());
         sampler.stage_prefill_slot(1, 20, 2, ctx.stream.get());
         ctx.sync();
 
-        models::SlotInput got{};
+        nn::SlotInput got{};
         CUDA_CHECK(cudaMemcpy(&got, sampler.slot_inputs_dev(), sizeof(got), cudaMemcpyDeviceToHost));
         SEPPIA_TEST_EQ(got.slot_id, 1);
         SEPPIA_TEST_EQ(got.seq_tokens, 20);

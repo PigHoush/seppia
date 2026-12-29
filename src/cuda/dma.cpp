@@ -109,19 +109,19 @@ int query_can_use_host_ptr(int device) noexcept {
     return can_use != 0 ? 1 : 0;
 }
 
-dma::PtrAttrs query_cuda_ptr(const void* ptr) noexcept {
+core::PtrAttrs query_cuda_ptr(const void* ptr) noexcept {
     cudaPointerAttributes attr{};
     if (cudaPointerGetAttributes(&attr, ptr) != cudaSuccess) {
         (void)cudaGetLastError();
-        return {dma::PtrKind::unregistered, nullptr};
+        return {core::PtrKind::unregistered, nullptr};
     }
     switch (attr.type) {
-        case cudaMemoryTypeHost: return {dma::PtrKind::host_registered, attr.devicePointer};
-        case cudaMemoryTypeDevice: return {dma::PtrKind::device, attr.devicePointer};
-        case cudaMemoryTypeManaged: return {dma::PtrKind::managed, attr.devicePointer};
-        case cudaMemoryTypeUnregistered: return {dma::PtrKind::unregistered, nullptr};
+        case cudaMemoryTypeHost: return {core::PtrKind::host_registered, attr.devicePointer};
+        case cudaMemoryTypeDevice: return {core::PtrKind::device, attr.devicePointer};
+        case cudaMemoryTypeManaged: return {core::PtrKind::managed, attr.devicePointer};
+        case cudaMemoryTypeUnregistered: return {core::PtrKind::unregistered, nullptr};
     }
-    return {dma::PtrKind::unknown, nullptr};
+    return {core::PtrKind::unknown, nullptr};
 }
 
 DeviceAliasCache& device_alias_cache() noexcept {
@@ -178,7 +178,7 @@ void DmaBatch::copy_async(std::span<const Copy> ops, Stream stream) {
     std::size_t offset = 0;
     while (offset < ops.size()) {
         const std::size_t wave_start = offset;
-        const dma::Wave wave = dma::plan_wave(ops, offset, needs_alias, query_cuda_ptr);
+        const core::Wave wave = core::plan_wave(ops, offset, needs_alias, query_cuda_ptr);
         offset = wave.next_offset;
         if (wave.count == 0) break;
         if (wave.saw_pageable_src) {

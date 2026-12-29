@@ -449,7 +449,7 @@ void test_host_table_cache_ssot_pure_mem_and_planner_parity() {
         host.page_bytes = 4096;
 
         mem::PlanRequest req{};
-        req.ctx = gpu::CtxLimit{gpu::CtxMode::fixed, 4096};
+        req.ctx = mem::CtxLimit{mem::CtxMode::fixed, 4096};
         req.kv_format = kv::Format::fp8;
         req.ple_io = PleIoPreference::direct;
         const mem::MemoryPlan plan = mem::plan(devs, host, fp, req);

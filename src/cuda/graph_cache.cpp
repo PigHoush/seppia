@@ -1,8 +1,8 @@
-#include "models/common/graph.h"
+#include "cuda/graph_cache.h"
 
 #include <cuda_runtime.h>
 
-namespace seppia::models::detail {
+namespace seppia::cuda::detail {
 
 int current_graph_device() {
     int device = -1;
@@ -11,7 +11,7 @@ int current_graph_device() {
 }
 
 const char* capture_unsupported_reason(const std::exception& error) noexcept {
-    const auto* device_error = dynamic_cast<const cuda::Error*>(&error);
+    const auto* device_error = dynamic_cast<const Error*>(&error);
     if (!device_error) return nullptr;
     const int code = device_error->code();
     const bool is_capture = code == cudaErrorStreamCaptureUnsupported ||
@@ -26,4 +26,4 @@ const char* capture_unsupported_reason(const std::exception& error) noexcept {
     return cudaGetErrorName(static_cast<cudaError_t>(code));
 }
 
-}  // namespace seppia::models::detail
+}  // namespace seppia::cuda::detail

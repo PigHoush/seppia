@@ -95,7 +95,7 @@ std::size_t Loop::force_park_to_disk() {
 }
 
 bool Loop::park_snapshot_to_tier(tier::Entry entry, std::span<const int32_t> page_ids,
-                                 std::optional<models::SlotRef> state_slot, bool sync_disk,
+                                 std::optional<nn::SlotRef> state_slot, bool sync_disk,
                                  uint64_t protected_id, uint64_t* out_store_id) {
     if (store_ == nullptr || cfg_.cache_isolation == tier::CacheIsolation::off) return false;
     if (page_ids.empty() || entry.tokens.empty()) return false;
@@ -238,7 +238,7 @@ void Loop::park_evicted_checkpoint(const KvEvictedCheckpoint& evicted) {
     entry.image_digests = evicted.image_digests;
     (void)park_snapshot_to_tier(
         std::move(entry), evicted.page_ids,
-        models::SlotRef{evicted.checkpoint_slot, models::SlotKind::checkpoint}, false);
+        nn::SlotRef{evicted.checkpoint_slot, nn::SlotKind::checkpoint}, false);
 }
 
 int Loop::park_prefix_for_slot(int32_t slot_id, std::span<const int32_t> tokens,
@@ -254,7 +254,7 @@ int Loop::park_prefix_for_slot(int32_t slot_id, std::span<const int32_t> tokens,
     const int kv_tokens = static_cast<int>(tokens.size());
     if (kv_tokens < min_tokens) return 0;
 
-    const bool parks_slot_state = batch_spec_.branch_mode == models::BranchMode::checkpointed;
+    const bool parks_slot_state = batch_spec_.branch_mode == nn::BranchMode::checkpointed;
     const std::vector<int32_t> slot_pids = kv_pool_.slot_pages(slot_id);
 
     auto try_park_at = [&](int prefix_tokens, bool use_active_state,
@@ -275,12 +275,12 @@ int Loop::park_prefix_for_slot(int32_t slot_id, std::span<const int32_t> tokens,
             entry.image_digests.push_back(img);
         }
 
-        std::optional<models::SlotRef> state_slot;
+        std::optional<nn::SlotRef> state_slot;
         std::vector<int32_t> ckpt_pids;
         std::span<const int32_t> park_pids;
         if (parks_slot_state && use_active_state && prefix_tokens == kv_tokens) {
             if (static_cast<int>(slot_pids.size()) < need_pages) return 0;
-            state_slot = models::SlotRef{slot_id, models::SlotKind::active};
+            state_slot = nn::SlotRef{slot_id, nn::SlotKind::active};
             park_pids = std::span<const int32_t>(slot_pids.data(),
                                                  static_cast<std::size_t>(need_pages));
         } else if (parks_slot_state) {
@@ -289,7 +289,7 @@ int Loop::park_prefix_for_slot(int32_t slot_id, std::span<const int32_t> tokens,
             if (ckpt_slot < 0) return 0;
             ckpt_pids = kv_pool_.checkpoint_pages(ckpt_slot);
             if (static_cast<int>(ckpt_pids.size()) != need_pages) return 0;
-            state_slot = models::SlotRef{ckpt_slot, models::SlotKind::checkpoint};
+            state_slot = nn::SlotRef{ckpt_slot, nn::SlotKind::checkpoint};
             park_pids = ckpt_pids;
         } else {
             if (static_cast<int>(slot_pids.size()) < need_pages) return 0;
@@ -362,7 +362,7 @@ bool Loop::park_active_to_tier(const ActiveReq& ar, bool warmed_prefix) {
                            ? ar.seq_tokens
                            : std::max(0, ar.seq_tokens - 1);
     const bool active_kv_valid = ar.kv_synced_tokens >= 0;
-    const bool parks_slot_state = batch_spec_.branch_mode == models::BranchMode::checkpointed;
+    const bool parks_slot_state = batch_spec_.branch_mode == nn::BranchMode::checkpointed;
     if (!active_kv_valid && (!parks_slot_state || ar.highest_saved_split <= 0)) return false;
     const int kv_tokens =
         active_kv_valid
@@ -465,10 +465,10 @@ bool Loop::park_cached_branches_above(int page_limit, uint64_t protected_id) {
         entry.tokens = br.tokens;
         entry.tenant_ns = eff_tenant;
         entry.image_digests = br.image_digests;
-        const std::optional<models::SlotRef> state_slot =
+        const std::optional<nn::SlotRef> state_slot =
             br.checkpoint_slot >= 0
-                ? std::optional<models::SlotRef>(
-                      models::SlotRef{br.checkpoint_slot, models::SlotKind::checkpoint})
+                ? std::optional<nn::SlotRef>(
+                      nn::SlotRef{br.checkpoint_slot, nn::SlotKind::checkpoint})
                 : std::nullopt;
         if (park_snapshot_to_tier(std::move(entry), br.page_ids, state_slot, false, protected_id)) {
             parked_branches.push_back(&br);
@@ -492,10 +492,10 @@ std::size_t Loop::run_force_park_on_worker() {
         entry.tokens = br.tokens;
         entry.tenant_ns = tier::effective_tenant_ns(cfg_.cache_isolation, br.tenant_ns);
         entry.image_digests = br.image_digests;
-        const std::optional<models::SlotRef> state_slot =
+        const std::optional<nn::SlotRef> state_slot =
             br.checkpoint_slot >= 0
-                ? std::optional<models::SlotRef>(
-                      models::SlotRef{br.checkpoint_slot, models::SlotKind::checkpoint})
+                ? std::optional<nn::SlotRef>(
+                      nn::SlotRef{br.checkpoint_slot, nn::SlotKind::checkpoint})
                 : std::nullopt;
         if (park_snapshot_to_tier(std::move(entry), br.page_ids, state_slot, true)) {
             ++parked;

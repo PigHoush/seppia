@@ -242,13 +242,22 @@ class StopMatcher {
 
 }  // namespace
 
+std::string CallIdGen::operator()() {
+    switch (mode) {
+        case Mode::sequence: return prefix + std::to_string(next++);
+        case Mode::fixed: return prefix;
+        case Mode::random: return random_call_id(style);
+    }
+    return random_call_id(style);
+}
+
 namespace detail {
 
 struct StreamDriver {
     enum class OutputChannel : uint8_t { none, reasoning, content, tool };
 
     std::shared_ptr<const FormatData> fmt;
-    std::function<std::string()> new_id;
+    CallIdGen new_id;
     nlohmann::ordered_json tools;
     bool should_accumulate = true;
     bool allow_parallel_tool_calls = true;
@@ -278,17 +287,14 @@ struct StreamDriver {
 
     StreamDriver(std::shared_ptr<const FormatData> format_data, StreamOptions options)
         : fmt(std::move(format_data)),
-          new_id(options.next_call_id
-                     ? std::move(options.next_call_id)
-                     : std::function<std::string()>([style = fmt->dialect.call_id_style] {
-                           return random_call_id(style);
-                       })),
+          new_id(std::move(options.call_id)),
           tools(std::move(options.tools)),
           should_accumulate(options.accumulate),
           allow_parallel_tool_calls(options.parallel_tool_calls),
           parse_tool_calls(options.parse_tool_calls),
           is_raw_passthrough(options.raw_passthrough),
           stop_matcher(std::move(options.stop)) {
+        if (new_id.mode == CallIdGen::Mode::random) new_id.style = fmt->dialect.call_id_style;
         if (!is_raw_passthrough) {
             channels.emplace(*fmt, options.parse_think_tags);
             if (fmt->dialect.trim_stream_text) {
@@ -466,8 +472,8 @@ struct StreamDriver {
 
     void feed_tool_chunk(std::string_view chunk, std::vector<Delta>& out) {
         const ToolSink sink{this, &out};
-        ToolParseResult res = std::visit(
-            [chunk, &sink](auto& p) -> ToolParseResult {
+        ToolParse res = std::visit(
+            [chunk, &sink](auto& p) -> ToolParse {
                 using T = std::decay_t<decltype(p)>;
                 if constexpr (std::is_same_v<T, std::monostate>) return {};
                 else return p.feed(chunk, sink);

@@ -683,8 +683,8 @@ bool try_apply_vision_config_json(const std::filesystem::path& path, VisionConfi
     return false;
 }
 
-draft::Kind drafter_for_path(const std::filesystem::path& path) {
-    return spec::dflash2::is_dflash2_checkpoint(path) ? draft::Kind::dflash2 : draft::Kind::none;
+spec::Kind drafter_for_path(const std::filesystem::path& path) {
+    return spec::dflash2::is_dflash2_checkpoint(path) ? spec::Kind::dflash2 : spec::Kind::none;
 }
 
 }  // namespace
@@ -751,12 +751,12 @@ const Family& family() noexcept {
                 .has_runtime = true,
                 .supports_lora = true,
                 .supports_logprobs = true,
-                .default_drafter = draft::Kind::none,
+                .default_drafter = spec::Kind::none,
                 .default_drafter_requires_mtp = false,
                 .supported_kv_mask = k_gqa_kv_mask,
                 .supported_drafter_mask =
-                    drafter_mask(draft::Kind::none, draft::Kind::dflash2, draft::Kind::suffix,
-                                 draft::Kind::hybrid),
+                    drafter_mask(spec::Kind::none, spec::Kind::dflash2, spec::Kind::suffix,
+                                 spec::Kind::hybrid),
                 .supports_peer_vram_experts = false,
                 .supports_ablation = true,
                 .supports_vision_resident = true,

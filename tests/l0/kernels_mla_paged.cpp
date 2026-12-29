@@ -13,7 +13,7 @@
 #include "models/deepseek/internal.h"
 #include "models/deepseek/state.h"
 #include "nn/ctx.h"
-#include "seppia/draft.h"
+#include "seppia/spec.h"
 #include "seppia/gpu.h"
 #include "test_support.h"
 
@@ -191,7 +191,7 @@ void build_synthetic_deepseek_dir(const std::filesystem::path& dir) {
     write_safetensors(dir / "model.safetensors", ts);
 }
 
-class FixedStubDrafter final : public draft::Drafter {
+class FixedStubDrafter final : public spec::Drafter {
   public:
     explicit FixedStubDrafter(std::array<int32_t, 2> toks, Stream stream) : toks_(toks) {
         toks_dev_ = cuda::DeviceBuffer(sizeof(int32_t) * toks_.size());
@@ -199,13 +199,13 @@ class FixedStubDrafter final : public draft::Drafter {
                                    cudaMemcpyHostToDevice, stream));
     }
 
-    draft::Kind kind() const noexcept override { return draft::Kind::suffix; }
+    spec::Kind kind() const noexcept override { return spec::Kind::suffix; }
     bool has_taps() const noexcept override { return false; }
     int max_tokens() const noexcept override { return static_cast<int>(toks_.size()); }
     uint64_t fingerprint_hash() const noexcept override { return 0xDEADBEEF1234ULL; }
-    draft::Proposal proposal_buffers() const noexcept override {
-        return draft::Proposal{
-            .mode = draft::Mode::greedy_only,
+    spec::Proposal proposal_buffers() const noexcept override {
+        return spec::Proposal{
+            .mode = spec::Mode::greedy_only,
             .tokens_dev = static_cast<const int32_t*>(toks_dev_.data()),
             .max_tokens = static_cast<int>(toks_.size()),
             .host_count = static_cast<int>(toks_.size()),
@@ -213,10 +213,10 @@ class FixedStubDrafter final : public draft::Drafter {
     }
     void reset(Stream) override {}
     void note_prompt(std::span<const int32_t>, const uint16_t*, int, Stream) override {}
-    draft::Proposal propose(int32_t, int, float, uint64_t, Stream) override {
+    spec::Proposal propose(int32_t, int, float, uint64_t, Stream) override {
         return proposal_buffers();
     }
-    draft::Proposal advance(std::span<const int32_t>, const int32_t*, const uint16_t*, int, float,
+    spec::Proposal advance(std::span<const int32_t>, const int32_t*, const uint16_t*, int, float,
                             uint64_t, Stream) override {
         return proposal_buffers();
     }
@@ -901,12 +901,12 @@ void test_padded_c8_bucket_and_l20_mask_isolation(GpuContext& ctx) {
 }
 
 void test_deepseek_runtime_paged_batch_park_rollback_and_i9_r02(GpuContext& ctx) {
-    models::StepKey k0{};
-    models::StepKey k1 = k0;
+    nn::StepKey k0{};
+    nn::StepKey k1 = k0;
     k1.flags |= 4u;
-    models::StepKey k2 = k1;
+    nn::StepKey k2 = k1;
     k2.flags |= 8u;
-    models::StepKey k3 = k1;
+    nn::StepKey k3 = k1;
     k3.bucket_slots = 4;
     SEPPIA_TEST_CHECK(!(k0 == k1));
     SEPPIA_TEST_CHECK(!(k1 == k2));
@@ -922,19 +922,19 @@ void test_deepseek_runtime_paged_batch_park_rollback_and_i9_r02(GpuContext& ctx)
     rcfg.model_path = tmp.path();
     rcfg.model = detected.config;
     rcfg.facts = ctx.facts;
-    rcfg.profile = gpu::pick(ctx.facts, gpu::Preset::auto_pick);
+    rcfg.profile = mem::pick(ctx.facts, mem::Preset::auto_pick);
     rcfg.profile.precision.kv = kv::Format::fp8;
     rcfg.max_ctx_tokens = 512;
     rcfg.cap_ctx_tokens = 512;
     rcfg.use_cuda_graphs = true;
 
     models::deepseek::Model rt(rcfg, weights::edit::Plan{});
-    const models::BatchSpec bs0 = rt.batch_spec();
-    SEPPIA_TEST_EQ(bs0.branch_mode, models::BranchMode::checkpointed);
+    const nn::BatchSpec bs0 = rt.batch_spec();
+    SEPPIA_TEST_EQ(bs0.branch_mode, nn::BranchMode::checkpointed);
     SEPPIA_TEST_EQ(bs0.page_tokens, 16);
     SEPPIA_TEST_CHECK(bs0.max_slots >= 4);
 
-    models::PoolConfig pool{};
+    mem::PoolConfig pool{};
     pool.max_slots = 4;
     pool.checkpoint_slots = 2;
     pool.reserved_kv_pages = 32;
@@ -955,19 +955,19 @@ void test_deepseek_runtime_paged_batch_park_rollback_and_i9_r02(GpuContext& ctx)
         (void)rt.prefill(models::PrefillRequest{
             .tokens = wp1, .start_pos = 0, .slot_id = 1, .page_ids = warm_pages_s1,
             .total_seq_tokens = static_cast<int>(wp1.size()), .wants_logits = true});
-        const std::array<models::SlotInput, 2> w_in{{
+        const std::array<nn::SlotInput, 2> w_in{{
             {.slot_id = 0, .token_id = 42, .seq_tokens = 20, .draft_tokens = 0, .offset_rows = 0},
             {.slot_id = 1, .token_id = 99, .seq_tokens = 20, .draft_tokens = 0, .offset_rows = 1},
         }};
-        std::array<models::SlotSampling, 2> w_samp{};
+        std::array<nn::SlotSampling, 2> w_samp{};
         w_samp[0].params.temperature = 0.0f;
         w_samp[1].params.temperature = 0.0f;
         auto run_and_check_replay = [&](int seq_pos) {
-            std::array<models::SlotInput, 2> cur_in = w_in;
+            std::array<nn::SlotInput, 2> cur_in = w_in;
             cur_in[0].seq_tokens = seq_pos;
             cur_in[1].seq_tokens = seq_pos;
             perf::state().decode_graph().reset();
-            const models::BatchResult br = rt.step_batch(models::BatchRequest{
+            const nn::BatchOut br = rt.step_batch(nn::BatchRequest{
                 .bucket_slots = 4, .verify_bucket_rows = 0, .active_slots = 2, .total_rows = 2,
                 .slots = cur_in, .sampling = w_samp, .allow_graph = true});
             SEPPIA_TEST_EQ(br.sampled_tokens.size(), std::size_t{2});
@@ -1034,14 +1034,14 @@ void test_deepseek_runtime_paged_batch_park_rollback_and_i9_r02(GpuContext& ctx)
         .wants_logits = true,
     });
 
-    const std::array<models::SlotInput, 2> b_in{{
+    const std::array<nn::SlotInput, 2> b_in{{
         {.slot_id = 0, .token_id = 42, .seq_tokens = static_cast<int>(p0.size()), .draft_tokens = 0, .offset_rows = 0},
         {.slot_id = 1, .token_id = 99, .seq_tokens = static_cast<int>(p1.size()), .draft_tokens = 0, .offset_rows = 1},
     }};
-    std::array<models::SlotSampling, 2> b_samp{};
+    std::array<nn::SlotSampling, 2> b_samp{};
     b_samp[0].params.temperature = 0.0f;
     b_samp[1].params.temperature = 0.0f;
-    const models::BatchResult bres = rt.step_batch(models::BatchRequest{
+    const nn::BatchOut bres = rt.step_batch(nn::BatchRequest{
         .bucket_slots = 4,
         .verify_bucket_rows = 0,
         .active_slots = 2,
@@ -1062,7 +1062,7 @@ void test_deepseek_runtime_paged_batch_park_rollback_and_i9_r02(GpuContext& ctx)
     SEPPIA_TEST_CHECK(max_diff <= 2e-2f);
 
     models::StateBundle bundle{};
-    const models::SlotRef s0_ref{.id = 0, .kind = models::SlotKind::active};
+    const nn::SlotRef s0_ref{.id = 0, .kind = nn::SlotKind::active};
     SEPPIA_TEST_CHECK(rt.describe_state_bundle(pages_s0, s0_ref, bundle));
     SEPPIA_TEST_CHECK(bundle.vram_segments.total_bytes > 0u);
     const std::vector<int32_t>& meta = bundle.slot_metadata;
@@ -1098,7 +1098,7 @@ void test_deepseek_runtime_paged_batch_park_rollback_and_i9_r02(GpuContext& ctx)
     }
 
     rt.reset_slot(0);
-    const models::PrefillResult pre_spec = rt.prefill(models::PrefillRequest{
+    const models::PrefillOut pre_spec = rt.prefill(models::PrefillRequest{
         .tokens = p0,
         .start_pos = 0,
         .slot_id = 0,
@@ -1107,7 +1107,7 @@ void test_deepseek_runtime_paged_batch_park_rollback_and_i9_r02(GpuContext& ctx)
         .wants_logits = true,
     });
     FixedStubDrafter drafter({7, 11}, rt.stream());
-    struct TestSink final : models::SpecRoundSink {
+    struct TestSink final : spec::RoundSink {
         int calls = 0;
         bool keep_going = true;
         bool after_round(int, std::span<const int32_t>) override {
@@ -1118,14 +1118,14 @@ void test_deepseek_runtime_paged_batch_park_rollback_and_i9_r02(GpuContext& ctx)
     TestSink hook{};
     Sampling greedy{};
     greedy.temperature = 0.0f;
-    const models::SpecStats st = rt.run_spec_decode(
+    const spec::Stats st = rt.run_spec_decode(
         pre_spec.last_logits_dev, static_cast<int>(p0.size()), 6, greedy, {}, drafter, {},
         CancelToken{}, p0, &hook);
     SEPPIA_TEST_CHECK(st.rounds >= 2);
     SEPPIA_TEST_EQ(hook.calls, st.rounds - 1);
 
     rt.reset_slot(0);
-    const models::PrefillResult pre_cancel = rt.prefill(models::PrefillRequest{
+    const models::PrefillOut pre_cancel = rt.prefill(models::PrefillRequest{
         .tokens = p0,
         .start_pos = 0,
         .slot_id = 0,
@@ -1135,7 +1135,7 @@ void test_deepseek_runtime_paged_batch_park_rollback_and_i9_r02(GpuContext& ctx)
     });
     TestSink cancel_hook{};
     cancel_hook.keep_going = false;
-    const models::SpecStats st_cancel = rt.run_spec_decode(
+    const spec::Stats st_cancel = rt.run_spec_decode(
         pre_cancel.last_logits_dev, static_cast<int>(p0.size()), 8, greedy, {}, drafter, {},
         CancelToken{}, p0, &cancel_hook);
     SEPPIA_TEST_EQ(cancel_hook.calls, 1);

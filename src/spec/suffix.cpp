@@ -8,7 +8,7 @@
 #include "core/math.h"
 #include "core/perf.h"
 #include "seppia/mem.h"
-#include "models/common/batch.h"
+#include "nn/batch.h"
 
 #include <algorithm>
 #include <array>
@@ -347,7 +347,7 @@ void SuffixIndex::truncate(int prefix_tokens) noexcept {
 
 void SuffixIndex::append(int start_pos, std::span<const int32_t> tokens) {
     if (tokens.empty()) return;
-    SEPPIA_CHECK(start_pos >= 0, "draft::suffix::append: negative start_pos");
+    SEPPIA_CHECK(start_pos >= 0, "spec::suffix::append: negative start_pos");
 
     if (tokens.size() > static_cast<std::size_t>(cap_tokens_)) {
         const std::size_t skip = tokens.size() - static_cast<std::size_t>(cap_tokens_);
@@ -724,7 +724,7 @@ int SuffixSlotPool::init(int requested_slots, const SuffixIndex* corpus_owner,
     if (slots_.empty()) {
         slots_.emplace_back(solo_cap_tokens_, placeholder_id_);
     }
-    const int clamped_req = std::clamp(requested_slots, 1, models::k_max_active_slots);
+    const int clamped_req = std::clamp(requested_slots, 1, nn::k_max_active_slots);
     if (clamped_req <= 1) {
         if (slots_.size() > 1) slots_.erase(slots_.begin() + 1, slots_.end());
         slot_cap_tokens_ = solo_cap_tokens_;
@@ -777,14 +777,14 @@ void SuffixSlotPool::observe_slot(int32_t slot_id, int start_pos, std::span<cons
     slots_[static_cast<std::size_t>(slot_id)].append(start_pos, tokens);
 }
 
-void SuffixSlotPool::propose_slots(std::span<const draft::ProposeSlot> reqs,
+void SuffixSlotPool::propose_slots(std::span<const spec::ProposeSlot> reqs,
                                    std::span<int32_t> out_tokens,
                                    std::span<float> out_confs, std::span<int32_t> out_counts,
                                    int slot_stride_tokens) const noexcept {
     const std::size_t n_reqs = std::min(reqs.size(), out_counts.size());
     for (std::size_t i = 0; i < n_reqs; ++i) {
         out_counts[i] = 0;
-        const draft::ProposeSlot& r = reqs[i];
+        const spec::ProposeSlot& r = reqs[i];
         if (r.slot_id < 0 || r.slot_id >= static_cast<int32_t>(slots_.size()) ||
             r.max_draft_tokens <= 0 || slot_stride_tokens <= 0) {
             continue;

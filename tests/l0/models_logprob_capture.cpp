@@ -1,8 +1,8 @@
 #include "l0_harness.h"
 
 #include "core/perf.h"
-#include "models/common/logprob.h"
-#include "models/common/sampler.h"
+#include "nn/logprob.h"
+#include "nn/sampler.h"
 #include "weights/io/checkpoint.h"
 
 #include <cmath>
@@ -17,7 +17,7 @@ using namespace seppia::test::l0;
 
 void test_capture_drain_k_positive(DeviceArray<float>& dev0, DeviceArray<float>& dev1,
                                    GpuContext& ctx) {
-    models::LogprobCapture cap;
+    nn::LogprobCapture cap;
     SEPPIA_TEST_CHECK(cap.init(4, 2, 2, 0, nullptr));
     SEPPIA_TEST_CHECK(cap.active());
 
@@ -43,7 +43,7 @@ void test_capture_drain_k_positive(DeviceArray<float>& dev0, DeviceArray<float>&
 }
 
 void test_capture_drain_k_zero(DeviceArray<float>& dev, GpuContext& ctx) {
-    models::LogprobCapture cap;
+    nn::LogprobCapture cap;
     SEPPIA_TEST_CHECK(cap.init(4, 0, 2, 0, nullptr));
     SEPPIA_TEST_CHECK(cap.active());
     dev.upload(std::vector<float>{0.5f, 1.5f, 2.5f, -0.5f});
@@ -62,7 +62,7 @@ void test_capture_drain_k_zero(DeviceArray<float>& dev, GpuContext& ctx) {
 }
 
 void test_ring_wraparound(DeviceArray<float>& dev0, DeviceArray<float>& dev1, GpuContext& ctx) {
-    models::LogprobCapture cap;
+    nn::LogprobCapture cap;
     SEPPIA_TEST_CHECK(cap.init(4, 1, 2, 0, nullptr));
     for (int round = 0; round < 3; ++round) {
         for (int slot = 0; slot < 2; ++slot) {
@@ -80,7 +80,7 @@ void test_ring_wraparound(DeviceArray<float>& dev0, DeviceArray<float>& dev1, Gp
 }
 
 void test_overflow_guard(DeviceArray<float>& dev, GpuContext& ctx) {
-    models::LogprobCapture cap;
+    nn::LogprobCapture cap;
     SEPPIA_TEST_CHECK(cap.init(4, 1, 2, 0, nullptr));
     dev.upload(std::vector<float>{1.0f, 2.0f, 3.0f, 4.0f});
     cap.capture(dev.get(), ctx.stream.get());
@@ -95,7 +95,7 @@ void test_overflow_guard(DeviceArray<float>& dev, GpuContext& ctx) {
 }
 
 void test_inactive_is_inert() {
-    models::LogprobCapture cap;
+    nn::LogprobCapture cap;
     SEPPIA_TEST_CHECK(!cap.active());
     SEPPIA_TEST_CHECK(cap.drain(std::span<const int32_t>()).empty());
     cap.capture(nullptr, nullptr);
@@ -112,7 +112,7 @@ void test_r6b_sampler_zero_init_concurrent_bias_and_pinned_logprobs(GpuContext& 
         ctx.sync();
     }
 
-    models::Sampler sampler;
+    nn::SlotSampler sampler;
     sampler.init(k_vocab, k_slots, k_rows, ctx.stream.get());
 
     std::vector<float> logits(static_cast<std::size_t>(k_rows) * k_vocab, 0.0f);
@@ -123,17 +123,17 @@ void test_r6b_sampler_zero_init_concurrent_bias_and_pinned_logprobs(GpuContext& 
 
     auto run_two_slot_step = [&](bool s0_has_mod, bool s1_has_mod) -> std::array<int32_t, 2> {
         d_logits.upload(logits);
-        models::BatchRequest req{};
+        nn::BatchRequest req{};
         req.bucket_slots = 2;
         req.active_slots = 2;
         req.total_rows = 2;
         req.verify_bucket_rows = 2;
-        std::array<models::SlotInput, 2> slots{};
+        std::array<nn::SlotInput, 2> slots{};
         slots[0].slot_id = 0;
         slots[0].offset_rows = 0;
         slots[1].slot_id = 1;
         slots[1].offset_rows = 1;
-        std::array<models::SlotSampling, 2> samps{};
+        std::array<nn::SlotSampling, 2> samps{};
         samps[0].params.temperature = 0.0f;
         samps[0].has_modifiers = s0_has_mod;
         samps[1].params.temperature = 0.0f;
@@ -141,11 +141,11 @@ void test_r6b_sampler_zero_init_concurrent_bias_and_pinned_logprobs(GpuContext& 
         req.slots = slots;
         req.sampling = samps;
 
-        const models::SamplerGraphKey sk = sampler.pick_graph_key(req, false, false);
+        const nn::SamplerGraphKey sk = sampler.pick_graph_key(req, false, false);
         sampler.stage_request(req, ctx.stream.get());
         sampler.emit_apply_and_sample(d_logits.get(), k_vocab, req, ctx.stream.get(),
                                       sk.has_modifiers);
-        const models::BatchResult res = sampler.download_and_commit(req, ctx.stream.get());
+        const nn::BatchOut res = sampler.download_and_commit(req, ctx.stream.get());
         SEPPIA_TEST_EQ(res.sampled_tokens.size(), std::size_t{2});
         return {res.sampled_tokens[0], res.sampled_tokens[1]};
     };
@@ -179,11 +179,11 @@ void test_r6b_sampler_zero_init_concurrent_bias_and_pinned_logprobs(GpuContext& 
     {
         d_logits.upload(logits);
         perf::state().reset();
-        models::SlotSampling ss{};
+        nn::SlotSampling ss{};
         ss.params.temperature = 0.0f;
         ss.want_logprobs = true;
         ss.logprobs_top_k = 4;
-        const models::SlotSampleResult r =
+        const nn::SlotSample r =
             sampler.sample_single_logits(1, d_logits.get(), k_vocab, ss, nullptr, 0,
                                          ctx.stream.get());
         SEPPIA_TEST_EQ(r.token_id, 2);

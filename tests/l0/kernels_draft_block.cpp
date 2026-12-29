@@ -75,7 +75,7 @@ bool test_mix_rmsnorm(const GpuContext& ctx, Rng& rng) {
         auto y = rms_row_f64(m.data(), k_h, w.data());
         ref.insert(ref.end(), y.begin(), y.end());
     }
-    return OracleCheck{"draft::mix_rmsnorm", 1.0 / 64.0, 2e-3, 0.02}(bf16_download(d_out), ref, &ref);
+    return OracleCheck{"spec::mix_rmsnorm", 1.0 / 64.0, 2e-3, 0.02}(bf16_download(d_out), ref, &ref);
 }
 
 bool test_qkv_rope(const GpuContext& ctx, Rng& rng) {

@@ -45,28 +45,28 @@ void stage_batch_host_embed(const Weights& w, const ModelConfig& model, State& s
 }
 
 void stage_batch_tokens_and_trees(const spec::BatchStepPlan& plan, State& st,
-                                  models::Sampler& sampler, StepInDev& in, int next_gdn_bank,
+                                  nn::SlotSampler& sampler, StepInDev& in, int next_gdn_bank,
                                   Stream stream) {
-    const BatchRequest& req = plan.effective_req;
+    const nn::BatchRequest& req = plan.effective_req;
     in = {};
     in.cur_gdn_bank = next_gdn_bank;
     in.active_rows = req.total_rows > 0 ? req.total_rows : plan.exec_rows;
     in.active_slots = req.active_slots;
     if (plan.use_device_trees) {
         in.dev_draft_slot_trees = req.dev_drafts.slot_trees_dev;
-        std::copy_n(req.dev_drafts.slot_src_idx.data(), k_max_active_slots, in.draft_src_idx);
+        std::copy_n(req.dev_drafts.slot_src_idx.data(), nn::k_max_active_slots, in.draft_src_idx);
     } else if (plan.use_device_drafts) {
         in.dev_draft_tokens = req.dev_drafts.tokens_dev;
         in.dev_draft_stride = req.dev_drafts.stride_tokens;
-        std::copy_n(req.dev_drafts.slot_src_idx.data(), k_max_active_slots, in.draft_src_idx);
+        std::copy_n(req.dev_drafts.slot_src_idx.data(), nn::k_max_active_slots, in.draft_src_idx);
     } else {
         std::ranges::fill(in.draft_src_idx, -1);
     }
     st.pending_gdn.fill_folded_batch_inputs(in.prev_slot_offsets, in.prev_slot_accepted,
                                             in.prev_slot_commits, k_qwen4_max_tree_nodes);
     for (int b = 0; b < req.active_slots; ++b) {
-        const SlotInput& sl = req.slots[static_cast<std::size_t>(b)];
-        if (sl.slot_id >= 0 && sl.slot_id < k_max_active_slots) {
+        const nn::SlotInput& sl = req.slots[static_cast<std::size_t>(b)];
+        if (sl.slot_id >= 0 && sl.slot_id < nn::k_max_active_slots) {
             in.slot_rope_deltas[sl.slot_id] =
                 st.rope_pos_delta[static_cast<std::size_t>(sl.slot_id)];
         }
@@ -135,7 +135,7 @@ void Model::warm_batch_graphs(std::span<const int> slot_buckets,
                 const auto warm_short_prefill = [&](int rows) {
                     const int pages = math::ceil_div(rows + 1, spec.page_tokens);
                     if (pages > spec.mapped_kv_pages) return;
-                    prepare_solo(*this, rows + 1, [&](std::span<const int32_t> tokens) {
+                    const auto run_prefill = [&](std::span<const int32_t> tokens) {
                         std::vector<int32_t> ids(static_cast<std::size_t>(pages));
                         std::iota(ids.begin(), ids.end(), 0);
                         for (int start : {0, 1}) {
@@ -151,7 +151,8 @@ void Model::warm_batch_graphs(std::span<const int> slot_buckets,
                             sync_pending_draft_prompt();
                         }
                         if (drafter_) drafter_->reset_slot(0, stream);
-                    });
+                    };
+                    prepare_solo(*this, rows + 1, run_prefill);
                 };
                 for (int rows : k_step_row_buckets) {
                     if (rows > k_short_prefill_tokens || rows > state_->batch_logits_rows ||
@@ -175,19 +176,19 @@ void Model::warm_batch_graphs(std::span<const int> slot_buckets,
                     ? std::min({state_->batch_logits_rows, state_->kv.max_ctx, ple_stage_cap, 1})
                     : std::min({state_->gdn_stash_max_rows, state_->kv.max_ctx, ple_stage_cap,
                                 k_max_step_rows});
-            const auto solo = [&](int rows, models::StepKind mode, models::StepHeadKind head,
+            const auto solo = [&](int rows, nn::StepKind mode, nn::StepHeadKind head,
                                   bool sparse_qsa, int ple_slot = 0) {
                 if (rows > solo_cap) return;
                 const bool overlap_ctx =
-                    mode != models::StepKind::linear_decode && can_overlap_draft_ctx_proj(rows);
-                const models::StepKey key =
+                    mode != nn::StepKind::linear_decode && can_overlap_draft_ctx_proj(rows);
+                const nn::StepKey key =
                     make_step_key(rows, static_cast<uint8_t>(head), mode,
                                   current_step_flags(true, sparse_qsa, overlap_ctx), 1,
                                   static_cast<uint8_t>(ple_slot));
                 const bool stash =
                     step_key_uses_solo_stash(key, state_->kv.format, state_->kv.num_layers);
                 if (stash && !state_->has_solo_stash(rows)) return;
-                prepare_solo(*this, rows, [&](std::span<const int32_t> tokens) {
+                const auto run_solo = [&](std::span<const int32_t> tokens) {
                     wait_step_in_consumed();
                     auto& in = *state_->step_io.in_host();
                     in = {};
@@ -195,11 +196,11 @@ void Model::warm_batch_graphs(std::span<const int> slot_buckets,
                     in.active_slots = 1;
                     in.cur_gdn_bank = state_->pending_gdn.next_bank();
                     in.solo_args.top_k =
-                        head == models::StepHeadKind::pruned_argmax ? 1 : k_graph_top_k;
+                        head == nn::StepHeadKind::pruned_argmax ? 1 : k_graph_top_k;
                     in.solo_args.top_p = 1.0f;
                     std::ranges::fill(in.draft_src_idx, -1);
                     fill_ple_prev_slot0(*state_, *weights_, in.ple_prev);
-                    if (mode != models::StepKind::linear_decode && rows <= k_qwen4_max_tree_nodes) {
+                    if (mode != nn::StepKind::linear_decode && rows <= k_qwen4_max_tree_nodes) {
                         in.tree_spec = seppia::kernels::make_linear_tree_spec(rows);
                         CUDA_CHECK(cudaMemcpyAsync(state_->dev_tree_spec, &in.tree_spec,
                                                    sizeof(in.tree_spec), cudaMemcpyHostToDevice,
@@ -220,21 +221,22 @@ void Model::warm_batch_graphs(std::span<const int> slot_buckets,
                         state_->ple_ready_event[static_cast<std::size_t>(ple_slot)].wait(stream);
                     }
                     (void)run_step_graph(key, allow_staged_ple_graph());
-                });
+                };
+                prepare_solo(*this, rows, run_solo);
             };
             if (warm_sparse_qsa) {
                 if (fast) {
-                    for (models::StepHeadKind head :
-                         {models::StepHeadKind::pruned_argmax, models::StepHeadKind::pruned_topk}) {
-                        solo(1, models::StepKind::linear_decode, head, true);
+                    for (nn::StepHeadKind head :
+                         {nn::StepHeadKind::pruned_argmax, nn::StepHeadKind::pruned_topk}) {
+                        solo(1, nn::StepKind::linear_decode, head, true);
                     }
                 }
-                solo(1, models::StepKind::linear_decode, models::StepHeadKind::dense_logits, true);
+                solo(1, nn::StepKind::linear_decode, nn::StepHeadKind::dense_logits, true);
             }
             if (!drafter_ || verify_row_buckets.empty()) return;
             const bool warm_ple_slot1 =
                 state_->has_ple && !weights_->ple_uva.active() && allow_staged_ple_graph();
-            const auto warm_solo = [&](int rows, models::StepKind mode, models::StepHeadKind head,
+            const auto warm_solo = [&](int rows, nn::StepKind mode, nn::StepHeadKind head,
                                        bool with_ple_slot1 = false) {
                 solo(rows, mode, head, wants_sparse_qsa(rows), 0);
                 if (with_ple_slot1) solo(rows, mode, head, wants_sparse_qsa(rows), 1);
@@ -245,44 +247,44 @@ void Model::warm_batch_graphs(std::span<const int> slot_buckets,
             };
             const int linear_limit = std::min(drafter_->max_tokens() + 1, k_max_decode_m);
             if (fast) {
-                for (models::StepHeadKind head :
-                     {models::StepHeadKind::pruned_argmax, models::StepHeadKind::pruned_topk}) {
+                for (nn::StepHeadKind head :
+                     {nn::StepHeadKind::pruned_argmax, nn::StepHeadKind::pruned_topk}) {
                     if (drafter_->supports_tree_mode()) {
                         for (int rows : {k_evict_tree_m, k_max_decode_m}) {
-                            warm_solo(rows, models::StepKind::solo_drafter_mega, head,
+                            warm_solo(rows, nn::StepKind::solo_drafter_mega, head,
                                       warm_ple_slot1);
-                            warm_solo(rows, models::StepKind::solo_verify_only, head,
+                            warm_solo(rows, nn::StepKind::solo_verify_only, head,
                                       warm_ple_slot1);
                         }
                     } else {
                         for (int rows = 2; rows <= linear_limit; ++rows) {
-                            warm_solo(rows, models::StepKind::solo_verify_only, head);
+                            warm_solo(rows, nn::StepKind::solo_verify_only, head);
                         }
                     }
                     for (int rows : k_step_row_buckets) {
                         if (rows > k_max_decode_m) {
-                            warm_solo(rows, models::StepKind::solo_verify_only, head);
+                            warm_solo(rows, nn::StepKind::solo_verify_only, head);
                         }
                     }
                 }
             }
             if (drafter_->supports_tree_mode()) {
                 for (int rows : {k_evict_tree_m, k_max_decode_m}) {
-                    warm_solo(rows, models::StepKind::solo_verify_only,
-                              models::StepHeadKind::dense_logits, warm_ple_slot1);
+                    warm_solo(rows, nn::StepKind::solo_verify_only,
+                              nn::StepHeadKind::dense_logits, warm_ple_slot1);
                 }
             } else {
                 for (int rows = 2; rows <= linear_limit; ++rows) {
-                    warm_solo(rows, models::StepKind::solo_verify_only,
-                              models::StepHeadKind::dense_logits);
+                    warm_solo(rows, nn::StepKind::solo_verify_only,
+                              nn::StepHeadKind::dense_logits);
                 }
             }
         });
 }
 
-BatchResult Model::step_solo_linear_t1(const BatchRequest& req, bool use_uva_ple) {
+nn::BatchOut Model::step_solo_linear_t1(const nn::BatchRequest& req, bool use_uva_ple) {
     Stream stream = stream_.get();
-    const SlotInput& slot0 = req.slots[0];
+    const nn::SlotInput& slot0 = req.slots[0];
     if (state_->pending_gdn.has_pending()) flush_pending_gdn_if_needed(stream);
     wait_step_in_consumed();
     if (slot0.new_page_id >= 0 && slot0.new_logical_page >= 0 &&
@@ -325,12 +327,12 @@ BatchResult Model::step_solo_linear_t1(const BatchRequest& req, bool use_uva_ple
 
     const bool supports_s8tc_q6k =
         seppia::kernels::dense::supports_s8tc_q6k_topk(weights_->lm_head, 1, 1);
-    const SamplerGraphKey sk = sampler_.pick_graph_key(
+    const nn::SamplerGraphKey sk = sampler_.pick_graph_key(
         solo_plan.effective_req, state_->pruned_head.ready, supports_s8tc_q6k);
-    const uint8_t head_kind = static_cast<uint8_t>(models::head_kind_from_sampler(sk));
+    const uint8_t head_kind = static_cast<uint8_t>(nn::head_kind_from_sampler(sk));
     set_l2_window_suspended(false);
-    const models::StepKey key =
-        make_step_key(1, head_kind, models::StepKind::linear_decode,
+    const nn::StepKey key =
+        make_step_key(1, head_kind, nn::StepKind::linear_decode,
                       current_step_flags(slot0_block_table() != nullptr,
                                          wants_sparse_qsa(slot0.seq_tokens + 1), false),
                       1);
@@ -346,17 +348,17 @@ BatchResult Model::step_solo_linear_t1(const BatchRequest& req, bool use_uva_ple
                      "qwen4::step_batch: graphed staged PLE requires ple_active_slot == 0");
     }
     const bool is_argmax =
-        head_kind == static_cast<uint8_t>(models::StepHeadKind::pruned_argmax);
+        head_kind == static_cast<uint8_t>(nn::StepHeadKind::pruned_argmax);
     if (!is_argmax) sampler_.stage_request(solo_plan.effective_req, stream);
 
-    const models::GraphCaptureResult replay =
+    const cuda::GraphOutcome replay =
         run_step_graph(key, allow_graph, &solo_plan.effective_req);
     if (state_->has_ple && !use_uva_ple) {
         state_->ple_consumed_event[0].record(stream);
         state_->ple_ring.set_dev_in_use(0, true);
     }
 
-    BatchResult result{};
+    nn::BatchOut result{};
     if (is_argmax) {
         cuda::sync_download(stream);
         state_->step_io.in_flight = false;
@@ -366,14 +368,14 @@ BatchResult Model::step_solo_linear_t1(const BatchRequest& req, bool use_uva_ple
         const bool valid = (tok >= 0 && tok < model_.vocab_size);
         state_->solo_linear_token = valid ? tok : 0;
         state_->solo_linear_accepted = valid ? 1 : 0;
-        state_->solo_linear_error = valid ? SlotError::none : SlotError::invalid_logits;
+        state_->solo_linear_error = valid ? nn::SlotError::none : nn::SlotError::invalid_logits;
         result.sampled_tokens = std::span<const int32_t>(&state_->solo_linear_token, 1);
         result.slot_accepted_tokens =
             std::span<const int32_t>(&state_->solo_linear_accepted, 1);
-        result.slot_errors = std::span<const SlotError>(&state_->solo_linear_error, 1);
+        result.slot_errors = std::span<const nn::SlotError>(&state_->solo_linear_error, 1);
     } else {
         const nn::HeadSamplePath fin_path =
-            (head_kind == static_cast<uint8_t>(models::StepHeadKind::pruned_topk))
+            (head_kind == static_cast<uint8_t>(nn::StepHeadKind::pruned_topk))
                 ? nn::HeadSamplePath::pruned_topk
                 : nn::HeadSamplePath::dense_logits;
         result = spec::finalize_batch_step(solo_plan, sampler_, fin_path, nullptr,
@@ -386,7 +388,7 @@ BatchResult Model::step_solo_linear_t1(const BatchRequest& req, bool use_uva_ple
         weights_->spill_moe->settle_accepted(1);
         state_->pending_spill_settle_rows = 0;
     }
-    result.was_graph_capture = (replay.status == models::GraphReplay::captured);
+    result.was_graph_capture = (replay.status == cuda::GraphReplay::captured);
     if (req.record_taps) {
         if (wants_raw_hc_ && state_->dev_hc_mid != nullptr) {
             result.verified_taps_bf16_dev = reinterpret_cast<const uint16_t*>(state_->dev_hc_mid);
@@ -405,11 +407,11 @@ BatchResult Model::step_solo_linear_t1(const BatchRequest& req, bool use_uva_ple
 }
 
 void Model::stage_batch_ple(const spec::BatchStepPlan& plan,
-                            std::span<const SlotInput> active_slot_span, bool use_uva_ple,
+                            std::span<const nn::SlotInput> active_slot_span, bool use_uva_ple,
                             Stream stream) {
     if (use_uva_ple) {
         const int prev_cnt = ple_prev_count(*weights_);
-        for (const SlotInput& sl : active_slot_span) {
+        for (const nn::SlotInput& sl : active_slot_span) {
             if (sl.slot_id < 0) continue;
             int32_t* dst = state_->host_slot_ple_prev_pinned +
                            static_cast<std::size_t>(sl.slot_id) * k_max_ple_ngram;
@@ -435,7 +437,7 @@ void Model::stage_batch_ple(const spec::BatchStepPlan& plan,
     }
     std::span<int32_t> row_ids(state_->batch_ple_row_ids.data(), row_id_count);
     std::fill(row_ids.begin(), row_ids.end(), 0);
-    for (const SlotInput& sl : active_slot_span) {
+    for (const nn::SlotInput& sl : active_slot_span) {
         if (sl.slot_id < 0) continue;
         const int slot_rows = 1 + sl.draft_tokens;
         const auto& prev = state_->host_slot_ple_prev[static_cast<std::size_t>(sl.slot_id)];
@@ -451,9 +453,9 @@ void Model::stage_batch_ple(const spec::BatchStepPlan& plan,
     stage_ple_rows_deduped(0, row_ids, plan.exec_rows, stream);
 }
 
-void Model::advance_batch_slots(const BatchRequest& req, const BatchResult& result) {
+void Model::advance_batch_slots(const nn::BatchRequest& req, const nn::BatchOut& result) {
     for (int slot_idx = 0; slot_idx < req.active_slots; ++slot_idx) {
-        const SlotInput& sl = req.slots[static_cast<std::size_t>(slot_idx)];
+        const nn::SlotInput& sl = req.slots[static_cast<std::size_t>(slot_idx)];
         const int acc = slot_idx < static_cast<int>(result.slot_accepted_tokens.size())
                             ? result.slot_accepted_tokens[static_cast<std::size_t>(slot_idx)]
                             : 0;
@@ -475,7 +477,7 @@ void Model::advance_batch_slots(const BatchRequest& req, const BatchResult& resu
     }
 }
 
-BatchResult Model::step_batch(const BatchRequest& req) {
+nn::BatchOut Model::step_batch(const nn::BatchRequest& req) {
     SEPPIA_CHECK(state_->batch_pool_initialized, "qwen4::step_batch: init_batch_pool not called");
     sync_pending_draft_prompt();
 
@@ -522,20 +524,20 @@ BatchResult Model::step_batch(const BatchRequest& req) {
     stage_batch_host_embed(*weights_, model_, *state_, plan.exec_rows, stream);
     stage_batch_ple(plan, active_slot_span, use_uva_ple, stream);
 
-    const SamplerGraphKey sk = sampler_.pick_graph_key(
+    const nn::SamplerGraphKey sk = sampler_.pick_graph_key(
         plan.effective_req, state_->pruned_head.ready,
         seppia::kernels::dense::supports_s8tc_q6k_topk(weights_->lm_head, plan.exec_rows, 1));
-    const uint8_t head_kind = static_cast<uint8_t>(models::head_kind_from_sampler(sk));
+    const uint8_t head_kind = static_cast<uint8_t>(nn::head_kind_from_sampler(sk));
     int max_kv_tokens = 0;
-    for (const SlotInput& sl : active_slot_span) {
+    for (const nn::SlotInput& sl : active_slot_span) {
         if (sl.slot_id >= 0) max_kv_tokens = std::max(max_kv_tokens, sl.seq_tokens + 1 + sl.draft_tokens);
     }
     const bool overlap_ctx_proj = req.record_taps && can_overlap_draft_ctx_proj(plan.exec_rows);
     const uint8_t step_flags =
         static_cast<uint8_t>(current_step_flags(true, wants_sparse_qsa(max_kv_tokens), overlap_ctx_proj) |
                              (plan.use_batch_tree ? k_step_flag_batch_tree : 0));
-    const models::StepKey key = make_step_key(static_cast<uint8_t>(plan.exec_rows), head_kind,
-                                              models::StepKind::batch_verify, step_flags, plan.capture_slots);
+    const nn::StepKey key = make_step_key(static_cast<uint8_t>(plan.exec_rows), head_kind,
+                                              nn::StepKind::batch_verify, step_flags, plan.capture_slots);
     const bool allow_graph = plan.effective_req.allow_graph && allow_staged_ple_graph();
     if (graphs_enabled_ && !allow_graph) {
         perf::state().note("batch_graph_bypass",
@@ -547,7 +549,7 @@ BatchResult Model::step_batch(const BatchRequest& req) {
                      "qwen4::step_batch: graphed staged PLE requires ple_active_slot == 0");
     }
 
-    const models::GraphCaptureResult replay = run_step_graph(key, allow_graph, &plan.effective_req);
+    const cuda::GraphOutcome replay = run_step_graph(key, allow_graph, &plan.effective_req);
     if (state_->has_ple && !use_uva_ple) {
         state_->ple_consumed_event[0].record(stream);
         state_->ple_ring.set_dev_in_use(0, true);
@@ -557,17 +559,17 @@ BatchResult Model::step_batch(const BatchRequest& req) {
     }
 
     const float* const logits_for_logprobs =
-        (head_kind == static_cast<uint8_t>(models::StepHeadKind::dense_logits))
+        (head_kind == static_cast<uint8_t>(nn::StepHeadKind::dense_logits))
             ? state_->dev_batch_logits
             : nullptr;
-    BatchResult result = sampler_.download_and_commit(plan.effective_req, stream,
+    nn::BatchOut result = sampler_.download_and_commit(plan.effective_req, stream,
                                                       logits_for_logprobs, model_.vocab_size);
     state_->step_io.in_flight = false;
     if (weights_->spill_moe != nullptr && state_->pending_spill_settle_rows > 0) {
         weights_->spill_moe->settle_accepted(state_->pending_spill_settle_rows);
         state_->pending_spill_settle_rows = 0;
     }
-    result.was_graph_capture = (replay.status == models::GraphReplay::captured);
+    result.was_graph_capture = (replay.status == cuda::GraphReplay::captured);
     if (req.record_taps) {
         if (wants_raw_hc_ && plan.exec_rows <= k_max_step_rows && state_->dev_hc_mid != nullptr) {
             result.verified_taps_bf16_dev = reinterpret_cast<const uint16_t*>(state_->dev_hc_mid);
@@ -578,7 +580,7 @@ BatchResult Model::step_batch(const BatchRequest& req) {
         }
     }
 
-    for (const SlotInput& sl : active_slot_span) {
+    for (const nn::SlotInput& sl : active_slot_span) {
         record_host_slot_page(*state_, sl.slot_id, sl.new_logical_page, sl.new_page_id);
     }
     if (state_->num_gdn > 0) {

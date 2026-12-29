@@ -1,7 +1,7 @@
 #pragma once
 
 #include "spec/suffix.h"
-#include "seppia/draft.h"
+#include "seppia/spec.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -28,18 +28,18 @@ struct HybridConfig {
     int tree_vocab_size = 0;
     double default_suf_ms = 1.0;
     double default_neural_ms = 1.35;
-    draft::Kind kind = draft::Kind::hybrid;
+    spec::Kind kind = spec::Kind::hybrid;
 };
 static_assert(std::is_trivially_copyable_v<HybridConfig>);
 
-class SuffixHybridDrafter final : public draft::Drafter {
+class SuffixHybridDrafter final : public spec::Drafter {
   public:
-    SuffixHybridDrafter(std::unique_ptr<draft::Drafter> inner, std::string_view display_name,
+    SuffixHybridDrafter(std::unique_ptr<spec::Drafter> inner, std::string_view display_name,
                         std::string_view fp_tag, const HybridConfig& cfg,
-                        const draft::Settings& settings, int max_ctx_tokens,
+                        const spec::Settings& settings, int max_ctx_tokens,
                         int32_t placeholder_id);
 
-    draft::Kind kind() const noexcept override { return cfg_.kind; }
+    spec::Kind kind() const noexcept override { return cfg_.kind; }
     std::string_view display_name() const noexcept override { return display_name_; }
     bool has_taps() const noexcept override { return inner_->has_taps(); }
     std::span<const int> requested_tap_layers() const noexcept override {
@@ -56,14 +56,14 @@ class SuffixHybridDrafter final : public draft::Drafter {
                                    std::span<const int16_t> row_indices = {}) noexcept override {
         inner_->note_context_preprojected(taps_dev, rows, row_indices);
     }
-    bool emit_graph_draft_step(const draft::GraphStepIo& io, Stream stream) override {
+    bool emit_graph_draft_step(const spec::GraphStepIo& io, Stream stream) override {
         return inner_->emit_graph_draft_step(io, stream);
     }
     int max_tokens() const noexcept override { return inner_->max_tokens(); }
     int max_verify_nodes() const noexcept override { return inner_->max_verify_nodes(); }
     std::size_t workspace_bytes() const noexcept override { return inner_->workspace_bytes(); }
     uint64_t fingerprint_hash() const noexcept override { return fingerprint_hash_; }
-    draft::Proposal proposal_buffers() const noexcept override {
+    spec::Proposal proposal_buffers() const noexcept override {
         return inner_->proposal_buffers();
     }
 
@@ -71,7 +71,7 @@ class SuffixHybridDrafter final : public draft::Drafter {
         inner_->set_sampling(top_k, top_p);
     }
     bool supports_tree_mode() const noexcept override { return inner_->supports_tree_mode(); }
-    void set_tree_config(const draft::TreeConfig& cfg) noexcept override;
+    void set_tree_config(const spec::TreeConfig& cfg) noexcept override;
     void set_max_verify_nodes(int max_nodes) noexcept override {
         inner_->set_max_verify_nodes(max_nodes);
     }
@@ -88,13 +88,13 @@ class SuffixHybridDrafter final : public draft::Drafter {
     bool native_tree_enabled_at(int pos) const noexcept override {
         return last_grafted_ || inner_->native_tree_enabled_at(pos);
     }
-    bool has_round_binding(const draft::RoundBinding& in) const noexcept override {
+    bool has_round_binding(const spec::RoundBinding& in) const noexcept override {
         return inner_->has_round_binding(in);
     }
-    void bind_round(const draft::RoundBinding& in, Stream stream) override {
+    void bind_round(const spec::RoundBinding& in, Stream stream) override {
         inner_->bind_round(in, stream);
     }
-    draft::Proposal advance_device(int round_start_pos, Stream stream) override {
+    spec::Proposal advance_device(int round_start_pos, Stream stream) override {
         return inner_->advance_device(round_start_pos, stream);
     }
     void finish_overlapped(std::span<const int32_t> tokens, int committed_rows,
@@ -114,9 +114,9 @@ class SuffixHybridDrafter final : public draft::Drafter {
 
     void note_prompt(std::span<const int32_t> tokens, const uint16_t* taps_bf16_dev,
                      int start_token_pos, Stream stream) override;
-    draft::Proposal propose(int32_t anchor_token, int token_pos, float temperature, uint64_t seed,
+    spec::Proposal propose(int32_t anchor_token, int token_pos, float temperature, uint64_t seed,
                             Stream stream) override;
-    draft::Proposal advance(std::span<const int32_t> verified_tokens,
+    spec::Proposal advance(std::span<const int32_t> verified_tokens,
                             const int32_t* verified_tokens_dev,
                             const uint16_t* verified_taps_bf16_dev, int first_verified_pos,
                             float temperature, uint64_t seed, Stream stream) override;
@@ -140,7 +140,7 @@ class SuffixHybridDrafter final : public draft::Drafter {
     }
     bool adopt_checkpoint(std::span<const int32_t> ctx_tokens, Stream stream) override;
 
-    draft::SlotCaps slot_caps() const noexcept override;
+    spec::SlotCaps slot_caps() const noexcept override;
     void init_slots(int neural_slots, int suffix_slots, Stream stream) override;
     void warm_slots(std::span<const int> slot_counts, int verify_row_cap, Stream stream,
                     std::size_t vram_floor_bytes = 0) override {
@@ -154,24 +154,24 @@ class SuffixHybridDrafter final : public draft::Drafter {
     }
     void observe_slot(int32_t slot_id, int start_token_pos, std::span<const int32_t> tokens,
                       const uint16_t* taps_bf16_dev, Stream stream) override;
-    void observe_slots(std::span<const draft::ObserveSlot> slots,
+    void observe_slots(std::span<const spec::ObserveSlot> slots,
                        std::span<const int32_t> accepted_token_ids,
                        const uint16_t* taps_bf16_dev, int tap_row_stride_elems,
                        Stream stream) override;
-    draft::BatchProposeHandle propose_slots_begin(draft::Source source,
-                                                  std::span<const draft::ProposeSlot> slots,
+    spec::BatchProposeHandle propose_slots_begin(spec::Source source,
+                                                  std::span<const spec::ProposeSlot> slots,
                                                   int verify_row_cap, Stream stream) override;
-    void propose_slots_end(const draft::BatchProposeHandle& handle, std::span<int32_t> out_tokens,
+    void propose_slots_end(const spec::BatchProposeHandle& handle, std::span<int32_t> out_tokens,
                            std::span<float> out_confs, std::span<int32_t> out_counts,
                            int slot_stride_tokens, Stream stream) override {
         inner_->propose_slots_end(handle, out_tokens, out_confs, out_counts, slot_stride_tokens,
                                   stream);
     }
-    void consume_pending_device_draft(const draft::BatchProposeHandle& handle,
+    void consume_pending_device_draft(const spec::BatchProposeHandle& handle,
                                       Stream stream) override {
         inner_->consume_pending_device_draft(handle, stream);
     }
-    void propose_slots(draft::Source source, std::span<const draft::ProposeSlot> slots,
+    void propose_slots(spec::Source source, std::span<const spec::ProposeSlot> slots,
                        std::span<int32_t> out_tokens, std::span<float> out_confs,
                        std::span<int32_t> out_counts, int slot_stride_tokens,
                        Stream stream) override;
@@ -182,8 +182,8 @@ class SuffixHybridDrafter final : public draft::Drafter {
     }
 
     const HybridConfig& config() const noexcept { return cfg_; }
-    draft::Drafter& inner() noexcept { return *inner_; }
-    const draft::Drafter& inner() const noexcept { return *inner_; }
+    spec::Drafter& inner() noexcept { return *inner_; }
+    const spec::Drafter& inner() const noexcept { return *inner_; }
 
     static constexpr double geom_emit(double p, int k) noexcept {
         if (k <= 0) return 1.0;
@@ -215,7 +215,7 @@ class SuffixHybridDrafter final : public draft::Drafter {
     std::optional<SuffixMatch> strong_suffix_match(float temperature) const noexcept;
     void maybe_graft(Stream stream);
 
-    std::unique_ptr<draft::Drafter> inner_;
+    std::unique_ptr<spec::Drafter> inner_;
     std::string_view display_name_{};
     HybridConfig cfg_{};
     SuffixSlotPool suffix_pool_;

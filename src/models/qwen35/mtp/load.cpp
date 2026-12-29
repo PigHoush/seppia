@@ -23,7 +23,7 @@ namespace {
 constexpr std::size_t k_align_bytes = weights::k_align_bytes;
 constexpr int k_mtp_suffix_t1_min_len = 8;
 
-int resolve_mtp_steps(const draft::Settings& settings) noexcept {
+int resolve_mtp_steps(const spec::Settings& settings) noexcept {
     const int base = (settings.max_tokens_explicit || settings.max_tokens > 0)
                          ? settings.max_tokens
                          : k_default_mtp_steps;
@@ -32,7 +32,7 @@ int resolve_mtp_steps(const draft::Settings& settings) noexcept {
 
 }  // namespace
 
-MtpBackend::MtpBackend(Model& rt, const draft::Settings& settings)
+MtpBackend::MtpBackend(Model& rt, const spec::Settings& settings)
     : rt_(rt),
       kv_fmt_(rt.runtime_config().facts.has_fp8 ? kv::Format::fp8 : kv::Format::bf16),
       max_steps_(resolve_mtp_steps(settings)),
@@ -255,13 +255,13 @@ void MtpBackend::on_reset(Stream) noexcept {
     obs_gt_t2_ = 0;
 }
 
-std::unique_ptr<draft::Drafter> make_mtp_drafter(Model& rt, draft::Kind kind,
-                                                 const draft::Settings& settings,
+std::unique_ptr<spec::Drafter> make_mtp_drafter(Model& rt, spec::Kind kind,
+                                                 const spec::Settings& settings,
                                                  int max_ctx_tokens) {
     const int eff_ctx = std::max({16, max_ctx_tokens, rt.max_ctx_tokens()});
     auto backend = std::make_unique<MtpBackend>(rt, settings);
     auto mtp = std::make_unique<spec::MtpDrafter>(std::move(backend), eff_ctx, rt.stream());
-    if (kind == draft::Kind::hybrid) {
+    if (kind == spec::Kind::hybrid) {
         const int steps = resolve_mtp_steps(settings);
         const int32_t placeholder_id = rt.config().ple_image_token_id > 0
                                            ? rt.config().ple_image_token_id

@@ -192,7 +192,7 @@ verify_accept_tree_topk_dev_kernel(const int32_t* __restrict__ topk_ids,
                                    const float* __restrict__ topk_vals, int row_stride,
                                    const kernels::TreeSpec* __restrict__ tree_spec,
                                    const SoloStepArgs* __restrict__ args,
-                                   kernels::head::AcceptResult* __restrict__ accept_out,
+                                   kernels::head::Acceptance* __restrict__ accept_out,
                                    kernels::TreeCommit* __restrict__ commit_out,
                                    int32_t* __restrict__ emitted_out) {
     __shared__ float probs[kernels::head::k_max_pruned_topk];
@@ -475,7 +475,7 @@ void apply_solo_step_args(const SoloStepArgs* args_dev, int64_t* dev_pos, int32_
 void verify_accept_tree_topk_dev(const int32_t* topk_ids, const float* topk_vals, int top_k,
                                  const kernels::TreeSpec* tree_spec_dev,
                                  const SoloStepArgs* args_dev,
-                                 kernels::head::AcceptResult* accept_out,
+                                 kernels::head::Acceptance* accept_out,
                                  kernels::TreeCommit* commit_out, int32_t* emitted_out,
                                  cudaStream_t stream) {
     SEPPIA_CHECK(topk_ids != nullptr && topk_vals != nullptr && tree_spec_dev != nullptr &&

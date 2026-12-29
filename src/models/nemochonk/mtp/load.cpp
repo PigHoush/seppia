@@ -223,7 +223,7 @@ void parse_mtp_json_override(const std::filesystem::path& path, MtpConfig& cfg) 
 
 }  // namespace
 
-std::unique_ptr<MtpWeights> load_mtp_weights(const Model& rt, const draft::Settings& settings,
+std::unique_ptr<MtpWeights> load_mtp_weights(const Model& rt, const spec::Settings& settings,
                                              Stream stream) {
     const ArchConfig& arch = rt.arch();
     const ModelConfig& m = rt.config();

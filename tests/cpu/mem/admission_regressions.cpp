@@ -1,4 +1,4 @@
-#include "cli/plan_run.h"
+#include "cli/plan_format.h"
 #include "weights/io/safetensors.h"
 #include "models/common/registry.h"
 #include "plan_fixtures.h"
@@ -73,8 +73,8 @@ std::size_t write_checkpoints(const std::filesystem::path& target,
     return payload;
 }
 
-cli::PlanHardware hardware(const Options&) {
-    cli::PlanHardware hw;
+engine::PlanHardware hardware() {
+    engine::PlanHardware hw;
     hw.devices.push_back(test_fixtures::make_gpu_by_vram(24));
     hw.host = test_fixtures::make_host();
     return hw;
@@ -83,7 +83,7 @@ cli::PlanHardware hardware(const Options&) {
 nlohmann::json plan(const Options& options) {
     std::ostringstream out;
     std::ostringstream err;
-    const int rc = cli::run_plan_options(options, true, hardware, out, err);
+    const int rc = cli::run_plan_options(options, true, hardware(), out, err);
     if (rc != 0) std::fprintf(stderr, "%s%s", err.str().c_str(), out.str().c_str());
     SEPPIA_TEST_EQ(rc, 0);
     const auto result = nlohmann::json::parse(out.str());
@@ -95,13 +95,13 @@ std::size_t static_bytes(const Options& options) {
     return plan(options).at("cards").at(0).at("static_weights_bytes").get<std::size_t>();
 }
 
-void check_auto_boundary(const cli::PlanHardware& hw) {
+void check_auto_boundary(const engine::PlanHardware& hw) {
     mem::ModelFootprint fp{};
     fp.static_dense_bytes = 4 * k_gib;
     fp.decode_scratch_bytes = 151;
     fp.prefill = mem::WorkingSet{73};
     mem::PlanRequest req{};
-    req.ctx = {gpu::CtxMode::auto_fit, 65536};
+    req.ctx = {mem::CtxMode::auto_fit, 65536};
     req.kv_grow = false;
     req.kv_pool_floor_tokens = 16;
     req.vram_reserve_bytes = 0;
@@ -125,14 +125,14 @@ void check_auto_boundary(const cli::PlanHardware& hw) {
     }
 }
 
-void check_suffix(const cli::PlanHardware& hw) {
+void check_suffix(const engine::PlanHardware& hw) {
     mem::ModelFootprint fp{};
     fp.static_dense_bytes = 4 * k_gib;
     fp.kv_by_format[static_cast<std::size_t>(kv::Format::fp8)] = {16, 65536, 0};
     fp.moe_layers.push_back({.layer = 0, .experts = 64, .top_k = 1,
                              .expert_slab_bytes = 128 * k_mib});
     mem::PlanRequest req{};
-    req.ctx = {gpu::CtxMode::auto_fit, 4096};
+    req.ctx = {mem::CtxMode::auto_fit, 4096};
     req.kv_pool_floor_tokens = 16;
     req.vram_reserve_bytes = 0;
     req.vram_budget_bytes = 9 * k_gib;
@@ -160,25 +160,25 @@ void admission_regressions() {
     options.max_batch_slots = 1;
     options.overrides.dense = QuantFormat::bf16;
     options.overrides.is_embed_host = false;
-    options.overrides.ctx = gpu::CtxLimit{gpu::CtxMode::fixed, 4096};
+    options.overrides.ctx = mem::CtxLimit{mem::CtxMode::fixed, 4096};
     options.kv_grow = false;
     options.kv_pool_floor_tokens = 16;
     options.vram_reserve_bytes = 0;
     auto off = options;
-    off.overrides.drafter = draft::Kind::none;
+    off.overrides.drafter = spec::Kind::none;
     auto df = options;
-    df.overrides.drafter = draft::Kind::dflash2;
+    df.overrides.drafter = spec::Kind::dflash2;
     df.overrides.draft = QuantFormat::bf16;
     df.drafter.weights_path = drafter;
     df.drafter.has_dflash2_suffix = false;
-    const auto hw = hardware(options);
+    const auto hw = hardware();
     const auto detected = models::detect_model(target);
     models::FootprintProbeInput in{};
     in.model_path = target;
     in.config = detected.config;
     in.facts = hw.devices.front().facts;
-    in.profile = gpu::pick(in.facts, gpu::Preset::auto_pick, {}, in.config);
-    in.profile.drafter = draft::Kind::dflash2;
+    in.profile = mem::pick(in.facts, mem::Preset::auto_pick, {}, in.config);
+    in.profile.drafter = spec::Kind::dflash2;
     in.has_drafter = true;
     int failures = 0;
     const auto check = [&](const char* name, auto fn) {
@@ -234,7 +234,7 @@ void admission_regressions() {
         forced.overrides.draft = QuantFormat::int8;
         std::ostringstream out;
         std::ostringstream err;
-        SEPPIA_TEST_EQ(cli::run_plan_options(forced, true, hardware, out, err), 2);
+        SEPPIA_TEST_EQ(cli::run_plan_options(forced, true, hardware(), out, err), 2);
         SEPPIA_TEST_CHECK(err.str().find("drafter") != std::string::npos);
     });
     check("resolved_graph", [&] {
@@ -247,11 +247,11 @@ void admission_regressions() {
     });
     check("resolved_auto_context", [&] {
         auto bounded = options;
-        bounded.overrides.ctx = gpu::CtxLimit{gpu::CtxMode::auto_fit, 512000};
+        bounded.overrides.ctx = mem::CtxLimit{mem::CtxMode::auto_fit, 512000};
         bounded.overrides.kv = kv::Format::fp8;
         bounded.vram_budget_bytes = k_gib;
         const auto automatic = plan(bounded);
-        bounded.overrides.drafter = draft::Kind::none;
+        bounded.overrides.drafter = spec::Kind::none;
         const auto plain = plan(bounded);
         const auto expected = plain.at("fitted_ctx_tokens").get<int>();
         SEPPIA_TEST_CHECK(expected >= 16 && expected < bounded.overrides.ctx->tokens);

@@ -311,7 +311,7 @@ void JsonToolParser::consume_payload(std::string_view payload, const ToolSink& s
     stream_args_object(tail, sink);
 }
 
-ToolParseResult JsonToolParser::feed(std::string_view chunk, const ToolSink& sink) {
+ToolParse JsonToolParser::feed(std::string_view chunk, const ToolSink& sink) {
     if (chunk.empty()) return {};
 
     if (!close_tag_.empty()) {
@@ -329,7 +329,7 @@ ToolParseResult JsonToolParser::feed(std::string_view chunk, const ToolSink& sin
                         close_hold_.clear();
                         consume_payload(payload, sink);
                         const bool hit_limit = flush(sink);
-                        return ToolParseResult{
+                        return ToolParse{
                             hit_limit ? ToolParseStatus::limit_reached : ToolParseStatus::closed,
                             hit_limit ? std::string{} : std::move(rem),
                         };
@@ -365,7 +365,7 @@ ToolParseResult JsonToolParser::feed(std::string_view chunk, const ToolSink& sin
                         consume_payload(chunk.substr(0, i + 1), sink);
                         std::string rem(chunk.substr(i + 1));
                         const bool hit_limit = flush(sink);
-                        return ToolParseResult{
+                        return ToolParse{
                             hit_limit ? ToolParseStatus::limit_reached : ToolParseStatus::closed,
                             hit_limit ? std::string{} : std::move(rem),
                         };
@@ -438,7 +438,7 @@ void TagToolParser::reset() {
     pending_remainder_.clear();
 }
 
-ToolParseResult TagToolParser::feed(std::string_view chunk, const ToolSink& sink) {
+ToolParse TagToolParser::feed(std::string_view chunk, const ToolSink& sink) {
     buf_.append(chunk);
     while (true) {
         StepOutcome outcome = StepOutcome::need_more;
@@ -460,11 +460,11 @@ ToolParseResult TagToolParser::feed(std::string_view chunk, const ToolSink& sink
         if (outcome == StepOutcome::need_more) return {};
         if (outcome == StepOutcome::limit_reached) {
             reset();
-            return ToolParseResult{ToolParseStatus::limit_reached, {}};
+            return ToolParse{ToolParseStatus::limit_reached, {}};
         }
         std::string rem = std::move(pending_remainder_);
         reset();
-        return ToolParseResult{ToolParseStatus::closed, std::move(rem)};
+        return ToolParse{ToolParseStatus::closed, std::move(rem)};
     }
 }
 
@@ -1333,7 +1333,7 @@ void TokenToolParser::emit_fallback(const ToolSink& sink) {
     if (!fallback.empty()) sink.emit_fallback_content(fallback);
 }
 
-ToolParseResult TokenToolParser::feed(std::string_view chunk, const ToolSink& sink) {
+ToolParse TokenToolParser::feed(std::string_view chunk, const ToolSink& sink) {
     if (chunk.empty()) return {};
     if (phase_ == Phase::name) {
         fn_name_.append(chunk);
@@ -1347,7 +1347,7 @@ ToolParseResult TokenToolParser::feed(std::string_view chunk, const ToolSink& si
         const std::string_view rem = unicode::py_lstrip(chunk);
         if (rem.empty()) return {};
         reset();
-        return ToolParseResult{ToolParseStatus::closed, std::string(rem)};
+        return ToolParse{ToolParseStatus::closed, std::string(rem)};
     }
     for (std::size_t i = 0; i < chunk.size(); ++i) {
         const char ch = chunk[i];
@@ -1377,15 +1377,15 @@ ToolParseResult TokenToolParser::feed(std::string_view chunk, const ToolSink& si
                 const std::string_view rest = chunk.substr(i + 1);
                 bool hit_limit = false;
                 if (commit_call(sink, hit_limit)) {
-                    if (hit_limit) return ToolParseResult{ToolParseStatus::limit_reached, {}};
+                    if (hit_limit) return ToolParse{ToolParseStatus::limit_reached, {}};
                     const std::string_view rem = unicode::py_lstrip(rest);
                     if (rem.empty()) return {};
                     reset();
-                    return ToolParseResult{ToolParseStatus::closed, std::string(rem)};
+                    return ToolParse{ToolParseStatus::closed, std::string(rem)};
                 }
                 emit_fallback(sink);
                 reset();
-                return ToolParseResult{ToolParseStatus::closed, std::string(rest)};
+                return ToolParse{ToolParseStatus::closed, std::string(rest)};
             }
         }
     }

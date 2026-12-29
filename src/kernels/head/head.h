@@ -3,7 +3,7 @@
 #include "core/math.h"
 #include "kernels/common/slot_input.h"
 #include "kernels/common/tree_spec.h"
-#include "seppia/draft.h"
+#include "seppia/spec.h"
 #include "seppia/types.h"
 
 #include <cstddef>
@@ -66,7 +66,7 @@ struct SlotSampling {
     bool want_logprobs = false;
 };
 
-struct AcceptResult {
+struct Acceptance {
     int32_t accepted = 0;
     int32_t next = 0;
 };
@@ -84,7 +84,7 @@ static_assert(std::is_trivially_copyable_v<SamplerRng>);
 static_assert(std::is_trivially_copyable_v<SamplingParams>);
 static_assert(std::is_trivially_copyable_v<PenaltyParams>);
 static_assert(std::is_trivially_copyable_v<SlotSampling>);
-static_assert(std::is_trivially_copyable_v<AcceptResult>);
+static_assert(std::is_trivially_copyable_v<Acceptance>);
 static_assert(std::is_trivially_copyable_v<VerifyScratch>);
 
 struct SelectPartialsView {
@@ -243,8 +243,8 @@ void sample(const float* logits, int rows, int vocab, int64_t logits_stride_elem
 void uniform(int n, SamplerRng& rng, float* out, Stream stream);
 
 void verify_accept(const float* target_logits, int m, int vocab, int64_t target_stride_elems,
-                   const ::seppia::draft::Proposal& proposal, const SamplingParams& params, SamplerRng& rng,
-                   const VerifyScratch& scratch, AcceptResult* out, const Workspace& ws,
+                   const ::seppia::spec::Proposal& proposal, const SamplingParams& params, SamplerRng& rng,
+                   const VerifyScratch& scratch, Acceptance* out, const Workspace& ws,
                    Stream stream);
 
 constexpr int bitmask_words(int vocab) noexcept {
@@ -265,8 +265,8 @@ void apply_bitmask(float* logits, const uint32_t* bitmask, int rows, int vocab,
 void update_token_counts(uint32_t* counts, const int32_t* tokens, int count_tokens, int delta,
                          int vocab, Stream stream);
 
-void verify_accept_greedy(const int32_t* target_argmax, int m, const ::seppia::draft::Proposal& proposal,
-                          AcceptResult* out, Stream stream);
+void verify_accept_greedy(const int32_t* target_argmax, int m, const ::seppia::spec::Proposal& proposal,
+                          Acceptance* out, Stream stream);
 
 void sample_sparse_topk(const int32_t* cand_ids_dev, const float* cand_logits_dev, int k_elems,
                         const float* temp_dev, const int32_t* top_k_dev, const float* top_p_dev,
@@ -280,16 +280,16 @@ void sample_topk(const int32_t* topk_ids, const float* topk_vals, int rows, int 
                  const SamplingParams& params, SamplerRng& rng, int32_t* out, Stream stream);
 
 void verify_accept_topk(const int32_t* topk_ids, const float* topk_vals, int m, int top_k,
-                        const ::seppia::draft::Proposal& proposal, const SamplingParams& params,
-                        SamplerRng& rng, AcceptResult* out, Stream stream);
+                        const ::seppia::spec::Proposal& proposal, const SamplingParams& params,
+                        SamplerRng& rng, Acceptance* out, Stream stream);
 
 void verify_accept_tree_greedy(const int32_t* target_argmax, const TreeSpec* tree_spec,
-                               AcceptResult* accept_out, TreeCommit* commit_out,
+                               Acceptance* accept_out, TreeCommit* commit_out,
                                int32_t* emitted_out, Stream stream);
 
 void verify_accept_tree_topk(const int32_t* topk_ids, const float* topk_vals, int top_k,
                              const TreeSpec* tree_spec, const SamplingParams& params,
-                             uint64_t rng_seed, uint64_t rng_counter, AcceptResult* accept_out,
+                             uint64_t rng_seed, uint64_t rng_counter, Acceptance* accept_out,
                              TreeCommit* commit_out, int32_t* emitted_out, Stream stream);
 
 struct SlotModifierArgs {

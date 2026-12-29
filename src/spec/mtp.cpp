@@ -10,7 +10,6 @@
 #include "kernels/control/spec.h"
 #include "kernels/dense/dense.h"
 #include "kernels/head/topk_lm_head.h"
-#include "models/common/step_graph.h"
 #include "nn/head.h"
 #include "spec/gate.h"
 #include "spec/suffix.h"
@@ -31,19 +30,6 @@ namespace seppia::spec {
 namespace {
 
 constexpr std::size_t k_solo_align_bytes = 256;
-
-struct SpillSettleScope {
-    models::SpillMoe* spill = nullptr;
-
-    ~SpillSettleScope() noexcept {
-        if (spill != nullptr) {
-            try {
-                spill->settle_accepted(0);
-            } catch (...) {
-            }
-        }
-    }
-};
 
 }  // namespace
 
@@ -138,7 +124,7 @@ std::size_t MtpDrafter::workspace_bytes() const noexcept {
 
 uint64_t MtpDrafter::fingerprint_hash() const noexcept { return cfg().fingerprint_hash; }
 
-draft::Proposal MtpDrafter::proposal_buffers() const noexcept {
+spec::Proposal MtpDrafter::proposal_buffers() const noexcept {
     return make_greedy_proposal(buf().dev_draft_tokens, max_tokens());
 }
 
@@ -178,7 +164,7 @@ void MtpDrafter::init_pool(int ctx_tokens, int target_slots, Stream stream) {
     (void)backend_->configure_pool(max_ctx_tokens_, usable, eff_slots, &slot_pool_);
 }
 
-draft::SlotCaps MtpDrafter::slot_caps() const noexcept {
+spec::SlotCaps MtpDrafter::slot_caps() const noexcept {
     if (slots_initialized_ && slot_pool_.initialized()) return slot_pool_.slot_caps();
     const std::size_t usable =
         cuda::available_vram_above_floor(-1, buf().vram_floor_bytes) +
@@ -210,21 +196,20 @@ void MtpDrafter::warm_slots(std::span<const int> slot_counts, int verify_row_cap
     constexpr std::array<int, 3> k_base_buckets{2, 4, 8};
     const int steps = max_tokens();
     const MtpGraphPlan gp = backend_->plan_graph(steps, false, steps);
-    models::SpillMoe* const spill = buf().spill_moe;
-    SpillSettleScope spill_settle{spill};
-    spill::Window spill_win(spill, stream);
-    batch_staging_.warm_batch_graphs(
-        draft_graphs_, slot_counts, k_base_buckets, slot_pool_, steps, vram_floor_bytes, stream,
-        [&](int exec_slots) {
-            return MtpGraphKey{MtpGraphMode::batch_propose, 0, steps, gp.draft_vocab, nullptr,
-                               exec_slots, false, static_cast<uint16_t>(gp.flags & 0xFFFFu),
-                               gp.extra_bucket};
-        },
-        [&](int exec_slots) {
-            nn::Ctx ctx = scratch_ctx(stream);
-            emit_batch_propose(ctx, exec_slots, steps, gp.draft_vocab, false, gp.flags);
-        });
-    spill_win.commit(0);
+    const auto warm_body = [&] {
+        batch_staging_.warm_batch_graphs(
+            draft_graphs_, slot_counts, k_base_buckets, slot_pool_, steps, vram_floor_bytes, stream,
+            [&](int exec_slots) {
+                return MtpGraphKey{MtpGraphMode::batch_propose, 0, steps, gp.draft_vocab, nullptr,
+                                   exec_slots, false, static_cast<uint16_t>(gp.flags & 0xFFFFu),
+                                   gp.extra_bucket};
+            },
+            [&](int exec_slots) {
+                nn::Ctx ctx = scratch_ctx(stream);
+                emit_batch_propose(ctx, exec_slots, steps, gp.draft_vocab, false, gp.flags);
+            });
+    };
+    backend_->run_in_spill_window(stream, warm_body);
 }
 
 void MtpDrafter::reset(Stream stream) {
@@ -429,7 +414,7 @@ void MtpDrafter::observe_slot(int32_t slot_id, int start_token_pos, std::span<co
     note_prompt_slot(slot_id, tokens, taps_bf16_dev, start_token_pos, stream);
 }
 
-void MtpDrafter::observe_slots(std::span<const draft::ObserveSlot> slots,
+void MtpDrafter::observe_slots(std::span<const spec::ObserveSlot> slots,
                                std::span<const int32_t> accepted_token_ids,
                                const uint16_t* taps_bf16_dev, int tap_row_stride_elems,
                                Stream stream) {
@@ -538,12 +523,12 @@ void MtpDrafter::emit_batch_propose(nn::Ctx& c, int exec_slots, int steps, int d
     }
 }
 
-draft::BatchProposeHandle MtpDrafter::propose_slots_begin(draft::Source source,
-                                                          std::span<const draft::ProposeSlot> slots,
+spec::BatchProposeHandle MtpDrafter::propose_slots_begin(spec::Source source,
+                                                          std::span<const spec::ProposeSlot> slots,
                                                           int verify_row_cap, Stream stream) {
     (void)verify_row_cap;
     batch_staging_.drain_in_flight();
-    if (source != draft::Source::neural || slots.empty() || !slot_pool_.initialized() ||
+    if (source != spec::Source::neural || slots.empty() || !slot_pool_.initialized() ||
         slot_pool_.kv_k_slab() == nullptr) {
         return {};
     }
@@ -571,99 +556,98 @@ draft::BatchProposeHandle MtpDrafter::propose_slots_begin(draft::Source source,
     const MtpGraphPlan gp =
         backend_->plan_graph(batch.max_effective_steps, batch.has_stochastic, max_end_cell);
 
-    models::SpillMoe* const spill = buf().spill_moe;
-    SpillSettleScope spill_settle{spill};
-    spill::Window spill_win(spill, stream);
-    if (c.embed_on_host) {
-        nn::TapScalar* const emb_stage = buf().dev_embed_stage;
-        SEPPIA_CHECK(emb_stage != nullptr,
-                     "spec::MtpDrafter: embed_on_host requires dev_embed_stage");
-        perf::state().note("mtp_batch_embed_host",
-                           "spec::MtpDrafter: embed_on_host using batched host-staged embeddings");
-        const MtpBatchDeviceInputs& hin = batch_staging_.host_params()->in;
-        std::array<int32_t, k_mtp_max_batch_slots> step_toks{};
-        for (int bi = 0; bi < batch.exec_slots; ++bi) {
-            step_toks[static_cast<std::size_t>(bi)] = hin.anchor_tokens[bi];
-        }
+    const auto batch_body = [&] {
+        if (c.embed_on_host) {
+            nn::TapScalar* const emb_stage = buf().dev_embed_stage;
+            SEPPIA_CHECK(emb_stage != nullptr,
+                         "spec::MtpDrafter: embed_on_host requires dev_embed_stage");
+            perf::state().note("mtp_batch_embed_host",
+                               "spec::MtpDrafter: embed_on_host using batched host-staged embeddings");
+            const MtpBatchDeviceInputs& hin = batch_staging_.host_params()->in;
+            std::array<int32_t, k_mtp_max_batch_slots> step_toks{};
+            for (int bi = 0; bi < batch.exec_slots; ++bi) {
+                step_toks[static_cast<std::size_t>(bi)] = hin.anchor_tokens[bi];
+            }
 
-        nn::Ctx ctx = scratch_ctx(stream);
-        auto sc = ctx.scope();
-        auto first_h = ctx.alloc<nn::TapScalar>(batch.exec_slots, c.hidden_row_elems);
-        batch_staging_.gather_slot_hidden(slot_pool_, batch.exec_slots, c.hidden_row_elems,
-                                          first_h.data, stream);
-        nn::TapScalar* const h_cur = buf().dev_h_cur;
-        for (int j = 0; j < batch.max_effective_steps; ++j) {
-            backend_->stage_host_embed(
-                ctx,
-                std::span<const int32_t>(step_toks.data(),
-                                         static_cast<std::size_t>(batch.exec_slots)),
-                emb_stage);
-            const nn::Tensor<const nn::TapScalar> h_in =
-                (j == 0) ? nn::Tensor<const nn::TapScalar>(first_h)
-                         : nn::Tensor<const nn::TapScalar>{h_cur, batch.exec_slots,
-                                                           c.hidden_row_elems};
-            backend_->emit_step(
-                ctx, MtpStepArgs{
-                         .exec_slots = batch.exec_slots,
-                         .step_idx = j,
-                         .tok_dev = nullptr,
-                         .host_embed_dev = emb_stage,
-                         .h_in = h_in,
-                         .solo_pos_dev = nullptr,
-                         .slots_dev = batch_staging_.device_params()->in.step_slots[j],
-                         .rope_off_dev = batch_staging_.device_params()->in.slot_rope_pos_offset,
-                         .draft_vocab = gp.draft_vocab,
-                         .stochastic = batch.has_stochastic,
-                         .graph_flags = gp.flags,
-                     });
-            if (j + 1 < batch.max_effective_steps) {
-                wait_tok_stage();
-                batch_staging_.download_step_tokens(batch.exec_slots, j, host_tok_stage_, stream);
-                for (int bi = 0; bi < batch.exec_slots; ++bi) {
-                    step_toks[static_cast<std::size_t>(bi)] = maybe_sanitize(host_tok_stage_[bi], c);
+            nn::Ctx ctx = scratch_ctx(stream);
+            auto sc = ctx.scope();
+            auto first_h = ctx.alloc<nn::TapScalar>(batch.exec_slots, c.hidden_row_elems);
+            batch_staging_.gather_slot_hidden(slot_pool_, batch.exec_slots, c.hidden_row_elems,
+                                              first_h.data, stream);
+            nn::TapScalar* const h_cur = buf().dev_h_cur;
+            for (int j = 0; j < batch.max_effective_steps; ++j) {
+                backend_->stage_host_embed(
+                    ctx,
+                    std::span<const int32_t>(step_toks.data(),
+                                             static_cast<std::size_t>(batch.exec_slots)),
+                    emb_stage);
+                const nn::Tensor<const nn::TapScalar> h_in =
+                    (j == 0) ? nn::Tensor<const nn::TapScalar>(first_h)
+                             : nn::Tensor<const nn::TapScalar>{h_cur, batch.exec_slots,
+                                                               c.hidden_row_elems};
+                backend_->emit_step(
+                    ctx, MtpStepArgs{
+                             .exec_slots = batch.exec_slots,
+                             .step_idx = j,
+                             .tok_dev = nullptr,
+                             .host_embed_dev = emb_stage,
+                             .h_in = h_in,
+                             .solo_pos_dev = nullptr,
+                             .slots_dev = batch_staging_.device_params()->in.step_slots[j],
+                             .rope_off_dev = batch_staging_.device_params()->in.slot_rope_pos_offset,
+                             .draft_vocab = gp.draft_vocab,
+                             .stochastic = batch.has_stochastic,
+                             .graph_flags = gp.flags,
+                         });
+                if (j + 1 < batch.max_effective_steps) {
+                    wait_tok_stage();
+                    batch_staging_.download_step_tokens(batch.exec_slots, j, host_tok_stage_, stream);
+                    for (int bi = 0; bi < batch.exec_slots; ++bi) {
+                        step_toks[static_cast<std::size_t>(bi)] =
+                            maybe_sanitize(host_tok_stage_[bi], c);
+                    }
                 }
             }
-        }
-    } else {
-        auto run_pass = [&]() {
-            nn::Ctx ctx = scratch_ctx(stream);
-            emit_batch_propose(ctx, batch.exec_slots, batch.max_effective_steps, gp.draft_vocab,
-                               batch.has_stochastic, gp.flags);
-        };
-        if (c.graphs_enabled) {
-            const MtpGraphKey key{MtpGraphMode::batch_propose,
-                                  0,
-                                  batch.max_effective_steps,
-                                  gp.draft_vocab,
-                                  nullptr,
-                                  batch.exec_slots,
-                                  batch.has_stochastic,
-                                  static_cast<uint16_t>(gp.flags & 0xFFFFu),
-                                  gp.extra_bucket};
-            models::replay_or_emit(draft_graphs_, key, stream, perf::state().spec_graph(),
-                                   "mtp_batch_graph_fallback",
-                                   "spec::MtpDrafter: batch graph capture failed", run_pass);
         } else {
-            run_pass();
+            auto run_pass = [&]() {
+                nn::Ctx ctx = scratch_ctx(stream);
+                emit_batch_propose(ctx, batch.exec_slots, batch.max_effective_steps, gp.draft_vocab,
+                                   batch.has_stochastic, gp.flags);
+            };
+            if (c.graphs_enabled) {
+                const MtpGraphKey key{MtpGraphMode::batch_propose,
+                                      0,
+                                      batch.max_effective_steps,
+                                      gp.draft_vocab,
+                                      nullptr,
+                                      batch.exec_slots,
+                                      batch.has_stochastic,
+                                      static_cast<uint16_t>(gp.flags & 0xFFFFu),
+                                      gp.extra_bucket};
+                cuda::replay_or_emit(draft_graphs_, key, stream, perf::state().spec_graph(),
+                                     "mtp_batch_graph_fallback",
+                                     "spec::MtpDrafter: batch graph capture failed", run_pass);
+            } else {
+                run_pass();
+            }
         }
-    }
-
-    spill_win.commit(0);
+    };
+    backend_->run_in_spill_window(stream, batch_body);
     return batch_staging_.launch_d2h_and_build_handle(batch, stream);
 }
 
-void MtpDrafter::consume_pending_device_draft(const draft::BatchProposeHandle& handle, Stream) {
+void MtpDrafter::consume_pending_device_draft(const spec::BatchProposeHandle& handle, Stream) {
     batch_staging_.consume_device_draft(handle);
 }
 
-void MtpDrafter::propose_slots_end(const draft::BatchProposeHandle& handle,
+void MtpDrafter::propose_slots_end(const spec::BatchProposeHandle& handle,
                                    std::span<int32_t> out_tokens, std::span<float> out_confs,
                                    std::span<int32_t> out_counts, int slot_stride_tokens, Stream) {
     batch_staging_.finish_outputs(handle, out_tokens, out_confs, out_counts, slot_stride_tokens,
                                   cfg().default_confidence);
 }
 
-void MtpDrafter::propose_slots(draft::Source source, std::span<const draft::ProposeSlot> slots,
+void MtpDrafter::propose_slots(spec::Source source, std::span<const spec::ProposeSlot> slots,
                                std::span<int32_t> out_tokens, std::span<float> out_confs,
                                std::span<int32_t> out_counts, int slot_stride_tokens,
                                Stream stream) {
@@ -673,10 +657,10 @@ void MtpDrafter::propose_slots(draft::Source source, std::span<const draft::Prop
         std::to_string(k_mtp_max_batch_slots) + "; chunking";
     MtpBatchStaging::dispatch_propose_slots(
         source, slots, out_tokens, out_confs, out_counts, slot_stride_tokens, chunk_msg.c_str(),
-        [&](std::span<const draft::ProposeSlot> chunk) {
+        [&](std::span<const spec::ProposeSlot> chunk) {
             return propose_slots_begin(source, chunk, 0, stream);
         },
-        [&](const draft::BatchProposeHandle& h, std::span<int32_t> tok, std::span<float> conf,
+        [&](const spec::BatchProposeHandle& h, std::span<int32_t> tok, std::span<float> conf,
             std::span<int32_t> cnt) {
             propose_slots_end(h, tok, conf, cnt, slot_stride_tokens, stream);
         });
@@ -739,10 +723,10 @@ void MtpDrafter::emit_chain(nn::Ctx& c, int start_step, int end_step,
     }
 }
 
-draft::Proposal MtpDrafter::make_proposal(int count, bool stochastic,
+spec::Proposal MtpDrafter::make_proposal(int count, bool stochastic,
                                            int draft_vocab) const noexcept {
     const MtpBuffers& b = buf();
-    draft::Proposal p = make_greedy_proposal(b.dev_draft_tokens, count);
+    spec::Proposal p = make_greedy_proposal(b.dev_draft_tokens, count);
     if (stochastic && count > 0) {
         if (b.dev_sparse_ids != nullptr && b.dev_sparse_probs != nullptr &&
             b.sparse_stride_elems > 0) {
@@ -752,7 +736,7 @@ draft::Proposal MtpDrafter::make_proposal(int count, bool stochastic,
             p.sparse_k_elems =
                 std::min(b.sparse_stride_elems, draft_vocab > 0 ? draft_vocab : b.cfg.vocab_size);
         } else if (b.dev_logits != nullptr) {
-            p.mode = draft::Mode::distribution;
+            p.mode = spec::Mode::distribution;
             p.logits_dev = b.dev_logits;
             p.logits_stride_elems = draft_vocab > 0 ? draft_vocab : b.cfg.vocab_size;
         }
@@ -760,7 +744,7 @@ draft::Proposal MtpDrafter::make_proposal(int count, bool stochastic,
     return p;
 }
 
-draft::Proposal MtpDrafter::run_chain(int32_t anchor_token, int abs_pos0,
+spec::Proposal MtpDrafter::run_chain(int32_t anchor_token, int abs_pos0,
                                       nn::Tensor<const nn::TapScalar> first_h, float temperature,
                                       uint64_t seed, Stream stream) {
     const MtpConfig& c = cfg();
@@ -777,47 +761,48 @@ draft::Proposal MtpDrafter::run_chain(int32_t anchor_token, int abs_pos0,
     stage_solo_inputs(anchor_token, {}, abs_pos0, abs_pos0, steps, temperature, seed, stream);
     const MtpBuffers& b = buf();
 
-    models::SpillMoe* const spill = b.spill_moe;
-    SpillSettleScope spill_settle{spill};
-    spill::Window spill_win(spill, stream);
-    if (!c.embed_on_host) {
-        nn::Ctx ctx = scratch_ctx(stream);
-        emit_chain(ctx, 0, steps, first_h, gp.draft_vocab, stochastic, gp.flags);
-        spill_win.commit(0);
-        return make_proposal(steps, stochastic, gp.draft_vocab);
-    }
-
-    SEPPIA_CHECK(b.dev_embed_stage != nullptr,
-                 "spec::MtpDrafter::run_chain: embed_on_host requires dev_embed_stage");
-    int32_t cur_tok = maybe_sanitize(anchor_token, c);
-    auto s = static_cast<cudaStream_t>(stream);
-    for (int j = 0; j < steps; ++j) {
-        nn::Ctx ctx = scratch_ctx(stream);
-        backend_->stage_host_embed(ctx, std::span<const int32_t>(&cur_tok, 1), b.dev_embed_stage);
-        const int64_t* const pos_ptr = dev_solo_stage_->step_pos + static_cast<std::size_t>(j) * 2;
-        const nn::Tensor<const nn::TapScalar> h_in =
-            (j == 0) ? first_h : nn::Tensor<const nn::TapScalar>{b.dev_h_cur, 1, c.hidden_row_elems};
-        backend_->emit_step(ctx, MtpStepArgs{
-                                     .exec_slots = 1,
-                                     .step_idx = j,
-                                     .tok_dev = nullptr,
-                                     .host_embed_dev = b.dev_embed_stage,
-                                     .h_in = h_in,
-                                     .solo_pos_dev = pos_ptr,
-                                     .slots_dev = nullptr,
-                                     .rope_off_dev = nullptr,
-                                     .draft_vocab = gp.draft_vocab,
-                                     .stochastic = stochastic,
-                                     .graph_flags = gp.flags,
-                                 });
-        if (j + 1 < steps && b.dev_draft_tokens != nullptr) {
-            CUDA_CHECK(cudaMemcpyAsync(host_step_tok_, b.dev_draft_tokens + j, sizeof(int32_t),
-                                       cudaMemcpyDeviceToHost, s));
-            cuda::sync_download(stream);
-            cur_tok = maybe_sanitize(*host_step_tok_, c);
+    const auto chain_body = [&] {
+        if (!c.embed_on_host) {
+            nn::Ctx ctx = scratch_ctx(stream);
+            emit_chain(ctx, 0, steps, first_h, gp.draft_vocab, stochastic, gp.flags);
+            return;
         }
-    }
-    spill_win.commit(0);
+
+        SEPPIA_CHECK(b.dev_embed_stage != nullptr,
+                     "spec::MtpDrafter::run_chain: embed_on_host requires dev_embed_stage");
+        int32_t cur_tok = maybe_sanitize(anchor_token, c);
+        auto s = static_cast<cudaStream_t>(stream);
+        for (int j = 0; j < steps; ++j) {
+            nn::Ctx ctx = scratch_ctx(stream);
+            backend_->stage_host_embed(ctx, std::span<const int32_t>(&cur_tok, 1),
+                                       b.dev_embed_stage);
+            const int64_t* const pos_ptr =
+                dev_solo_stage_->step_pos + static_cast<std::size_t>(j) * 2;
+            const nn::Tensor<const nn::TapScalar> h_in =
+                (j == 0) ? first_h
+                         : nn::Tensor<const nn::TapScalar>{b.dev_h_cur, 1, c.hidden_row_elems};
+            backend_->emit_step(ctx, MtpStepArgs{
+                                         .exec_slots = 1,
+                                         .step_idx = j,
+                                         .tok_dev = nullptr,
+                                         .host_embed_dev = b.dev_embed_stage,
+                                         .h_in = h_in,
+                                         .solo_pos_dev = pos_ptr,
+                                         .slots_dev = nullptr,
+                                         .rope_off_dev = nullptr,
+                                         .draft_vocab = gp.draft_vocab,
+                                         .stochastic = stochastic,
+                                         .graph_flags = gp.flags,
+                                     });
+            if (j + 1 < steps && b.dev_draft_tokens != nullptr) {
+                CUDA_CHECK(cudaMemcpyAsync(host_step_tok_, b.dev_draft_tokens + j, sizeof(int32_t),
+                                           cudaMemcpyDeviceToHost, s));
+                cuda::sync_download(stream);
+                cur_tok = maybe_sanitize(*host_step_tok_, c);
+            }
+        }
+    };
+    backend_->run_in_spill_window(stream, chain_body);
     return make_proposal(steps, stochastic, gp.draft_vocab);
 }
 
@@ -833,9 +818,9 @@ bool MtpDrafter::should_run_calibrated_chain(bool stochastic, int steps) const n
     return explicit_min_conf || calibrated;
 }
 
-draft::Proposal MtpDrafter::run_calibrated_chain(int32_t anchor_token, int abs_pos0,
-                                                 nn::Tensor<const nn::TapScalar> first_h,
-                                                 int steps, Stream stream) {
+spec::Proposal MtpDrafter::run_calibrated_chain(int32_t anchor_token, int abs_pos0,
+                                                nn::Tensor<const nn::TapScalar> first_h,
+                                                int steps, Stream stream) {
     const MtpConfig& c = cfg();
     const MtpBuffers& b = buf();
     const MtpSlotView& sv = slot_pool_.slot(0);
@@ -859,7 +844,6 @@ draft::Proposal MtpDrafter::run_calibrated_chain(int32_t anchor_token, int abs_p
     float cum_p = 1.0f;
     int32_t cur_tok = anchor_token;
     std::array<int32_t, k_mtp_staging_max_steps> chain_toks{};
-    models::SpillMoe* const spill = b.spill_moe;
 
     for (int d = 0; d < steps; ++d) {
         wait_tok_stage();
@@ -898,9 +882,7 @@ draft::Proposal MtpDrafter::run_calibrated_chain(int32_t anchor_token, int abs_p
 
         const std::size_t cache_before = draft_graphs_.entries.size();
         const auto step_t0 = std::chrono::steady_clock::now();
-        {
-            SpillSettleScope spill_settle{spill};
-            spill::Window spill_win(spill, stream);
+        auto step_body = [&] {
             if (c.graphs_enabled) {
                 const MtpGraphKey key{MtpGraphMode::step_calibrated,
                                       step_slot,
@@ -911,14 +893,14 @@ draft::Proposal MtpDrafter::run_calibrated_chain(int32_t anchor_token, int abs_p
                                       false,
                                       static_cast<uint16_t>(gp.flags & 0xFFFFu),
                                       gp.extra_bucket};
-                models::replay_or_emit(draft_graphs_, key, stream, perf::state().spec_graph(),
-                                       "mtp_graph_fallback",
-                                       "spec::MtpDrafter: calibrated step graph failed", emit_one);
+                cuda::replay_or_emit(draft_graphs_, key, stream, perf::state().spec_graph(),
+                                     "mtp_graph_fallback",
+                                     "spec::MtpDrafter: calibrated step graph failed", emit_one);
             } else {
                 emit_one();
             }
-            spill_win.commit(0);
-        }
+        };
+        backend_->run_in_spill_window(stream, step_body);
         CUDA_CHECK(cudaMemcpyAsync(host_step_out_, dev_step_out_, sizeof(MtpStepOut),
                                    cudaMemcpyDeviceToHost, s));
         cuda::sync_download(stream);
@@ -965,7 +947,7 @@ draft::Proposal MtpDrafter::run_calibrated_chain(int32_t anchor_token, int abs_p
     return make_proposal(actual_steps, false, gp.draft_vocab);
 }
 
-draft::Proposal MtpDrafter::propose(int32_t anchor_token, int token_pos, float temperature,
+spec::Proposal MtpDrafter::propose(int32_t anchor_token, int token_pos, float temperature,
                                     uint64_t seed, Stream stream) {
     backend_->observe_tokens(std::span<const int32_t>(&anchor_token, 1));
     last_step_prob_count_ = 0;
@@ -1001,24 +983,23 @@ draft::Proposal MtpDrafter::propose(int32_t anchor_token, int token_pos, float t
                               stochastic,
                               static_cast<uint16_t>(gp.flags & 0xFFFFu),
                               gp.extra_bucket};
-        models::SpillMoe* const spill = buf().spill_moe;
-        SpillSettleScope spill_settle{spill};
-        spill::Window spill_win(spill, stream);
-        models::replay_or_emit(draft_graphs_, key, stream, perf::state().spec_graph(),
-                               "mtp_graph_fallback", "spec::MtpDrafter: solo propose graph failed",
-                               [&] {
-                                   nn::Ctx ctx = scratch_ctx(stream);
-                                   emit_chain(ctx, 0, steps, pending_h, gp.draft_vocab, stochastic,
-                                              gp.flags);
-                               });
-        spill_win.commit(0);
+        const auto propose_body = [&] {
+            cuda::replay_or_emit(draft_graphs_, key, stream, perf::state().spec_graph(),
+                                 "mtp_graph_fallback",
+                                 "spec::MtpDrafter: solo propose graph failed", [&] {
+                                     nn::Ctx ctx = scratch_ctx(stream);
+                                     emit_chain(ctx, 0, steps, pending_h, gp.draft_vocab,
+                                                stochastic, gp.flags);
+                                 });
+        };
+        backend_->run_in_spill_window(stream, propose_body);
         return make_proposal(steps, stochastic, gp.draft_vocab);
     }
 
     return run_chain(anchor_token, abs_pos0, pending_h, temperature, seed, stream);
 }
 
-draft::Proposal MtpDrafter::advance(std::span<const int32_t> verified_tokens, const int32_t*,
+spec::Proposal MtpDrafter::advance(std::span<const int32_t> verified_tokens, const int32_t*,
                                     const uint16_t* verified_taps_bf16_dev, int first_verified_pos,
                                     float temperature, uint64_t seed, Stream stream) {
     SEPPIA_CHECK(!verified_tokens.empty() && verified_taps_bf16_dev != nullptr,
@@ -1056,29 +1037,29 @@ draft::Proposal MtpDrafter::advance(std::span<const int32_t> verified_tokens, co
                                   abs_pos0, chain_pos0, 1, 0.0f, 0, stream);
                 const MtpGraphKey key{MtpGraphMode::commit_kv, commit_acc, 0, 0, h_rows, 1, false,
                                       0, 0, nullptr};
-                models::SpillMoe* const spill = buf().spill_moe;
-                SpillSettleScope spill_settle{spill};
-                spill::Window spill_win(spill, stream);
-                models::replay_or_emit(
-                    draft_graphs_, key, stream, perf::state().spec_graph(), "mtp_graph_fallback",
-                    "spec::MtpDrafter: solo commit_kv graph failed", [&] {
-                        nn::Ctx ctx = scratch_ctx(stream);
-                        backend_->emit_kv_only(
-                            ctx, MtpKvArgs{
-                                     .slot_id = 0,
-                                     .tokens = commit_acc,
-                                     .bucket_slots = 1,
-                                     .tok_dev = dev_solo_stage_->kv_toks,
-                                     .host_tokens = {},
-                                     .h_in = {h_rows, commit_acc, c.hidden_row_elems},
-                                     .cell0 = 0,
-                                     .rope_pos0 = 0,
-                                     .pos_dev = dev_solo_stage_->kv_pos,
-                                     .slots_dev = nullptr,
-                                     .rope_off_dev = nullptr,
-                                 });
-                    });
-                spill_win.commit(0);
+                auto commit_body = [&] {
+                    cuda::replay_or_emit(
+                        draft_graphs_, key, stream, perf::state().spec_graph(),
+                        "mtp_graph_fallback", "spec::MtpDrafter: solo commit_kv graph failed",
+                        [&] {
+                            nn::Ctx ctx = scratch_ctx(stream);
+                            backend_->emit_kv_only(
+                                ctx, MtpKvArgs{
+                                         .slot_id = 0,
+                                         .tokens = commit_acc,
+                                         .bucket_slots = 1,
+                                         .tok_dev = dev_solo_stage_->kv_toks,
+                                         .host_tokens = {},
+                                         .h_in = {h_rows, commit_acc, c.hidden_row_elems},
+                                         .cell0 = 0,
+                                         .rope_pos0 = 0,
+                                         .pos_dev = dev_solo_stage_->kv_pos,
+                                         .slots_dev = nullptr,
+                                         .rope_off_dev = nullptr,
+                                     });
+                        });
+                };
+                backend_->run_in_spill_window(stream, commit_body);
             } else {
                 const int take = std::min(commit_acc, sv.window.remaining_from(abs_pos0));
                 if (take > 0) {
@@ -1115,31 +1096,31 @@ draft::Proposal MtpDrafter::advance(std::span<const int32_t> verified_tokens, co
                               static_cast<uint16_t>(gp.flags & 0xFFFFu),
                               gp.extra_bucket,
                               anchor_h.data};
-        models::SpillMoe* const spill = buf().spill_moe;
-        SpillSettleScope spill_settle{spill};
-        spill::Window spill_win(spill, stream);
-        models::replay_or_emit(
-            draft_graphs_, key, stream, perf::state().spec_graph(), "mtp_graph_fallback",
-            "spec::MtpDrafter: solo advance graph failed", [&] {
-                nn::Ctx ctx = scratch_ctx(stream);
-                if (commit_acc > 0) {
-                    backend_->emit_kv_only(ctx, MtpKvArgs{
-                                                    .slot_id = 0,
-                                                    .tokens = commit_acc,
-                                                    .bucket_slots = 1,
-                                                    .tok_dev = dev_solo_stage_->kv_toks,
-                                                    .host_tokens = {},
-                                                    .h_in = {h_rows, commit_acc, c.hidden_row_elems},
-                                                    .cell0 = 0,
-                                                    .rope_pos0 = 0,
-                                                    .pos_dev = dev_solo_stage_->kv_pos,
-                                                    .slots_dev = nullptr,
-                                                    .rope_off_dev = nullptr,
-                                                });
-                }
-                emit_chain(ctx, 0, steps, anchor_h, gp.draft_vocab, stochastic, gp.flags);
-            });
-        spill_win.commit(0);
+        const auto advance_body = [&] {
+            cuda::replay_or_emit(
+                draft_graphs_, key, stream, perf::state().spec_graph(), "mtp_graph_fallback",
+                "spec::MtpDrafter: solo advance graph failed", [&] {
+                    nn::Ctx ctx = scratch_ctx(stream);
+                    if (commit_acc > 0) {
+                        backend_->emit_kv_only(
+                            ctx, MtpKvArgs{
+                                     .slot_id = 0,
+                                     .tokens = commit_acc,
+                                     .bucket_slots = 1,
+                                     .tok_dev = dev_solo_stage_->kv_toks,
+                                     .host_tokens = {},
+                                     .h_in = {h_rows, commit_acc, c.hidden_row_elems},
+                                     .cell0 = 0,
+                                     .rope_pos0 = 0,
+                                     .pos_dev = dev_solo_stage_->kv_pos,
+                                     .slots_dev = nullptr,
+                                     .rope_off_dev = nullptr,
+                                 });
+                    }
+                    emit_chain(ctx, 0, steps, anchor_h, gp.draft_vocab, stochastic, gp.flags);
+                });
+        };
+        backend_->run_in_spill_window(stream, advance_body);
         return make_proposal(steps, stochastic, gp.draft_vocab);
     }
 
@@ -1174,7 +1155,7 @@ void MtpDrafter::commit_verified_kv(std::span<const int32_t> verified_tokens,
     }
 }
 
-draft::Proposal MtpDrafter::override_proposal(std::span<const int32_t> tokens, Stream stream) {
+spec::Proposal MtpDrafter::override_proposal(std::span<const int32_t> tokens, Stream stream) {
     last_step_prob_count_ = 0;
     last_draft_step_ms_ = 0.0;
     const int n = std::min<int>(static_cast<int>(tokens.size()), k_suffix_max_tokens);

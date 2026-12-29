@@ -118,7 +118,7 @@ std::size_t Config::total_kv_ring_bytes(int max_ctx_tokens, int full_ring_cap,
     return total;
 }
 
-draft::Placement resize_placement(const Config& cfg, draft::Placement choice, int max_ctx_tokens) {
+spec::Placement resize_placement(const Config& cfg, spec::Placement choice, int max_ctx_tokens) {
     SEPPIA_CHECK(max_ctx_tokens > 0 && choice.full_ring_cap >= 0,
                  "dflash2: invalid placement context");
     const auto old = with_checkpoint(0, choice.neural_slot_bytes);
@@ -818,10 +818,10 @@ std::optional<std::filesystem::path> discover_checkpoint(const std::filesystem::
     return std::nullopt;
 }
 
-bool wants_hybrid_dflash2(draft::Kind kind, const draft::Settings& settings,
+bool wants_hybrid_dflash2(spec::Kind kind, const spec::Settings& settings,
                           const std::filesystem::path& model_path) {
-    if (kind == draft::Kind::dflash2) return settings.has_dflash2_suffix;
-    if (kind != draft::Kind::hybrid) return false;
+    if (kind == spec::Kind::dflash2) return settings.has_dflash2_suffix;
+    if (kind != spec::Kind::hybrid) return false;
     if (settings.weights_path.has_value()) {
         return is_dflash2_checkpoint(*settings.weights_path);
     }
@@ -973,7 +973,7 @@ void read_tensor_bf16_into(const weights::checkpoint::Bundle& bundle, const weig
     for (std::size_t i = 0; i < vals.size(); ++i) dst[i] = f32_to_bf16(vals[i]);
 }
 
-std::optional<models::DraftFootprint> probe_draft_footprint(
+std::optional<spec::Footprint> probe_draft_footprint(
     const std::filesystem::path& drafter_path, weights::QuantFormat weight_fmt,
     bool use_strips_shortlist, int vocab_override, int target_vocab, int ctx_tokens) {
     if (!is_dflash2_checkpoint(drafter_path)) return std::nullopt;
@@ -982,7 +982,7 @@ std::optional<models::DraftFootprint> probe_draft_footprint(
         use_strips_shortlist ? ShortlistMode::strips : ShortlistMode::compact_q4;
     const RuntimeFootprint sizes = estimate_dflash2_runtime_footprint(
         cfg, weight_fmt, mode, vocab_override, target_vocab, ctx_tokens);
-    return models::DraftFootprint{
+    return spec::Footprint{
         .bytes = sizes.bytes,
         .headroom_bytes = sizes.headroom_bytes,
         .neural_slot_bytes = sizes.neural_slot_bytes,

@@ -17,7 +17,7 @@ class Arena;
 class VmmReservoir;
 }
 
-namespace seppia::draft {
+namespace seppia::spec {
 class Drafter;
 }
 
@@ -99,7 +99,7 @@ struct ReclaimTargets {
     SpillMoe* spill_moe = nullptr;
     int* pending_spill_settle_rows = nullptr;
     Model* model = nullptr;
-    draft::Drafter* drafter = nullptr;
+    spec::Drafter* drafter = nullptr;
 };
 
 class [[nodiscard]] VramLoan {

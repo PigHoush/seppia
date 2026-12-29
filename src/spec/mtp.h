@@ -2,15 +2,16 @@
 
 #include "cuda/arena.h"
 #include "cuda/buffer.h"
+#include "cuda/graph_cache.h"
 #include "cuda/stream.h"
 #include "kernels/common/slot_input.h"
 #include "kernels/head/head.h"
 #include "kernels/head/pruned_unembed.h"
-#include "models/common/graph.h"
-#include "models/common/pruned_head.h"
 #include "nn/ctx.h"
-#include "seppia/draft.h"
+#include "nn/pruned_head.h"
+#include "seppia/function_ref.h"
 #include "seppia/gpu_facts.h"
+#include "seppia/spec.h"
 #include "seppia/weights.h"
 #include "spec/mtp_pool.h"
 #include "spec/suffix.h"
@@ -25,10 +26,6 @@
 #include <string_view>
 #include <variant>
 #include <vector>
-
-namespace seppia::models {
-class SpillMoe;
-}
 
 namespace seppia::spec {
 
@@ -111,7 +108,6 @@ struct MtpBuffers {
     std::size_t scratch_bytes = 0;
     void* q8_workspace = nullptr;
     std::size_t q8_workspace_bytes = 0;
-    models::SpillMoe* spill_moe = nullptr;
     const uint16_t* prev_chunk_last_h = nullptr;
     std::span<const int> prev_chunk_last_pos{};
     bool can_batch_observe = true;
@@ -137,6 +133,7 @@ class MtpBackend {
                                      int32_t /*top_k*/, float /*top_p*/, Stream /*s*/) {}
     virtual void on_reset(Stream /*s*/) noexcept {}
     virtual void on_clear_caches() noexcept {}
+    virtual void run_in_spill_window(Stream /*s*/, FunctionRef<void()> body) { body(); }
 
     const MtpBuffers& buffers() const noexcept { return buffers_; }
     void bind_drafter(const MtpDrafter* d) noexcept { drafter_ = d; }
@@ -161,7 +158,7 @@ struct MtpSoloStage {
 };
 static_assert(std::is_trivially_copyable_v<MtpSoloStage>);
 
-class MtpDrafter final : public draft::Drafter {
+class MtpDrafter final : public spec::Drafter {
   public:
     MtpDrafter(std::unique_ptr<MtpBackend> backend, int max_ctx_tokens, Stream stream);
     ~MtpDrafter() noexcept override;
@@ -169,14 +166,14 @@ class MtpDrafter final : public draft::Drafter {
     MtpDrafter(const MtpDrafter&) = delete;
     MtpDrafter& operator=(const MtpDrafter&) = delete;
 
-    draft::Kind kind() const noexcept override { return draft::Kind::mtp; }
+    spec::Kind kind() const noexcept override { return spec::Kind::mtp; }
     std::string_view display_name() const noexcept override;
     bool has_taps() const noexcept override;
     std::span<const int> requested_tap_layers() const noexcept override;
     int max_tokens() const noexcept override;
     std::size_t workspace_bytes() const noexcept override;
     uint64_t fingerprint_hash() const noexcept override;
-    draft::Proposal proposal_buffers() const noexcept override;
+    spec::Proposal proposal_buffers() const noexcept override;
 
     void set_sampling(int32_t top_k, float top_p) noexcept override;
     void reset(Stream stream) override;
@@ -184,9 +181,9 @@ class MtpDrafter final : public draft::Drafter {
 
     void note_prompt(std::span<const int32_t> tokens, const uint16_t* taps_bf16_dev,
                      int start_token_pos, Stream stream) override;
-    draft::Proposal propose(int32_t anchor_token, int token_pos, float temperature, uint64_t seed,
+    spec::Proposal propose(int32_t anchor_token, int token_pos, float temperature, uint64_t seed,
                             Stream stream) override;
-    draft::Proposal advance(std::span<const int32_t> verified_tokens,
+    spec::Proposal advance(std::span<const int32_t> verified_tokens,
                             const int32_t* verified_tokens_dev,
                             const uint16_t* verified_taps_bf16_dev, int first_verified_pos,
                             float temperature, uint64_t seed, Stream stream) override;
@@ -202,7 +199,7 @@ class MtpDrafter final : public draft::Drafter {
     bool can_adopt_checkpoint(std::span<const int32_t> ctx_tokens) const noexcept override;
     bool adopt_checkpoint(std::span<const int32_t> ctx_tokens, Stream stream) override;
 
-    draft::SlotCaps slot_caps() const noexcept override;
+    spec::SlotCaps slot_caps() const noexcept override;
     void init_slots(int neural_slots, int suffix_slots, Stream stream) override;
     void warm_slots(std::span<const int> slot_counts, int verify_row_cap, Stream stream,
                     std::size_t vram_floor_bytes = 0) override;
@@ -210,19 +207,19 @@ class MtpDrafter final : public draft::Drafter {
     void retain_slot_prefix(int32_t slot_id, int prefix_tokens, Stream stream) override;
     void observe_slot(int32_t slot_id, int start_token_pos, std::span<const int32_t> tokens,
                       const uint16_t* taps_bf16_dev, Stream stream) override;
-    void observe_slots(std::span<const draft::ObserveSlot> slots,
+    void observe_slots(std::span<const spec::ObserveSlot> slots,
                        std::span<const int32_t> accepted_token_ids,
                        const uint16_t* taps_bf16_dev, int tap_row_stride_elems,
                        Stream stream) override;
-    draft::BatchProposeHandle propose_slots_begin(draft::Source source,
-                                                  std::span<const draft::ProposeSlot> slots,
+    spec::BatchProposeHandle propose_slots_begin(spec::Source source,
+                                                  std::span<const spec::ProposeSlot> slots,
                                                   int verify_row_cap, Stream stream) override;
-    void propose_slots_end(const draft::BatchProposeHandle& handle, std::span<int32_t> out_tokens,
+    void propose_slots_end(const spec::BatchProposeHandle& handle, std::span<int32_t> out_tokens,
                            std::span<float> out_confs, std::span<int32_t> out_counts,
                            int slot_stride_tokens, Stream stream) override;
-    void consume_pending_device_draft(const draft::BatchProposeHandle& handle,
+    void consume_pending_device_draft(const spec::BatchProposeHandle& handle,
                                       Stream stream) override;
-    void propose_slots(draft::Source source, std::span<const draft::ProposeSlot> slots,
+    void propose_slots(spec::Source source, std::span<const spec::ProposeSlot> slots,
                        std::span<int32_t> out_tokens, std::span<float> out_confs,
                        std::span<int32_t> out_counts, int slot_stride_tokens,
                        Stream stream) override;
@@ -231,7 +228,7 @@ class MtpDrafter final : public draft::Drafter {
     void commit_verified_kv(std::span<const int32_t> verified_tokens,
                             const uint16_t* verified_taps_bf16_dev, int abs_pos0,
                             Stream stream) override;
-    draft::Proposal override_proposal(std::span<const int32_t> tokens, Stream stream) override;
+    spec::Proposal override_proposal(std::span<const int32_t> tokens, Stream stream) override;
 
     const MtpSlotPool& slot_pool() const noexcept { return slot_pool_; }
     const MtpBatchStaging& batch_staging() const noexcept { return batch_staging_; }
@@ -271,14 +268,14 @@ class MtpDrafter final : public draft::Drafter {
                     uint64_t graph_flags);
     void emit_batch_propose(nn::Ctx& c, int exec_slots, int steps, int draft_vocab, bool stochastic,
                             uint64_t graph_flags);
-    draft::Proposal run_chain(int32_t anchor_token, int abs_pos0,
+    spec::Proposal run_chain(int32_t anchor_token, int abs_pos0,
                               nn::Tensor<const nn::TapScalar> first_h, float temperature,
                               uint64_t seed, Stream stream);
-    draft::Proposal run_calibrated_chain(int32_t anchor_token, int abs_pos0,
-                                         nn::Tensor<const nn::TapScalar> first_h, int steps,
-                                         Stream stream);
+    spec::Proposal run_calibrated_chain(int32_t anchor_token, int abs_pos0,
+                                        nn::Tensor<const nn::TapScalar> first_h, int steps,
+                                        Stream stream);
     bool should_run_calibrated_chain(bool stochastic, int steps) const noexcept;
-    draft::Proposal make_proposal(int count, bool stochastic, int draft_vocab) const noexcept;
+    spec::Proposal make_proposal(int count, bool stochastic, int draft_vocab) const noexcept;
 
     std::unique_ptr<MtpBackend> backend_;
     int max_ctx_tokens_ = 4096;
@@ -288,7 +285,7 @@ class MtpDrafter final : public draft::Drafter {
     float sampling_top_p_ = 1.0f;
     MtpSlotPool slot_pool_{};
     MtpBatchStaging batch_staging_{};
-    models::GraphCache<MtpGraphKey, std::monostate, 64> draft_graphs_{};
+    cuda::GraphCache<MtpGraphKey> draft_graphs_{64};
 
     cuda::Arena solo_dev_arena_;
     cuda::PinnedHost solo_host_pinned_;
@@ -333,7 +330,7 @@ struct MtpHeadArgs {
     weights::Dense lm_head{};
     const gpu::Facts* facts = nullptr;
     const gpu::Paths* paths = nullptr;
-    const models::PrunedHead* pruned = nullptr;
+    const nn::PrunedHead* pruned = nullptr;
     const kernels::head::Workspace* argmax_ws = nullptr;
     int32_t* solo_tokens_dev = nullptr;
     int32_t* solo_tok_out_dev = nullptr;

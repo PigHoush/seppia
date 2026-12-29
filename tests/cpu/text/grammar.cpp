@@ -928,19 +928,19 @@ void test_thinking_guard_mid_round_and_forced_tokens() {
     SEPPIA_TEST_CHECK(loop_c->may_activate_mid_round());
 }
 
-struct StubWideDrafter final : seppia::draft::Drafter {
+struct StubWideDrafter final : seppia::spec::Drafter {
     int avail_tokens = 64;
-    seppia::draft::Kind kind() const noexcept override { return seppia::draft::Kind::suffix; }
+    seppia::spec::Kind kind() const noexcept override { return seppia::spec::Kind::suffix; }
     bool has_taps() const noexcept override { return false; }
     int max_tokens() const noexcept override { return 7; }
     uint64_t fingerprint_hash() const noexcept override { return 1; }
-    seppia::draft::Proposal proposal_buffers() const noexcept override { return {}; }
+    seppia::spec::Proposal proposal_buffers() const noexcept override { return {}; }
     void reset(seppia::Stream) override {}
     void note_prompt(std::span<const int32_t>, const uint16_t*, int, seppia::Stream) override {}
-    seppia::draft::Proposal propose(int32_t, int, float, uint64_t, seppia::Stream) override {
+    seppia::spec::Proposal propose(int32_t, int, float, uint64_t, seppia::Stream) override {
         return {};
     }
-    seppia::draft::Proposal advance(std::span<const int32_t>, const int32_t*, const uint16_t*, int,
+    seppia::spec::Proposal advance(std::span<const int32_t>, const int32_t*, const uint16_t*, int,
                                     float, uint64_t, seppia::Stream) override {
         return {};
     }
@@ -1110,19 +1110,19 @@ void test_thinking_guard_solo_gate_boundaries() {
     seppia::perf::state().reset();
 }
 
-struct LoopWideDrafter final : seppia::draft::Drafter {
+struct LoopWideDrafter final : seppia::spec::Drafter {
     std::vector<int32_t> pattern;
-    seppia::draft::Kind kind() const noexcept override { return seppia::draft::Kind::suffix; }
+    seppia::spec::Kind kind() const noexcept override { return seppia::spec::Kind::suffix; }
     bool has_taps() const noexcept override { return false; }
     int max_tokens() const noexcept override { return 7; }
     uint64_t fingerprint_hash() const noexcept override { return 2; }
-    seppia::draft::Proposal proposal_buffers() const noexcept override { return {}; }
+    seppia::spec::Proposal proposal_buffers() const noexcept override { return {}; }
     void reset(seppia::Stream) override {}
     void note_prompt(std::span<const int32_t>, const uint16_t*, int, seppia::Stream) override {}
-    seppia::draft::Proposal propose(int32_t, int, float, uint64_t, seppia::Stream) override {
+    seppia::spec::Proposal propose(int32_t, int, float, uint64_t, seppia::Stream) override {
         return {};
     }
-    seppia::draft::Proposal advance(std::span<const int32_t>, const int32_t*, const uint16_t*, int,
+    seppia::spec::Proposal advance(std::span<const int32_t>, const int32_t*, const uint16_t*, int,
                                     float, uint64_t, seppia::Stream) override {
         return {};
     }

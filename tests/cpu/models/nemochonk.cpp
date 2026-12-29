@@ -807,7 +807,7 @@ void test_moe_spill_slots_match_memory_plan() {
     for (bool has_drafter : {false, true}) {
         mem::PlanRequest req{};
         req.kv_format = kv::Format::int8;
-        req.ctx = gpu::CtxLimit{gpu::CtxMode::auto_fit, 65536};
+        req.ctx = mem::CtxLimit{mem::CtxMode::auto_fit, 65536};
         req.kv_grow = true;
         req.has_drafter = has_drafter;
         req.max_decode_m = has_drafter ? 8 : 1;
@@ -882,7 +882,7 @@ void test_moe_spill_slots_match_memory_plan() {
     for (bool has_drafter : {false, true}) {
         mem::PlanRequest req{};
         req.kv_format = kv::Format::int8;
-        req.ctx = gpu::CtxLimit{gpu::CtxMode::auto_fit, 65536};
+        req.ctx = mem::CtxLimit{mem::CtxMode::auto_fit, 65536};
         req.kv_grow = true;
         req.has_drafter = has_drafter;
         req.max_decode_m = has_drafter ? 8 : 1;
@@ -935,13 +935,13 @@ void test_external_drafter_probe_excludes_embed_and_head() {
         gw.write_to(dup_only_path);
     }
 
-    gpu::Profile bf16_prof{};
+    mem::Profile bf16_prof{};
     bf16_prof.precision.dense = weights::QuantFormat::bf16;
     const std::size_t expected_bf16 = math::align_up(std::size_t{64} * 32u * 2u, std::size_t{256});
     SEPPIA_TEST_EQ(models::probe_external_drafter_footprint(mtp_path, bf16_prof).storage.minimum_bytes, expected_bf16);
     SEPPIA_TEST_EQ(models::probe_external_drafter_footprint(dup_only_path, bf16_prof).storage.minimum_bytes, std::size_t{0});
 
-    gpu::Profile int8_prof{};
+    mem::Profile int8_prof{};
     int8_prof.precision.dense = weights::QuantFormat::int8;
     constexpr std::size_t expected_int8 = 64u * 32u + 256u;
     SEPPIA_TEST_EQ(models::probe_external_drafter_footprint(mtp_path, int8_prof).storage.minimum_bytes, expected_int8);
@@ -954,7 +954,7 @@ void test_mtp_body_layout() {
     const auto path = tmp.child("mtp.gguf");
     models::FootprintProbeInput in{};
     in.has_drafter = true;
-    in.profile.drafter = draft::Kind::mtp;
+    in.profile.drafter = spec::Kind::mtp;
     in.drafter_path = path;
     const auto align = [](std::size_t n) { return ((n + 255u) / 256u) * 256u; };
     const auto probe = [&] {
@@ -1202,7 +1202,7 @@ void test_sparse_safetensors_footprint_and_mtp_qscale() {
     in_none.model_path = dir;
     in_none.facts = sm89;
     in_none.profile.precision.dense = weights::QuantFormat::fp8;
-    in_none.profile.drafter = draft::Kind::none;
+    in_none.profile.drafter = spec::Kind::none;
     in_none.has_drafter = false;
     const mem::ModelFootprint fp_sm89_none = models::probe_footprint(det, in_none);
     SEPPIA_TEST_EQ(fp_sm89_none.static_dense_bytes, expected_dense_bf16);
@@ -1220,7 +1220,7 @@ void test_sparse_safetensors_footprint_and_mtp_qscale() {
                    expected_dense_bf16);
 
     models::FootprintProbeInput in_mtp = in_none;
-    in_mtp.profile.drafter = draft::Kind::mtp;
+    in_mtp.profile.drafter = spec::Kind::mtp;
     in_mtp.has_drafter = true;
     const mem::ModelFootprint fp_sm89_mtp = models::probe_footprint(det, in_mtp);
     SEPPIA_TEST_EQ(fp_sm89_mtp.static_dense_bytes, expected_dense_bf16);
@@ -1536,7 +1536,7 @@ void test_sidecar_gguf_mtp_expert_tiering_ssot() {
     in_mxfp4.drafter_path = sidecar_mxfp4_rel;
     in_mxfp4.facts = sm89;
     in_mxfp4.profile.precision.dense = weights::QuantFormat::bf16;
-    in_mxfp4.profile.drafter = draft::Kind::mtp;
+    in_mxfp4.profile.drafter = spec::Kind::mtp;
     in_mxfp4.has_drafter = true;
     const mem::ModelFootprint fp_mxfp4 = models::probe_footprint(det, in_mxfp4);
     SEPPIA_TEST_CHECK(fp_mxfp4.supports_cpu_miss_compute);
@@ -1638,7 +1638,7 @@ void test_mtp_ring_ctx_and_slot_caps_pro6000_geometry() {
                         spec.kv_page_tokens = k_page_tokens;
 
                         int planned_slots = 0;
-                        const draft::SlotCaps caps =
+                        const spec::SlotCaps caps =
                             spec::plan_mtp_slot_caps(spec, target, usable_vram, planned_slots);
                         SEPPIA_TEST_EQ(planned_slots, target);
                         SEPPIA_TEST_EQ(caps.max_neural_slots, target);
@@ -1672,7 +1672,7 @@ void test_mtp_ring_ctx_and_slot_caps_pro6000_geometry() {
             bound_spec.paged_kv = true;
             bound_spec.kv_page_tokens = k_page_tokens;
             int bound_planned = 0;
-            const draft::SlotCaps bound_caps = spec::plan_mtp_slot_caps(
+            const spec::SlotCaps bound_caps = spec::plan_mtp_slot_caps(
                 bound_spec, k_bound_neural_slots, tight_post_bind_vram, bound_planned);
             SEPPIA_TEST_EQ(bound_planned, k_bound_neural_slots);
             SEPPIA_TEST_EQ(bound_caps.max_neural_slots, k_bound_neural_slots);

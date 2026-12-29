@@ -24,6 +24,30 @@ struct Q8WorkspaceView {
 };
 static_assert(std::is_trivially_copyable_v<Q8WorkspaceView>);
 
+inline constexpr uint32_t k_exl3_mcg_mult = 0xCBAC1FEDu;
+inline constexpr uint8_t k_exl3_flag_strips = 1u << 0;
+inline constexpr uint8_t k_exl3_flag_shared_w13_suh = 1u << 1;
+inline constexpr uint8_t k_exl3_flag_moe_strips = 1u << 2;
+static_assert((k_exl3_flag_strips & k_exl3_flag_shared_w13_suh) == 0u);
+static_assert((k_exl3_flag_strips & k_exl3_flag_moe_strips) == 0u);
+static_assert((k_exl3_flag_shared_w13_suh & k_exl3_flag_moe_strips) == 0u);
+
+struct PrefillWaveSource {
+    virtual ~PrefillWaveSource() = default;
+    virtual Expert prepare_wave(int wave_idx, Stream stream) = 0;
+    virtual void finish_wave(int wave_idx, Stream stream) = 0;
+};
+
+struct PrefillMissStage {
+    Expert staged_experts{};
+    const int32_t* slot_table_dev = nullptr;
+    const int32_t* miss_slot_map_dev = nullptr;
+    int wave_slots = 0;
+    int wave_count = 1;
+    PrefillWaveSource* waves = nullptr;
+};
+static_assert(std::is_trivially_copyable_v<PrefillMissStage>);
+
 inline constexpr int k_s8tc_repack_chunk_rows = 16384;
 inline constexpr int k_moe_s8tc_tile_rows = 16;
 inline constexpr int k_moe_s8tc_tile_cols = 256;

@@ -14,8 +14,9 @@
 namespace seppia {
 namespace {
 
-using namespace seppia::models;
+using namespace seppia::nn;
 using namespace seppia::spec;
+using seppia::kernels::SlotInput;
 
 static_assert(std::is_trivially_copyable_v<VerifyMode>);
 static_assert(std::is_trivially_copyable_v<HybridConfig>);
@@ -24,12 +25,12 @@ static_assert(std::is_trivially_copyable_v<StateCommit>);
 static_assert(std::is_trivially_copyable_v<VerifyStepRequest>);
 static_assert(std::is_trivially_copyable_v<VerifyStepOutcome>);
 
-class HostMockDrafter final : public draft::Drafter {
+class HostMockDrafter final : public spec::Drafter {
   public:
     bool tree_supported = false;
     int max_toks = 4;
     int max_verify = 16;
-    draft::TreeConfig last_tree_cfg{};
+    spec::TreeConfig last_tree_cfg{};
     std::vector<int32_t> draft_seq{11, 12, 13};
     int propose_calls = 0;
     int advance_calls = 0;
@@ -38,20 +39,20 @@ class HostMockDrafter final : public draft::Drafter {
     std::vector<int32_t> last_override;
     int dummy_tree_spec = 1;
 
-    draft::Kind kind() const noexcept override { return draft::Kind::dflash2; }
+    spec::Kind kind() const noexcept override { return spec::Kind::dflash2; }
     std::string_view display_name() const noexcept override { return "host-mock"; }
     bool has_taps() const noexcept override { return true; }
     int max_tokens() const noexcept override { return max_toks; }
     int max_verify_nodes() const noexcept override { return max_verify; }
     uint64_t fingerprint_hash() const noexcept override { return 0x1234u; }
-    draft::Proposal proposal_buffers() const noexcept override { return {}; }
+    spec::Proposal proposal_buffers() const noexcept override { return {}; }
     bool supports_tree_mode() const noexcept override { return tree_supported; }
-    void set_tree_config(const draft::TreeConfig& cfg) noexcept override { last_tree_cfg = cfg; }
+    void set_tree_config(const spec::TreeConfig& cfg) noexcept override { last_tree_cfg = cfg; }
     void reset(Stream) override {}
     void note_prompt(std::span<const int32_t>, const uint16_t*, int, Stream) override {}
-    draft::Proposal propose(int32_t, int max_n, float, uint64_t, Stream) override {
+    spec::Proposal propose(int32_t, int max_n, float, uint64_t, Stream) override {
         ++propose_calls;
-        draft::Proposal p{};
+        spec::Proposal p{};
         p.max_tokens = std::min(max_n, static_cast<int>(draft_seq.size()));
         p.host_count = p.max_tokens;
         if (tree_supported && last_tree_cfg.enabled) {
@@ -59,10 +60,10 @@ class HostMockDrafter final : public draft::Drafter {
         }
         return p;
     }
-    draft::Proposal advance(std::span<const int32_t>, const int32_t*, const uint16_t*, int max_n,
+    spec::Proposal advance(std::span<const int32_t>, const int32_t*, const uint16_t*, int max_n,
                             float, uint64_t, Stream) override {
         ++advance_calls;
-        draft::Proposal p{};
+        spec::Proposal p{};
         p.max_tokens = std::min(max_n, static_cast<int>(draft_seq.size()));
         p.host_count = p.max_tokens;
         if (tree_supported && last_tree_cfg.enabled) {
@@ -74,7 +75,7 @@ class HostMockDrafter final : public draft::Drafter {
                       Stream) override {
         ++finish_calls;
     }
-    draft::Proposal override_proposal(std::span<const int32_t> tokens, Stream) override {
+    spec::Proposal override_proposal(std::span<const int32_t> tokens, Stream) override {
         ++override_calls;
         last_override.assign(tokens.begin(), tokens.end());
         return {};
@@ -154,16 +155,16 @@ void test_suffix_hybrid_drafter_flat() {
     HybridConfig hcfg{};
     hcfg.override_mode = HybridOverride::strong_or_cost;
     hcfg.min_t1_suffix_len = 4;
-    draft::Settings settings{};
+    spec::Settings settings{};
     SuffixHybridDrafter hybrid(std::move(mock), "test-hybrid", "test-tag", hcfg, settings, 512, -1);
 
-    SEPPIA_TEST_EQ(hybrid.kind(), draft::Kind::hybrid);
+    SEPPIA_TEST_EQ(hybrid.kind(), spec::Kind::hybrid);
     SEPPIA_TEST_EQ(hybrid.display_name(), std::string_view("test-hybrid"));
     SEPPIA_TEST_CHECK(hybrid.has_taps());
 
     const std::array<int32_t, 12> prompt{1, 2, 3, 4, 5, 6, 7, 1, 2, 3, 4, 5};
     hybrid.note_prompt(prompt, nullptr, 0, nullptr);
-    const draft::Proposal p = hybrid.propose(5, 4, 0.0f, 1u, nullptr);
+    const spec::Proposal p = hybrid.propose(5, 4, 0.0f, 1u, nullptr);
     SEPPIA_TEST_CHECK(p.host_count > 0);
     SEPPIA_TEST_CHECK(raw_mock->propose_calls >= 0);
     hybrid.reset(nullptr);

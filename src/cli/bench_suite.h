@@ -1,13 +1,13 @@
 #pragma once
 
 #include "seppia/engine.h"
+#include "seppia/function_ref.h"
 #include "text/chat.h"
 
 #include <nlohmann/json.hpp>
 
 #include <array>
 #include <filesystem>
-#include <functional>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -153,12 +153,12 @@ struct SuiteReport {
     std::optional<LongStats> long_stats;
 };
 
-using DownloadFn = std::function<void(const std::string& url, const std::filesystem::path& dst)>;
+using DownloadFn = FunctionRef<void(const std::string& url, const std::filesystem::path& dst)>;
 
 std::filesystem::path cache_dir(const std::filesystem::path& explicit_dir = {});
 std::filesystem::path ensure_suite(const std::filesystem::path& explicit_dir = {},
                                    const SuiteMask& mask = {false, true, true, true, true},
-                                   const DownloadFn& downloader = {});
+                                   DownloadFn downloader = {});
 SuiteMask parse_suite(std::string_view spec);
 std::vector<WindowSpec> parse_lengths(std::string_view spec);
 SuiteCorpus load_suite(const std::filesystem::path& dir,

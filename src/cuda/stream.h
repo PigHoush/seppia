@@ -140,6 +140,35 @@ inline void sync_setup(const Event& ev) { ev.sync(); }
 inline void sync_diagnostic(const Event& ev) { ev.sync(); }  // dead-wiring-ok: test-hook
 inline void drain_teardown(const Event& ev) noexcept { ev.sync_noexcept(); }
 
+class [[nodiscard]] CaptureModeScope {
+  public:
+    explicit CaptureModeScope(cudaStreamCaptureMode mode) noexcept {
+        cudaStreamCaptureMode cur = mode;
+        if (cudaThreadExchangeStreamCaptureMode(&cur) == cudaSuccess) {
+            prev_ = cur;
+            active_ = true;
+        } else {
+            (void)cudaGetLastError();
+        }
+    }
+
+    ~CaptureModeScope() noexcept {
+        if (active_) {
+            cudaStreamCaptureMode cur = prev_;
+            if (cudaThreadExchangeStreamCaptureMode(&cur) != cudaSuccess) {
+                (void)cudaGetLastError();
+            }
+        }
+    }
+
+    CaptureModeScope(const CaptureModeScope&) = delete;
+    CaptureModeScope& operator=(const CaptureModeScope&) = delete;
+
+  private:
+    cudaStreamCaptureMode prev_ = cudaStreamCaptureModeGlobal;
+    bool active_ = false;
+};
+
 class [[nodiscard]] ActivityFence {
   public:
     ActivityFence(Event& ev, bool& armed, Stream stream) noexcept

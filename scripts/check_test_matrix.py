@@ -48,7 +48,7 @@ _PERF_NOTE_CALL_RE = re.compile(
 _PERF_NOTE_FORWARDERS: frozenset[tuple[str, str]] = frozenset(
     {
         ("src/cuda/buffer.cpp", "perf_key"),
-        ("src/models/common/graph.h", "fallback_note_tag"),
+        ("src/cuda/graph_cache.h", "fallback_note_tag"),
         ("src/models/common/step_graph.h", "cfg.fallback_note_tag"),
         ("src/weights/host_table.cpp", "clamp_note_key"),
         ("src/weights/host_table.cpp", "alloc_fail_note"),
@@ -312,7 +312,6 @@ def check_m2_static(repo_root: Path) -> list[str]:
         (
             "include/seppia/weights.h",
             (
-                "k_storage_count",
                 "k_quant_format_count",
                 "k_dense_format_count",
                 "k_expert_format_count",
@@ -325,9 +324,11 @@ def check_m2_static(repo_root: Path) -> list[str]:
                 "format_spec",
             ),
         ),
-        ("include/seppia/gpu.h", ("is_supported", "parse_vision")),
+        ("src/weights/io/wire_type.h", ("k_storage_count",)),
+        ("include/seppia/gpu.h", ("is_supported",)),
+        ("include/seppia/mem.h", ("parse_vision",)),
         ("include/seppia/kv.h", ("k_format_count",)),
-        ("include/seppia/draft.h", ("k_kind_count",)),
+        ("include/seppia/spec.h", ("k_kind_count",)),
     )
     for rel, required_syms in enum_header_checks:
         hp = repo_root / rel
@@ -389,16 +390,16 @@ def check_m2_static(repo_root: Path) -> list[str]:
 
 def check_m6_draft_static(repo_root: Path) -> list[str]:
     errors: list[str] = []
-    draft_h = repo_root / "include" / "seppia" / "draft.h"
+    draft_h = repo_root / "include" / "seppia" / "spec.h"
     if not draft_h.is_file():
-        return ["M6_draft: include/seppia/draft.h missing"]
+        return ["M6_draft: include/seppia/spec.h missing"]
     clean = strip_cpp_comments_keep_strings(draft_h.read_text(encoding="utf-8", errors="replace"))
     for sym in ("enum class Kind", "k_kind_names", "k_kind_count"):
         if sym not in clean:
-            errors.append(f"M6_draft: include/seppia/draft.h missing '{sym}'")
+            errors.append(f"M6_draft: include/seppia/spec.h missing '{sym}'")
     host_c = repo_root / "tests" / "cpu" / "weights" / "quant_contract.cpp"
     if not host_c.is_file() or "k_kind_count" not in host_c.read_text(encoding="utf-8", errors="replace"):
-        errors.append("M6_draft: tests/cpu/weights/quant_contract.cpp must exhaustively check draft::Kind")
+        errors.append("M6_draft: tests/cpu/weights/quant_contract.cpp must exhaustively check spec::Kind")
     return errors
 
 

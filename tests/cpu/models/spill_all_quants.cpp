@@ -1180,18 +1180,18 @@ std::vector<float> run_matvec_isa(const WeightFixture& wf, TestIsa isa, const Pr
     std::vector<float> y(static_cast<std::size_t>(nt) * wf.rows, 0.0f);
     if (wf.format == Fmt::mxfp4) {
         if (isa == TestIsa::scalar) {
-            detail::mxfp4_matvec_scalar_f32(wf.data.data(), 0, wf.rows, wf.cols, act.view.f32, nt,
+            models::detail::mxfp4_matvec_scalar_f32(wf.data.data(), 0, wf.rows, wf.cols, act.view.f32, nt,
                                             y.data(), wf.rows);
         }
 #if defined(__x86_64__) || defined(_M_X64)
         else if (isa == TestIsa::avx2 || isa == TestIsa::avx2_vnni) {
-            detail::mxfp4_matvec_avx2(wf.data.data(), 0, wf.rows, wf.cols, act.view.f32, nt,
+            models::detail::mxfp4_matvec_avx2(wf.data.data(), 0, wf.rows, wf.cols, act.view.f32, nt,
                                       y.data(), wf.rows);
         } else if (isa == TestIsa::avx512_vnni) {
-            detail::mxfp4_matvec_avx512_f32(wf.data.data(), 0, wf.rows, wf.cols, act.view.f32, nt,
+            models::detail::mxfp4_matvec_avx512_f32(wf.data.data(), 0, wf.rows, wf.cols, act.view.f32, nt,
                                             y.data(), wf.rows);
         } else {
-            detail::mxfp4_matvec_avx512_bf16(wf.data.data(), 0, wf.rows, wf.cols, act.view.bf16, nt,
+            models::detail::mxfp4_matvec_avx512_bf16(wf.data.data(), 0, wf.rows, wf.cols, act.view.bf16, nt,
                                              y.data(), wf.rows);
         }
 #endif

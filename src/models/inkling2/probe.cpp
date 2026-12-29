@@ -231,11 +231,11 @@ constexpr std::array<std::string_view, 1> k_inkling2_head_stems = {"model.llm.un
 constexpr std::array<std::string_view, 1> k_inkling2_drafter_prefixes = {"dspark."};
 constexpr std::array<std::string_view, 1> k_inkling2_layer_prefixes = {"model.llm.layers."};
 
-draft::Kind sidecar_drafter(const weights::checkpoint::Bundle& bundle) {
+spec::Kind sidecar_drafter(const weights::checkpoint::Bundle& bundle) {
     const auto* gate = bundle.find("layers.0.mlp.gate_proj.weight");
-    if (!gate || gate->shape.size() != 2 || !bundle.contains("fuse_weight")) return draft::Kind::none;
+    if (!gate || gate->shape.size() != 2 || !bundle.contains("fuse_weight")) return spec::Kind::none;
     const auto cols = gate->shape[gate->source_container == weights::Container::gguf ? 0 : 1];
-    return (cols > 0 && (cols % 256) == 0) ? draft::Kind::dspark : draft::Kind::none;
+    return (cols > 0 && (cols % 256) == 0) ? spec::Kind::dspark : spec::Kind::none;
 }
 
 constexpr TensorNamingSchema k_inkling2_schema{
@@ -246,15 +246,15 @@ constexpr TensorNamingSchema k_inkling2_schema{
     .sidecar_drafter = sidecar_drafter,
 };
 
-draft::Kind drafter_for_path(const std::filesystem::path& path) {
-    if (spec::dflash2::is_dflash2_checkpoint(path)) return draft::Kind::dflash2;
-    if (path.empty()) return draft::Kind::none;
+spec::Kind drafter_for_path(const std::filesystem::path& path) {
+    if (spec::dflash2::is_dflash2_checkpoint(path)) return spec::Kind::dflash2;
+    if (path.empty()) return spec::Kind::none;
     std::error_code ec;
-    if (!std::filesystem::exists(path, ec) || ec) return draft::Kind::none;
+    if (!std::filesystem::exists(path, ec) || ec) return spec::Kind::none;
     try {
         return sidecar_drafter(weights::checkpoint::Bundle(path));
     } catch (...) {
-        return draft::Kind::none;
+        return spec::Kind::none;
     }
 }
 
@@ -410,12 +410,12 @@ const Family& family() noexcept {
                 .has_runtime = true,
                 .supports_lora = true,
                 .supports_logprobs = false,
-                .default_drafter = draft::Kind::dspark,
+                .default_drafter = spec::Kind::dspark,
                 .default_drafter_requires_mtp = true,
                 .supported_kv_mask = k_all_kv_mask,
                 .supported_drafter_mask =
-                    drafter_mask(draft::Kind::none, draft::Kind::dspark, draft::Kind::dflash2,
-                                 draft::Kind::suffix, draft::Kind::hybrid),
+                    drafter_mask(spec::Kind::none, spec::Kind::dspark, spec::Kind::dflash2,
+                                 spec::Kind::suffix, spec::Kind::hybrid),
                 .supports_native_hybrid = true,
                 .supports_peer_vram_experts = false,
                 .supports_ablation = true,
@@ -425,8 +425,8 @@ const Family& family() noexcept {
                 .supports_quant_override_dir = true,
                 .max_verify_nodes = 16,
                 .batch = {.max_slots = 64, .recommended_max_slots = 16,
-                          .checkpoint_slots = models::k_max_checkpoint_slots,
-                          .max_spec_verify_rows = models::k_max_spec_verify_rows},
+                          .checkpoint_slots = nn::k_max_checkpoint_slots,
+                          .max_spec_verify_rows = nn::k_max_spec_verify_rows},
             },
         .drafter_for_path = &drafter_for_path,
         .probe_vision = &probe_vision,

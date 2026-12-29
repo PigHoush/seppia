@@ -69,13 +69,13 @@ bool is_current_source(const tier::Store& store, const tier::Meta& source) {
            tier::same_entry(current->entry, source.entry);
 }
 
-KvPoolConfig make_pool_config(const models::BatchSpec& spec, kv::Format kv_fmt,
+KvPoolConfig make_pool_config(const nn::BatchSpec& spec, kv::Format kv_fmt,
                               tier::CacheIsolation isolation) noexcept {
     KvPoolConfig cfg{};
     cfg.page_tokens = spec.page_tokens > 0 ? spec.page_tokens : 16;
     cfg.min_prefix_align_tokens =
         spec.min_prefix_align_tokens >= cfg.page_tokens ? spec.min_prefix_align_tokens : cfg.page_tokens;
-    cfg.max_slots = std::clamp(spec.max_slots, 1, models::k_max_active_slots);
+    cfg.max_slots = std::clamp(spec.max_slots, 1, nn::k_max_active_slots);
     cfg.reserved_max_pages = std::max(1, spec.max_kv_pages);
     cfg.mapped_pages = std::clamp(spec.mapped_kv_pages, 0, cfg.reserved_max_pages);
     cfg.grow_step_pages = std::max(1, std::min(512, cfg.reserved_max_pages));
@@ -88,7 +88,7 @@ KvPoolConfig make_pool_config(const models::BatchSpec& spec, kv::Format kv_fmt,
 
 }  // namespace
 
-Loop::Loop(models::Model& runtime, draft::Drafter* drafter, tier::Store* store,
+Loop::Loop(models::Model& runtime, spec::Drafter* drafter, tier::Store* store,
            const LoopConfig& config, std::unique_ptr<LoopDevice> device, ClockFn clock)
     : runtime_(runtime),
       drafter_(drafter),
@@ -110,7 +110,7 @@ Loop::Loop(models::Model& runtime, draft::Drafter* drafter, tier::Store* store,
             try {
                 if (device_) device_->on_worker(role, WorkerEvent::start);
                 if (role == WorkerRole::serving) {
-                    const models::BatchSpec refreshed = runtime_.batch_spec();
+                    const nn::BatchSpec refreshed = runtime_.batch_spec();
                     if (refreshed.max_kv_pages > 0 &&
                         refreshed.max_kv_pages < kv_pool_.config().reserved_max_pages) {
                         kv_pool_.clamp_reserved_max_pages(refreshed.max_kv_pages);
@@ -199,7 +199,7 @@ GenerateStats Loop::generate(const Prompt& prompt, int max_new_tokens, const Sam
     req->stop_ids.assign(stop_ids.begin(), stop_ids.end());
     req->stream = &stream;
     req->cancel = cancel;
-    req->resolved_seed = models::resolve_seed(sampling.seed);
+    req->resolved_seed = resolve_seed(sampling.seed);
     req->stats.prompt_tokens = static_cast<int>(req->prompt_ids.size());
     req->submitted_at = now();
 
@@ -234,7 +234,7 @@ WarmStats Loop::warm_prefix(std::span<const int32_t> prefix, uint64_t tenant_ns,
     req->tenant_ns = tenant_ns;
     req->max_new_tokens = 0;
     req->cancel = cancel;
-    req->resolved_seed = models::resolve_seed(std::nullopt);
+    req->resolved_seed = resolve_seed(std::nullopt);
     req->is_warm_only = true;
     req->stats.prompt_tokens = static_cast<int>(req->prompt_ids.size());
     req->submitted_at = now();
@@ -553,7 +553,7 @@ void Loop::maybe_reclaim_idle_vmm(bool force_now) {
 
 void Loop::reset_slot_and_drafter(int32_t slot_id) noexcept {
     if (slot_id < 0) return;
-    kv_state_.fence_park_slot(models::SlotRef{slot_id, models::SlotKind::active});
+    kv_state_.fence_park_slot(nn::SlotRef{slot_id, nn::SlotKind::active});
     try {
         runtime_.reset_slot(slot_id);
     } catch (...) {
@@ -638,9 +638,9 @@ bool Loop::ensure_sealkv_private_page(ActiveReq& ar, int next_pos_tokens) {
     return true;
 }
 
-models::SlotSampling Loop::build_slot_sampling(const ActiveReq& ar, bool has_gumbel) const noexcept {
+nn::SlotSampling Loop::build_slot_sampling(const ActiveReq& ar, bool has_gumbel) const noexcept {
     const Sampling& s = ar.req->sampling;
-    models::SlotSampling out{};
+    nn::SlotSampling out{};
     out.params.temperature = s.temperature;
     out.params.top_k = s.top_k.value_or(0);
     out.params.top_p = s.top_p;
@@ -653,11 +653,11 @@ models::SlotSampling Loop::build_slot_sampling(const ActiveReq& ar, bool has_gum
     const std::size_t gen_n = ar.req->committed_gen.size();
     out.forced_token_id =
         gen_n < ar.req->forced_owned.size() ? ar.req->forced_owned[gen_n] : -1;
-    out.logprobs_top_k = models::wants_logprobs(s) ? s.logprobs_top_k : 0;
+    out.logprobs_top_k = nn::wants_logprobs(s) ? s.logprobs_top_k : 0;
     out.has_bitmask = (s.constraint != nullptr && s.constraint->is_active());
     out.has_modifiers = s.has_logit_modifiers();
     out.has_gumbel_coupling = has_gumbel && (s.temperature > 0.0f) && (out.forced_token_id < 0);
-    out.want_logprobs = models::wants_logprobs(s);
+    out.want_logprobs = nn::wants_logprobs(s);
     return out;
 }
 
@@ -1508,7 +1508,7 @@ bool Loop::admit_one(std::shared_ptr<Request> req) {
         }
     }
 
-    std::array<bool, models::k_max_active_slots> occupied{};
+    std::array<bool, nn::k_max_active_slots> occupied{};
     const int max_slots = kv_pool_.config().max_slots;
     for (int i = 0; i < max_slots; ++i) occupied[static_cast<std::size_t>(i)] = kv_pool_.is_slot_active(i);
     const int32_t pref_slot = pick_slot(
@@ -1548,10 +1548,10 @@ bool Loop::admit_one(std::shared_ptr<Request> req) {
     int start_pos = l1_reused;
     tier::Location reuse_location = tier::Location::host_ram;
     if (source) {
-        const models::SlotRef slot{slot_id, models::SlotKind::active};
-        const bool has_slot_state = (batch_spec_.branch_mode == models::BranchMode::checkpointed);
-        const std::optional<models::SlotRef> restore_slot =
-            has_slot_state ? std::optional<models::SlotRef>(slot) : std::nullopt;
+        const nn::SlotRef slot{slot_id, nn::SlotKind::active};
+        const bool has_slot_state = (batch_spec_.branch_mode == nn::BranchMode::checkpointed);
+        const std::optional<nn::SlotRef> restore_slot =
+            has_slot_state ? std::optional<nn::SlotRef>(slot) : std::nullopt;
         const auto target = kv_pool_.capture_restore(slot_id);
         slot_scope.admit.restore_order = target.admit_order;
         kv_state_.fence_park_slot(slot);
@@ -1638,9 +1638,9 @@ bool Loop::admit_one(std::shared_ptr<Request> req) {
             runtime_.reset_slot(slot_id);
         }
     } else if (match.checkpoint_slot >= 0) {
-        kv_state_.fence_park_slot(models::SlotRef{slot_id, models::SlotKind::active});
-        runtime_.copy_slot(models::SlotRef{slot_id, models::SlotKind::active},
-                           models::SlotRef{match.checkpoint_slot, models::SlotKind::checkpoint});
+        kv_state_.fence_park_slot(nn::SlotRef{slot_id, nn::SlotKind::active});
+        runtime_.copy_slot(nn::SlotRef{slot_id, nn::SlotKind::active},
+                           nn::SlotRef{match.checkpoint_slot, nn::SlotKind::checkpoint});
         if (!match.checkpoint_tail_pages.empty()) {
             const std::vector<int32_t> slot_pids = kv_pool_.slot_pages(slot_id);
             runtime_.copy_kv_pages(
@@ -1649,7 +1649,7 @@ bool Loop::admit_one(std::shared_ptr<Request> req) {
                 match.checkpoint_tail_pages);
         }
     } else if (start_pos == 0) {
-        kv_state_.fence_park_slot(models::SlotRef{slot_id, models::SlotKind::active});
+        kv_state_.fence_park_slot(nn::SlotRef{slot_id, nn::SlotKind::active});
         runtime_.reset_slot(slot_id);
     }
 
@@ -1751,7 +1751,7 @@ Loop::SplitPlan Loop::plan_prefill_split(const ActiveReq& active_req,
         }
         if (split_to_save == 0 && !active_req.req->prefill_notified &&
             active_req.req->max_new_tokens > 0 &&
-            batch_spec_.branch_mode == models::BranchMode::checkpointed &&
+            batch_spec_.branch_mode == nn::BranchMode::checkpointed &&
             batch_spec_.checkpoint_slots >= 2) {
             const SpillStats spill = runtime_.spill_stats();
             const int align = std::max(page_tokens, kv_pool_.config().min_prefix_align_tokens);
@@ -1815,7 +1815,7 @@ Loop::SplitPlan Loop::plan_prefill_split(const ActiveReq& active_req,
             }
         }
         if (split_to_save == 0 && !active_req.req->prefill_notified &&
-            batch_spec_.branch_mode == models::BranchMode::checkpointed &&
+            batch_spec_.branch_mode == nn::BranchMode::checkpointed &&
             batch_spec_.checkpoint_slots > 0) {
             const int snapped_end = snap_split(aligned_end, page_tokens);
             const bool worth_implicit_split = (snapped_end >= min_ckpt_tokens);
@@ -1848,7 +1848,7 @@ Loop::SplitPlan Loop::plan_prefill_split(const ActiveReq& active_req,
 }
 
 void Loop::finish_prefill_slot(ActiveReq& active_req, const SplitPlan& split,
-                               const models::PrefillResult& result, bool allow_solo_spec) {
+                               const models::PrefillOut& result, bool allow_solo_spec) {
     if (result.processed_tokens > 0) ++tick_progress_events_;
     if (result.cancelled || is_request_cancelled(*active_req.req)) {
         for (std::size_t i = 0; i < active_.size(); ++i) {
@@ -1861,7 +1861,7 @@ void Loop::finish_prefill_slot(ActiveReq& active_req, const SplitPlan& split,
     }
 
     if (drafter_ != nullptr && split.chunk > 0) {
-        const draft::SlotCaps dcaps = drafter_->slot_caps();
+        const spec::SlotCaps dcaps = drafter_->slot_caps();
         if (active_req.slot_id < dcaps.max_suffix_slots) {
             active_req.suffix_synced_pos = split.next_pos;
         }
@@ -1921,10 +1921,10 @@ void Loop::finish_prefill_slot(ActiveReq& active_req, const SplitPlan& split,
                 kv_state_.fence_park_reads();
             } else {
                 kv_state_.fence_park_slot(
-                    models::SlotRef{ck.checkpoint_slot, models::SlotKind::checkpoint});
+                    nn::SlotRef{ck.checkpoint_slot, nn::SlotKind::checkpoint});
             }
-            runtime_.copy_slot(models::SlotRef{ck.checkpoint_slot, models::SlotKind::checkpoint},
-                               models::SlotRef{active_req.slot_id, models::SlotKind::active});
+            runtime_.copy_slot(nn::SlotRef{ck.checkpoint_slot, nn::SlotKind::checkpoint},
+                               nn::SlotRef{active_req.slot_id, nn::SlotKind::active});
             if (!ck.tail_dst_pages.empty()) {
                 runtime_.copy_kv_pages(ck.tail_dst_pages, ck.tail_src_pages);
             }
@@ -2005,10 +2005,10 @@ void Loop::finish_prefill_slot(ActiveReq& active_req, const SplitPlan& split,
         }
     }
 
-    const models::SlotSampling sampling = build_slot_sampling(active_req, false);
-    const models::SlotSampleResult sample =
+    const nn::SlotSampling sampling = build_slot_sampling(active_req, false);
+    const nn::SlotSample sample =
         runtime_.sample_slot_logits(active_req.slot_id, sampling, bm_ptr, bm_ptr ? stride : 0);
-    if (sample.error == models::SlotError::invalid_logits) {
+    if (sample.error == nn::SlotError::invalid_logits) {
         for (std::size_t i = 0; i < active_.size(); ++i) {
             if (active_[i].get() == &active_req) {
                 fail_active(i, std::make_exception_ptr(
@@ -2034,7 +2034,7 @@ void Loop::finish_prefill_slot(ActiveReq& active_req, const SplitPlan& split,
         if (active_req.neural_synced_pos == pre_sample_seq) {
             active_req.neural_synced_pos = active_req.seq_tokens;
         }
-        const draft::SlotCaps dcaps = drafter_->slot_caps();
+        const spec::SlotCaps dcaps = drafter_->slot_caps();
         if (active_req.slot_id < dcaps.max_suffix_slots) {
             drafter_->observe_slot(active_req.slot_id, pre_sample_seq, tok_arr, nullptr,
                                    runtime_.stream());
@@ -2132,7 +2132,7 @@ void Loop::step_prefill(ActiveReq& ar) {
     if (!chunk_imgs.empty()) reclaim_kv_for_vision_scratch(chunk_imgs);
 
     const auto t0 = now();
-    models::PrefillResult pre{};
+    models::PrefillOut pre{};
     std::exception_ptr prefill_err;
     try {
         pre = runtime_.prefill(
@@ -2320,7 +2320,7 @@ void Loop::step_prefill_batch(std::size_t leader_idx, int decode_count) {
     }
 
     const auto t0 = now();
-    std::vector<models::PrefillResult> results;
+    std::vector<models::PrefillOut> results;
     auto isolate_packed_failure = [&](std::exception_ptr ep) {
         try {
             runtime_.recover();
@@ -2367,7 +2367,7 @@ void Loop::step_prefill_batch(std::size_t leader_idx, int decode_count) {
     SEPPIA_CHECK(results.size() == packed.size(),
                  "engine::Loop::step_prefill_batch: result count mismatch");
     int total_processed = 0;
-    for (const models::PrefillResult& res : results) total_processed += res.processed_tokens;
+    for (const models::PrefillOut& res : results) total_processed += res.processed_tokens;
     if (dt_s > 0.0 && total_processed > 0) {
         measured_prefill_tok_s_ = static_cast<double>(total_processed) / dt_s;
         const int64_t now_ns =

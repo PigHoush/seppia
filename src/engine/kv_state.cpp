@@ -385,7 +385,7 @@ void KvState::force_fence_park_reads() {
     if (device_ != nullptr) device_->sync(true);
 }
 
-void KvState::record_park_read(std::optional<models::SlotRef> state_slot) noexcept {
+void KvState::record_park_read(std::optional<nn::SlotRef> state_slot) noexcept {
     park_read_pending_ = true;
     pool_.set_park_read_pending(true);
     if (!state_slot.has_value()) return;
@@ -394,16 +394,16 @@ void KvState::record_park_read(std::optional<models::SlotRef> state_slot) noexce
         return;
     }
     const uint64_t bit = uint64_t{1} << static_cast<unsigned>(state_slot->id);
-    if (state_slot->kind == models::SlotKind::checkpoint) {
+    if (state_slot->kind == nn::SlotKind::checkpoint) {
         park_read_ckpt_mask_ |= bit;
     } else {
         park_read_active_mask_ |= bit;
     }
 }
 
-void KvState::fence_park_slot(models::SlotRef dst_slot) noexcept {
+void KvState::fence_park_slot(nn::SlotRef dst_slot) noexcept {
     if (!park_read_pending_) return;
-    const uint64_t mask = (dst_slot.kind == models::SlotKind::checkpoint)
+    const uint64_t mask = (dst_slot.kind == nn::SlotKind::checkpoint)
                               ? park_read_ckpt_mask_
                               : park_read_active_mask_;
     const bool overlaps = park_read_overflow_ ||

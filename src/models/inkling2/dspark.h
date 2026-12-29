@@ -7,7 +7,7 @@
 #include "cuda/stream.h"
 #include "models/inkling2/kernels/draft/draft.h"
 #include "models/inkling2/arch.h"
-#include "seppia/draft.h"
+#include "seppia/spec.h"
 #include "seppia/gpu_facts.h"
 
 #include <array>
@@ -21,7 +21,7 @@
 
 namespace seppia::models::inkling2 {
 
-class Dspark final : public draft::Drafter {
+class Dspark final : public spec::Drafter {
   public:
     static constexpr int k_hidden = seppia::models::inkling2::k_hidden;
     static constexpr int k_block = kernels::k_block_tokens;
@@ -31,8 +31,8 @@ class Dspark final : public draft::Drafter {
     static constexpr int k_logits_stride_elems = seppia::models::inkling2::k_vocab_padded;
     static constexpr int k_tree_min_pos = 16384;
 
-    Dspark(const draft::Settings& settings, const gpu::Facts& facts, bool use_cuda_graphs,
-           const std::filesystem::path& model_path, const draft::SharedWeights& shared_weights,
+    Dspark(const spec::Settings& settings, const gpu::Facts& facts, bool use_cuda_graphs,
+           const std::filesystem::path& model_path, const spec::SharedWeights& shared_weights,
            int max_ctx_tokens, Stream stream, bool emit_linear_tree = false,
            std::size_t vram_floor_bytes = 0, const ArchParams& arch = ArchParams::production());
     ~Dspark() noexcept override;
@@ -40,19 +40,19 @@ class Dspark final : public draft::Drafter {
     Dspark(const Dspark&) = delete;
     Dspark& operator=(const Dspark&) = delete;
 
-    draft::Kind kind() const noexcept override { return draft::Kind::dspark; }
+    spec::Kind kind() const noexcept override { return spec::Kind::dspark; }
     bool has_taps() const noexcept override { return true; }
     int max_tokens() const noexcept override { return max_tokens_; }
     std::size_t workspace_bytes() const noexcept override { return heap_.used_bytes(); }
     uint64_t fingerprint_hash() const noexcept override { return fingerprint_hash_; }
-    draft::Proposal proposal_buffers() const noexcept override;
+    spec::Proposal proposal_buffers() const noexcept override;
 
     void reset(Stream stream) override;
     void note_prompt(std::span<const int32_t> tokens, const uint16_t* taps_bf16_dev,
                      int start_token_pos, Stream stream) override;
-    draft::Proposal propose(int32_t anchor_token, int token_pos, float temperature, uint64_t seed,
+    spec::Proposal propose(int32_t anchor_token, int token_pos, float temperature, uint64_t seed,
                             Stream stream) override;
-    draft::Proposal advance(std::span<const int32_t> verified_tokens,
+    spec::Proposal advance(std::span<const int32_t> verified_tokens,
                             const int32_t* verified_tokens_dev,
                             const uint16_t* verified_taps_bf16_dev, int first_verified_pos,
                             float temperature, uint64_t seed, Stream stream) override;
@@ -66,8 +66,8 @@ class Dspark final : public draft::Drafter {
     std::vector<DeviceSpan> checkpoint_write_spans() override;
     std::span<const int32_t> context_tokens() const noexcept override;
     bool adopt_checkpoint(std::span<const int32_t> ctx_tokens, Stream stream) override;
-    draft::SlotCaps slot_caps() const noexcept override {
-        return draft::SlotCaps{.max_neural_slots = 1, .max_suffix_slots = 0, .neural_slot_bytes = 0};
+    spec::SlotCaps slot_caps() const noexcept override {
+        return spec::SlotCaps{.max_neural_slots = 1, .max_suffix_slots = 0, .neural_slot_bytes = 0};
     }
     void clear_caches() override;
 
@@ -77,9 +77,9 @@ class Dspark final : public draft::Drafter {
     bool native_tree_enabled_at(int pos) const noexcept override {
         return max_tokens_ >= k_gamma && (tree_opt_in_ || pos >= k_tree_min_pos);
     }
-    bool has_round_binding(const draft::RoundBinding& in) const noexcept override;
-    void bind_round(const draft::RoundBinding& in, Stream stream) override;
-    draft::Proposal advance_device(int round_start_pos, Stream stream) override;
+    bool has_round_binding(const spec::RoundBinding& in) const noexcept override;
+    void bind_round(const spec::RoundBinding& in, Stream stream) override;
+    spec::Proposal advance_device(int round_start_pos, Stream stream) override;
     void finish_overlapped(std::span<const int32_t> tokens, int committed_rows,
                            Stream stream) override;
 
@@ -154,7 +154,7 @@ class Dspark final : public draft::Drafter {
     int bucket_index_for(int pos) const noexcept;
     std::size_t checkpoint_total_bytes() const noexcept;
     void transfer_checkpoint(bool save, bool transfer_global, int token_len, Stream stream);
-    draft::Proposal make_proposal() const noexcept;
+    spec::Proposal make_proposal() const noexcept;
     float effective_min_confidence() const noexcept;
 
     std::size_t global_slot_bytes() const noexcept {
@@ -204,7 +204,7 @@ class Dspark final : public draft::Drafter {
     bool has_seed_ = false;
     bool min_confidence_explicit_ = false;
 
-    draft::SharedWeights shared_{};
+    spec::SharedWeights shared_{};
     cuda::Heap heap_;
     cuda::MappedHost w1_host_;
     std::optional<cuda::MappedHost> checkpoint_host_;
@@ -307,10 +307,10 @@ class Dspark final : public draft::Drafter {
     cuda::DeviceBuffer q8_workspace_owned_;
 };
 
-std::unique_ptr<draft::Drafter> make_inkling2_drafter(
-    draft::Kind kind, const draft::Settings& settings, const gpu::Facts& facts,
+std::unique_ptr<spec::Drafter> make_inkling2_drafter(
+    spec::Kind kind, const spec::Settings& settings, const gpu::Facts& facts,
     bool use_cuda_graphs, const std::filesystem::path& model_path,
-    const draft::SharedWeights& shared_weights, int max_ctx_tokens, Stream stream,
+    const spec::SharedWeights& shared_weights, int max_ctx_tokens, Stream stream,
     std::size_t vram_floor_bytes = 0, const ArchParams& arch = ArchParams::production());
 
 }  // namespace seppia::models::inkling2

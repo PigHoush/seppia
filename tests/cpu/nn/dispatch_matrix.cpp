@@ -492,23 +492,19 @@ void test_linear_dispatch_matrix() {
                             SEPPIA_TEST_CHECK(chosen[gi] != nn::LinearPath::bf16_dequant);
                         }
                     }
-                    if constexpr (nn::k_dispatch_has_sm120a) {
-                        if (smem_optin == 101376 &&
-                            ((w.format == weights::QuantFormat::nvfp4 &&
-                              w.act.prefill == weights::ActMode::auto_pick) ||
-                             w.format == weights::QuantFormat::mxfp8 ||
-                             w.format == weights::QuantFormat::mxfp8_block32 ||
-                             w.format == weights::QuantFormat::fp8_block)) {
-                            SEPPIA_TEST_CHECK(chosen[k_sm120a_5090] != nn::LinearPath::bf16_dequant);
-                            SEPPIA_TEST_CHECK(chosen[k_sm120a_pro6000] !=
-                                              nn::LinearPath::bf16_dequant);
-                        }
-                        if (smem_optin < 67584) {
-                            SEPPIA_TEST_CHECK(chosen[k_sm120a_5090] !=
-                                              nn::LinearPath::block_gemm_120a);
-                            SEPPIA_TEST_CHECK(chosen[k_sm120a_pro6000] !=
-                                              nn::LinearPath::block_gemm_120a);
-                        }
+                    if (smem_optin == 101376 &&
+                        ((w.format == weights::QuantFormat::nvfp4 &&
+                          w.act.prefill == weights::ActMode::auto_pick) ||
+                         w.format == weights::QuantFormat::mxfp8 ||
+                         w.format == weights::QuantFormat::mxfp8_block32 ||
+                         w.format == weights::QuantFormat::fp8_block)) {
+                        SEPPIA_TEST_CHECK(chosen[k_sm120a_5090] != nn::LinearPath::bf16_dequant);
+                        SEPPIA_TEST_CHECK(chosen[k_sm120a_pro6000] != nn::LinearPath::bf16_dequant);
+                    }
+                    if (smem_optin < 67584) {
+                        SEPPIA_TEST_CHECK(chosen[k_sm120a_5090] != nn::LinearPath::block_gemm_120a);
+                        SEPPIA_TEST_CHECK(chosen[k_sm120a_pro6000] !=
+                                          nn::LinearPath::block_gemm_120a);
                     }
                 }
 
@@ -554,23 +550,19 @@ void test_linear_dispatch_matrix() {
                         SEPPIA_TEST_CHECK(chosen[k_sm80] != nn::LinearPath::bf16_dequant);
                         SEPPIA_TEST_CHECK(chosen[k_sm86] != nn::LinearPath::bf16_dequant);
                     }
-                    if constexpr (nn::k_dispatch_has_sm120a) {
-                        if (smem_optin == 101376 &&
-                            ((w.format == weights::QuantFormat::nvfp4 &&
-                              w.act.prefill == weights::ActMode::auto_pick) ||
-                             w.format == weights::QuantFormat::mxfp8 ||
-                             w.format == weights::QuantFormat::mxfp8_block32 ||
-                             w.format == weights::QuantFormat::fp8_block)) {
-                            SEPPIA_TEST_CHECK(chosen[k_sm120a_5090] != nn::LinearPath::bf16_dequant);
-                            SEPPIA_TEST_CHECK(chosen[k_sm120a_pro6000] !=
-                                              nn::LinearPath::bf16_dequant);
-                        }
-                        if (smem_optin < 67584) {
-                            SEPPIA_TEST_CHECK(chosen[k_sm120a_5090] !=
-                                              nn::LinearPath::block_gemm_120a);
-                            SEPPIA_TEST_CHECK(chosen[k_sm120a_pro6000] !=
-                                              nn::LinearPath::block_gemm_120a);
-                        }
+                    if (smem_optin == 101376 &&
+                        ((w.format == weights::QuantFormat::nvfp4 &&
+                          w.act.prefill == weights::ActMode::auto_pick) ||
+                         w.format == weights::QuantFormat::mxfp8 ||
+                         w.format == weights::QuantFormat::mxfp8_block32 ||
+                         w.format == weights::QuantFormat::fp8_block)) {
+                        SEPPIA_TEST_CHECK(chosen[k_sm120a_5090] != nn::LinearPath::bf16_dequant);
+                        SEPPIA_TEST_CHECK(chosen[k_sm120a_pro6000] != nn::LinearPath::bf16_dequant);
+                    }
+                    if (smem_optin < 67584) {
+                        SEPPIA_TEST_CHECK(chosen[k_sm120a_5090] != nn::LinearPath::block_gemm_120a);
+                        SEPPIA_TEST_CHECK(chosen[k_sm120a_pro6000] !=
+                                          nn::LinearPath::block_gemm_120a);
                     }
                 }
             }
@@ -622,26 +614,24 @@ void test_linear_dispatch_matrix() {
                                                 .facts = profiles[k_sm120a_5090].facts,
                                                 .paths = profiles[k_sm120a_5090].paths}),
                                            nn::LinearPath::nvfp4_lt);
-                            if constexpr (nn::k_dispatch_has_sm120a) {
-                                if (smem_optin == 101376) {
-                                    SEPPIA_TEST_EQ(
-                                        nn::pick_linear_path(
-                                            {.w = nv_lt,
-                                             .rows = m,
-                                             .facts = profiles[k_sm120a_5090].facts,
-                                             .paths = profiles[k_sm120a_5090].paths,
-                                             .allow_block_scaled_lt = false}),
-                                        nn::LinearPath::block_gemm_120a);
-                                } else {
-                                    SEPPIA_TEST_EQ(
-                                        nn::pick_linear_path(
-                                            {.w = nv_lt,
-                                             .rows = m,
-                                             .facts = profiles[k_sm120a_5090].facts,
-                                             .paths = profiles[k_sm120a_5090].paths,
-                                             .allow_block_scaled_lt = false}),
-                                        nn::LinearPath::fp8_dequant);
-                                }
+                            if (smem_optin == 101376) {
+                                SEPPIA_TEST_EQ(
+                                    nn::pick_linear_path(
+                                        {.w = nv_lt,
+                                         .rows = m,
+                                         .facts = profiles[k_sm120a_5090].facts,
+                                         .paths = profiles[k_sm120a_5090].paths,
+                                         .allow_block_scaled_lt = false}),
+                                    nn::LinearPath::block_gemm_120a);
+                            } else {
+                                SEPPIA_TEST_EQ(
+                                    nn::pick_linear_path(
+                                        {.w = nv_lt,
+                                         .rows = m,
+                                         .facts = profiles[k_sm120a_5090].facts,
+                                         .paths = profiles[k_sm120a_5090].paths,
+                                         .allow_block_scaled_lt = false}),
+                                    nn::LinearPath::fp8_dequant);
                             }
                             for (std::size_t gi = k_sm89; gi < profiles.size(); ++gi) {
                                 SEPPIA_TEST_EQ(nn::pick_linear_path({.w = nv_a16,
@@ -911,18 +901,16 @@ void test_split_mlp_dispatch_matrix() {
                             SEPPIA_TEST_EQ(chosen[k_sm120a_pro6000],
                                            nn::SplitMlpPath::separate_linear_swiglu);
                         }
-                        if constexpr (nn::k_dispatch_has_sm120a) {
-                            if (packed && fmt == weights::QuantFormat::mxfp8 && hidden == 9984 &&
-                                m == 64) {
-                                SEPPIA_TEST_EQ(lin_chosen[k_sm120a_5090],
-                                               nn::LinearPath::block_gemm_120a);
-                                SEPPIA_TEST_EQ(lin_chosen[k_sm120a_pro6000],
-                                               nn::LinearPath::block_gemm_120a);
-                                SEPPIA_TEST_EQ(chosen[k_sm120a_5090],
-                                               nn::SplitMlpPath::separate_linear_swiglu);
-                                SEPPIA_TEST_EQ(chosen[k_sm120a_pro6000],
-                                               nn::SplitMlpPath::separate_linear_swiglu);
-                            }
+                        if (packed && fmt == weights::QuantFormat::mxfp8 && hidden == 9984 &&
+                            m == 64) {
+                            SEPPIA_TEST_EQ(lin_chosen[k_sm120a_5090],
+                                           nn::LinearPath::block_gemm_120a);
+                            SEPPIA_TEST_EQ(lin_chosen[k_sm120a_pro6000],
+                                           nn::LinearPath::block_gemm_120a);
+                            SEPPIA_TEST_EQ(chosen[k_sm120a_5090],
+                                           nn::SplitMlpPath::separate_linear_swiglu);
+                            SEPPIA_TEST_EQ(chosen[k_sm120a_pro6000],
+                                           nn::SplitMlpPath::separate_linear_swiglu);
                         }
                         if (packed && (m == 2 || m == 4 || m == 8 || m == 16)) {
                             for (std::size_t gi = 0; gi < profiles.size(); ++gi) {
@@ -1225,12 +1213,10 @@ int audit_linear_reachability_2d() {
         {P::small_gemm_q8, F::q8_0},
         {P::bf16_dequant, F::bf16},
     };
-    if constexpr (nn::k_dispatch_has_sm120a) {
-        expected.push_back({P::block_gemm_120a, F::nvfp4});
-        expected.push_back({P::block_gemm_120a, F::mxfp8});
-        expected.push_back({P::block_gemm_120a, F::mxfp8_block32});
-        expected.push_back({P::block_gemm_120a, F::fp8_block});
-    }
+    expected.push_back({P::block_gemm_120a, F::nvfp4});
+    expected.push_back({P::block_gemm_120a, F::mxfp8});
+    expected.push_back({P::block_gemm_120a, F::mxfp8_block32});
+    expected.push_back({P::block_gemm_120a, F::fp8_block});
     const auto bf16_w = make_dense_weight(buf, F::bf16, weights::DenseLayout::row_major, 2048, 2048);
 #ifdef SEPPIA_HAS_CUDA
     const auto fp8_w = make_dense_weight(buf, F::fp8, weights::DenseLayout::row_major, 2048, 2048);
@@ -1779,11 +1765,15 @@ void test_nvfp4_prefill_vs_decode_a16_toggle() {
                                                            .paths = pro6000.paths,
                                                            .prefer_a16_decode = false});
     SEPPIA_TEST_EQ(dec_no_as, nn::LinearPath::mx_mma);
-    if constexpr (nn::k_dispatch_has_sm120a) {
-        SEPPIA_TEST_EQ(pre_no_as, nn::LinearPath::block_gemm_120a);
-    } else {
-        SEPPIA_TEST_EQ(pre_no_as, nn::LinearPath::fp8_dequant);
-    }
+    SEPPIA_TEST_EQ(pre_no_as, nn::LinearPath::block_gemm_120a);
+    auto pro6000_no_img = pro6000.facts;
+    pro6000_no_img.has_block_scaled_mma = false;
+    SEPPIA_TEST_EQ(nn::pick_linear_path({.w = w,
+                                         .rows = 18,
+                                         .facts = pro6000_no_img,
+                                         .paths = pro6000.paths,
+                                         .prefer_a16_decode = false}),
+                   nn::LinearPath::fp8_dequant);
 
     w.act.decode = weights::ActMode::a16;
     w.act.prefill = weights::ActMode::a16;
@@ -1919,9 +1909,7 @@ void test_moe_has_non_nvfp4_factor_sm120a_guard() {
                     .shape = shape,
                     .has_non_nvfp4_factor = true,
                 });
-                if constexpr (nn::k_dispatch_has_sm120a) {
-                    SEPPIA_TEST_EQ(mxfp4_no_f, nn::PrefillGemmKind::mxfp4_120a);
-                }
+                SEPPIA_TEST_EQ(mxfp4_no_f, nn::PrefillGemmKind::mxfp4_120a);
                 SEPPIA_TEST_CHECK(mxfp4_with_f != nn::PrefillGemmKind::mxfp4_120a);
 
                 for (weights::QuantFormat fmt :
@@ -1945,9 +1933,7 @@ void test_moe_has_non_nvfp4_factor_sm120a_guard() {
                         .shape = shape,
                         .has_non_nvfp4_factor = true,
                     });
-                    if constexpr (nn::k_dispatch_has_sm120a) {
-                        SEPPIA_TEST_EQ(mx8_no_f, nn::PrefillGemmKind::mxfp8_120a);
-                    }
+                    SEPPIA_TEST_EQ(mx8_no_f, nn::PrefillGemmKind::mxfp8_120a);
                     SEPPIA_TEST_CHECK(mx8_with_f != nn::PrefillGemmKind::mxfp8_120a);
                 }
             }

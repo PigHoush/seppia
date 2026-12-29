@@ -140,12 +140,12 @@ __device__ __forceinline__ void copy_tree_spec(seppia::kernels::TreeSpec& dst,
     }
 }
 
-__device__ __forceinline__ void zero_tree_meta(draft::TreeDraftMeta& meta) {
+__device__ __forceinline__ void zero_tree_meta(spec::TreeDraftMeta& meta) {
     meta.probe_count = 0;
     meta.spine_len = 0;
     meta.deep_prob = 0.0f;
     meta.exp_spine = 0.0f;
-    for (int i = 0; i < draft::k_max_tree_probes; ++i) {
+    for (int i = 0; i < spec::k_max_tree_probes; ++i) {
         meta.probe_nodes[i] = 0;
         meta.probe_exp_tokens[i] = 0.0f;
     }
@@ -158,8 +158,8 @@ __device__ __forceinline__ void fill_tree_meta(int actual_nodes, int evict_nodes
                                                const int8_t (&sm_raw_par)[MaxNodes],
                                                const int8_t (&sm_raw_dep)[MaxNodes],
                                                const float (&sm_true_prob)[MaxNodes],
-                                               int (&sm_probes)[draft::k_max_tree_probes],
-                                               draft::TreeDraftMeta& meta) {
+                                               int (&sm_probes)[spec::k_max_tree_probes],
+                                               spec::TreeDraftMeta& meta) {
     zero_tree_meta(meta);
     int pcnt = 0;
     auto push_probe = [&](int k) {
@@ -167,7 +167,7 @@ __device__ __forceinline__ void fill_tree_meta(int actual_nodes, int evict_nodes
         for (int i = 0; i < pcnt; ++i) {
             if (sm_probes[i] == k) return;
         }
-        if (pcnt < draft::k_max_tree_probes) sm_probes[pcnt++] = k;
+        if (pcnt < spec::k_max_tree_probes) sm_probes[pcnt++] = k;
     };
 
     if (actual_nodes <= 4) {
@@ -293,7 +293,7 @@ __device__ __forceinline__ void selector_tree_impl(
     __shared__ int8_t sm_stk[MaxNodes];
     __shared__ int8_t sm_raw_to_dfs[MaxNodes];
     __shared__ int8_t sm_dfs_to_raw[MaxNodes];
-    __shared__ int sm_probes[draft::k_max_tree_probes];
+    __shared__ int sm_probes[spec::k_max_tree_probes];
 
     pdl_wait_fenced(zero_opaque);
 

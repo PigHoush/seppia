@@ -586,8 +586,8 @@ void test_mixed_modelopt_fp8_pb_wo_and_nvfp4() {
             }
 
             const models::PrefillRequest pre_req{.tokens = prompt, .start_pos = 0};
-            const models::PrefillResult pre_mixed = rt_mixed.prefill(pre_req);
-            const models::PrefillResult pre_ref = rt_ref.prefill(pre_req);
+            const models::PrefillOut pre_mixed = rt_mixed.prefill(pre_req);
+            const models::PrefillOut pre_ref = rt_ref.prefill(pre_req);
             std::vector<float> got_pre(k_vocab), ref_pre(k_vocab);
             rt_mixed.copy_logits_to_host(pre_mixed.last_logits_dev, got_pre);
             rt_ref.copy_logits_to_host(pre_ref.last_logits_dev, ref_pre);

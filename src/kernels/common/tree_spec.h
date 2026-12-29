@@ -1,18 +1,18 @@
 #pragma once
 
-#include "seppia/draft.h"
+#include "seppia/spec.h"
 
 #include <cstdint>
 #include <type_traits>
 
 namespace seppia::kernels {
 
-inline constexpr int k_max_tree_nodes = draft::k_max_tree_nodes;
+inline constexpr int k_max_tree_nodes = spec::k_max_tree_nodes;
 inline constexpr int k_max_commit_tokens = 128;
 inline constexpr int k_max_batch_tree_slots = 32;
 
 static_assert(k_max_tree_nodes == 64);
-static_assert(k_max_batch_tree_slots <= draft::k_max_handle_slots);
+static_assert(k_max_batch_tree_slots <= spec::k_max_handle_slots);
 
 struct alignas(16) TreeSpec {
     uint64_t attn_mask[k_max_tree_nodes];

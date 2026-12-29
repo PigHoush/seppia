@@ -5,7 +5,7 @@
 #include "cuda/heap.h"
 #include "cuda/stream.h"
 #include "models/qwen35/internal.h"
-#include "seppia/draft.h"
+#include "seppia/spec.h"
 #include "spec/mtp.h"
 #include "spec/mtp_pool.h"
 
@@ -51,7 +51,7 @@ static_assert(std::is_trivially_copyable_v<MtpSoloSamplingStage>);
 
 class MtpBackend final : public spec::MtpBackend {
   public:
-    MtpBackend(Model& rt, const draft::Settings& settings);
+    MtpBackend(Model& rt, const spec::Settings& settings);
     ~MtpBackend() noexcept override;
 
     MtpBackend(const MtpBackend&) = delete;
@@ -126,8 +126,8 @@ class MtpBackend final : public spec::MtpBackend {
     bool sampling_stage_in_flight_ = false;
 };
 
-std::unique_ptr<draft::Drafter> make_mtp_drafter(Model& rt, draft::Kind kind,
-                                                 const draft::Settings& settings,
+std::unique_ptr<spec::Drafter> make_mtp_drafter(Model& rt, spec::Kind kind,
+                                                 const spec::Settings& settings,
                                                  int max_ctx_tokens);
 
 }  // namespace seppia::models::qwen35

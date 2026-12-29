@@ -622,8 +622,6 @@ void Uploader::read_host_batch(std::span<const HostReadSlice> copies) {
     (void)load::read_host(compiled, threads_, false);
 }
 
-void Uploader::drain() noexcept {}
-
 void Uploader::clear_gpu_buffers() noexcept {
     for (std::size_t i = 0; i < static_cast<std::size_t>(k_bounce_count); ++i) {
         buf_[i].reset();

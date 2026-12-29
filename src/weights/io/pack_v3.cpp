@@ -223,25 +223,6 @@ std::filesystem::path sibling_part_path(const std::filesystem::path& part1_path,
            os::path_from_utf8(stem.substr(0, stem.size() - 3) + suffix + ext);
 }
 
-struct AlignedBufferGuard {
-    void* ptr = nullptr;
-    AlignedBufferGuard(std::size_t bytes, std::size_t align)
-        : ptr(os::alloc_aligned(bytes, align)) {}
-    ~AlignedBufferGuard() noexcept { os::free_aligned(ptr); }
-    AlignedBufferGuard(const AlignedBufferGuard&) = delete;
-    AlignedBufferGuard& operator=(const AlignedBufferGuard&) = delete;
-};
-
-struct FileHandleGuard {
-    os::FileHandle handle = os::k_invalid_file;
-    explicit FileHandleGuard(os::FileHandle h) noexcept : handle(h) {}
-    ~FileHandleGuard() noexcept {
-        if (handle != os::k_invalid_file) os::close_file(handle);
-    }
-    FileHandleGuard(const FileHandleGuard&) = delete;
-    FileHandleGuard& operator=(const FileHandleGuard&) = delete;
-};
-
 }  // namespace
 
 Sha256::Sha256() noexcept
@@ -362,9 +343,9 @@ bool is_pack_file(const std::filesystem::path& path) noexcept {
         if (!std::filesystem::is_regular_file(path, ec)) return false;
         const auto sz = std::filesystem::file_size(path, ec);
         if (ec || sz < 8) return false;
-        FileHandleGuard fh(os::open_readonly(path));
+        os::UniqueFd fh(os::open_readonly(path));
         std::array<std::byte, 8> magic{};
-        os::pread_all(fh.handle, 0, magic.size(), magic.data());
+        os::pread_all(fh.get(), 0, magic.size(), magic.data());
         return std::memcmp(magic.data(), "SEPPIAMF", 8) == 0 ||
                std::memcmp(magic.data(), "BASALTMF", 8) == 0;
     } catch (...) {
@@ -582,7 +563,7 @@ bool File::verify_section(std::string_view name) const {
                             (k_verify_chunk_bytes % direct_align) == 0 &&
                             (sec.offset % direct_align) == 0;
 
-    AlignedBufferGuard buf(k_verify_chunk_bytes, std::max<std::size_t>(4096, direct_align));
+    os::AlignedBuffer buf(k_verify_chunk_bytes, std::max<std::size_t>(4096, direct_align));
     Sha256 hasher;
 
     if (use_direct) {
@@ -591,18 +572,18 @@ bool File::verify_section(std::string_view name) const {
             const std::size_t chunk =
                 static_cast<std::size_t>(std::min<uint64_t>(k_verify_chunk_bytes, sec.bytes - done));
             const std::size_t aligned_req = math::align_up(chunk, direct_align);
-            sec.mapped->read_direct(static_cast<std::size_t>(sec.offset + done), buf.ptr, aligned_req);
-            hasher.update(buf.ptr, chunk);
+            sec.mapped->read_direct(static_cast<std::size_t>(sec.offset + done), buf.data(), aligned_req);
+            hasher.update(buf.data(), chunk);
             done += chunk;
         }
     } else {
-        FileHandleGuard fh(os::open_readonly(sec.mapped->path()));
+        os::UniqueFd fh(os::open_readonly(sec.mapped->path()));
         uint64_t done = 0;
         while (done < sec.bytes) {
             const std::size_t chunk =
                 static_cast<std::size_t>(std::min<uint64_t>(k_verify_chunk_bytes, sec.bytes - done));
-            os::pread_all(fh.handle, sec.offset + done, chunk, static_cast<std::byte*>(buf.ptr));
-            hasher.update(buf.ptr, chunk);
+            os::pread_all(fh.get(), sec.offset + done, chunk, static_cast<std::byte*>(buf.data()));
+            hasher.update(buf.data(), chunk);
             done += chunk;
         }
     }

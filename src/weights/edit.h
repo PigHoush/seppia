@@ -37,8 +37,6 @@ struct ParsedPlan {
 
 ParsedPlan parse(const Settings& settings, const ModelConfig& config);
 
-#if defined(SEPPIA_HAS_CUDA)
 Plan upload(const ParsedPlan& parsed, Stream stream, const ModelConfig& config);
-#endif
 
 }  // namespace seppia::weights::edit

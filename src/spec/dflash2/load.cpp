@@ -660,7 +660,7 @@ std::size_t pinned_bytes(const Config& cfg, const ShortlistTierPlan& plan, bool 
 }
 
 struct Candidate {
-    draft::Placement choice;
+    spec::Placement choice;
     Scratch scratch;
     CompactQ4 compact;
     ShortlistTierPlan shortlist;
@@ -777,7 +777,7 @@ Layout measure_layout(const Config& cfg, const weights::checkpoint::Bundle& bund
                                  std::max(compact.bytes, state.stage_bytes) <=
                                      std::numeric_limits<std::size_t>::max() - bytes,
                              "dflash2: placement size overflow");
-                const draft::Placement choice{
+                const spec::Placement choice{
                     .format = in.format,
                     .codebook_format = fmt,
                     .host_codebooks = host,
@@ -813,7 +813,7 @@ const Candidate* choose_direct(const Layout& layout, std::size_t free_bytes,
     return smallest;
 }
 
-const Candidate* re_admit(const Layout& layout, const draft::Placement& grant,
+const Candidate* re_admit(const Layout& layout, const spec::Placement& grant,
                           bool allow_host) {
     for (const auto& candidate : layout) {
         const auto& c = candidate.choice;
@@ -828,7 +828,7 @@ const Candidate* re_admit(const Layout& layout, const draft::Placement& grant,
 }
 
 const Candidate* bind_choice(const Layout& layout, const Config& cfg, const weights::checkpoint::Bundle& bundle,
-                             const PlacementInput& in, int valid_vocab, const draft::Placement& grant) {
+                             const PlacementInput& in, int valid_vocab, const spec::Placement& grant) {
     for (const auto& candidate : layout) {
         if (candidate.choice == grant) return &candidate;
     }
@@ -850,7 +850,7 @@ std::filesystem::path meta_path(const weights::checkpoint::Meta& meta) {
     return std::visit([](const auto& m) { return m.path; }, meta);
 }
 
-std::filesystem::path resolve_dflash2_path(const draft::Settings& settings,
+std::filesystem::path resolve_dflash2_path(const spec::Settings& settings,
                                            const std::filesystem::path& model_path) {
     if (settings.weights_path.has_value()) {
         return meta_path(weights::checkpoint::read_meta(*settings.weights_path));
@@ -865,7 +865,7 @@ std::filesystem::path resolve_dflash2_path(const draft::Settings& settings,
 
 }  // namespace
 
-std::vector<draft::Placement> measure_placements(const PlacementInput& input) {
+std::vector<spec::Placement> measure_placements(const PlacementInput& input) {
     PlacementInput in = input;
     in.drafter_path = meta_path(weights::checkpoint::read_meta(in.drafter_path));
     Config cfg = load_config(in.drafter_path);
@@ -873,15 +873,15 @@ std::vector<draft::Placement> measure_placements(const PlacementInput& input) {
     if (!supports_format(cfg, in.format)) return {};
     const weights::checkpoint::Bundle bundle(in.drafter_path);
     const auto layout = measure_layout(cfg, bundle, in, valid);
-    std::vector<draft::Placement> choices;
+    std::vector<spec::Placement> choices;
     choices.reserve(layout.size());
     for (const auto& candidate : layout) choices.push_back(candidate.choice);
     return choices;
 }
 
-DFlash2::DFlash2(const draft::Settings& settings, const gpu::Facts& facts, bool use_cuda_graphs,
+DFlash2::DFlash2(const spec::Settings& settings, const gpu::Facts& facts, bool use_cuda_graphs,
                  const std::filesystem::path& model_path,
-                 const draft::SharedWeights& shared_weights, int max_ctx_tokens, Stream stream)
+                 const spec::SharedWeights& shared_weights, int max_ctx_tokens, Stream stream)
     : facts_(facts),
       use_cuda_graphs_(use_cuda_graphs),
       weight_format_(settings.weight_format == weights::QuantFormat::int4
@@ -923,7 +923,7 @@ DFlash2::DFlash2(const draft::Settings& settings, const gpu::Facts& facts, bool 
         weight_format_ = weights::QuantFormat::int8;
         perf::state().note("dflash2_int4_align_fallback", "unaligned drafter dims; fell back to int8");
     }
-    base_max_tokens_ = (settings.max_tokens_explicit || settings.max_tokens != draft::Settings{}.max_tokens)
+    base_max_tokens_ = (settings.max_tokens_explicit || settings.max_tokens != spec::Settings{}.max_tokens)
                            ? std::clamp(settings.max_tokens, 1, cfg_.num_draft_tokens())
                            : cfg_.num_draft_tokens();
     max_verify_nodes_ = settings.max_verify_nodes > 0 ? settings.max_verify_nodes : 0;

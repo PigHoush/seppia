@@ -1,4 +1,4 @@
-#include "models/common/batch.h"
+#include "nn/batch.h"
 #include "nn/dispatch.h"
 #include "spec/dflash2/config.h"
 #include "spec/gate.h"
@@ -19,34 +19,33 @@ namespace {
 
 using namespace seppia;
 using namespace seppia::spec;
-using namespace seppia::draft;
 
 void test_verify_bucket_coarse_and_pro6000() {
-    SEPPIA_TEST_EQ(models::pick_verify_bucket_rows(1), 1);
-    SEPPIA_TEST_EQ(models::pick_verify_bucket_rows(2), 2);
-    SEPPIA_TEST_EQ(models::pick_verify_bucket_rows(3), 4);
-    SEPPIA_TEST_EQ(models::pick_verify_bucket_rows(4), 4);
-    SEPPIA_TEST_EQ(models::pick_verify_bucket_rows(5), 6);
-    SEPPIA_TEST_EQ(models::pick_verify_bucket_rows(6), 6);
-    SEPPIA_TEST_EQ(models::pick_verify_bucket_rows(7), 8);
-    SEPPIA_TEST_EQ(models::pick_verify_bucket_rows(8), 8);
-    SEPPIA_TEST_EQ(models::pick_verify_bucket_rows(9), 12);
-    SEPPIA_TEST_EQ(models::pick_verify_bucket_rows(12), 12);
-    SEPPIA_TEST_EQ(models::pick_verify_bucket_rows(13), 16);
-    SEPPIA_TEST_EQ(models::pick_verify_bucket_rows(20), 20);
-    SEPPIA_TEST_EQ(models::pick_verify_bucket_rows(24), 24);
-    SEPPIA_TEST_EQ(models::pick_verify_bucket_rows(25), 32);
-    SEPPIA_TEST_EQ(models::pick_verify_bucket_rows(32), 32);
-    SEPPIA_TEST_EQ(models::pick_verify_bucket_rows(33), 48);
-    SEPPIA_TEST_EQ(models::pick_verify_bucket_rows(48), 48);
-    SEPPIA_TEST_EQ(models::pick_verify_bucket_rows(64), 64);
-    SEPPIA_TEST_EQ(models::pick_verify_bucket_rows(80), 80);
-    SEPPIA_TEST_EQ(models::pick_verify_bucket_rows(96), 96);
-    SEPPIA_TEST_EQ(models::pick_verify_bucket_rows(112), 112);
-    SEPPIA_TEST_EQ(models::pick_verify_bucket_rows(128), 128);
-    SEPPIA_TEST_EQ(models::floor_verify_bucket_rows(31), 24);
-    SEPPIA_TEST_EQ(models::floor_verify_bucket_rows(32), 32);
-    SEPPIA_TEST_EQ(models::floor_verify_bucket_rows(20), 20);
+    SEPPIA_TEST_EQ(nn::pick_verify_bucket_rows(1), 1);
+    SEPPIA_TEST_EQ(nn::pick_verify_bucket_rows(2), 2);
+    SEPPIA_TEST_EQ(nn::pick_verify_bucket_rows(3), 4);
+    SEPPIA_TEST_EQ(nn::pick_verify_bucket_rows(4), 4);
+    SEPPIA_TEST_EQ(nn::pick_verify_bucket_rows(5), 6);
+    SEPPIA_TEST_EQ(nn::pick_verify_bucket_rows(6), 6);
+    SEPPIA_TEST_EQ(nn::pick_verify_bucket_rows(7), 8);
+    SEPPIA_TEST_EQ(nn::pick_verify_bucket_rows(8), 8);
+    SEPPIA_TEST_EQ(nn::pick_verify_bucket_rows(9), 12);
+    SEPPIA_TEST_EQ(nn::pick_verify_bucket_rows(12), 12);
+    SEPPIA_TEST_EQ(nn::pick_verify_bucket_rows(13), 16);
+    SEPPIA_TEST_EQ(nn::pick_verify_bucket_rows(20), 20);
+    SEPPIA_TEST_EQ(nn::pick_verify_bucket_rows(24), 24);
+    SEPPIA_TEST_EQ(nn::pick_verify_bucket_rows(25), 32);
+    SEPPIA_TEST_EQ(nn::pick_verify_bucket_rows(32), 32);
+    SEPPIA_TEST_EQ(nn::pick_verify_bucket_rows(33), 48);
+    SEPPIA_TEST_EQ(nn::pick_verify_bucket_rows(48), 48);
+    SEPPIA_TEST_EQ(nn::pick_verify_bucket_rows(64), 64);
+    SEPPIA_TEST_EQ(nn::pick_verify_bucket_rows(80), 80);
+    SEPPIA_TEST_EQ(nn::pick_verify_bucket_rows(96), 96);
+    SEPPIA_TEST_EQ(nn::pick_verify_bucket_rows(112), 112);
+    SEPPIA_TEST_EQ(nn::pick_verify_bucket_rows(128), 128);
+    SEPPIA_TEST_EQ(nn::floor_verify_bucket_rows(31), 24);
+    SEPPIA_TEST_EQ(nn::floor_verify_bucket_rows(32), 32);
+    SEPPIA_TEST_EQ(nn::floor_verify_bucket_rows(20), 20);
 }
 
 void test_spec_policy_offloaded_moe_guard() {
@@ -209,14 +208,14 @@ void test_suffix_slot_pool_64_slots_isolation() {
 }
 
 void test_slot_bucket_clamps_to_non_power_of_two_max_slots() {
-    SEPPIA_TEST_EQ(models::pick_slot_bucket(1, 6), 1);
-    SEPPIA_TEST_EQ(models::pick_slot_bucket(2, 6), 2);
-    SEPPIA_TEST_EQ(models::pick_slot_bucket(3, 6), 4);
-    SEPPIA_TEST_EQ(models::pick_slot_bucket(4, 6), 4);
-    SEPPIA_TEST_EQ(models::pick_slot_bucket(5, 6), 6);
-    SEPPIA_TEST_EQ(models::pick_slot_bucket(6, 6), 6);
-    SEPPIA_TEST_EQ(models::pick_slot_bucket(8, 6), 6);
-    SEPPIA_TEST_EQ(models::pick_slot_bucket(6), 8);
+    SEPPIA_TEST_EQ(nn::pick_slot_bucket(1, 6), 1);
+    SEPPIA_TEST_EQ(nn::pick_slot_bucket(2, 6), 2);
+    SEPPIA_TEST_EQ(nn::pick_slot_bucket(3, 6), 4);
+    SEPPIA_TEST_EQ(nn::pick_slot_bucket(4, 6), 4);
+    SEPPIA_TEST_EQ(nn::pick_slot_bucket(5, 6), 6);
+    SEPPIA_TEST_EQ(nn::pick_slot_bucket(6, 6), 6);
+    SEPPIA_TEST_EQ(nn::pick_slot_bucket(8, 6), 6);
+    SEPPIA_TEST_EQ(nn::pick_slot_bucket(6), 8);
 
     constexpr std::array<float, 6> k_probs = {0.95f, 0.90f, 0.85f, 0.80f, 0.75f, 0.70f};
     std::array<spec::SlotDraftCandidate, 6> six_slots{};
@@ -1055,7 +1054,7 @@ void test_pick_solo_verify_width_long_ctx() {
 }
 
 void test_batch_scale_caps_32_64_slots() {
-    SEPPIA_TEST_EQ(draft::k_max_handle_slots, 64);
+    SEPPIA_TEST_EQ(spec::k_max_handle_slots, 64);
     SEPPIA_TEST_EQ(kernels::k_max_batch_tree_slots, 32);
     SEPPIA_TEST_EQ(spec::dflash2::k_max_batch_draft_slots, 64);
     SEPPIA_TEST_EQ(spec::dflash2::bucket_batch_slots(17, 64), 32);
@@ -1184,7 +1183,7 @@ void test_dynamic_suffix_history_and_checkpoint_slots() {
     SEPPIA_TEST_EQ(sz_256g_c64.slot_cap_tokens, 1048576);
     SEPPIA_TEST_EQ(sz_256g_c64.fitted_slots, 64);
 
-    SEPPIA_TEST_EQ(models::k_max_checkpoint_slots, 64);
+    SEPPIA_TEST_EQ(nn::k_max_checkpoint_slots, 64);
 }
 
 void test_draft_cost_model_live_offloaded_reconfigure() {

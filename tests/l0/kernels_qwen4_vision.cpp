@@ -6,7 +6,7 @@
 #include "kernels/common/slot_input.h"
 #include "kernels/dense/dense.h"
 #include "kernels/gdn/gdn.h"
-#include "models/common/graph.h"
+#include "nn/step_graph_cache.h"
 #include "weights/nvfp4_reorder.h"
 #include "models/qwen4/internal.h"
 #include "vision/kernels.h"
@@ -862,7 +862,7 @@ bool test_solo_mega_graph_invariants(const GpuContext& ctx, Rng& rng) {
     DeviceArray<q4k::SoloStepArgs> d_args(1);
     DeviceArray<q4k::SoloStepOut> d_out_graph(1);
     DeviceArray<kernels::TreeCommit> d_commit_graph(1), d_commit_ref(1);
-    DeviceArray<kernels::head::AcceptResult> d_acc_ref(1);
+    DeviceArray<kernels::head::Acceptance> d_acc_ref(1);
     DeviceArray<int32_t> d_emit_ref(k_nodes);
 
     std::vector<int32_t> h_ids(std::size_t(k_nodes) * k_top_k);
@@ -877,7 +877,7 @@ bool test_solo_mega_graph_invariants(const GpuContext& ctx, Rng& rng) {
     DeviceArray<int32_t> d_ids(h_ids);
     DeviceArray<float> d_vals(h_vals);
 
-    models::GraphCache<models::StepKey, std::monostate, 24> mega_cache;
+    cuda::GraphCache<nn::StepKey, std::monostate> mega_cache(24);
     kernels::head::SamplingParams sparams{};
     sparams.temperature = 0.7f;
     sparams.top_p = 0.95f;
@@ -903,15 +903,15 @@ bool test_solo_mega_graph_invariants(const GpuContext& ctx, Rng& rng) {
         CUDA_CHECK(cudaMemcpyAsync(d_args.get(), &h_args, sizeof(h_args), cudaMemcpyHostToDevice,
                                    ctx.stream.get()));
 
-        const models::StepKey key{
+        const nn::StepKey key{
             .bucket_rows = static_cast<uint16_t>(k_nodes),
             .bucket_slots = 1,
-            .head_kind = static_cast<uint8_t>(models::StepHeadKind::pruned_topk),
-            .step_kind = static_cast<uint8_t>(models::StepKind::solo_drafter_mega),
+            .head_kind = static_cast<uint8_t>(nn::StepHeadKind::pruned_topk),
+            .step_kind = static_cast<uint8_t>(nn::StepKind::solo_drafter_mega),
             .flags = static_cast<uint8_t>(((round % 2) == 0 ? models::qwen4::k_step_flag_paged : 0u) |
                                           (round >= 8 ? models::qwen4::k_step_flag_cvec_steer : 0u)),
         };
-        const auto replay = models::capture_or_replay(mega_cache, key, ctx.stream.get(), [&] {
+        const auto replay = cuda::capture_or_replay(mega_cache, key, ctx.stream.get(), [&] {
             q4k::apply_solo_step_args(d_args.get(), d_pos.get(), d_ple_prev.get(), 2,
                                       ctx.stream.get());
             q4k::verify_accept_tree_topk_dev(d_ids.get(), d_vals.get(), k_top_k, d_spec.get(),
@@ -919,7 +919,7 @@ bool test_solo_mega_graph_invariants(const GpuContext& ctx, Rng& rng) {
                                              d_commit_graph.get(), d_out_graph.get()->emitted,
                                              ctx.stream.get());
         });
-        ok &= (replay.status != models::GraphReplay::fallback);
+        ok &= (replay.status != cuda::GraphReplay::fallback);
 
         kernels::head::verify_accept_tree_topk(d_ids.get(), d_vals.get(), k_top_k, d_spec.get(),
                                                sparams, rng_seed, rng_counter, d_acc_ref.get(),

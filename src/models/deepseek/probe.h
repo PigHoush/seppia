@@ -10,7 +10,7 @@
 
 namespace seppia::models::deepseek {
 
-draft::Kind native_drafter(const weights::checkpoint::Bundle& bundle, const ModelConfig& model);
+spec::Kind native_drafter(const weights::checkpoint::Bundle& bundle, const ModelConfig& model);
 
 struct VisionConfig {
     int hidden_size = k_vit_hidden;
@@ -51,22 +51,22 @@ struct Schedule {
     int kv_bytes_per_token(bool fp16) const noexcept;
 };
 
-struct RollbackCompressResult {
+struct CompressCursor {
     int compress_len = 0;
     int state_valid = 0;
 };
 
-constexpr RollbackCompressResult compute_rollback_compress_state(int start_pos,
+constexpr CompressCursor compute_rollback_compress_state(int start_pos,
                                                                  int saved_compress_len,
                                                                  int n_accepted,
                                                                  int ratio) noexcept {
     const int r = ratio > 1 ? ratio : 1;
     if (r == 1) {
-        return RollbackCompressResult{saved_compress_len + n_accepted, 0};
+        return CompressCursor{saved_compress_len + n_accepted, 0};
     }
     const int prev_valid = ((start_pos % r) + r) % r;
     const int total = prev_valid + n_accepted;
-    return RollbackCompressResult{saved_compress_len + total / r, total % r};
+    return CompressCursor{saved_compress_len + total / r, total % r};
 }
 
 struct DecoderSuffixBounds {

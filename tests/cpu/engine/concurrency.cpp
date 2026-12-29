@@ -855,8 +855,8 @@ void test_log_and_telemetry_stress() {
 }
 
 void test_resolve_seed_stress() {
-    SEPPIA_TEST_EQ(models::resolve_seed(uint64_t{42}), uint64_t{42});
-    SEPPIA_TEST_EQ(models::resolve_seed(uint64_t{0}), uint64_t{0});
+    SEPPIA_TEST_EQ(resolve_seed(uint64_t{42}), uint64_t{42});
+    SEPPIA_TEST_EQ(resolve_seed(uint64_t{0}), uint64_t{0});
 
     constexpr int k_threads = 8;
     constexpr int k_draws = 1000;
@@ -870,7 +870,7 @@ void test_resolve_seed_stress() {
             auto& out = per_thread[static_cast<std::size_t>(t)];
             out.reserve(k_draws);
             gate.arrive_and_wait();
-            for (int i = 0; i < k_draws; ++i) out.push_back(models::resolve_seed(std::nullopt));
+            for (int i = 0; i < k_draws; ++i) out.push_back(resolve_seed(std::nullopt));
         });
     }
     join_all(workers);
@@ -1472,7 +1472,7 @@ void test_kv_l123_tier_concurrent_stress() {
     pool_cfg.mapped_pages = 128;
     pool_cfg.grow_step_pages = 32;
     pool_cfg.checkpoint_slots = 4;
-    pool_cfg.branch_mode = models::BranchMode::checkpointed;
+    pool_cfg.branch_mode = nn::BranchMode::checkpointed;
     pool_cfg.isolation = tier::CacheIsolation::tenant;
     KvPool pool(pool_cfg);
 
@@ -2111,15 +2111,15 @@ void test_v26_8thread_planner_and_profile_tsan_hammer() {
                     const mem::DeviceSnapshot dev = make_gpu_by_vram(vram, (t & 1) != 0);
                     const mem::HostSnapshot host = make_host(64, 48, (t & 1) != 0);
                     const ModelFixture& fx = (t % 2 == 0) ? q4 : nc;
-                    const gpu::Profile pr =
-                        gpu::pick(dev.facts, gpu::Preset::auto_pick, {}, fx.cfg);
+                    const mem::Profile pr =
+                        mem::pick(dev.facts, mem::Preset::auto_pick, {}, fx.cfg);
                     if (!pr.ctx.is_uncapped_auto() && pr.ctx.tokens <= 0) {
                         errs.fetch_add(1, std::memory_order_relaxed);
                     }
                     Options opts{};
                     const ResolvedOptions res = resolve_options(opts, dev.facts, fx.cfg);
                     mem::PlanRequest req = make_plan_request(res, true);
-                    req.ctx = gpu::CtxLimit{gpu::CtxMode::fixed, 262144};
+                    req.ctx = mem::CtxLimit{mem::CtxMode::fixed, 262144};
                     const mem::MemoryPlan mp =
                         mem::plan(std::span(&dev, 1), host, fx.fp, req);
                     if (!mp.is_feasible && mp.reject_reason.empty()) {
@@ -2386,9 +2386,8 @@ void test_issue_684_async_checkpoint_park_restore_evict_tsan() {
         });
     }
     join_all(threads);
-    SEPPIA_TEST_EQ(errs.load(std::memory_order_acquire), 0);
-    SEPPIA_TEST_CHECK(dev_ptr->snap_calls.load(std::memory_order_acquire) >= 0);
     loop.stop();
+    SEPPIA_TEST_EQ(errs.load(std::memory_order_acquire), 0);
 }
 
 }  // namespace

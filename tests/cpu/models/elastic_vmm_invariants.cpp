@@ -4,7 +4,7 @@
 #include "pool_case.h"
 #include "models/common/elastic_plan.h"
 #include "models/common/footprint.h"
-#include "models/common/graph_key.h"
+#include "nn/step_key.h"
 #include "models/common/reclaim.h"
 #include "plan_fixtures.h"
 #include "seppia/gpu.h"
@@ -12,6 +12,7 @@
 #include "mem/plan.h"
 #include "seppia/model_config.h"
 #include "seppia/mem.h"
+#include "spec/round.h"
 #include "tier/disk.h"
 #include "tier/slab.h"
 #include "test_support.h"
@@ -109,7 +110,7 @@ std::vector<FamilyFixture> make_all_family_fixtures() {
 
 void verify_plan_and_pool_conservation(const FamilyFixture& fx, std::size_t vram_gib,
                                        kv::Format fmt, bool kv_grow, int max_batch,
-                                       gpu::CtxLimit ctx_limit,
+                                       mem::CtxLimit ctx_limit,
                                        std::optional<bool> embed_host,
                                        int& checked_count, int& failure_count) {
     const std::size_t free_mib = vram_gib * 1024 - 512;
@@ -135,7 +136,7 @@ void verify_plan_and_pool_conservation(const FamilyFixture& fx, std::size_t vram
         mem::sat_add(mp.cards[0].estimated_free_vram_bytes, mp.cards[0].kv_initial_mapped_bytes);
     const std::size_t avail_vram = mem::sat_sub(free_after_weights, vram_floor);
 
-    models::BatchSpec bspec{};
+    nn::BatchSpec bspec{};
     bspec.max_slots = std::max(max_batch, 8);
     bspec.recommended_max_slots = std::min(bspec.max_slots, mp.recommended_max_slots);
     bspec.page_tokens = kvf.page_tokens;
@@ -225,7 +226,7 @@ void test_composed_plan_and_pool_conservation_all_families() {
     int failures = 0;
 
     verify_plan_and_pool_conservation(families[0], 24, kv::Format::seal4, true, 4,
-                                      gpu::CtxLimit{gpu::CtxMode::fixed, 327680}, true, checked,
+                                      mem::CtxLimit{mem::CtxMode::fixed, 327680}, true, checked,
                                       failures);
 
     for (const FamilyFixture& fx : families) {
@@ -235,7 +236,7 @@ void test_composed_plan_and_pool_conservation_all_families() {
                     for (int max_batch : batches) {
                         verify_plan_and_pool_conservation(
                             fx, vram_gib, fmt, kv_grow, max_batch,
-                            gpu::CtxLimit{gpu::CtxMode::auto_fit, 512000}, std::nullopt, checked,
+                            mem::CtxLimit{mem::CtxMode::auto_fit, 512000}, std::nullopt, checked,
                             failures);
                     }
                 }
@@ -252,7 +253,7 @@ class StrictVmmMockRuntime final : public models::Model {
   public:
     StrictVmmMockRuntime(int max_slots, int reserved_pages, int init_pages, int max_moe_slots,
                          int checkpoint_slots = 4,
-                         models::BranchMode branch_mode = models::BranchMode::checkpointed)
+                         nn::BranchMode branch_mode = nn::BranchMode::checkpointed)
         : init_pages_(init_pages),
           max_moe_slots_(max_moe_slots),
           live_moe_slots_(max_moe_slots) {
@@ -292,9 +293,9 @@ class StrictVmmMockRuntime final : public models::Model {
     bool supports_paged_solo_spec() const noexcept override { return true; }
     bool has_width(int m) const noexcept override { return m == 1; }
     std::span<const int> verify_widths() const noexcept override { return widths_; }
-    draft::SharedWeights shared_drafter_weights() const noexcept override { return {}; }
-    void bind_drafter(draft::Drafter* d) override { has_drafter_ = (d != nullptr); }
-    models::BatchSpec batch_spec() const noexcept override {
+    spec::SharedWeights shared_drafter_weights() const noexcept override { return {}; }
+    void bind_drafter(spec::Drafter* d) override { has_drafter_ = (d != nullptr); }
+    nn::BatchSpec batch_spec() const noexcept override {
         std::lock_guard lk(mu_);
         return spec_;
     }
@@ -303,7 +304,7 @@ class StrictVmmMockRuntime final : public models::Model {
     void clear_caches() override {}
     models::KvMemoryStats kv_memory_stats() const noexcept override { return {}; }
 
-    void init_batch_pool(const models::PoolConfig& cfg) override {
+    void init_batch_pool(const mem::PoolConfig& cfg) override {
         std::lock_guard lk(mu_);
         spec_.max_slots = cfg.max_slots;
         spec_.max_kv_pages = cfg.reserved_kv_pages;
@@ -363,10 +364,10 @@ class StrictVmmMockRuntime final : public models::Model {
                                                                     page_ids.end());
     }
 
-    void copy_slot(models::SlotRef dst, models::SlotRef src) override {
+    void copy_slot(nn::SlotRef dst, nn::SlotRef src) override {
         std::lock_guard lk(mu_);
-        const int di = dst.kind == models::SlotKind::active ? dst.id : spec_.max_slots + dst.id;
-        const int si = src.kind == models::SlotKind::active ? src.id : spec_.max_slots + src.id;
+        const int di = dst.kind == nn::SlotKind::active ? dst.id : spec_.max_slots + dst.id;
+        const int si = src.kind == nn::SlotKind::active ? src.id : spec_.max_slots + src.id;
         slot_state_[static_cast<std::size_t>(di)] = slot_state_[static_cast<std::size_t>(si)];
     }
 
@@ -377,51 +378,51 @@ class StrictVmmMockRuntime final : public models::Model {
         check_pages_locked(src_pages, "copy_kv_pages(src)");
     }
 
-    std::size_t pack_pages(std::span<const int32_t> page_ids, std::optional<models::SlotRef>,
+    std::size_t pack_pages(std::span<const int32_t> page_ids, std::optional<nn::SlotRef>,
                            void*, std::size_t, std::size_t, Stream) {
         std::lock_guard lk(mu_);
         check_pages_locked(page_ids, "pack_pages");
         return page_ids.size() * 64;
     }
 
-    void unpack_pages(std::span<const int32_t> page_ids, std::optional<models::SlotRef>,
+    void unpack_pages(std::span<const int32_t> page_ids, std::optional<nn::SlotRef>,
                       const void*, std::size_t, std::size_t, Stream) {
         std::lock_guard lk(mu_);
         check_pages_locked(page_ids, "unpack_pages");
     }
 
-    models::PrefillResult prefill(const models::PrefillRequest& req, draft::Drafter*) override {
+    models::PrefillOut prefill(const models::PrefillRequest& req, spec::Drafter*) override {
         std::lock_guard lk(mu_);
         check_pages_locked(req.page_ids, "prefill");
         auto& st = slot_state_[static_cast<std::size_t>(req.slot_id)];
         st.pos = req.start_pos + static_cast<int>(req.tokens.size());
-        return models::PrefillResult{
+        return models::PrefillOut{
             .last_logits_dev = req.wants_logits ? &dummy_logit_ : nullptr,
             .processed_tokens = static_cast<int>(req.tokens.size()),
             .cancelled = false,
         };
     }
 
-    std::vector<models::PrefillResult> prefill_batch(std::span<const models::PrefillRequest> reqs,
-                                                     draft::Drafter* d) override {
-        std::vector<models::PrefillResult> out;
+    std::vector<models::PrefillOut> prefill_batch(std::span<const models::PrefillRequest> reqs,
+                                                     spec::Drafter* d) override {
+        std::vector<models::PrefillOut> out;
         out.reserve(reqs.size());
         for (const auto& r : reqs) out.push_back(prefill(r, d));
         return out;
     }
 
-    models::SlotSampleResult sample_slot_logits(int32_t slot_id, const models::SlotSampling&,
+    nn::SlotSample sample_slot_logits(int32_t slot_id, const nn::SlotSampling&,
                                                 const uint32_t*, int) override {
         std::lock_guard lk(mu_);
         const int pos = slot_state_[static_cast<std::size_t>(slot_id)].pos;
-        return models::SlotSampleResult{(pos % 500) + 1, models::SlotError::none, std::nullopt};
+        return nn::SlotSample{(pos % 500) + 1, nn::SlotError::none, std::nullopt};
     }
 
-    models::BatchResult step_batch(const models::BatchRequest& req) override {
+    nn::BatchOut step_batch(const nn::BatchRequest& req) override {
         std::lock_guard lk(mu_);
         sampled_out_.assign(static_cast<std::size_t>(req.total_rows), 1);
         accepted_out_.assign(static_cast<std::size_t>(req.active_slots), 1);
-        errors_out_.assign(static_cast<std::size_t>(req.active_slots), models::SlotError::none);
+        errors_out_.assign(static_cast<std::size_t>(req.active_slots), nn::SlotError::none);
         for (int b = 0; b < req.active_slots; ++b) {
             const auto& si = req.slots[static_cast<std::size_t>(b)];
             auto& st = slot_state_[static_cast<std::size_t>(si.slot_id)];
@@ -429,7 +430,7 @@ class StrictVmmMockRuntime final : public models::Model {
             st.pos = si.seq_tokens + 1;
             sampled_out_[static_cast<std::size_t>(si.offset_rows)] = (st.pos % 500) + 1;
         }
-        return models::BatchResult{
+        return nn::BatchOut{
             .sampled_tokens = sampled_out_,
             .slot_accepted_tokens = accepted_out_,
             .slot_errors = errors_out_,
@@ -441,12 +442,12 @@ class StrictVmmMockRuntime final : public models::Model {
     const float* run_step_eager(int) override { return &dummy_logit_; }
     void run_greedy_step1() override {}
     const float* decode_logits(int32_t, int) override { return &dummy_logit_; }
-    models::SpecStats run_spec_decode(
+    spec::Stats run_spec_decode(
         const float*, int start_pos, int max_new_tokens, const Sampling&,
-        std::span<const int32_t>, draft::Drafter&,
-        const std::function<bool(std::span<const int32_t>)>& on_tokens, CancelToken cancel,
-        std::span<const int32_t>, models::SpecRoundSink* hook) override {
-        models::SpecStats st{};
+        std::span<const int32_t>, spec::Drafter&,
+        FunctionRef<bool(std::span<const int32_t>)> on_tokens, CancelToken cancel,
+        std::span<const int32_t>, spec::RoundSink* hook) override {
+        spec::Stats st{};
         int pos = start_pos;
         int generated = 0;
         while (generated < max_new_tokens) {
@@ -549,7 +550,7 @@ class StrictVmmMockRuntime final : public models::Model {
     weights::Policy policy_{};
     std::array<int, 1> widths_{1};
     mutable std::mutex mu_;
-    models::BatchSpec spec_{};
+    nn::BatchSpec spec_{};
     int init_pages_ = 16;
     int max_moe_slots_ = 256;
     int live_moe_slots_ = 256;
@@ -563,7 +564,7 @@ class StrictVmmMockRuntime final : public models::Model {
     std::vector<SlotState> slot_state_;
     std::vector<int32_t> sampled_out_;
     std::vector<int32_t> accepted_out_;
-    std::vector<models::SlotError> errors_out_;
+    std::vector<nn::SlotError> errors_out_;
     float dummy_logit_ = 0.0f;
 };
 
@@ -986,31 +987,31 @@ void test_kv_grow_admits_reserved_ctx_above_initial_floor() {
     constexpr int k_page_tokens = 16;
 
     for (int tokens = 16; tokens <= 8193; ++tokens) {
-        models::PoolConfig cfg{};
+        mem::PoolConfig cfg{};
         cfg.reserved_kv_pages = (tokens + 15) / 16;
         cfg.ctx_tokens = tokens;
         for (int initial : {1, cfg.reserved_kv_pages}) {
             cfg.initial_kv_pages = initial;
-            const auto b = models::resolve_elastic_ctx_bounds(cfg, 16);
+            const auto b = nn::resolve_elastic_ctx_bounds(cfg, 16);
             SEPPIA_TEST_EQ(b.reserved_ctx_tokens, tokens);
             SEPPIA_TEST_EQ(b.initial_mapped_ctx_tokens, std::min(tokens, initial * 16));
             SEPPIA_TEST_EQ(b.initial_kv_pages, initial);
             SEPPIA_TEST_EQ(b.reserved_kv_pages, cfg.reserved_kv_pages);
         }
         ++cfg.reserved_kv_pages;
-        SEPPIA_TEST_THROWS((void)models::resolve_elastic_ctx_bounds(cfg, 16), std::invalid_argument);
+        SEPPIA_TEST_THROWS((void)nn::resolve_elastic_ctx_bounds(cfg, 16), std::invalid_argument);
     }
-    models::PoolConfig overflow{};
+    mem::PoolConfig overflow{};
     overflow.reserved_kv_pages = std::numeric_limits<int>::max();
-    SEPPIA_TEST_THROWS((void)models::resolve_elastic_ctx_bounds(overflow, 16), std::overflow_error);
+    SEPPIA_TEST_THROWS((void)nn::resolve_elastic_ctx_bounds(overflow, 16), std::overflow_error);
 
     for (int cap_ctx : {0, 8193, 131072, 262144, 512000, 1048576}) {
-        models::PoolConfig pcfg{};
+        mem::PoolConfig pcfg{};
         pcfg.max_slots = 1;
         pcfg.reserved_kv_pages = k_reserved_pages;
         pcfg.initial_kv_pages = k_floor_pages;
-        const models::ElasticCtxBounds b =
-            models::resolve_elastic_ctx_bounds(pcfg, k_page_tokens, cap_ctx);
+        const nn::ElasticCtxBounds b =
+            nn::resolve_elastic_ctx_bounds(pcfg, k_page_tokens, cap_ctx);
         const int expected_res =
             cap_ctx > 0 ? std::min(cap_ctx, k_reserved_pages * k_page_tokens)
                         : (k_reserved_pages * k_page_tokens);
@@ -1034,7 +1035,7 @@ void test_kv_grow_admits_reserved_ctx_above_initial_floor() {
             }
         }
         mem::PlanRequest req{};
-        req.ctx = gpu::CtxLimit{gpu::CtxMode::fixed, 131072};
+        req.ctx = mem::CtxLimit{mem::CtxMode::fixed, 131072};
         req.kv_format = fmt;
         req.is_kv_format_explicit = true;
         req.kv_grow = true;
@@ -1048,7 +1049,7 @@ void test_kv_grow_admits_reserved_ctx_above_initial_floor() {
         const std::size_t free_after =
             mem::sat_add(mp.cards[0].estimated_free_vram_bytes,
                           mp.cards[0].kv_initial_mapped_bytes);
-        models::BatchSpec bspec{};
+        nn::BatchSpec bspec{};
         bspec.max_slots = 4;
         bspec.recommended_max_slots = std::min(4, mp.recommended_max_slots);
         bspec.page_tokens = kvf.page_tokens;
@@ -1072,7 +1073,7 @@ void test_kv_grow_admits_reserved_ctx_above_initial_floor() {
         pin.returned_at_growth = mp.kv_elastic_reclaimable_bytes;
         pin.kv_layout = mp.kv_layout;
         const auto pres = testing::resolve(pin);
-        const models::ElasticCtxBounds b = models::resolve_elastic_ctx_bounds(
+        const nn::ElasticCtxBounds b = nn::resolve_elastic_ctx_bounds(
             pres, bspec.page_tokens, mp.fitted_ctx_tokens);
         SEPPIA_TEST_CHECK(b.initial_mapped_ctx_tokens <= mem::k_kv_grow_steady_tokens);
         SEPPIA_TEST_CHECK(b.initial_mapped_ctx_tokens < b.reserved_ctx_tokens);
@@ -1218,10 +1219,10 @@ void test_alternating_conversations_preserve_tier_reuse() {
     constexpr int k_base_tokens = 4096;
 
     for (const auto& [ckpt_slots, branch_mode, store_kind, with_bg] :
-         std::array<std::tuple<int, models::BranchMode, tier::Kind, bool>, 3>{
-             std::tuple{1, models::BranchMode::checkpointed, tier::Kind::host_ram, false},
-             std::tuple{4, models::BranchMode::checkpointed, tier::Kind::host_and_disk, true},
-             std::tuple{0, models::BranchMode::any_page, tier::Kind::host_ram, false},
+         std::array<std::tuple<int, nn::BranchMode, tier::Kind, bool>, 3>{
+             std::tuple{1, nn::BranchMode::checkpointed, tier::Kind::host_ram, false},
+             std::tuple{4, nn::BranchMode::checkpointed, tier::Kind::host_and_disk, true},
+             std::tuple{0, nn::BranchMode::any_page, tier::Kind::host_ram, false},
          }) {
         StrictVmmMockRuntime rt(/*max_slots=*/2, k_reserved_pages, k_init_pages,
                                 /*max_moe_slots=*/256, ckpt_slots, branch_mode);
@@ -1296,7 +1297,7 @@ void test_single_conversation_growth_under_elastic_vmm() {
     for (bool with_store : {false, true}) {
         StrictVmmMockRuntime rt(/*max_slots=*/2, k_reserved_pages, k_init_pages,
                                 /*max_moe_slots=*/256, /*checkpoint_slots=*/1,
-                                models::BranchMode::checkpointed);
+                                nn::BranchMode::checkpointed);
         InMemTierStore store(std::size_t{64} << 20);
         engine::LoopConfig lcfg{};
         lcfg.prefill_chunk_tokens = 2048;
@@ -1345,7 +1346,7 @@ void test_single_conversation_growth_under_elastic_vmm() {
     {
         StrictVmmMockRuntime rt(/*max_slots=*/2, k_reserved_pages, k_init_pages,
                                 /*max_moe_slots=*/256, /*checkpoint_slots=*/1,
-                                models::BranchMode::checkpointed);
+                                nn::BranchMode::checkpointed);
         InMemTierStore store(std::size_t{64} << 20);
         engine::LoopConfig lcfg{};
         lcfg.prefill_chunk_tokens = 2048;
@@ -1376,7 +1377,7 @@ void test_single_conversation_growth_under_elastic_vmm() {
     {
         StrictVmmMockRuntime rt(/*max_slots=*/2, k_reserved_pages, k_init_pages,
                                 /*max_moe_slots=*/256, /*checkpoint_slots=*/1,
-                                models::BranchMode::checkpointed);
+                                nn::BranchMode::checkpointed);
         engine::LoopConfig lcfg{};
         lcfg.prefill_chunk_tokens = 2048;
         lcfg.idle_vmm_reclaim_ms = 0;
@@ -1406,7 +1407,7 @@ void test_single_conversation_growth_under_elastic_vmm() {
     {
         StrictVmmMockRuntime rt(/*max_slots=*/2, k_reserved_pages, k_init_pages,
                                 /*max_moe_slots=*/256, /*checkpoint_slots=*/1,
-                                models::BranchMode::checkpointed);
+                                nn::BranchMode::checkpointed);
         InMemTierStore store(std::size_t{64} << 20);
         std::atomic<int> restore_calls{0};
         auto dev = std::make_unique<InMemTierDevice>();
@@ -1605,7 +1606,7 @@ void test_three_tier_vram_ram_disk_roundtrip() {
 
     StrictVmmMockRuntime rt(/*max_slots=*/2, k_reserved_pages, k_init_pages,
                             /*max_moe_slots=*/256, /*checkpoint_slots=*/1,
-                            models::BranchMode::checkpointed);
+                            nn::BranchMode::checkpointed);
 
     std::atomic<int> payload_mismatches{0};
 
@@ -1672,17 +1673,17 @@ void test_three_tier_vram_ram_disk_roundtrip() {
     loop.kv_pool().verify_invariants();
 }
 
-class MockHybridDrafter final : public draft::Drafter {
+class MockHybridDrafter final : public spec::Drafter {
   public:
-    draft::Kind kind() const noexcept override { return draft::Kind::hybrid; }
+    spec::Kind kind() const noexcept override { return spec::Kind::hybrid; }
     bool has_taps() const noexcept override { return false; }
     int max_tokens() const noexcept override { return 4; }
     uint64_t fingerprint_hash() const noexcept override { return 0x4630D4A7ULL; }
-    draft::Proposal proposal_buffers() const noexcept override { return {}; }
+    spec::Proposal proposal_buffers() const noexcept override { return {}; }
     void reset(Stream) override {}
     void note_prompt(std::span<const int32_t>, const uint16_t*, int, Stream) override {}
-    draft::Proposal propose(int32_t, int, float, uint64_t, Stream) override { return {}; }
-    draft::Proposal advance(std::span<const int32_t>, const int32_t*, const uint16_t*, int, float,
+    spec::Proposal propose(int32_t, int, float, uint64_t, Stream) override { return {}; }
+    spec::Proposal advance(std::span<const int32_t>, const int32_t*, const uint16_t*, int, float,
                             uint64_t, Stream) override {
         return {};
     }
@@ -1705,15 +1706,15 @@ void test_randomized_vmm_tier_state_machine_property_suite() {
         uint32_t seed;
         int num_convs;
         int ckpt_slots;
-        models::BranchMode branch_mode;
+        nn::BranchMode branch_mode;
         bool use_hybrid_drafter;
         int steps;
     };
     const std::array<SuiteCase, 4> cases{{
-        {0x46300001u, 3, 1, models::BranchMode::checkpointed, false, 70},
-        {0x46300002u, 4, 4, models::BranchMode::checkpointed, false, 70},
-        {0x46300003u, 5, 2, models::BranchMode::checkpointed, true, 70},
-        {0x46300004u, 6, 0, models::BranchMode::any_page, false, 60},
+        {0x46300001u, 3, 1, nn::BranchMode::checkpointed, false, 70},
+        {0x46300002u, 4, 4, nn::BranchMode::checkpointed, false, 70},
+        {0x46300003u, 5, 2, nn::BranchMode::checkpointed, true, 70},
+        {0x46300004u, 6, 0, nn::BranchMode::any_page, false, 60},
     }};
 
     for (const SuiteCase& sc : cases) {
@@ -1889,7 +1890,7 @@ void test_vision_bg_park_and_shrink_protected_id() {
         HostAndDiskTierStore store(std::size_t{1} << 20, std::move(disk));
         StrictVmmMockRuntime rt(/*max_slots=*/2, /*reserved_pages=*/512, /*init_pages=*/64,
                                 /*max_moe_slots=*/256, /*checkpoint_slots=*/0,
-                                models::BranchMode::any_page);
+                                nn::BranchMode::any_page);
         rt.enable_vision();
 
         auto dev = std::make_unique<InMemTierDevice>();
@@ -1945,7 +1946,7 @@ void test_vision_bg_park_and_shrink_protected_id() {
         InMemTierStore tight_store(256u * k_page_bytes + 512u);
         StrictVmmMockRuntime rt(/*max_slots=*/2, k_reserved_pages, k_init_pages,
                                 /*max_moe_slots=*/256, /*checkpoint_slots=*/2,
-                                models::BranchMode::checkpointed);
+                                nn::BranchMode::checkpointed);
 
         auto dev = std::make_unique<InMemTierDevice>();
         dev->store = &tight_store;
@@ -2494,7 +2495,7 @@ void test_issue523_idle_vmm_reclaim_disabled() {
         HostAndDiskTierStore store(std::size_t{4} << 20, nullptr);
         StrictVmmMockRuntime rt(/*max_slots=*/2, /*reserved_pages=*/256, /*init_pages=*/32,
                                 /*max_moe_slots=*/64, /*checkpoint_slots=*/0,
-                                models::BranchMode::any_page);
+                                nn::BranchMode::any_page);
         auto dev = std::make_unique<InMemTierDevice>();
         dev->store = &store;
         dev->per_page_bytes = 32u;

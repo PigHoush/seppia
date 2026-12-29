@@ -1,7 +1,7 @@
 #pragma once
 
 #include "core/os.h"
-#include "seppia/draft.h"
+#include "seppia/spec.h"
 
 #include <algorithm>
 #include <cstddef>
@@ -306,7 +306,7 @@ class SuffixSlotPool {
     void retain_slot_prefix(int32_t slot_id, int prefix_tokens) noexcept;
     void reset_all() noexcept;
     void observe_slot(int32_t slot_id, int start_pos, std::span<const int32_t> tokens);
-    void propose_slots(std::span<const draft::ProposeSlot> reqs, std::span<int32_t> out_tokens,
+    void propose_slots(std::span<const spec::ProposeSlot> reqs, std::span<int32_t> out_tokens,
                        std::span<float> out_confs, std::span<int32_t> out_counts,
                        int slot_stride_tokens) const noexcept;
     int extend_slot(int32_t slot_id, std::span<const int32_t> neural_draft,
@@ -365,10 +365,10 @@ inline int lookup_wide_suffix(const SuffixIndex& suffix, const SuffixAimd& aimd,
     return std::min(m.count, cap);
 }
 
-constexpr draft::Proposal bind_verify_proposal(const draft::Proposal& prop,
+constexpr spec::Proposal bind_verify_proposal(const spec::Proposal& prop,
                                                const int32_t* dev_draft_tokens, int draft_tokens,
                                                bool from_host_suffix) noexcept {
-    draft::Proposal out = from_host_suffix ? draft::Proposal{} : prop;
+    spec::Proposal out = from_host_suffix ? spec::Proposal{} : prop;
     out.tokens_dev = dev_draft_tokens;
     out.max_tokens = draft_tokens;
     out.host_count = draft_tokens;

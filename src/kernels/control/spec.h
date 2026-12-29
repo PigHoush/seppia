@@ -31,7 +31,7 @@ struct SoloStepArgs {
 static_assert(std::is_trivially_copyable_v<SoloStepArgs>);
 
 struct SoloStepOut {
-    kernels::head::AcceptResult accept{};
+    kernels::head::Acceptance accept{};
     int32_t emitted[k_max_decode_m]{};
 };
 static_assert(std::is_trivially_copyable_v<SoloStepOut>);
@@ -80,7 +80,7 @@ void apply_solo_step_args(const SoloStepArgs* args_dev, int64_t* dev_pos, int32_
 void verify_accept_tree_topk_dev(const int32_t* topk_ids, const float* topk_vals, int top_k,
                                  const kernels::TreeSpec* tree_spec_dev,
                                  const SoloStepArgs* args_dev,
-                                 kernels::head::AcceptResult* accept_out,
+                                 kernels::head::Acceptance* accept_out,
                                  kernels::TreeCommit* commit_out, int32_t* emitted_out,
                                  cudaStream_t stream);
 

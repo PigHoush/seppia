@@ -195,7 +195,7 @@ PathWithScale parse_scale_suffix(std::string_view key, std::string_view raw, boo
     return PathWithScale{os::path_from_utf8(part), 1.0f, false};
 }
 
-void apply_quant_spec(std::string_view key, std::string_view raw, gpu::Overrides& overrides) {
+void apply_quant_spec(std::string_view key, std::string_view raw, mem::Overrides& overrides) {
     for (const std::string_view item : parse::split(raw, ',')) {
         const std::string_view part = parse::trim_ascii(item);
         if (part.empty()) parse::fail(key, raw, "empty entry in quantization spec");
@@ -210,10 +210,10 @@ void apply_quant_spec(std::string_view key, std::string_view raw, gpu::Overrides
         if (comp == "dense") {
             if (fmt == "native") {
                 overrides.dense.reset();
-                overrides.dense_repack = gpu::DenseRepackMode::native;
+                overrides.dense_repack = mem::DenseRepackMode::native;
             } else if (fmt == "auto") {
                 overrides.dense.reset();
-                overrides.dense_repack = gpu::DenseRepackMode::auto_pick;
+                overrides.dense_repack = mem::DenseRepackMode::auto_pick;
             } else {
                 const auto parsed_dense = weights::parse_dense(fmt);
                 if (!parsed_dense.has_value()) {
@@ -222,8 +222,8 @@ void apply_quant_spec(std::string_view key, std::string_view raw, gpu::Overrides
                 const weights::QuantFormat df = *parsed_dense;
                 overrides.dense = df;
                 overrides.dense_repack = (df == weights::QuantFormat::fp8)
-                                             ? gpu::DenseRepackMode::fp8
-                                             : gpu::DenseRepackMode::native;
+                                             ? mem::DenseRepackMode::fp8
+                                             : mem::DenseRepackMode::native;
             }
         } else if (comp == "exl3-dense") {
             overrides.exl3_dense = parse::named(key, raw, weights::k_exl3_dense_names, fmt);
@@ -235,7 +235,7 @@ void apply_quant_spec(std::string_view key, std::string_view raw, gpu::Overrides
                                ? *parsed_kv
                                : parse::named(key, raw, kv::k_format_names, fmt);
         } else if (comp == "vision") {
-            const auto parsed_vision = gpu::parse_vision(fmt);
+            const auto parsed_vision = mem::parse_vision(fmt);
             if (!parsed_vision.has_value()) {
                 parse::fail(key, raw,
                             "unknown vision format '" + fmt +
@@ -250,21 +250,21 @@ void apply_quant_spec(std::string_view key, std::string_view raw, gpu::Overrides
     }
 }
 
-gpu::CtxLimit parse_ctx_limit(std::string_view spec) {
+mem::CtxLimit parse_ctx_limit(std::string_view spec) {
     const std::string lower = parse::ascii_lower(parse::trim_ascii(spec));
     if (lower.empty()) parse::fail("ctx", spec, "empty context limit");
     if (lower == "auto") {
-        return gpu::CtxLimit::auto_uncapped();
+        return mem::CtxLimit::auto_uncapped();
     }
     if (lower.starts_with("auto:")) {
         const std::string_view cap_str = std::string_view(lower).substr(5);
         const int cap = parse::number<int>("ctx", spec, cap_str);
         if (cap < k_min_ctx_tokens) parse::fail("ctx", spec, "auto cap must be >= 16");
-        return gpu::CtxLimit{gpu::CtxMode::auto_fit, cap};
+        return mem::CtxLimit{mem::CtxMode::auto_fit, cap};
     }
     const int tokens = parse::number<int>("ctx", spec, lower);
     if (tokens < k_min_ctx_tokens) parse::fail("ctx", spec, "must be >= 16 or 'auto'");
-    return gpu::CtxLimit{gpu::CtxMode::fixed, tokens};
+    return mem::CtxLimit{mem::CtxMode::fixed, tokens};
 }
 
 void parse_kv_resident(std::string_view key, std::string_view spec,
@@ -489,7 +489,7 @@ Options options_from_env(Options base) {
     if (const std::string v = env::str("SEPPIA_DEVICE"); !v.empty()) {
         base.device_index = parse::number<int>("SEPPIA_DEVICE", v, v);
     }
-    apply_env_enum("SEPPIA_PROFILE", base.preset, gpu::parse,
+    apply_env_enum("SEPPIA_PROFILE", base.preset, mem::parse,
                    "must be one of auto, 3090, 4090, 5090, none");
     if (const std::string v = env::str("SEPPIA_QUANT"); !v.empty()) {
         apply_quant_spec("SEPPIA_QUANT", v, base.overrides);
@@ -498,17 +498,17 @@ Options options_from_env(Options base) {
         const std::string lo = parse::ascii_lower(parse::trim_ascii(v));
         if (lo == "native") {
             base.overrides.dense.reset();
-            base.overrides.dense_repack = gpu::DenseRepackMode::native;
+            base.overrides.dense_repack = mem::DenseRepackMode::native;
         } else if (lo == "auto") {
             base.overrides.dense.reset();
-            base.overrides.dense_repack = gpu::DenseRepackMode::auto_pick;
+            base.overrides.dense_repack = mem::DenseRepackMode::auto_pick;
         } else {
             const auto parsed = weights::parse_dense(lo);
             if (!parsed.has_value()) parse::fail("SEPPIA_DENSE", v, "unknown dense weight format");
             base.overrides.dense = *parsed;
             base.overrides.dense_repack = (*parsed == weights::QuantFormat::fp8)
-                                              ? gpu::DenseRepackMode::fp8
-                                              : gpu::DenseRepackMode::native;
+                                              ? mem::DenseRepackMode::fp8
+                                              : mem::DenseRepackMode::native;
         }
     }
     apply_env_named("SEPPIA_EXL3_DENSE", base.overrides.exl3_dense, weights::k_exl3_dense_names);
@@ -516,7 +516,7 @@ Options options_from_env(Options base) {
     apply_env_named("SEPPIA_DRAFTER_QUANT", base.overrides.draft, k_drafter_quant_names);
     apply_env_enum("SEPPIA_KV", base.overrides.kv, kv::parse, "unknown KV format");
     if (const std::string v = env::str("SEPPIA_VISION_QUANT"); !v.empty()) {
-        const auto parsed = gpu::parse_vision(parse::ascii_lower(parse::trim_ascii(v)));
+        const auto parsed = mem::parse_vision(parse::ascii_lower(parse::trim_ascii(v)));
         if (!parsed.has_value()) {
             parse::fail("SEPPIA_VISION_QUANT", v, "unknown vision format");
         }
@@ -532,7 +532,7 @@ Options options_from_env(Options base) {
         if (parse::ascii_lower(v) == "auto") {
             base.overrides.drafter.reset();
         } else {
-            const auto parsed = draft::parse(v);
+            const auto parsed = spec::parse(v);
             if (!parsed.has_value()) {
                 parse::fail("SEPPIA_DRAFTER", v,
                             "must be one of auto, none, dspark, dflash2, mtp, suffix, hybrid");
@@ -832,7 +832,7 @@ void validate_options(const Options& options) {
     }
     if (options.drafter.weights_path.has_value()) {
         const auto& p = *options.drafter.weights_path;
-        if (options.overrides.drafter == draft::Kind::none) {
+        if (options.overrides.drafter == spec::Kind::none) {
             throw std::invalid_argument("--drafter-path cannot be used with --drafter none");
         }
         std::error_code ec;
@@ -998,8 +998,8 @@ weights::Policy resolve_weight_policy(const Options& options, weights::QuantForm
 ResolvedOptions resolve_options(const Options& options, const gpu::Facts& facts,
                                 const ModelConfig& model) {
     validate_options(options);
-    const gpu::Profile profile = gpu::pick(facts, options.preset, options.overrides, model);
-    if (options.drafter.suffix_corpus_path.has_value() && profile.drafter == draft::Kind::none) {
+    const mem::Profile profile = mem::pick(facts, options.preset, options.overrides, model);
+    if (options.drafter.suffix_corpus_path.has_value() && profile.drafter == spec::Kind::none) {
         throw std::invalid_argument(
             "--suffix-corpus needs a drafter: use --drafter auto|suffix|hybrid|dflash2, "
             "not --drafter none or --profile none");
@@ -1016,13 +1016,13 @@ std::optional<std::filesystem::path> discover_drafter_path(const ResolvedOptions
     if (options.drafter.weights_path.has_value() && !options.drafter.weights_path->empty()) {
         return options.drafter.weights_path;
     }
-    if (!has_drafter || resolved.profile.drafter == draft::Kind::none) {
+    if (!has_drafter || resolved.profile.drafter == spec::Kind::none) {
         return std::nullopt;
     }
     const models::Family* fam = models::find_family(detected.family);
-    const std::optional<draft::Kind> requested = options.overrides.drafter;
-    const bool allow_dflash2 = !requested.has_value() || *requested == draft::Kind::dflash2 ||
-                               *requested == draft::Kind::hybrid;
+    const std::optional<spec::Kind> requested = options.overrides.drafter;
+    const bool allow_dflash2 = !requested.has_value() || *requested == spec::Kind::dflash2 ||
+                               *requested == spec::Kind::hybrid;
     if (allow_dflash2) {
         const spec::dflash2::ArchMatcherFn arch_matcher = fam != nullptr ? fam->matches_arch : nullptr;
         if (auto path = spec::dflash2::discover_checkpoint(options.model_path, &detected.config,
@@ -1032,9 +1032,9 @@ std::optional<std::filesystem::path> discover_drafter_path(const ResolvedOptions
         }
     }
     const bool allow_sidecar = !has_native_mtp &&
-                               (!requested.has_value() || *requested == draft::Kind::mtp ||
-                                *requested == draft::Kind::dspark ||
-                                *requested == draft::Kind::hybrid);
+                               (!requested.has_value() || *requested == spec::Kind::mtp ||
+                                *requested == spec::Kind::dspark ||
+                                *requested == spec::Kind::hybrid);
     if (allow_sidecar) {
         if (auto path = models::discover_sidecar_drafter(detected.family, options.model_path);
             path.has_value()) {
@@ -1077,65 +1077,65 @@ models::FootprintProbeInput make_footprint_probe_input(const ResolvedOptions& re
 
 DrafterResolution resolve_drafter(const ResolvedOptions& resolved,
                                   const models::DetectedModel& detected,
-                                  const draft::Settings& draft_settings, bool has_dflash2_path,
+                                  const spec::Settings& draft_settings, bool has_dflash2_path,
                                   bool has_native_mtp, bool has_shared_embed,
                                   bool dropped_for_vram) {
-    const std::optional<draft::Kind> requested = resolved.options.overrides.drafter;
-    if (requested.has_value() && *requested == draft::Kind::none) {
-        return {draft::Kind::none, {}};
+    const std::optional<spec::Kind> requested = resolved.options.overrides.drafter;
+    if (requested.has_value() && *requested == spec::Kind::none) {
+        return {spec::Kind::none, {}};
     }
-    if (!requested.has_value() && resolved.profile.drafter == draft::Kind::none) {
-        return {draft::Kind::none, "profile none"};
+    if (!requested.has_value() && resolved.profile.drafter == spec::Kind::none) {
+        return {spec::Kind::none, "profile none"};
     }
     if (!requested.has_value() && dropped_for_vram) {
-        return {draft::Kind::none, "insufficient VRAM"};
+        return {spec::Kind::none, "insufficient VRAM"};
     }
-    const auto is_neural_drafter = [](draft::Kind k) noexcept {
-        return k == draft::Kind::dspark || k == draft::Kind::dflash2 || k == draft::Kind::mtp ||
-               k == draft::Kind::hybrid;
+    const auto is_neural_drafter = [](spec::Kind k) noexcept {
+        return k == spec::Kind::dspark || k == spec::Kind::dflash2 || k == spec::Kind::mtp ||
+               k == spec::Kind::hybrid;
     };
-    draft::Kind kind = requested.value_or(resolved.profile.drafter);
+    spec::Kind kind = requested.value_or(resolved.profile.drafter);
     std::string off_reason;
-    if (!requested.has_value() && kind != draft::Kind::none) {
+    if (!requested.has_value() && kind != spec::Kind::none) {
         if (has_dflash2_path) {
-            kind = draft::Kind::dflash2;
+            kind = spec::Kind::dflash2;
         } else {
             const models::Family* fam = models::find_family(detected.family);
-            draft::Kind path_kind = draft::Kind::none;
+            spec::Kind path_kind = spec::Kind::none;
             const bool has_path =
                 draft_settings.weights_path.has_value() && !draft_settings.weights_path->empty();
             if (fam != nullptr && fam->drafter_for_path != nullptr && has_path) {
                 try {
                     path_kind = fam->drafter_for_path(*draft_settings.weights_path);
                 } catch (const std::runtime_error&) {
-                    path_kind = draft::Kind::none;
+                    path_kind = spec::Kind::none;
                 }
             }
-            draft::Kind family_default = draft::Kind::none;
-            if (path_kind != draft::Kind::none) {
+            spec::Kind family_default = spec::Kind::none;
+            if (path_kind != spec::Kind::none) {
                 family_default = path_kind;
-            } else if (fam != nullptr && fam->caps.default_drafter != draft::Kind::none) {
+            } else if (fam != nullptr && fam->caps.default_drafter != spec::Kind::none) {
                 if (!fam->caps.default_drafter_requires_mtp || has_native_mtp) {
                     family_default = fam->caps.default_drafter;
                 }
             }
-            if (family_default != draft::Kind::none) {
+            if (family_default != spec::Kind::none) {
                 kind = family_default;
             } else if (is_neural_drafter(kind)) {
-                kind = draft::Kind::none;
+                kind = spec::Kind::none;
                 off_reason = has_path ? "unsupported drafter" : "no drafter found";
             }
         }
     }
-    if (kind == draft::Kind::dflash2 && has_dflash2_path && draft_settings.has_dflash2_suffix) {
-        kind = draft::Kind::hybrid;
+    if (kind == spec::Kind::dflash2 && has_dflash2_path && draft_settings.has_dflash2_suffix) {
+        kind = spec::Kind::hybrid;
     }
     if (draft_settings.suffix_corpus_path.has_value() &&
-        (kind == draft::Kind::dflash2 || kind == draft::Kind::dspark || kind == draft::Kind::mtp)) {
-        kind = draft::Kind::hybrid;
+        (kind == spec::Kind::dflash2 || kind == spec::Kind::dspark || kind == spec::Kind::mtp)) {
+        kind = spec::Kind::hybrid;
     }
     if (!has_shared_embed && is_neural_drafter(kind)) {
-        kind = draft::Kind::none;
+        kind = spec::Kind::none;
         off_reason = "no shared embeddings";
     }
     return {kind, std::move(off_reason)};
@@ -1282,16 +1282,16 @@ models::RuntimeConfig plan_runtime_config(const PlannedMemory& selection,
 namespace {
 
 bool requires_drafter(const Options& options) {
-    const draft::Settings& s = options.drafter;
-    return (options.overrides.drafter && *options.overrides.drafter != draft::Kind::none) ||
+    const spec::Settings& s = options.drafter;
+    return (options.overrides.drafter && *options.overrides.drafter != spec::Kind::none) ||
            options.overrides.draft || s.weights_path || s.weight_format_explicit ||
            s.host_codebooks || s.max_tokens_explicit || s.suffix_corpus_path || s.shortlist_path ||
            s.max_active_experts > 0 || s.expert_profile_path || s.vocab_override > 0 ||
-           s.min_confidence_explicit || s.tree_mode != draft::TreeMode::auto_pick || s.tree_nodes > 0;
+           s.min_confidence_explicit || s.tree_mode != spec::TreeMode::auto_pick || s.tree_nodes > 0;
 }
 
 mem::MemoryPlan place_dflash2(const PlanHardware& hw, mem::ModelFootprint& fp,
-                              const mem::PlanRequest& req, const draft::Settings& settings,
+                              const mem::PlanRequest& req, const spec::Settings& settings,
                               int target_vocab, const spec::dflash2::Config& config) {
     const auto limit = req.context_limit(fp, hw.devices.front().total_vram_bytes);
     spec::dflash2::PlacementInput input{
@@ -1324,8 +1324,8 @@ mem::MemoryPlan place_dflash2(const PlanHardware& hw, mem::ModelFootprint& fp,
             auto trial = req;
             mem::MemoryPlan resized_best{};
             const mem::Interval span{k_min_ctx_tokens, cap, true};
-            const auto best_tokens = mem::largest_fitting({&span, 1}, [&](int tokens) {
-                trial.ctx = gpu::CtxLimit{gpu::CtxMode::auto_fit, tokens};
+            const auto fits_tokens = [&](int tokens) {
+                trial.ctx = mem::CtxLimit{mem::CtxMode::auto_fit, tokens};
                 for (auto& choice : fp.drafter.choices) {
                     choice = spec::dflash2::resize_placement(config, choice, tokens);
                 }
@@ -1335,7 +1335,8 @@ mem::MemoryPlan place_dflash2(const PlanHardware& hw, mem::ModelFootprint& fp,
                     return true;
                 }
                 return false;
-            });
+            };
+            const auto best_tokens = mem::largest_fitting({&span, 1}, fits_tokens);
             if (best_tokens) {
                 plan = std::move(resized_best);
             } else if (plan.is_feasible) {
@@ -1408,11 +1409,11 @@ PlannedMemory plan_model_memory(const Options& options, models::DetectedModel de
     const ModelConfig& model = out.detected.config;
     ResolvedOptions& resolved = out.resolved;
     resolved = resolve_options(options, out.facts, model);
-    draft::Settings& settings = resolved.options.drafter;
+    spec::Settings& settings = resolved.options.drafter;
     settings.max_tokens_explicit =
-        settings.max_tokens_explicit || settings.max_tokens != draft::Settings{}.max_tokens;
+        settings.max_tokens_explicit || settings.max_tokens != spec::Settings{}.max_tokens;
     out.drafter_required = enable_spec && requires_drafter(resolved.options);
-    const bool wants_drafter = enable_spec && resolved.profile.drafter != draft::Kind::none;
+    const bool wants_drafter = enable_spec && resolved.profile.drafter != spec::Kind::none;
     auto probe = make_footprint_probe_input(resolved, out.detected, wants_drafter);
     probe.facts = out.facts;
     probe.supports_nvfp4_gemm = primary.supports_nvfp4_gemm;
@@ -1454,13 +1455,13 @@ PlannedMemory plan_model_memory(const Options& options, models::DetectedModel de
         probe.drafter_tap_count = dflash2_cfg->num_taps();
     }
     if (out.has_dflash2_path && hardware.measure_drafter) {
-        probe.profile.drafter = draft::Kind::dflash2;
+        probe.profile.drafter = spec::Kind::dflash2;
         probe.drafter_path.reset();
     }
     const auto measure = [&](bool with_drafter) {
         if (!with_drafter) {
             probe.has_drafter = false;
-            probe.profile.drafter = draft::Kind::none;
+            probe.profile.drafter = spec::Kind::none;
             probe.drafter_path.reset();
             probe.drafter_tap_count = 0;
         }
@@ -1476,11 +1477,11 @@ PlannedMemory plan_model_memory(const Options& options, models::DetectedModel de
     const auto native = out.footprint.drafter.native;
     DrafterResolution choice{};
     if (enable_spec) {
-        const bool available = known_source ? native != draft::Kind::none : declared;
+        const bool available = known_source ? native != spec::Kind::none : declared;
         choice = resolve_drafter(resolved, out.detected, settings, out.has_dflash2_path, available);
         std::optional<std::string> safetensors_reason;
         if (options.drafter.weights_path && settings.weights_path && !out.has_dflash2_path &&
-            native == draft::Kind::none &&
+            native == spec::Kind::none &&
             parse::ascii_lower(os::path_utf8(settings.weights_path->extension())) ==
                 ".safetensors") {
             const auto meta = weights::checkpoint::try_read_meta(*settings.weights_path);
@@ -1494,15 +1495,15 @@ PlannedMemory plan_model_memory(const Options& options, models::DetectedModel de
         if (known_source && !out.has_dflash2_path && choice.uses_native_loader(false)) {
             const auto* family = models::find_family(out.detected.family);
             const auto requested = options.overrides.drafter.value_or(choice.kind);
-            if (native == draft::Kind::none ||
-                (requested != draft::Kind::hybrid && requested != native) ||
-                (choice.kind == draft::Kind::hybrid && !family->caps.supports_native_hybrid)) {
-                choice = {draft::Kind::none,
+            if (native == spec::Kind::none ||
+                (requested != spec::Kind::hybrid && requested != native) ||
+                (choice.kind == spec::Kind::hybrid && !family->caps.supports_native_hybrid)) {
+                choice = {spec::Kind::none,
                           safetensors_reason.value_or("incompatible native weights")};
             }
         } else if (safetensors_reason &&
-                   (choice.kind == draft::Kind::none || choice.kind == draft::Kind::dflash2)) {
-            choice = {draft::Kind::none, *safetensors_reason};
+                   (choice.kind == spec::Kind::none || choice.kind == spec::Kind::dflash2)) {
+            choice = {spec::Kind::none, *safetensors_reason};
         }
     }
     resolved.profile.drafter = choice.kind;
@@ -1514,19 +1515,19 @@ PlannedMemory plan_model_memory(const Options& options, models::DetectedModel de
         out.footprint = measure(false);
         settings.weights_path.reset();
     }
-    if (choice.kind == draft::Kind::dflash2 && !out.has_dflash2_path) {
+    if (choice.kind == spec::Kind::dflash2 && !out.has_dflash2_path) {
         throw std::invalid_argument("requested DFlash2 checkpoint unavailable");
     }
     const bool dflash = out.has_dflash2_path &&
-                        (choice.kind == draft::Kind::dflash2 || choice.kind == draft::Kind::hybrid);
+                        (choice.kind == spec::Kind::dflash2 || choice.kind == spec::Kind::hybrid);
     if (out.has_dflash2_path && !dflash) {
         throw std::invalid_argument("DFlash2 checkpoint incompatible with requested drafter");
     }
     using weights::QuantFormat;
     const auto* family = models::find_family(out.detected.family);
-    const bool mtp = choice.kind == draft::Kind::mtp ||
-                     (choice.kind == draft::Kind::hybrid && !dflash && family != nullptr &&
-                      family->caps.supports_drafter(draft::Kind::mtp));
+    const bool mtp = choice.kind == spec::Kind::mtp ||
+                     (choice.kind == spec::Kind::hybrid && !dflash && family != nullptr &&
+                      family->caps.supports_drafter(spec::Kind::mtp));
     const auto preferred = mtp ? QuantFormat::int4
                                : resolved.profile.precision.dense == QuantFormat::bf16
                                      ? QuantFormat::bf16 : QuantFormat::int8;
@@ -1558,13 +1559,13 @@ PlannedMemory plan_model_memory(const Options& options, models::DetectedModel de
             .auto_expand_slots = resolved.options.max_batch_slots == 0,
         };
         if (enable_spec && with_drafter && batch.max_spec_verify_rows > 0) {
-            if (choice.kind != draft::Kind::suffix) {
+            if (choice.kind != spec::Kind::suffix) {
                 lim_in.max_neural_slots =
                     mtp ? spec::k_mtp_max_neural_slots : out.footprint.drafter.max_neural_slots;
                 lim_in.use_drafter_placement_neural_cap = true;
             }
-            if (choice.kind == draft::Kind::suffix || choice.kind == draft::Kind::hybrid ||
-                (choice.kind == draft::Kind::dflash2 && settings.has_dflash2_suffix)) {
+            if (choice.kind == spec::Kind::suffix || choice.kind == spec::Kind::hybrid ||
+                (choice.kind == spec::Kind::dflash2 && settings.has_dflash2_suffix)) {
                 lim_in.max_suffix_slots = batch.max_slots;
             }
         }
@@ -1598,11 +1599,11 @@ PlannedMemory plan_model_memory(const Options& options, models::DetectedModel de
             out.drafter_dropped_for_vram =
                 !dflash || !hardware.measure_drafter || !out.footprint.drafter.choices.empty();
             out.footprint = std::move(footprint);
-            resolved.profile.drafter = draft::Kind::none;
+            resolved.profile.drafter = spec::Kind::none;
             out.has_dflash2_path = false;
             out.drafter_measurement_deferred = false;
             settings.weights_path.reset();
-            choice = {draft::Kind::none, out.drafter_dropped_for_vram
+            choice = {spec::Kind::none, out.drafter_dropped_for_vram
                                               ? "insufficient VRAM" : "unsupported drafter layout"};
         }
     }
@@ -1648,7 +1649,7 @@ PlannedMemory plan_model_memory(const Options& options, models::DetectedModel de
 DrafterResolution validate_runtime_drafter(const PlannedMemory& selection,
                                            bool has_native_mtp, bool has_shared_embed) {
     const DrafterResolution choice{selection.plan.spec_plan.value().kind, {}};
-    if (choice.kind == draft::Kind::none || choice.kind == draft::Kind::suffix) return choice;
+    if (choice.kind == spec::Kind::none || choice.kind == spec::Kind::suffix) return choice;
     const auto& options = selection.resolved.options;
     const bool needs_native = choice.uses_native_loader(selection.has_dflash2_path);
     if (has_shared_embed && (!needs_native || has_native_mtp || options.drafter.weights_path)) {
@@ -1656,7 +1657,7 @@ DrafterResolution validate_runtime_drafter(const PlannedMemory& selection,
     }
     const std::string reason = has_shared_embed ? "no native MTP weights" : "no shared embeddings";
     if (selection.drafter_required) throw std::runtime_error("requested drafter: " + reason);
-    return {draft::Kind::none, reason};
+    return {spec::Kind::none, reason};
 }
 
 spec::AutoSpecPlan plan_auto_spec(const ResolvedOptions& resolved,

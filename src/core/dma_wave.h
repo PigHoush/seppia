@@ -9,7 +9,7 @@
 #include <stdexcept>
 #include <vector>
 
-namespace seppia::dma {
+namespace seppia::core {
 
 inline constexpr std::size_t k_max_wave_ops = 128;
 
@@ -36,7 +36,7 @@ struct PackPlan {
     void push(void* ptr, std::size_t bytes) {
         if (bytes == 0) return;
         if (ptr == nullptr) {
-            throw std::invalid_argument("dma::PackPlan::push: null segment pointer");
+            throw std::invalid_argument("core::PackPlan::push: null segment pointer");
         }
         segments.push_back(Segment{ptr, bytes});
         total_bytes += bytes;
@@ -140,4 +140,4 @@ Wave plan_wave(std::span<const Copy> ops, std::size_t start_offset, bool needs_a
         });
 }
 
-}  // namespace seppia::dma
+}  // namespace seppia::core

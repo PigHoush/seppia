@@ -619,7 +619,7 @@ void test_read_tensor_f32_all_ggml_formats() {
         auto build_expected = [&](const std::vector<std::byte>& raw, std::size_t rows,
                                   float gscale) {
             if (!fc.is_quant) {
-                return seppia::decode_scalar_f32(fc.storage, raw.data(), raw.size(), fc.cols * rows,
+                return seppia::weights::decode_scalar_f32(fc.storage, raw.data(), raw.size(), fc.cols * rows,
                                                  fc.name, true);
             }
             const auto rb = weights::storage_bytes(fc.storage, fc.cols, 1);
@@ -993,7 +993,7 @@ void test_inkling2_quantized_loop_ctrl_and_4d_gguf() {
 
         std::vector<float> want;
         if (weights::is_float_storage(c.storage)) {
-            want = seppia::decode_scalar_f32(c.storage, ctrl_raws[i].data(), ctrl_raws[i].size(),
+            want = seppia::weights::decode_scalar_f32(c.storage, ctrl_raws[i].data(), ctrl_raws[i].size(),
                                              c.cols * c.rows, "ctrl_ref", false);
         } else {
             const auto rb = weights::storage_bytes(c.storage, c.cols, 1);
@@ -1009,7 +1009,7 @@ void test_inkling2_quantized_loop_ctrl_and_4d_gguf() {
 
     {
         const std::vector<float> got_rel = read_rel_proj_f32(bundle, 0);
-        const std::vector<float> deq = seppia::decode_scalar_f32(
+        const std::vector<float> deq = seppia::weights::decode_scalar_f32(
             weights::Storage::f16, rel_raw.data(), rel_raw.size(),
             static_cast<std::size_t>(k_d_rel) * k_rel_extent, "rel_ref", false);
         std::vector<float> want_rel(deq.size());

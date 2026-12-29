@@ -38,9 +38,9 @@ int DFlash2::resolved_tree_evict_nodes(int target_nodes) const noexcept {
     return 0;
 }
 
-draft::Proposal DFlash2::make_proposal(bool stochastic) const noexcept {
-    draft::Proposal p{};
-    p.mode = draft::Mode::greedy_only;
+spec::Proposal DFlash2::make_proposal(bool stochastic) const noexcept {
+    spec::Proposal p{};
+    p.mode = spec::Mode::greedy_only;
     p.tokens_dev = params_dev_->draft_tokens;
     p.confidences_dev = (min_confidence_ > 0.0f) ? params_dev_->draft_confidences : nullptr;
     p.count_dev = &params_dev_->draft_count;
@@ -63,7 +63,7 @@ draft::Proposal DFlash2::make_proposal(bool stochastic) const noexcept {
     return p;
 }
 
-draft::Proposal DFlash2::proposal_buffers() const noexcept { return make_proposal(false); }
+spec::Proposal DFlash2::proposal_buffers() const noexcept { return make_proposal(false); }
 
 
 void DFlash2::observe_tokens(std::span<const int32_t> tokens) noexcept {
@@ -374,8 +374,8 @@ void DFlash2::launch_commit_graph(int rows, Stream stream) {
         run_commit(c, commit_taps_stage_dev_, rows, &params_dev_->commit_start_pos, 0);
     };
     const DFlashGraphKey key{.kind = DFlashGraphKind::solo_commit, .rows = rows};
-    const auto replay = models::capture_or_replay(graphs_, key, stream, emit_eager);
-    if (replay.status == models::GraphReplay::fallback) {
+    const auto replay = cuda::capture_or_replay(graphs_, key, stream, emit_eager);
+    if (replay.status == cuda::GraphReplay::fallback) {
         perf::state().note("dflash2_graph_recapture_eager",
                            replay.error ? replay.error : "commit_fallback");
         emit_eager();
@@ -389,8 +389,8 @@ void DFlash2::launch_draft_graph(Stream stream) {
         run_draft_pass(c, active_tier_, false);
     };
     const DFlashGraphKey key{.kind = DFlashGraphKind::solo_draft, .tier_idx = active_tier_};
-    const auto replay = models::capture_or_replay(graphs_, key, stream, emit_eager);
-    if (replay.status == models::GraphReplay::fallback) {
+    const auto replay = cuda::capture_or_replay(graphs_, key, stream, emit_eager);
+    if (replay.status == cuda::GraphReplay::fallback) {
         perf::state().note("dflash2_graph_recapture_eager",
                            replay.error ? replay.error : "draft_fallback");
         emit_eager();
@@ -402,12 +402,12 @@ void DFlash2::launch_tree_graph(int max_nodes_tier, int target_nodes, Stream str
     const int tier_nodes = (tier_idx == 0) ? 16 : seppia::kernels::k_max_tree_nodes;
     const DFlashGraphKey key{
         .kind = DFlashGraphKind::solo_tree, .tier_idx = active_tier_, .target_nodes = tier_nodes};
-    const auto replay = models::capture_or_replay(graphs_, key, stream, [this, stream, tier_nodes]() {
+    const auto replay = cuda::capture_or_replay(graphs_, key, stream, [this, stream, tier_nodes]() {
         nn::Ctx c = nn::Ctx::over(scratch_base_, scratch_bytes_, stream, {},
                                   {shared_.q8_workspace_dev, shared_.q8_workspace_bytes});
         run_draft_pass(c, active_tier_, true, 0, 0, tier_nodes);
     });
-    if (replay.status == models::GraphReplay::fallback) {
+    if (replay.status == cuda::GraphReplay::fallback) {
         perf::state().note("dflash2_graph_recapture_eager",
                            replay.error ? replay.error : "tree_fallback");
         nn::Ctx c = nn::Ctx::over(scratch_base_, scratch_bytes_, stream, {},
@@ -473,7 +473,7 @@ void DFlash2::note_prompt(std::span<const int32_t> tokens, const uint16_t* taps_
     commit_taps_only(taps_bf16_dev, static_cast<int>(tokens.size()), start_token_pos, stream);
 }
 
-draft::Proposal DFlash2::propose(int32_t anchor_token, int token_pos, float temperature,
+spec::Proposal DFlash2::propose(int32_t anchor_token, int token_pos, float temperature,
                                  uint64_t seed, Stream stream) {
     const int32_t safe_anchor = spec::sanitize_token_id(anchor_token, cfg_.mask_token_id);
     SEPPIA_CHECK(safe_anchor >= 0 && safe_anchor < cfg_.vocab_size,
@@ -485,7 +485,7 @@ draft::Proposal DFlash2::propose(int32_t anchor_token, int token_pos, float temp
     return make_proposal(temperature > 0.0f);
 }
 
-draft::Proposal DFlash2::advance(std::span<const int32_t> verified_tokens,
+spec::Proposal DFlash2::advance(std::span<const int32_t> verified_tokens,
                                  const int32_t* verified_tokens_dev,
                                  const uint16_t* verified_taps_bf16_dev, int first_verified_pos,
                                  float temperature, uint64_t seed, Stream stream) {
@@ -620,11 +620,11 @@ void DFlash2::finish_round(std::span<const int32_t> accepted_tokens,
     commit_taps_only(verified_taps_bf16_dev, commit_rows, commit_start, stream);
 }
 
-draft::Proposal DFlash2::override_proposal(std::span<const int32_t> tokens, Stream stream) {
+spec::Proposal DFlash2::override_proposal(std::span<const int32_t> tokens, Stream stream) {
     const cuda::ActivityFence activity(activity_done_, activity_armed_, stream);
     const int count = std::min(static_cast<int>(tokens.size()), max_tokens_);
     kernels::override_draft_tokens(params_dev_, tokens.data(), count, stream);
-    draft::Proposal p = make_proposal(false);
+    spec::Proposal p = make_proposal(false);
     p.tree_spec_dev = nullptr;
     p.tree_spec_evict_dev = nullptr;
     p.tree_meta_dev = nullptr;
@@ -698,7 +698,7 @@ void DFlash2::set_sampling(int32_t top_k, float top_p) noexcept {
     sampling_top_p_ = top_p;
 }
 
-void DFlash2::set_tree_config(const draft::TreeConfig& cfg) noexcept {
+void DFlash2::set_tree_config(const spec::TreeConfig& cfg) noexcept {
     tree_mode_ = cfg.enabled && supports_tree_mode();
     tree_temp_ = cfg.temp;
     tree_depth_decay_ = cfg.depth_decay;
@@ -862,19 +862,19 @@ bool DFlash2::adopt_checkpoint(std::span<const int32_t> ctx_tokens, Stream strea
     return true;
 }
 
-std::unique_ptr<draft::Drafter> make_dflash2(const draft::Settings& settings,
+std::unique_ptr<spec::Drafter> make_dflash2(const spec::Settings& settings,
                                              const gpu::Facts& facts, bool use_cuda_graphs,
                                              const std::filesystem::path& model_path,
-                                             const draft::SharedWeights& shared_weights,
+                                             const spec::SharedWeights& shared_weights,
                                              int max_ctx_tokens, Stream stream) {
     return std::make_unique<DFlash2>(settings, facts, use_cuda_graphs, model_path, shared_weights,
                                      max_ctx_tokens, stream);
 }
 
-std::unique_ptr<draft::Drafter> make_hybrid_dflash2(const draft::Settings& settings,
+std::unique_ptr<spec::Drafter> make_hybrid_dflash2(const spec::Settings& settings,
                                                     const gpu::Facts& facts, bool use_cuda_graphs,
                                                     const std::filesystem::path& model_path,
-                                                    const draft::SharedWeights& shared_weights,
+                                                    const spec::SharedWeights& shared_weights,
                                                     int max_ctx_tokens, Stream stream) {
     auto inner = std::make_unique<DFlash2>(settings, facts, use_cuda_graphs, model_path,
                                            shared_weights, max_ctx_tokens, stream);

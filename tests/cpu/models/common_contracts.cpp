@@ -1,8 +1,8 @@
 #include "gguf_writer.h"
 #include "models/common/adapter_stage.h"
-#include "models/common/batch.h"
+#include "nn/batch.h"
 #include "models/common/footprint.h"
-#include "models/common/graph_key.h"
+#include "nn/step_key.h"
 #include "nn/dispatch.h"
 #include "test_support.h"
 
@@ -19,14 +19,14 @@ namespace seppia {
 namespace {
 
 void test_step_key_and_sampler_sizing() {
-    static_assert(std::is_trivially_copyable_v<models::StepKey>);
-    static_assert(models::StepKeyLike<models::StepKey>);
+    static_assert(std::is_trivially_copyable_v<nn::StepKey>);
+    static_assert(nn::StepKeyLike<nn::StepKey>);
 
-    models::StepKey a{
+    nn::StepKey a{
         .bucket_rows = 4,
         .bucket_slots = 2,
-        .head_kind = static_cast<std::uint8_t>(models::StepHeadKind::pruned_argmax),
-        .step_kind = static_cast<std::uint8_t>(models::StepKind::batch_verify),
+        .head_kind = static_cast<std::uint8_t>(nn::StepHeadKind::pruned_argmax),
+        .step_kind = static_cast<std::uint8_t>(nn::StepKind::batch_verify),
         .kv_format = static_cast<std::uint8_t>(kv::Format::fp8),
         .flags = 0x5u,
         .kv_generation = 7u,
@@ -35,7 +35,7 @@ void test_step_key_and_sampler_sizing() {
         .edit_plan_hash = 0x2222u,
         .family_bits = 0x3333u,
     };
-    models::StepKey b = a;
+    nn::StepKey b = a;
     SEPPIA_TEST_CHECK(a == b);
     b.family_bits ^= 1u;
     SEPPIA_TEST_CHECK(!(a == b));
@@ -54,11 +54,11 @@ void test_step_key_and_sampler_sizing() {
 
     // Issue #688 / PR #689: --max-batch 1 --drafter hybrid yields verify_rows == 0;
     // Sampler must still size for solo spec decode rows when a drafter is bound.
-    SEPPIA_TEST_EQ(models::resolve_sampler_max_rows(1, 0, 16, true), 16);
-    SEPPIA_TEST_EQ(models::resolve_sampler_max_rows(1, 0, 8, true), 8);
-    SEPPIA_TEST_EQ(models::resolve_sampler_max_rows(1, 0, 16, false), 1);
-    SEPPIA_TEST_EQ(models::resolve_sampler_max_rows(4, 32, 16, true), 32);
-    SEPPIA_TEST_EQ(models::resolve_sampler_max_rows(8, 0, 4, true), 8);
+    SEPPIA_TEST_EQ(nn::resolve_sampler_max_rows(1, 0, 16, true), 16);
+    SEPPIA_TEST_EQ(nn::resolve_sampler_max_rows(1, 0, 8, true), 8);
+    SEPPIA_TEST_EQ(nn::resolve_sampler_max_rows(1, 0, 16, false), 1);
+    SEPPIA_TEST_EQ(nn::resolve_sampler_max_rows(4, 32, 16, true), 32);
+    SEPPIA_TEST_EQ(nn::resolve_sampler_max_rows(8, 0, 4, true), 8);
 }
 
 void test_lora_alias_table() {
@@ -108,7 +108,7 @@ void test_footprint_finalizer_and_kv_mask() {
     ada.cc_minor = 9;
     ada.has_fp8 = true;
 
-    gpu::Profile prof{};
+    mem::Profile prof{};
     SEPPIA_TEST_CHECK(models::resolve_default_kv_format(amp, prof) == kv::Format::int8);
     SEPPIA_TEST_CHECK(models::resolve_default_kv_format(ada, prof) == kv::Format::fp8);
 

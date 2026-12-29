@@ -2,7 +2,8 @@
 
 #include "mem/pool.h"
 #include "mem/solver.h"
-#include "seppia/draft.h"
+#include "seppia/function_ref.h"
+#include "seppia/spec.h"
 #include "seppia/gpu.h"
 #include "seppia/gpu_facts.h"
 #include "seppia/kv.h"
@@ -14,7 +15,6 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
-#include <functional>
 #include <limits>
 #include <optional>
 #include <span>
@@ -247,8 +247,8 @@ struct DrafterLayout {
     int max_neural_slots = 0;
     int tap_count = 0;
     weights::Dense unembed{};
-    std::vector<draft::Placement> choices;
-    draft::Kind native = draft::Kind::none;
+    std::vector<spec::Placement> choices;
+    spec::Kind native = spec::Kind::none;
 };
 
 enum class KvBacking : uint8_t { linear, vmm, vmm_when_growing };
@@ -343,7 +343,7 @@ struct ModelFootprint {
 struct MemoryPlan;
 
 struct PlanRequest {
-    gpu::CtxLimit ctx{};
+    mem::CtxLimit ctx{};
     int max_batch_slots = 1;
     bool is_max_batch_explicit = false;
     int max_decode_m = 1;
@@ -362,7 +362,7 @@ struct PlanRequest {
     std::optional<bool> is_embed_host;
     gpu::VisionPreference vision_preference = gpu::VisionPreference::off;
     bool has_drafter = false;
-    gpu::DenseRepackMode dense_repack = gpu::DenseRepackMode::auto_pick;
+    mem::DenseRepackMode dense_repack = mem::DenseRepackMode::auto_pick;
     PleIoPreference ple_io = PleIoPreference::auto_pick;
     std::optional<std::size_t> ple_cache_bytes;
     std::vector<int> peer_gpu_ids;
@@ -377,12 +377,12 @@ struct PlanRequest {
     bool charge_park_bounce = false;
     bool charge_blas_workspace = false;
 
-    constexpr gpu::CtxLimit context_limit(const ModelFootprint& fp,
+    constexpr mem::CtxLimit context_limit(const ModelFootprint& fp,
                                           std::size_t primary_vram_bytes = 0) const noexcept {
-        if (kv_pool_tokens) return {gpu::CtxMode::fixed, *kv_pool_tokens};
+        if (kv_pool_tokens) return {mem::CtxMode::fixed, *kv_pool_tokens};
         if (ctx.is_uncapped_auto()) {
             if (fp.max_position_embeddings > 0) {
-                return {gpu::CtxMode::auto_fit, fp.max_position_embeddings};
+                return {mem::CtxMode::auto_fit, fp.max_position_embeddings};
             }
             int vram_cap_tokens = 0;
             if (primary_vram_bytes > 0) {
@@ -393,11 +393,11 @@ struct PlanRequest {
                     vram_cap_tokens = std::max(vram_cap_tokens, fit_pages * kv.page_tokens);
                 }
             }
-            return {gpu::CtxMode::auto_fit, std::max(16, vram_cap_tokens)};
+            return {mem::CtxMode::auto_fit, std::max(16, vram_cap_tokens)};
         }
-        if (ctx.mode == gpu::CtxMode::auto_fit && fp.max_position_embeddings > 0 &&
+        if (ctx.mode == mem::CtxMode::auto_fit && fp.max_position_embeddings > 0 &&
             fp.max_position_embeddings < ctx.tokens) {
-            return {gpu::CtxMode::auto_fit, fp.max_position_embeddings};
+            return {mem::CtxMode::auto_fit, fp.max_position_embeddings};
         }
         return ctx;
     }
@@ -452,7 +452,7 @@ static_assert(std::is_trivially_copyable_v<ResidencySummary>);
 
 struct SpecPlanSummary {
     bool is_auto = true;
-    draft::Kind kind = draft::Kind::none;
+    spec::Kind kind = spec::Kind::none;
     int max_verify_nodes = 1;
     int initial_mtp_depth = 0;
     weights::QuantFormat drafter_format = weights::QuantFormat::bf16;
@@ -473,7 +473,7 @@ struct MemoryPlan {
     std::optional<std::size_t> vram_budget_bytes{};
     bool has_unresolved_costs = false;
     bool is_feasible = false;
-    std::optional<draft::Placement> drafter_placement;
+    std::optional<spec::Placement> drafter_placement;
     std::string reject_reason;
     kv::Format resolved_kv_format = kv::Format::fp8;
     bool is_embed_host = false;
@@ -594,7 +594,7 @@ ResidencySummary summarize_residency(const MemoryPlan& plan, int total_layers,
                                      int experts_per_layer = 0) noexcept;
 
 PoolConfig pick_pool(const PoolLimits& limits, const MemoryPlan& plan, int prefill_chunk_tokens,
-                     const std::function<bool(const PoolConfig&)>& accepts,
+                     FunctionRef<bool(const PoolConfig&)> accepts,
                      bool prepare_only = false);
 
 inline constexpr std::size_t k_dual_cap_safety_bytes = k_min_safety_bytes / 2u;

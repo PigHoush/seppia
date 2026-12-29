@@ -158,7 +158,7 @@ std::vector<KvCachedBranch> KvPool::recent_unparked_branches(int min_tokens,
     };
 
     const int floor_tokens = std::max(cfg_.min_prefix_align_tokens, min_tokens);
-    if (cfg_.branch_mode == models::BranchMode::checkpointed) {
+    if (cfg_.branch_mode == nn::BranchMode::checkpointed) {
         for (int32_t c = 0; c < cfg_.checkpoint_slots; ++c) {
             const CheckpointSlot& ckpt = checkpoints_[static_cast<std::size_t>(c)];
             if (!ckpt.is_restorable()) continue;

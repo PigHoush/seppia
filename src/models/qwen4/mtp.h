@@ -5,7 +5,7 @@
 #include "cuda/heap.h"
 #include "cuda/stream.h"
 #include "models/qwen4/internal.h"
-#include "seppia/draft.h"
+#include "seppia/spec.h"
 #include "spec/mtp.h"
 #include "spec/mtp_pool.h"
 
@@ -27,7 +27,7 @@ inline constexpr int k_default_mtp_vocab = 65536;
 inline constexpr int k_mtp_vocab_tier1 = 98304;
 inline constexpr int k_mtp_vocab_tier2 = 151648;
 inline constexpr int k_mtp_vocab_min = 1024;
-static_assert(spec::k_mtp_max_batch_slots == draft::k_max_handle_slots);
+static_assert(spec::k_mtp_max_batch_slots == spec::k_max_handle_slots);
 static_assert(k_max_mtp_steps <= spec::MtpBatchStaging::k_max_steps);
 
 struct MtpWeights {
@@ -57,7 +57,7 @@ static_assert(std::is_trivially_copyable_v<MtpSoloSampleParams>);
 
 class MtpBackend final : public spec::MtpBackend {
   public:
-    MtpBackend(Model& rt, const draft::Settings& settings, int max_ctx_tokens);
+    MtpBackend(Model& rt, const spec::Settings& settings, int max_ctx_tokens);
     ~MtpBackend() noexcept override;
 
     MtpBackend(const MtpBackend&) = delete;
@@ -144,10 +144,10 @@ class MtpBackend final : public spec::MtpBackend {
     MtpSoloSampleParams* host_solo_sampling_ = nullptr;
 };
 
-std::unique_ptr<draft::Drafter> make_mtp_drafter(Model& rt, draft::Kind kind,
-                                                 const draft::Settings& settings,
+std::unique_ptr<spec::Drafter> make_mtp_drafter(Model& rt, spec::Kind kind,
+                                                 const spec::Settings& settings,
                                                  int max_ctx_tokens);
 
-void resize_mtp_drafter_ctx(draft::Drafter* drafter, int fitted_ctx_tokens);
+void resize_mtp_drafter_ctx(spec::Drafter* drafter, int fitted_ctx_tokens);
 
 }  // namespace seppia::models::qwen4

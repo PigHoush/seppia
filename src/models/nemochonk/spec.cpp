@@ -33,11 +33,14 @@ const int32_t* slot0_block_table_of(const State& st, const models::KvSlots& slot
 
 }  // namespace
 
-class NemochonkVerify final : public spec::VerifyModel {
+class NemochonkVerify final : public models::ModelVerify {
   public:
-    explicit NemochonkVerify(Model& model) noexcept : m_(model) {}
+    NemochonkVerify(Model& model, const std::vector<int32_t>* slot0_pages,
+                    models::SpillMoe* spill_moe, int* pending_spill_settle_rows) noexcept
+        : models::ModelVerify(model, slot0_pages, spill_moe, pending_spill_settle_rows),
+          m_(model) {}
 
-    spec::VerifyMode mode(const Sampling& s, bool has_modifiers, const draft::Drafter& d,
+    spec::VerifyMode mode(const Sampling& s, bool has_modifiers, const spec::Drafter& d,
                           int /*pos*/, int want_wide_tokens) override {
         const State& st = m_.state();
         const bool greedy_plain =
@@ -66,7 +69,7 @@ class NemochonkVerify final : public spec::VerifyModel {
     }
 
     spec::VerifyStepOutcome verify_step(const spec::VerifyStepRequest& req,
-                                        draft::Drafter&) override {
+                                        spec::Drafter&) override {
         State& st = m_.state_mut();
         const Stream s = m_.stream();
         const int rows = req.m;
@@ -135,23 +138,24 @@ class NemochonkVerify final : public spec::VerifyModel {
             (record_dflash_taps ? static_cast<uint8_t>(k_step_record_taps) : uint8_t{0}) |
             (is_tree ? static_cast<uint8_t>(k_step_tree_verify) : uint8_t{0}) |
             (req.is_device_handoff ? static_cast<uint8_t>(k_step_device_handoff) : uint8_t{0});
-        const models::StepKey key = m_.make_step_key(
+        const nn::StepKey key = m_.make_step_key(
             rows, 1, static_cast<uint8_t>(head_path),
-            static_cast<uint8_t>(rows > 1 ? models::StepKind::wide_verify
-                                          : models::StepKind::linear_decode),
+            static_cast<uint8_t>(rows > 1 ? nn::StepKind::wide_verify
+                                          : nn::StepKind::linear_decode),
             flags);
         const int32_t* const tok_dev =
             is_tree ? st.dev_tree_spec->tokens : st.step_in_dev->tokens;
 
         const uint64_t caps_before = m_.step_graph_captures();
-        m_.run_or_replay_step(key, use_step_io, [&](nn::Ctx& c) {
+        const auto emit_verify = [&](nn::Ctx& c) {
             m_.emit_step_body(c, key, rows, req.pos, st.step_in_dev->pos, tok_dev,
                               m_.weights().embed_on_host ? st.dev_embed_stage : nullptr, nullptr, 1,
                               false, defer_gdp, bt,
                               bt != nullptr ? m_.slots().max_pages_per_slot : 0, logits_dst,
                               st.dev_y_final, 0, record_dflash_taps ? st.dev_taps : nullptr,
                               is_tree ? st.dev_tree_spec : nullptr);
-        });
+        };
+        m_.run_or_replay_step(key, use_step_io, emit_verify);
 
         spec::VerifyStepOutcome out{};
         out.verified_rows = rows;
@@ -173,7 +177,7 @@ class NemochonkVerify final : public spec::VerifyModel {
                                                 m_.num_taps_ * m_.config().hidden, s);
             }
             CUDA_CHECK(cudaMemcpyAsync(st.host_accept_pinned, st.dev_accept,
-                                       sizeof(seppia::kernels::head::AcceptResult),
+                                       sizeof(seppia::kernels::head::Acceptance),
                                        cudaMemcpyDeviceToHost, s));
             CUDA_CHECK(cudaMemcpyAsync(st.host_tree_commit_pinned, st.dev_tree_commit,
                                        sizeof(seppia::kernels::TreeCommit), cudaMemcpyDeviceToHost,
@@ -209,14 +213,14 @@ class NemochonkVerify final : public spec::VerifyModel {
                                            cudaMemcpyHostToDevice, s));
                 prop_toks_dev = st.dev_prop_tokens;
             }
-            draft::Proposal ver_prop{};
+            spec::Proposal ver_prop{};
             ver_prop.tokens_dev = const_cast<int32_t*>(prop_toks_dev);
             ver_prop.max_tokens = k_draft;
             ver_prop.host_count = k_draft;
             seppia::kernels::head::verify_accept_greedy(st.dev_argmax, rows, ver_prop,
                                                         st.dev_accept, s);
             CUDA_CHECK(cudaMemcpyAsync(st.host_accept_pinned, st.dev_accept,
-                                       sizeof(seppia::kernels::head::AcceptResult),
+                                       sizeof(seppia::kernels::head::Acceptance),
                                        cudaMemcpyDeviceToHost, s));
             if (req.is_device_handoff) {
                 CUDA_CHECK(cudaMemcpyAsync(st.host_batch_tokens_pinned, req.dev_draft_tokens,
@@ -245,30 +249,30 @@ class NemochonkVerify final : public spec::VerifyModel {
             k_draft > 0 ? req.tokens.subspan(1, static_cast<std::size_t>(k_draft))
                         : std::span<const int32_t>{};
         if (req.constraint != nullptr && req.constraint->is_active()) {
-            const BitmaskBuf bm{st.host_bitmask_pinned, st.dev_bitmask, st.bitmask_words,
-                                st.bitmask_stride_words};
-            apply_batch_bitmask(bm, logits_dst, vocab, vocab, draft_span, req.constraint, s);
+            const nn::BitmaskBuf bm{st.host_bitmask_pinned, st.dev_bitmask, st.bitmask_words,
+                                    st.bitmask_stride_words};
+            nn::apply_batch_bitmask(bm, logits_dst, vocab, vocab, draft_span, req.constraint, s);
         }
 
         m_.sampler_.ensure_spec_rows(vocab, std::max(1, m_.slots_.max_slots), rows, s, 0.0f,
                                      seppia::kernels::head::pruned::k_max_top_k,
                                      [this] { m_.invalidate_step_graphs(); });
 
-        const std::array<SlotInput, 1> s_in{{SlotInput{
+        const std::array<nn::SlotInput, 1> s_in{{nn::SlotInput{
             .slot_id = 0,
             .token_id = req.tokens[0],
             .seq_tokens = req.pos,
             .draft_tokens = k_draft,
             .offset_rows = 0,
         }}};
-        const std::array<SlotSampling, 1> s_samp{{SlotSampling{
+        const std::array<nn::SlotSampling, 1> s_samp{{nn::SlotSampling{
             .params = req.sampling,
             .rng_seed = req.rng.seed,
             .rng_counter = req.rng.counter,
             .has_bitmask = false,
             .has_modifiers = req.has_modifiers,
         }}};
-        const BatchRequest sreq{
+        const nn::BatchRequest sreq{
             .bucket_slots = 1,
             .verify_bucket_rows = k_draft > 0 ? rows : 0,
             .active_slots = 1,
@@ -333,35 +337,35 @@ class NemochonkVerify final : public spec::VerifyModel {
     Model& m_;
 };
 
-std::unique_ptr<draft::Drafter> Model::make_native_drafter(draft::Kind kind,
-                                                           const draft::Settings& settings,
+std::unique_ptr<spec::Drafter> Model::make_native_drafter(spec::Kind kind,
+                                                           const spec::Settings& settings,
                                                            int max_ctx_tokens) {
-    if (kind == draft::Kind::dspark) {
+    if (kind == spec::Kind::dspark) {
         throw std::invalid_argument(
-            "nemochonk: --drafter " + std::string(draft::name_of(kind)) +
+            "nemochonk: --drafter " + std::string(spec::name_of(kind)) +
             " is unsupported (use mtp, dflash2, suffix, hybrid, or none)");
     }
-    if (kind == draft::Kind::dflash2) return nullptr;
+    if (kind == spec::Kind::dflash2) return nullptr;
     const bool has_dflash2_src =
         settings.weights_path.has_value() && !settings.weights_path->empty() &&
         spec::dflash2::is_dflash2_checkpoint(*settings.weights_path);
-    if (kind == draft::Kind::hybrid && has_dflash2_src) return nullptr;
+    if (kind == spec::Kind::hybrid && has_dflash2_src) return nullptr;
     const bool has_mtp_src =
         weights_->has_embedded_mtp ||
         (settings.weights_path.has_value() && !settings.weights_path->empty());
-    if (kind == draft::Kind::mtp) {
+    if (kind == spec::Kind::mtp) {
         SEPPIA_CHECK(has_mtp_src,
                      "nemochonk: --drafter mtp requires embedded MTP weights or --drafter-path");
         return make_mtp_drafter(*this, settings, max_ctx_tokens);
     }
-    if (kind == draft::Kind::hybrid) {
+    if (kind == spec::Kind::hybrid) {
         if (!has_mtp_src) return nullptr;
         return make_mtp_hybrid_drafter(*this, settings, max_ctx_tokens);
     }
     return nullptr;
 }
 
-void Model::bind_drafter(draft::Drafter* drafter) {
+void Model::bind_drafter(spec::Drafter* drafter) {
     drafter_ = drafter;
     tap_slot_.clear();
     num_taps_ = 0;
@@ -402,20 +406,22 @@ int Model::ensure_wide_verify_ready(int want_tokens) {
         .vram_floor_bytes = cfg_.vram_floor_bytes,
     };
     state_->dev_wide_logits = nullptr;
-    state_->wide_verify_rows = spec::init_wide_verify(
-        plan, stream_.get(), state_->wide_verify_buf,
-        [this](nn::Ctx& c, int cand) { (void)c.alloc<float>(cand, model_.vocab_size); },
-        [this](int cand, nn::Ctx& c) {
-            state_->dev_wide_logits = c.alloc<float>(cand, model_.vocab_size).data;
-        });
+    const auto measure_wide = [this](nn::Ctx& c, int cand) {
+        (void)c.alloc<float>(cand, model_.vocab_size);
+    };
+    const auto bind_wide = [this](int cand, nn::Ctx& c) {
+        state_->dev_wide_logits = c.alloc<float>(cand, model_.vocab_size).data;
+    };
+    state_->wide_verify_rows =
+        spec::init_wide_verify(plan, stream_.get(), state_->wide_verify_buf, measure_wide, bind_wide);
     return state_->wide_verify_rows;
 }
 
-SpecStats Model::run_spec_decode(
+spec::Stats Model::run_spec_decode(
     const float* first_logits_dev, int start_pos, int max_new_tokens, const Sampling& sampling,
-    std::span<const int32_t> stop_ids, draft::Drafter& drafter,
-    const std::function<bool(std::span<const int32_t>)>& on_tokens, CancelToken cancel,
-    std::span<const int32_t> prompt_ids, SpecRoundSink* sink) {
+    std::span<const int32_t> stop_ids, spec::Drafter& drafter,
+    FunctionRef<bool(std::span<const int32_t>)> on_tokens, CancelToken cancel,
+    std::span<const int32_t> prompt_ids, spec::RoundSink* sink) {
     sampler_.ensure_spec_rows(model_.vocab_size, std::max(1, slots_.max_slots),
                               std::max(k_max_decode_m, state_->batch_logits_rows), stream_.get(),
                               0.0f, seppia::kernels::head::pruned::k_max_top_k,
@@ -430,15 +436,11 @@ SpecStats Model::run_spec_decode(
             ? reinterpret_cast<const uint16_t*>(state_->dev_taps)
             : reinterpret_cast<const uint16_t*>(state_->dev_y_final);
     const spec::VerifyConfig cfg{
-        .model = this,
         .sampler = &sampler_,
         .solo_draft_cost = &solo_draft_cost_,
-        .spill_moe = weights_->spill_moe.get(),
-        .pending_spill_settle_rows = &state_->pending_spill_settle_rows,
         .slot0_pos = !slots_.host_slot_pos.empty() ? &slots_.host_slot_pos[0] : nullptr,
         .cur_pos = &state_->cur_pos,
         .taps_dev = taps_ptr,
-        .slot0_pages = slot0_pages,
         .stream = stream_.get(),
         .vocab_size = model_.vocab_size,
         .max_ctx_tokens = kv_.max_ctx,
@@ -453,7 +455,8 @@ SpecStats Model::run_spec_decode(
         .use_decode_logits_for_m1 = true,
         .use_spec_gate = true,
     };
-    NemochonkVerify vm(*this);
+    NemochonkVerify vm(*this, slot0_pages, weights_->spill_moe.get(),
+                       &state_->pending_spill_settle_rows);
     return spec::run_verify(vm, cfg, first_logits_dev, start_pos, max_new_tokens, sampling,
                             stop_ids, drafter, on_tokens, cancel, prompt_ids, sink,
                             &draft_host_io_);

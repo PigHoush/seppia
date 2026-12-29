@@ -16,7 +16,7 @@ struct LawConfig {
     std::optional<std::filesystem::path> drafter_path;
     std::optional<std::filesystem::path> dflash2_drafter_path;
     std::optional<std::filesystem::path> quantized_drafter_path;
-    draft::Kind quantized_drafter_kind = draft::Kind::none;
+    spec::Kind quantized_drafter_kind = spec::Kind::none;
     std::optional<std::filesystem::path> lora_a_path;
     std::optional<std::filesystem::path> lora_b_path;
     std::optional<std::filesystem::path> vision_path;

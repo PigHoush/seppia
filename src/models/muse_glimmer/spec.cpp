@@ -20,7 +20,7 @@
 namespace seppia::models::muse_glimmer {
 namespace {
 
-int pick_solo_tree_nodes(const draft::Drafter& drafter) noexcept {
+int pick_solo_tree_nodes(const spec::Drafter& drafter) noexcept {
     const int budget = drafter.max_verify_nodes();
     const int cap = budget > 0 ? std::min(k_max_decode_m, budget) : k_max_decode_m;
     if (cap >= 16) return 16;
@@ -31,11 +31,12 @@ int pick_solo_tree_nodes(const draft::Drafter& drafter) noexcept {
 
 }  // namespace
 
-class MuseGlimmerVerify final : public spec::VerifyModel {
+class MuseGlimmerVerify final : public models::ModelVerify {
   public:
-    explicit MuseGlimmerVerify(Model& model) noexcept : m_(model) {}
+    MuseGlimmerVerify(Model& model, const std::vector<int32_t>* slot0_pages) noexcept
+        : models::ModelVerify(model, slot0_pages), m_(model) {}
 
-    spec::VerifyMode mode(const Sampling& s, bool has_modifiers, const draft::Drafter& d,
+    spec::VerifyMode mode(const Sampling& s, bool has_modifiers, const spec::Drafter& d,
                           int /*pos*/, int /*want_wide_tokens*/) override {
         const bool fast_greedy = (s.temperature <= 0.0f) && !has_modifiers && s.forced.empty() &&
                                  m_.pruned_head_.ready;
@@ -54,7 +55,7 @@ class MuseGlimmerVerify final : public spec::VerifyModel {
     }
 
     spec::VerifyStepOutcome verify_step(const spec::VerifyStepRequest& req,
-                                        draft::Drafter&) override {
+                                        spec::Drafter&) override {
         Stream s = m_.stream_.get();
         const int m = req.m;
         const int k_draft = m - 1;
@@ -110,9 +111,9 @@ class MuseGlimmerVerify final : public spec::VerifyModel {
             (req.record_taps ? static_cast<uint8_t>(k_step_record_taps) : uint8_t{0}) |
             (is_tree ? static_cast<uint8_t>(k_step_tree_verify) : uint8_t{0}) |
             (req.is_device_handoff ? static_cast<uint8_t>(k_step_device_handoff) : uint8_t{0});
-        const models::StepKey key = m_.make_step_key(
+        const nn::StepKey key = m_.make_step_key(
             m, 1, head_path,
-            m > 1 ? models::StepKind::wide_verify : models::StepKind::linear_decode, flags);
+            m > 1 ? nn::StepKind::wide_verify : nn::StepKind::linear_decode, flags);
         const LmHeadEmitArgs head_args{
             .path = head_path,
             .top_k = 1,
@@ -124,13 +125,14 @@ class MuseGlimmerVerify final : public spec::VerifyModel {
             is_tree ? m_.dev_tree_spec_->tokens : m_.step_in_dev_->tokens;
 
         const uint64_t captures_before = m_.step_graph_captures_;
-        (void)m_.run_or_replay_step(key, true, use_step_io, [&](nn::Ctx& c) {
+        const auto emit_verify = [&](nn::Ctx& c) {
             m_.forward_step(c, flags, m, req.pos, m_.step_in_dev_->pos, tok_dev,
                             m_.embed_on_host_ ? m_.dev_embed_stage_ : nullptr, nullptr, 1, false,
                             defer_swa, bt, max_pages, false, false, head_args, m_.dev_y_final_, 0,
                             req.record_taps ? m_.dev_taps_ : nullptr,
                             is_tree ? m_.dev_tree_spec_ : nullptr);
-        });
+        };
+        (void)m_.run_or_replay_step(key, true, use_step_io, emit_verify);
 
         spec::VerifyStepOutcome out{};
         out.verified_rows = m;
@@ -151,7 +153,7 @@ class MuseGlimmerVerify final : public spec::VerifyModel {
                     m_.dev_tree_commit_, s);
             }
             CUDA_CHECK(cudaMemcpyAsync(m_.host_accept_pinned_, m_.dev_accept_,
-                                       sizeof(seppia::kernels::head::AcceptResult),
+                                       sizeof(seppia::kernels::head::Acceptance),
                                        cudaMemcpyDeviceToHost, s));
             CUDA_CHECK(cudaMemcpyAsync(m_.host_tree_commit_pinned_, m_.dev_tree_commit_,
                                        sizeof(seppia::kernels::TreeCommit), cudaMemcpyDeviceToHost,
@@ -199,7 +201,7 @@ class MuseGlimmerVerify final : public spec::VerifyModel {
                     out.emitted[static_cast<std::size_t>(acc)] = out.next_token;
                 }
             } else {
-                draft::Proposal ver_prop{};
+                spec::Proposal ver_prop{};
                 ver_prop.tokens_dev =
                     req.is_device_handoff ? req.dev_draft_tokens : (m_.step_in_dev_->tokens + 1);
                 ver_prop.max_tokens = k_draft;
@@ -207,7 +209,7 @@ class MuseGlimmerVerify final : public spec::VerifyModel {
                 seppia::kernels::head::verify_accept_greedy(m_.dev_argmax_, m, ver_prop,
                                                             m_.dev_accept_, s);
                 CUDA_CHECK(cudaMemcpyAsync(m_.host_accept_pinned_, m_.dev_accept_,
-                                           sizeof(seppia::kernels::head::AcceptResult),
+                                           sizeof(seppia::kernels::head::Acceptance),
                                            cudaMemcpyDeviceToHost, s));
                 if (req.is_device_handoff) {
                     CUDA_CHECK(cudaMemcpyAsync(m_.host_batch_tokens_pinned_, req.dev_draft_tokens,
@@ -238,31 +240,31 @@ class MuseGlimmerVerify final : public spec::VerifyModel {
                 k_draft > 0 ? req.tokens.subspan(1, static_cast<std::size_t>(k_draft))
                             : std::span<const int32_t>{};
             if (req.constraint != nullptr && req.constraint->is_active()) {
-                const models::BitmaskBuf bm_buf{m_.host_bitmask_pinned_, m_.dev_bitmask_,
+                const nn::BitmaskBuf bm_buf{m_.host_bitmask_pinned_, m_.dev_bitmask_,
                                                 m_.bitmask_words_, m_.bitmask_stride_words_};
-                models::apply_batch_bitmask(bm_buf, m_.dev_logits_, vocab, vocab, draft_span,
+                nn::apply_batch_bitmask(bm_buf, m_.dev_logits_, vocab, vocab, draft_span,
                                             req.constraint, s);
             }
-            SlotInput si{};
+            nn::SlotInput si{};
             si.slot_id = 0;
             si.token_id = req.tokens[0];
             si.seq_tokens = req.pos;
             si.draft_tokens = k_draft;
             si.offset_rows = 0;
-            SlotSampling ss{};
+            nn::SlotSampling ss{};
             ss.params = req.sampling;
             ss.params.softcap = 0.0f;
             ss.rng_seed = req.rng.seed;
             ss.rng_counter = req.rng.counter;
             ss.has_modifiers = req.has_modifiers;
             ss.has_gumbel_coupling = (req.sampling.temperature > 0.0f);
-            BatchRequest vreq{};
+            nn::BatchRequest vreq{};
             vreq.bucket_slots = 1;
             vreq.active_slots = 1;
             vreq.total_rows = m;
             vreq.verify_bucket_rows = k_draft > 0 ? m : 0;
-            vreq.slots = std::span<const SlotInput>(&si, 1);
-            vreq.sampling = std::span<const SlotSampling>(&ss, 1);
+            vreq.slots = std::span<const nn::SlotInput>(&si, 1);
+            vreq.sampling = std::span<const nn::SlotSampling>(&ss, 1);
             vreq.draft_token_ids = draft_span;
             m_.sampler_.stage_request(vreq, s);
             m_.sampler_.emit_apply_and_sample(m_.dev_logits_, vocab, vreq, s, req.has_modifiers);
@@ -273,9 +275,9 @@ class MuseGlimmerVerify final : public spec::VerifyModel {
                                        m_.sampler_.slot_accepted_tokens_dev(), sizeof(int32_t),
                                        cudaMemcpyDeviceToHost, s));
             CUDA_CHECK(cudaMemcpyAsync(m_.host_solo_error_pinned_, m_.sampler_.slot_errors_dev(),
-                                       sizeof(SlotError), cudaMemcpyDeviceToHost, s));
+                                       sizeof(nn::SlotError), cudaMemcpyDeviceToHost, s));
             cuda::sync_download(s);
-            if (*m_.host_solo_error_pinned_ != SlotError::none) {
+            if (*m_.host_solo_error_pinned_ != nn::SlotError::none) {
                 throw std::runtime_error("invalid_logits");
             }
             const int emitted = std::clamp(*m_.host_solo_accepted_pinned_, 1, m);
@@ -311,12 +313,12 @@ class MuseGlimmerVerify final : public spec::VerifyModel {
     Model& m_;
 };
 
-SpecStats Model::run_spec_decode(const float* first_logits_dev, int start_pos, int max_new_tokens,
+spec::Stats Model::run_spec_decode(const float* first_logits_dev, int start_pos, int max_new_tokens,
                                  const Sampling& sampling, std::span<const int32_t> stop_ids,
-                                 draft::Drafter& drafter,
-                                 const std::function<bool(std::span<const int32_t>)>& on_tokens,
+                                 spec::Drafter& drafter,
+                                 FunctionRef<bool(std::span<const int32_t>)> on_tokens,
                                  CancelToken cancel, std::span<const int32_t> prompt_ids,
-                                 SpecRoundSink* sink) {
+                                 spec::RoundSink* sink) {
     const bool is_nvfp4 =
         !blocks_.empty() && blocks_[0].mlp.fc2.w.format == weights::QuantFormat::nvfp4;
     const int max_wide_rows =
@@ -335,9 +337,8 @@ SpecStats Model::run_spec_decode(const float* first_logits_dev, int start_pos, i
         slot0_pages = &slots_.host_slot_pages[0];
     }
 
-    MuseGlimmerVerify verify(*this);
+    MuseGlimmerVerify verify(*this, slot0_pages);
     const spec::VerifyConfig cfg{
-        .model = this,
         .sampler = &sampler_,
         .solo_draft_cost = &solo_draft_cost_,
         .slot0_pos = !slots_.host_slot_pos.empty() ? &slots_.host_slot_pos[0] : nullptr,
@@ -345,7 +346,6 @@ SpecStats Model::run_spec_decode(const float* first_logits_dev, int start_pos, i
         .taps_dev = (num_taps_ > 0 && dev_taps_ != nullptr)
                         ? reinterpret_cast<const uint16_t*>(dev_taps_)
                         : reinterpret_cast<const uint16_t*>(dev_y_final_),
-        .slot0_pages = slot0_pages,
         .stream = stream_.get(),
         .vocab_size = arch_.vocab_size,
         .max_ctx_tokens = kv_.max_ctx,

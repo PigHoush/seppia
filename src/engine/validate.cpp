@@ -53,7 +53,7 @@ LogitsSession::LogitsSession(const Options& options, bool enable_multi_shape)
     weights::edit::Plan edit_plan = weights::edit::upload(selection.edit, nullptr, cfg.model);
     runtime_ = models::open_model(cfg, std::move(edit_plan));
 
-    const models::BatchSpec spec = runtime_->batch_spec();
+    const nn::BatchSpec spec = runtime_->batch_spec();
     const int pt = spec.page_tokens > 0 ? spec.page_tokens : 16;
     const int pages = std::max(16, (plan.fitted_ctx_tokens + pt - 1) / pt);
     const int init_pages =
@@ -64,7 +64,7 @@ LogitsSession::LogitsSession(const Options& options, bool enable_multi_shape)
     if (enable_multi_shape && planned_slots >= k_validate_batch_slots &&
         spec.max_slots >= k_validate_batch_slots &&
         spec.max_spec_verify_rows >= k_validate_batch_verify_rows) {
-        models::PoolConfig pool_cfg{};
+        mem::PoolConfig pool_cfg{};
         pool_cfg.max_slots = k_validate_batch_slots;
         pool_cfg.reserved_kv_pages = pages;
         pool_cfg.initial_kv_pages = init_pages;
@@ -77,7 +77,7 @@ LogitsSession::LogitsSession(const Options& options, bool enable_multi_shape)
         page_tokens_ = pt;
         reserved_kv_pages_ = pages;
     } else {
-        models::PoolConfig pool_cfg{};
+        mem::PoolConfig pool_cfg{};
         pool_cfg.max_slots = 1;
         pool_cfg.reserved_kv_pages = pages;
         pool_cfg.initial_kv_pages = init_pages;
@@ -143,7 +143,7 @@ std::vector<float> LogitsSession::prefill_logits(std::span<const int32_t> ids) {
         req.total_seq_tokens = static_cast<int>(ids.size());
         req.wants_logits = true;
     }
-    const models::PrefillResult res = runtime_->prefill(req, nullptr);
+    const models::PrefillOut res = runtime_->prefill(req, nullptr);
     std::vector<float> out(static_cast<std::size_t>(runtime_->vocab_size()));
     runtime_->copy_logits_to_host(res.last_logits_dev, out);
     return out;
@@ -166,7 +166,7 @@ std::vector<float> LogitsSession::decode_logits(int32_t token, int pos) {
             runtime_->set_slot_pages(0, pages);
             slot0_pages_ = std::move(pages);
         }
-        models::SlotInput slot_in{};
+        nn::SlotInput slot_in{};
         slot_in.slot_id = 0;
         slot_in.seq_tokens = pos;
         slot_in.token_id = token;
@@ -174,19 +174,19 @@ std::vector<float> LogitsSession::decode_logits(int32_t token, int pos) {
         slot_in.draft_tokens = 0;
         slot_in.new_page_id = -1;
         slot_in.new_logical_page = -1;
-        models::SlotSampling slot_sampling{};
+        nn::SlotSampling slot_sampling{};
         slot_sampling.params.temperature = 0.0f;
         slot_sampling.logprobs_top_k = 1;
-        const std::array<models::SlotInput, 1> slots_in{slot_in};
-        const std::array<models::SlotSampling, 1> sampling_in{slot_sampling};
-        models::BatchRequest req{};
+        const std::array<nn::SlotInput, 1> slots_in{slot_in};
+        const std::array<nn::SlotSampling, 1> sampling_in{slot_sampling};
+        nn::BatchRequest req{};
         req.bucket_slots = 1;
         req.active_slots = 1;
         req.total_rows = 1;
         req.slots = slots_in;
         req.sampling = sampling_in;
         req.allow_graph = true;
-        const models::BatchResult res = runtime_->step_batch(req);
+        const nn::BatchOut res = runtime_->step_batch(req);
         if (res.logits_dev == nullptr) {
             throw std::runtime_error("validate::LogitsSession::decode_logits: missing batch logits");
         }
@@ -315,8 +315,8 @@ std::vector<BatchVerifyRow> LogitsSession::verify_batch_rounds_logits(
     const int drafts_per_slot = rows_per_slot - 1;
     const std::size_t vocab = static_cast<std::size_t>(runtime_->vocab_size());
     std::vector<int> slot_step(static_cast<std::size_t>(slots), 0);
-    std::vector<models::SlotInput> slots_in(static_cast<std::size_t>(slots));
-    std::vector<models::SlotSampling> sampling_in(static_cast<std::size_t>(slots));
+    std::vector<nn::SlotInput> slots_in(static_cast<std::size_t>(slots));
+    std::vector<nn::SlotSampling> sampling_in(static_cast<std::size_t>(slots));
     std::vector<int32_t> draft_ids(static_cast<std::size_t>(slots * drafts_per_slot), 0);
     std::vector<BatchVerifyRow> out;
     out.reserve(static_cast<std::size_t>(slots * decode_len));
@@ -325,7 +325,7 @@ std::vector<BatchVerifyRow> LogitsSession::verify_batch_rounds_logits(
         for (int b = 0; b < slots; ++b) {
             const int cur = slot_step[static_cast<std::size_t>(b)];
             const int anchor_idx = std::min(cur, decode_len - 1);
-            models::SlotInput si{};
+            nn::SlotInput si{};
             si.slot_id = b;
             si.seq_tokens = prompt_len + cur;
             si.token_id = decode_tokens[static_cast<std::size_t>(anchor_idx)];
@@ -335,7 +335,7 @@ std::vector<BatchVerifyRow> LogitsSession::verify_batch_rounds_logits(
             si.new_logical_page = -1;
             slots_in[static_cast<std::size_t>(b)] = si;
 
-            models::SlotSampling ss{};
+            nn::SlotSampling ss{};
             ss.params.temperature = 0.0f;
             ss.logprobs_top_k = 1;
             sampling_in[static_cast<std::size_t>(b)] = ss;
@@ -353,7 +353,7 @@ std::vector<BatchVerifyRow> LogitsSession::verify_batch_rounds_logits(
             }
         }
 
-        models::BatchRequest req{};
+        nn::BatchRequest req{};
         req.bucket_slots = slots;
         req.verify_bucket_rows = total_rows;
         req.active_slots = slots;
@@ -363,7 +363,7 @@ std::vector<BatchVerifyRow> LogitsSession::verify_batch_rounds_logits(
         req.draft_token_ids = draft_ids;
         req.allow_graph = true;
 
-        const models::BatchResult res = runtime_->step_batch(req);
+        const nn::BatchOut res = runtime_->step_batch(req);
         if (res.logits_dev == nullptr || res.logits_row_stride_elems < static_cast<int64_t>(vocab)) {
             throw std::runtime_error(
                 "validate::LogitsSession::verify_batch_rounds_logits: missing batch logits");
@@ -371,7 +371,7 @@ std::vector<BatchVerifyRow> LogitsSession::verify_batch_rounds_logits(
 
         for (int b = 0; b < slots; ++b) {
             if (static_cast<std::size_t>(b) < res.slot_errors.size() &&
-                res.slot_errors[static_cast<std::size_t>(b)] != models::SlotError::none) {
+                res.slot_errors[static_cast<std::size_t>(b)] != nn::SlotError::none) {
                 throw std::runtime_error(
                     "validate::LogitsSession::verify_batch_rounds_logits: slot error during batch verify");
             }

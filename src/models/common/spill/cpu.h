@@ -5,6 +5,7 @@
 #include "mem/plan.h"
 #include "seppia/weights.h"
 #include "weights/repack.h"
+#include "weights/tile_layout.h"
 
 #include <array>
 #include <atomic>

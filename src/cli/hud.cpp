@@ -4,7 +4,7 @@
 #include "core/log.h"
 #include "core/os.h"
 #include "core/perf.h"
-#include "seppia/draft.h"
+#include "seppia/spec.h"
 #include "seppia/kv.h"
 #include "serve/i18n.h"
 
@@ -208,7 +208,7 @@ std::string format_draft_line(const HudSnapshot& state, bool color) {
     std::string line = " ";
     tint(line, color, palette::smoke500, "draft    ");
     line += ' ';
-    tint(line, color, palette::bone100, draft::name_of(s.drafter));
+    tint(line, color, palette::bone100, spec::name_of(s.drafter));
     append_sep(line, color);
     tint(line, color, palette::smoke400, "key " + state.key_mode);
     append_sep(line, color);

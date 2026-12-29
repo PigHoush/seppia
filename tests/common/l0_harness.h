@@ -177,7 +177,7 @@ struct GpuContext {
 
     GpuContext() {
         facts = gpu::read(0);
-        paths = gpu::pick(facts, gpu::Preset::auto_pick).precision.paths;
+        paths = mem::pick(facts, mem::Preset::auto_pick).precision.paths;
         stream = cuda::OwnedStream::create();
     }
 

@@ -1142,17 +1142,17 @@ void Model::run_moe_block(nn::Ctx& c, const MoeWeights& mw, nn::Tensor<const __n
     }
 }
 
-void Model::forward_step(nn::Ctx& c, const models::StepKey& key, const BatchStepSlots* bs) {
+void Model::forward_step(nn::Ctx& c, const nn::StepKey& key, const BatchStepSlots* bs) {
     auto sc = c.scope();
     const int tokens = static_cast<int>(key.bucket_rows);
     const int hidden = model_.hidden;
     const int full_iv = effective_full_interval(model_);
-    const auto mode = static_cast<models::StepKind>(key.step_kind);
-    const auto head_kind = static_cast<models::StepHeadKind>(key.head_kind);
+    const auto mode = static_cast<nn::StepKind>(key.step_kind);
+    const auto head_kind = static_cast<nn::StepHeadKind>(key.head_kind);
     const bool prefill_last = has_step_flag(key, k_step_flag_prefill_last);
     const bool is_solo_deferred =
-        (mode == models::StepKind::solo_verify_only || mode == models::StepKind::solo_drafter_mega);
-    const bool is_solo_mega = (mode == models::StepKind::solo_drafter_mega);
+        (mode == nn::StepKind::solo_verify_only || mode == nn::StepKind::solo_drafter_mega);
+    const bool is_solo_mega = (mode == nn::StepKind::solo_drafter_mega);
     const bool use_solo_tree =
         (is_solo_mega || (is_solo_deferred && has_step_flag(key, k_step_flag_solo_tree))) &&
         tokens <= k_qwen35_max_tree_nodes;
@@ -1214,7 +1214,7 @@ void Model::forward_step(nn::Ctx& c, const models::StepKey& key, const BatchStep
     }
 
     const int32_t* active_rows_dev =
-        (mode == models::StepKind::batch_verify && bs != nullptr && dev_step_in_ != nullptr)
+        (mode == nn::StepKind::batch_verify && bs != nullptr && dev_step_in_ != nullptr)
             ? &dev_step_in_->active_rows
             : nullptr;
     const int bg_proj_after_layer =
@@ -1283,10 +1283,10 @@ void Model::forward_step(nn::Ctx& c, const models::StepKey& key, const BatchStep
             cudaMemcpyDeviceToDevice, c.stream));
     }
 
-    const int want_k = (head_kind == models::StepHeadKind::pruned_topk) ? k_graph_top_k : 1;
+    const int want_k = (head_kind == nn::StepHeadKind::pruned_topk) ? k_graph_top_k : 1;
     nn::HeadSamplePath head_path = nn::HeadSamplePath::dense_logits;
-    if (!prefill_last && (head_kind == models::StepHeadKind::pruned_argmax ||
-                          head_kind == models::StepHeadKind::pruned_topk)) {
+    if (!prefill_last && (head_kind == nn::StepHeadKind::pruned_argmax ||
+                          head_kind == nn::StepHeadKind::pruned_topk)) {
         head_path = nn::pick_head_path(nn::HeadSampleQuery{
             .m = tokens,
             .top_k = want_k,
@@ -1299,8 +1299,8 @@ void Model::forward_step(nn::Ctx& c, const models::StepKey& key, const BatchStep
         });
     }
 
-    const bool is_batch_verify = (mode == models::StepKind::batch_verify && !prefill_last);
-    BatchRequest eff_req{};
+    const bool is_batch_verify = (mode == nn::StepKind::batch_verify && !prefill_last);
+    nn::BatchRequest eff_req{};
     if (is_batch_verify) {
         eff_req.bucket_slots = static_cast<int>(key.bucket_slots);
         eff_req.verify_bucket_rows = tokens;
@@ -1335,7 +1335,7 @@ void Model::forward_step(nn::Ctx& c, const models::StepKey& key, const BatchStep
     if (!c.is_measuring() && is_batch_verify && bs != nullptr && num_full_ > 0) {
         const kernels::SlotTreeCommit* const commits_dev =
             (bs->slot_trees_dev != nullptr) ? sampler_.slot_tree_commits_dev() : nullptr;
-        static_assert(k_max_spec_verify_rows <=
+        static_assert(nn::k_max_spec_verify_rows <=
                       kv::k_seal_eff_tail_tokens - kv::k_seal_block_tokens + 1);
         spec::commit_gqa_batch(gqa_commit_target(), bs->slots_dev,
                                sampler_.slot_accepted_tokens_dev(), commits_dev, bs->bucket_slots,
@@ -1345,7 +1345,7 @@ void Model::forward_step(nn::Ctx& c, const models::StepKey& key, const BatchStep
 
     if (!c.is_measuring() && is_solo_mega && solo_tree_spec != nullptr) {
         auto* out_dev = dev_step_out_;
-        if (head_kind == models::StepHeadKind::pruned_argmax) {
+        if (head_kind == nn::StepHeadKind::pruned_argmax) {
             kernels::head::verify_accept_tree_greedy(
                 out_dev->argmax_tokens, solo_tree_spec, &out_dev->solo_out.accept,
                 &out_dev->tree_commit, out_dev->solo_out.emitted, c.stream);
@@ -1384,7 +1384,7 @@ void Model::run_prefill_chunk(std::span<const int32_t> tokens,
                               const uint16_t* vision_embeds_dev,
                               std::span<const int32_t> vision_dst_rows,
                               const int32_t* mrope_thw_dev, bool wants_logits, bool record_taps,
-                              draft::Drafter* active_drafter) {
+                              spec::Drafter* active_drafter) {
     const int n_tok = static_cast<int>(tokens.size());
     if (n_tok <= 0) return;
 
@@ -1619,13 +1619,13 @@ std::size_t Model::measure_decode_scratch_bytes(int max_rows) {
     const int eff_slots = std::max(1, slots_.max_slots);
     const int64_t* const rope_deltas =
         dev_step_in_ != nullptr ? dev_step_in_->slot_rope_deltas : nullptr;
-    const auto probe = [&](int rows, models::StepHeadKind hk, models::StepKind mode,
+    const auto probe = [&](int rows, nn::StepHeadKind hk, nn::StepKind mode,
                            uint8_t extra_flags = 0) {
         if (rows <= 0 || rows > cap_rows) return;
         nn::Ctx m = nn::Ctx::measure();
-        const bool is_batch = (mode == models::StepKind::batch_verify);
+        const bool is_batch = (mode == nn::StepKind::batch_verify);
         const uint16_t b_slots = static_cast<uint16_t>(is_batch ? std::min(eff_slots, rows) : 1);
-        const models::StepKey key = make_step_key(static_cast<uint16_t>(rows), b_slots, hk, mode,
+        const nn::StepKey key = make_step_key(static_cast<uint16_t>(rows), b_slots, hk, mode,
                                                   static_cast<uint8_t>(current_step_flags(true) |
                                                                        extra_flags));
         const BatchStepSlots dummy_bs{dev_batch_slots_, static_cast<int>(b_slots), nullptr,
@@ -1639,19 +1639,19 @@ std::size_t Model::measure_decode_scratch_bytes(int max_rows) {
     const auto probe_row = [&](int rows) {
         if (rows <= 0 || rows > cap_rows) return;
         if (rows <= k_max_decode_m) {
-            probe(rows, models::StepHeadKind::dense_logits, models::StepKind::linear_decode);
-            probe(rows, models::StepHeadKind::dense_logits, models::StepKind::linear_decode,
+            probe(rows, nn::StepHeadKind::dense_logits, nn::StepKind::linear_decode);
+            probe(rows, nn::StepHeadKind::dense_logits, nn::StepKind::linear_decode,
                   k_step_flag_prefill_last);
             if (has_fast_head) {
-                probe(rows, models::StepHeadKind::pruned_topk, models::StepKind::linear_decode);
-                probe(rows, models::StepHeadKind::pruned_topk, models::StepKind::solo_drafter_mega);
+                probe(rows, nn::StepHeadKind::pruned_topk, nn::StepKind::linear_decode);
+                probe(rows, nn::StepHeadKind::pruned_topk, nn::StepKind::solo_drafter_mega);
             }
         }
-        probe(rows, models::StepHeadKind::dense_logits, models::StepKind::batch_verify);
-        probe(rows, models::StepHeadKind::dense_logits, models::StepKind::solo_verify_only);
+        probe(rows, nn::StepHeadKind::dense_logits, nn::StepKind::batch_verify);
+        probe(rows, nn::StepHeadKind::dense_logits, nn::StepKind::solo_verify_only);
         if (has_fast_head && rows <= kernels::head::pruned::k_max_batch_rows) {
-            probe(rows, models::StepHeadKind::pruned_topk, models::StepKind::batch_verify);
-            probe(rows, models::StepHeadKind::pruned_topk, models::StepKind::solo_verify_only);
+            probe(rows, nn::StepHeadKind::pruned_topk, nn::StepKind::batch_verify);
+            probe(rows, nn::StepHeadKind::pruned_topk, nn::StepKind::solo_verify_only);
         }
     };
     for (uint8_t b : k_step_row_buckets) probe_row(static_cast<int>(b));

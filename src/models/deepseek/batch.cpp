@@ -66,7 +66,7 @@ void Model::warm_batch_graphs(std::span<const int> slot_buckets,
 
                     const int pos_start = (width == 1) ? 1 : 0;
                     for (int pos = pos_start; pos < max_r; ++pos) {
-                        prepare_solo(*this, pos + width, [&](std::span<const int32_t> tokens) {
+                        const auto run_solo = [&](std::span<const int32_t> tokens) {
                             if (pos > 0) {
                                 set_inputs(tokens.first(static_cast<std::size_t>(pos)), 0);
                                 (void)run_step_eager(pos);
@@ -74,7 +74,8 @@ void Model::warm_batch_graphs(std::span<const int> slot_buckets,
                             }
                             set_inputs(tokens.subspan(static_cast<std::size_t>(pos)), pos);
                             (void)run_step_impl(width, true, width > 1);
-                        });
+                        };
+                        prepare_solo(*this, pos + width, run_solo);
                     }
                 }
             });
@@ -85,7 +86,7 @@ void Model::warm_batch_graphs(std::span<const int> slot_buckets,
     }
 }
 
-SlotSampleResult Model::sample_slot_logits(int32_t slot_id, const SlotSampling& sampling,
+nn::SlotSample Model::sample_slot_logits(int32_t slot_id, const nn::SlotSampling& sampling,
                                            const uint32_t* bitmask_host,
                                            int bitmask_stride_words) {
     ensure_state();
@@ -95,9 +96,9 @@ SlotSampleResult Model::sample_slot_logits(int32_t slot_id, const SlotSampling& 
                                       sampling, bitmask_host, bitmask_stride_words, stream_.get());
 }
 
-SlotSampleResult Model::sample_logits_row(int32_t slot_id, const float* logits_dev,
+nn::SlotSample Model::sample_logits_row(int32_t slot_id, const float* logits_dev,
                                           int64_t logits_stride_elems, int row_idx,
-                                          const SlotSampling& sampling,
+                                          const nn::SlotSampling& sampling,
                                           const uint32_t* bitmask_host, int bitmask_stride_words) {
     ensure_state();
     return models::sample_logits_row(sampler_, slot_id, state_->max_slots, logits_dev, nullptr,
@@ -106,7 +107,7 @@ SlotSampleResult Model::sample_logits_row(int32_t slot_id, const float* logits_d
 }
 
 bool Model::prepare_batch_step_state(const spec::BatchStepPlan& plan, Stream s) {
-    const BatchRequest& req = plan.effective_req;
+    const nn::BatchRequest& req = plan.effective_req;
     const int bucket = plan.capture_slots;
     const auto bu = static_cast<std::size_t>(bucket);
 
@@ -120,7 +121,7 @@ bool Model::prepare_batch_step_state(const spec::BatchStepPlan& plan, Stream s) 
         h_in.pos64[iu] = 0;
         h_in.batch_slot_ids[iu] = -1;
         if (iu < req.slots.size() && req.slots[iu].slot_id >= 0) {
-            const SlotInput& si = req.slots[iu];
+            const nn::SlotInput& si = req.slots[iu];
             SEPPIA_CHECK(si.slot_id < state_->max_slots,
                          "deepseek::step_batch: slot_id out of range");
             SEPPIA_CHECK(si.draft_tokens == 0,
@@ -186,7 +187,7 @@ bool Model::prepare_batch_step_state(const spec::BatchStepPlan& plan, Stream s) 
         auto* hdst = static_cast<std::byte*>(stage.host_data());
         std::memset(hdst, 0, stage_bytes);
         for (std::size_t iu = 0; iu < req.slots.size() && iu < bu; ++iu) {
-            const SlotInput& si = req.slots[iu];
+            const nn::SlotInput& si = req.slots[iu];
             if (si.slot_id < 0) continue;
             const std::array<int32_t, 1> tok_one{si.token_id};
             hash_engram_tokens(lw.engram.params, tok_one,
@@ -200,9 +201,9 @@ bool Model::prepare_batch_step_state(const spec::BatchStepPlan& plan, Stream s) 
     return use_preuploaded_engram;
 }
 
-BatchResult Model::step_batch(const BatchRequest& req) {
+nn::BatchOut Model::step_batch(const nn::BatchRequest& req) {
     ensure_state();
-    if (req.active_slots <= 0) return BatchResult{};
+    if (req.active_slots <= 0) return nn::BatchOut{};
     SEPPIA_CHECK(sampler_.is_initialized() && !req.slots.empty(),
                  "deepseek::step_batch: invalid request");
     SEPPIA_CHECK(!req.is_spec_verify(),
@@ -216,7 +217,7 @@ BatchResult Model::step_batch(const BatchRequest& req) {
                  "deepseek::step_batch: bucket_slots exceeds pool capacity");
 
     Stream s = stream_.get();
-    for (const SlotInput& si : plan.effective_req.slots) {
+    for (const nn::SlotInput& si : plan.effective_req.slots) {
         if (si.slot_id >= 0 && si.new_page_id >= 0 && si.new_logical_page >= 0) {
             if (si.new_page_id + 1 > state_->mapped_kv_pages) {
                 (void)grow_kv_pages(si.new_page_id + 1, si.new_page_id + 1);
@@ -226,10 +227,10 @@ BatchResult Model::step_batch(const BatchRequest& req) {
     }
 
     sampler_.stage_request(plan.effective_req, s);
-    const SamplerGraphKey sk = sampler_.pick_graph_key(plan.effective_req, false, false);
+    const nn::SamplerGraphKey sk = sampler_.pick_graph_key(plan.effective_req, false, false);
     if (bucket == 1 && plan.effective_req.active_slots == 1 &&
         plan.effective_req.slots[0].slot_id == 0 && plan.effective_req.slots[0].draft_tokens == 0) {
-        const SlotInput& s0 = plan.effective_req.slots[0];
+        const nn::SlotInput& s0 = plan.effective_req.slots[0];
         const int32_t tok = s0.token_id;
         set_inputs(std::span<const int32_t>(&tok, 1), s0.seq_tokens);
         const float* logits = plan.effective_req.allow_graph ? run_step(1) : run_step_eager(1);
@@ -245,7 +246,7 @@ BatchResult Model::step_batch(const BatchRequest& req) {
     StepIn* const step_in_dev = state_->step_in_ptr();
     const bool can_graph = plan.effective_req.allow_graph && cfg_.use_cuda_graphs &&
                            weights_->supports_in_graph_experts && !use_preuploaded_engram;
-    const models::StepKey key = make_step_key(bucket, false, false, -1, bucket, true, true);
+    const nn::StepKey key = make_step_key(bucket, false, false, -1, bucket, true, true);
     const models::StepRunConfig run_cfg{
         .stream = s,
         .allow_graph = can_graph,
@@ -281,7 +282,7 @@ BatchResult Model::step_batch(const BatchRequest& req) {
     (void)models::run_step_graph(step_graphs_, key, run_cfg, state_->step_io, step_in_dev,
                                  state_->step_out_ptr(), launch);
 
-    for (const SlotInput& si : plan.effective_req.slots) {
+    for (const nn::SlotInput& si : plan.effective_req.slots) {
         if (si.slot_id < 0) continue;
         const auto su = static_cast<std::size_t>(si.slot_id);
         for (auto& src : state_->kv_sources) {

@@ -420,8 +420,8 @@ void Sampler::sample(Ctx& c, Tensor<const float> logits, kernels::head::SamplerR
                           c.stream);
 }
 
-void Sampler::verify(Ctx& c, Tensor<const float> target_logits, const draft::Proposal& proposal,
-                     kernels::head::SamplerRng& rng, kernels::head::AcceptResult* out,
+void Sampler::verify(Ctx& c, Tensor<const float> target_logits, const spec::Proposal& proposal,
+                     kernels::head::SamplerRng& rng, kernels::head::Acceptance* out,
                      std::int64_t stride_elems, const kernels::head::VerifyScratch& verify_scratch,
                      const kernels::head::Workspace& ws) const {
     if (target_logits.empty()) return;

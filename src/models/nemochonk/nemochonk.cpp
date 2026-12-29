@@ -134,8 +134,8 @@ std::size_t Model::kv_bytes_for(int ctx_tokens) const noexcept {
     return total;
 }
 
-draft::SharedWeights Model::shared_drafter_weights() const noexcept {
-    return draft::SharedWeights{
+spec::SharedWeights Model::shared_drafter_weights() const noexcept {
+    return spec::SharedWeights{
         .embed = weights_->embed,
         .embed_norm_dev = nullptr,
         .unembed = weights_->lm_head,

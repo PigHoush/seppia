@@ -114,7 +114,7 @@ void probe_gpu_into(doctor::Report& r, int device) {
         if (!f.has_l2_evict_first) r.l2_evict_first_reason = gpu::l2_hints_off_reason(f);
         r.l2_bytes = f.l2_bytes;
         r.mem_bw_gbps = f.mem_bw_gbps;
-        r.support_status = gpu::pick(f, gpu::Preset::auto_pick).support == gpu::Support::tested
+        r.support_status = mem::pick(f, mem::Preset::auto_pick).support == mem::Support::tested
                                ? "supported"
                                : "untested";
     } catch (const std::exception& e) {

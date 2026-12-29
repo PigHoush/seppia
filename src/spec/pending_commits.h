@@ -5,7 +5,7 @@
 #include "cuda/stream.h"
 #include "kernels/common/slot_input.h"
 #include "kernels/common/tree_spec.h"
-#include "models/common/batch.h"
+#include "nn/batch.h"
 #include "seppia/types.h"
 
 #include <algorithm>
@@ -181,7 +181,7 @@ class PendingCommits {
                    std::span<const kernels::SlotInput> slots, std::span<const int32_t> accepted,
                    std::span<const kernels::SlotTreeCommit> commits) noexcept {
         solo_active_ = false;
-        const int n = std::clamp(bucket_slots, 0, models::k_max_active_slots);
+        const int n = std::clamp(bucket_slots, 0, nn::k_max_active_slots);
         batch_active_ = (n > 0);
         batch_has_trees_ = has_trees && !commits.empty();
         cur_bank_ = bank & 1;
@@ -207,7 +207,7 @@ class PendingCommits {
             const auto idx = static_cast<std::size_t>(pi);
             const kernels::SlotInput& ps = batch_slots_[idx];
             const int32_t acc = batch_accepted_[idx];
-            if (ps.slot_id < 0 || ps.slot_id >= models::k_max_active_slots || acc <= 0) continue;
+            if (ps.slot_id < 0 || ps.slot_id >= nn::k_max_active_slots || acc <= 0) continue;
             const auto sid = static_cast<std::size_t>(ps.slot_id);
             if (prev_offsets != nullptr) prev_offsets[sid] = ps.offset_rows;
             if (prev_accepted != nullptr) prev_accepted[sid] = acc;
@@ -233,7 +233,7 @@ class PendingCommits {
     bool is_initialized() const noexcept { return max_slots_ > 0; }
     std::optional<PendingSoloUpload> take_solo(Stream stream);
     std::optional<PendingBatchUpload> take_batch(Stream stream);
-    void arm_or_copy_batch_gdn(const models::BatchRequest& req, const models::BatchResult& result,
+    void arm_or_copy_batch_gdn(const nn::BatchRequest& req, const nn::BatchOut& result,
                                int capture_slots, int max_rows, int next_gdn_bank,
                                bool use_batch_tree, int max_tree_nodes,
                                std::span<float* const> conv_bank0,
@@ -274,9 +274,9 @@ class PendingCommits {
     int batch_max_rows_ = 0;
     int64_t solo_pos0_ = 0;
     kernels::TreeCommit solo_commit_{};
-    std::array<kernels::SlotInput, models::k_max_active_slots> batch_slots_{};
-    std::array<int32_t, models::k_max_active_slots> batch_accepted_{};
-    std::array<kernels::SlotTreeCommit, models::k_max_active_slots> batch_commits_{};
+    std::array<kernels::SlotInput, nn::k_max_active_slots> batch_slots_{};
+    std::array<int32_t, nn::k_max_active_slots> batch_accepted_{};
+    std::array<kernels::SlotTreeCommit, nn::k_max_active_slots> batch_commits_{};
 };
 
 }  // namespace seppia::spec

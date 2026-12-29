@@ -1,4 +1,4 @@
-#include "seppia/draft.h"
+#include "seppia/spec.h"
 #include "seppia/edit.h"
 #include "seppia/edit_visit.h"
 #include "seppia/engine.h"
@@ -14,7 +14,7 @@
 #include "seppia/weights_policy.h"
 
 #include "cli/args.h"
-#include "cli/plan_run.h"
+#include "cli/plan_format.h"
 #include "weights/io/gguf.h"
 #include "core/log.h"
 #include "core/os.h"
@@ -72,10 +72,10 @@ static_assert(std::is_trivially_copyable_v<vision::GridDims>);
 static_assert(!std::is_polymorphic_v<vision::GridDims>);
 static_assert(std::is_trivially_copyable_v<vision::GridSpec>);
 static_assert(!std::is_polymorphic_v<vision::GridSpec>);
-static_assert(std::is_trivially_copyable_v<draft::SlotCaps>);
-static_assert(!std::is_polymorphic_v<draft::SlotCaps>);
-static_assert(std::is_trivially_copyable_v<draft::GraphStepIo>);
-static_assert(!std::is_polymorphic_v<draft::GraphStepIo>);
+static_assert(std::is_trivially_copyable_v<spec::SlotCaps>);
+static_assert(!std::is_polymorphic_v<spec::SlotCaps>);
+static_assert(std::is_trivially_copyable_v<spec::GraphStepIo>);
+static_assert(!std::is_polymorphic_v<spec::GraphStepIo>);
 static_assert(std::is_trivially_copyable_v<mem::LayerExpertPlan>);
 static_assert(!std::is_polymorphic_v<mem::LayerExpertPlan>);
 static_assert(std::is_trivially_copyable_v<mem::CardAllocation>);
@@ -286,7 +286,7 @@ void test_tokenizer_dos_utf8_and_special_smuggling() {
     }
 }
 
-void run_plan_cli(const std::vector<std::string>& args, cli::PlanHardwareProbe probe,
+void run_plan_cli(const std::vector<std::string>& args, const engine::PlanHardware& hw,
                   int expected_rc, std::string_view expected_stderr_substr = {}) {
     std::vector<char*> argv;
     argv.reserve(args.size());
@@ -295,7 +295,7 @@ void run_plan_cli(const std::vector<std::string>& args, cli::PlanHardwareProbe p
 
     std::ostringstream out;
     std::ostringstream err;
-    const int rc = cli::run_plan(static_cast<int>(argv.size()), argv.data(), std::move(probe), out, err);
+    const int rc = cli::run_plan(static_cast<int>(argv.size()), argv.data(), hw, out, err);
     SEPPIA_TEST_EQ(rc, expected_rc);
     if (!expected_stderr_substr.empty()) {
         SEPPIA_TEST_CHECK(err.str().find(expected_stderr_substr) != std::string::npos);
@@ -303,9 +303,9 @@ void run_plan_cli(const std::vector<std::string>& args, cli::PlanHardwareProbe p
 }
 
 void test_cli_exit_code_matrix() {
-    auto empty_probe = [](const Options&) { return cli::PlanHardware{}; };
-    auto valid_probe = [](const Options&) {
-        cli::PlanHardware hw;
+    const engine::PlanHardware empty_hw{};
+    const engine::PlanHardware valid_hw = [] {
+        engine::PlanHardware hw;
         hw.vmm_supported = true;
         mem::DeviceSnapshot dev{};
         dev.device_id = 0;
@@ -320,27 +320,25 @@ void test_cli_exit_code_matrix() {
         hw.host.mem.available_bytes = std::size_t{48} << 30;
         hw.host.page_bytes = 4096;
         return hw;
-    };
+    }();
 
-    run_plan_cli({"seppia plan", "--help"}, valid_probe, 0);
-    run_plan_cli({"seppia plan"}, valid_probe, 2, "required");
-    run_plan_cli({"seppia plan", "--no-such-flag"}, valid_probe, 2);
+    run_plan_cli({"seppia plan", "--help"}, valid_hw, 0);
+    run_plan_cli({"seppia plan"}, valid_hw, 2, "required");
+    run_plan_cli({"seppia plan", "--no-such-flag"}, valid_hw, 2);
     run_plan_cli({"seppia plan", "/nonexistent/seppia_missing_model.gguf", "--json"},
-                 valid_probe, 2, "error:");
-    run_plan_cli({"seppia plan", "/nonexistent/model.gguf", "--json"}, empty_probe, 2,
+                 valid_hw, 2, "error:");
+    run_plan_cli({"seppia plan", "/nonexistent/model.gguf", "--json"}, empty_hw, 2,
                  "no GPU devices");
-    run_plan_cli({"seppia plan", "/nonexistent/model.gguf", "--json"}, cli::PlanHardwareProbe{}, 2,
-                 "unavailable");
     run_plan_cli({"seppia plan", "/nonexistent/model.gguf", "--vram-budget", "4096"},
-                 valid_probe, 2);
-    run_plan_cli({"seppia plan", "/nonexistent/model.gguf", "--ctx", "0"}, valid_probe, 2);
-    run_plan_cli({"seppia plan", "/nonexistent/model.gguf", "--ctx", "-16"}, valid_probe, 2);
-    run_plan_cli({"seppia plan", "/nonexistent/model.gguf", "--max-batch", "0"}, valid_probe, 2);
-    run_plan_cli({"seppia plan", "/nonexistent/model.gguf", "--quant", "kv=bogus"}, valid_probe, 2);
+                 valid_hw, 2);
+    run_plan_cli({"seppia plan", "/nonexistent/model.gguf", "--ctx", "0"}, valid_hw, 2);
+    run_plan_cli({"seppia plan", "/nonexistent/model.gguf", "--ctx", "-16"}, valid_hw, 2);
+    run_plan_cli({"seppia plan", "/nonexistent/model.gguf", "--max-batch", "0"}, valid_hw, 2);
+    run_plan_cli({"seppia plan", "/nonexistent/model.gguf", "--quant", "kv=bogus"}, valid_hw, 2);
     run_plan_cli({"seppia plan", "/nonexistent/model.gguf", "--drafter", "none", "--drafter-path", "/x"},
-                 valid_probe, 2);
+                 valid_hw, 2);
     run_plan_cli({"seppia plan", "/nonexistent/model.gguf", "--spec", "--drafter", "mtp"},
-                 valid_probe, 2);
+                 valid_hw, 2);
 
     {
         const std::vector<std::vector<std::string>> bad_serve_cases = {

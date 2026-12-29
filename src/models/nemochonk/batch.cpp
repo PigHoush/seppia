@@ -26,11 +26,11 @@ struct BatchSlotFlags {
     bool any_draft = false;
 };
 
-BatchSlotFlags record_batch_slot_pages(models::KvSlots& slots, const BatchRequest& req,
+BatchSlotFlags record_batch_slot_pages(models::KvSlots& slots, const nn::BatchRequest& req,
                                        int indexer_budget) {
     BatchSlotFlags out{};
     for (int i = 0; i < req.active_slots; ++i) {
-        const SlotInput& si = req.slots[static_cast<std::size_t>(i)];
+        const nn::SlotInput& si = req.slots[static_cast<std::size_t>(i)];
         if (si.slot_id < 0) continue;
         if (si.new_page_id >= 0 && si.new_logical_page >= 0) {
             slots.record_page(si.slot_id, si.new_logical_page, si.new_page_id);
@@ -44,7 +44,7 @@ BatchSlotFlags record_batch_slot_pages(models::KvSlots& slots, const BatchReques
 }
 
 void finish_batch_gdp_and_positions(State& st, models::KvSlots& slots, SpillMoe* spill,
-                                    const BatchRequest& req, const BatchResult& res,
+                                    const nn::BatchRequest& req, const nn::BatchOut& res,
                                     int capture_slots, int exec_rows, bool defer_gdp) {
     if (spill != nullptr && st.pending_spill_settle_rows > 0) {
         int total_acc = 0;
@@ -57,9 +57,9 @@ void finish_batch_gdp_and_positions(State& st, models::KvSlots& slots, SpillMoe*
         st.pending_spill_settle_rows = 0;
     }
     if (defer_gdp) {
-        std::array<seppia::kernels::SlotInput, k_max_active_slots> b_slots{};
-        std::array<int32_t, k_max_active_slots> b_acc{};
-        std::array<seppia::kernels::SlotTreeCommit, k_max_active_slots> b_commits{};
+        std::array<seppia::kernels::SlotInput, nn::k_max_active_slots> b_slots{};
+        std::array<int32_t, nn::k_max_active_slots> b_acc{};
+        std::array<seppia::kernels::SlotTreeCommit, nn::k_max_active_slots> b_commits{};
         for (int i = 0; i < req.active_slots; ++i) {
             b_slots[static_cast<std::size_t>(i)] = req.slots[static_cast<std::size_t>(i)];
             const int32_t acc = i < static_cast<int>(res.slot_accepted_tokens.size())
@@ -79,7 +79,7 @@ void finish_batch_gdp_and_positions(State& st, models::KvSlots& slots, SpillMoe*
             std::span<const seppia::kernels::SlotTreeCommit>(b_commits.data(), n));
     }
     for (int i = 0; i < req.active_slots; ++i) {
-        const SlotInput& si = req.slots[static_cast<std::size_t>(i)];
+        const nn::SlotInput& si = req.slots[static_cast<std::size_t>(i)];
         if (si.slot_id < 0 || si.slot_id >= slots.max_slots) continue;
         const int32_t acc = i < static_cast<int>(res.slot_accepted_tokens.size())
                                 ? res.slot_accepted_tokens[static_cast<std::size_t>(i)]
@@ -98,7 +98,7 @@ constexpr int k_graph_top_k = seppia::kernels::head::pruned::k_max_top_k;
 
 }  // namespace
 
-SlotSampleResult Model::sample_slot_logits(int32_t slot_id, const SlotSampling& sampling,
+nn::SlotSample Model::sample_slot_logits(int32_t slot_id, const nn::SlotSampling& sampling,
                                            const uint32_t* bitmask_host,
                                            int bitmask_stride_words) {
     SEPPIA_CHECK(state_->batch_pool_initialized,
@@ -109,9 +109,9 @@ SlotSampleResult Model::sample_slot_logits(int32_t slot_id, const SlotSampling& 
                                      bitmask_stride_words, stream_.get());
 }
 
-SlotSampleResult Model::sample_logits_row(int32_t slot_id, const float* logits_dev,
+nn::SlotSample Model::sample_logits_row(int32_t slot_id, const float* logits_dev,
                                           int64_t logits_stride_elems, int row_idx,
-                                          const SlotSampling& sampling,
+                                          const nn::SlotSampling& sampling,
                                           const uint32_t* bitmask_host, int bitmask_stride_words) {
     SEPPIA_CHECK(state_->batch_pool_initialized,
                  "nemochonk::sample_logits_row: init_batch_pool not called");
@@ -122,12 +122,12 @@ SlotSampleResult Model::sample_logits_row(int32_t slot_id, const float* logits_d
                                     bitmask_stride_words, stream_.get());
 }
 
-BatchResult Model::step_batch(const BatchRequest& req) {
+nn::BatchOut Model::step_batch(const nn::BatchRequest& req) {
     SEPPIA_CHECK(state_->batch_pool_initialized,
                  "nemochonk::step_batch: init_batch_pool not called");
     Stream stream = stream_.get();
     flush_pending_gdp_if_needed(stream);
-    if (req.active_slots <= 0) return BatchResult{};
+    if (req.active_slots <= 0) return nn::BatchOut{};
 
     spec::BatchStepPlan plan = spec::plan_batch_step(
         req, slots_.max_slots, state_->batch_logits_rows, false, false, k_step_row_buckets);
@@ -145,7 +145,7 @@ BatchResult Model::step_batch(const BatchRequest& req) {
 
     const bool has_pruned =
         pruned_head_.ready && exec_rows <= seppia::kernels::head::pruned::k_max_rows;
-    const SamplerGraphKey sk = sampler_.pick_graph_key(plan.effective_req, has_pruned, false);
+    const nn::SamplerGraphKey sk = sampler_.pick_graph_key(plan.effective_req, has_pruned, false);
     const nn::HeadSamplePath head_path = sk.head_path;
 
     sampler_.stage_request(plan.effective_req, stream);
@@ -180,9 +180,9 @@ BatchResult Model::step_batch(const BatchRequest& req) {
         (edit_plan_.is_active() ? static_cast<uint8_t>(k_step_has_edit) : uint8_t{0}) |
         (defer_gdp ? static_cast<uint8_t>(k_step_defer_gdp) : uint8_t{0}) |
         (record_dflash_taps ? static_cast<uint8_t>(k_step_record_taps) : uint8_t{0});
-    const models::StepKey key = make_step_key(
+    const nn::StepKey key = make_step_key(
         exec_rows, capture_slots, static_cast<uint8_t>(head_path),
-        static_cast<uint8_t>(models::StepKind::batch_verify), flags);
+        static_cast<uint8_t>(nn::StepKind::batch_verify), flags);
 
     const core::ScopedRestore<bool> restore_graphs(graphs_enabled_);
     if (!req.allow_graph) {
@@ -196,17 +196,18 @@ BatchResult Model::step_batch(const BatchRequest& req) {
     if (capture_slots > 1) l2_suspend.emplace(stream);
 
     const bool had_graph = step_graphs_.contains(key);
-    run_or_replay_step(key, false, [&](nn::Ctx& c) {
+    const auto emit_batch = [&](nn::Ctx& c) {
         emit_step_body(c, key, exec_rows, 0, nullptr, state_->dev_batch_tokens,
                        weights_->embed_on_host ? state_->dev_embed_stage : nullptr,
                        sampler_.slot_inputs_dev(), capture_slots, false, defer_gdp,
                        slots_.dev_block_tables, slots_.max_pages_per_slot,
                        state_->dev_batch_logits, state_->dev_y_final, 0,
                        record_dflash_taps ? state_->dev_taps : nullptr, nullptr);
-    });
+    };
+    run_or_replay_step(key, false, emit_batch);
     const bool was_capture = graphs_enabled_ && !had_graph && step_graphs_.contains(key);
 
-    BatchResult res = spec::finalize_batch_step(
+    nn::BatchOut res = spec::finalize_batch_step(
         plan, sampler_, head_path, state_->dev_argmax, state_->dev_topk_ids,
         state_->dev_topk_vals, k_graph_top_k, state_->dev_batch_logits, model_.vocab_size,
         sk.has_modifiers, nullptr, stream);
@@ -231,7 +232,7 @@ BatchResult Model::step_batch(const BatchRequest& req) {
 void Model::warm_batch_graphs(std::span<const int> slot_buckets,
                               std::span<const int> verify_row_buckets,
                               std::size_t vram_floor_bytes) {
-    if (!graphs_enabled_ || layer_dump_cb_ || !state_->batch_pool_initialized) return;
+    if (!graphs_enabled_ || !state_->batch_pool_initialized) return;
 
     const bool fast = pruned_head_.ready;
     const bool taps = drafter_ && num_taps_ > 0 && state_->dev_taps;
@@ -270,7 +271,7 @@ void Model::warm_batch_graphs(std::span<const int> slot_buckets,
                 for (int i = 0; i < slots; ++i) reset_slot(i);
             };
             try {
-                std::vector<SlotInput> inputs(static_cast<std::size_t>(slots));
+                std::vector<nn::SlotInput> inputs(static_cast<std::size_t>(slots));
                 int offset = 0;
                 for (int i = 0; i < slots; ++i) {
                     const int count = rows / slots + (i < rows % slots ? 1 : 0);
@@ -298,7 +299,7 @@ void Model::warm_batch_graphs(std::span<const int> slot_buckets,
                 std::vector<uint32_t> masks(
                     static_cast<std::size_t>(slots) * static_cast<std::size_t>(stride),
                     ~uint32_t{0});
-                std::vector<SlotSampling> sampling(static_cast<std::size_t>(slots));
+                std::vector<nn::SlotSampling> sampling(static_cast<std::size_t>(slots));
                 const std::vector<int32_t> drafts(static_cast<std::size_t>(rows - slots), 0);
                 for (int i = 0; i < slots; ++i) {
                     if (head == models::WarmHead::greedy || masked) {
@@ -310,7 +311,7 @@ void Model::warm_batch_graphs(std::span<const int> slot_buckets,
                     }
                     sampling[static_cast<std::size_t>(i)].has_bitmask = masked;
                 }
-                const BatchResult result = step_batch({
+                const nn::BatchOut result = step_batch({
                     .bucket_slots = slots,
                     .verify_bucket_rows = rows > slots ? rows : 0,
                     .active_slots = slots,
@@ -324,7 +325,7 @@ void Model::warm_batch_graphs(std::span<const int> slot_buckets,
                     .allow_graph = true,
                 });
                 if (std::ranges::any_of(result.slot_errors,
-                                        [](auto e) { return e != SlotError::none; })) {
+                                        [](auto e) { return e != nn::SlotError::none; })) {
                     throw std::runtime_error("invalid sparse decode result during graph warmup");
                 }
             } catch (...) {
@@ -372,10 +373,10 @@ void Model::warm_batch_graphs(std::span<const int> slot_buckets,
             if (rows > 1) flags |= k_step_defer_gdp;
             if (rec_taps) flags |= k_step_record_taps;
             if (device_handoff) flags |= k_step_device_handoff;
-            const models::StepKey key = make_step_key(
+            const nn::StepKey key = make_step_key(
                 rows, 1, static_cast<uint8_t>(head_path),
-                static_cast<uint8_t>(rows > 1 ? models::StepKind::wide_verify
-                                              : models::StepKind::linear_decode),
+                static_cast<uint8_t>(rows > 1 ? nn::StepKind::wide_verify
+                                              : nn::StepKind::linear_decode),
                 flags);
             if (step_graphs_.contains(key)) return;
             const auto clear = [&] { reset_slot(0); };
@@ -393,7 +394,7 @@ void Model::warm_batch_graphs(std::span<const int> slot_buckets,
                     nn::Embedding{weights_->embed, nullptr, &paths(), model_.rms_norm_eps}
                         .forward_host(c, tokens, {state_->dev_embed_stage, rows, model_.hidden});
                 }
-                run_or_replay_step(key, !device_handoff, [&](nn::Ctx& c) {
+                const auto emit_solo = [&](nn::Ctx& c) {
                     emit_step_body(c, key, rows, pos, state_->step_in_dev->pos,
                                    state_->step_in_dev->tokens,
                                    weights_->embed_on_host ? state_->dev_embed_stage : nullptr,
@@ -401,7 +402,8 @@ void Model::warm_batch_graphs(std::span<const int> slot_buckets,
                                    slots_.max_pages_per_slot, state_->dev_logits,
                                    state_->dev_y_final, 0, rec_taps ? state_->dev_taps : nullptr,
                                    nullptr);
-                });
+                };
+                run_or_replay_step(key, !device_handoff, emit_solo);
             } catch (...) {
                 clear();
                 throw;

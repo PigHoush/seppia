@@ -1,9 +1,9 @@
 #pragma once
 
-#include "cuda/probe.h"
 #include "core/log.h"
-#include "cuda/buffer.h"
 #include "core/perf.h"
+#include "cuda/buffer.h"
+#include "cuda/probe.h"
 #include "kernels/head/pruned_unembed.h"
 #include "seppia/gpu_facts.h"
 #include "seppia/mem.h"
@@ -12,7 +12,7 @@
 #include <cstddef>
 #include <utility>
 
-namespace seppia::models {
+namespace seppia::nn {
 
 struct PrunedHead {
     cuda::DeviceBuffer index_buf;
@@ -101,7 +101,7 @@ struct PrunedHead {
                usable_vram_bytes >= mem::sat_add(idx_bytes, ws_bytes);
     }
 
-    static constexpr bool fits_vram(std::size_t cuda_free_bytes, std::size_t nvml_free_bytes,
+    static constexpr bool fits_vram(std::size_t cuda_free_bytes, std::size_t nvml_free_bytes,  // dead-wiring-ok: test-hook
                                     bool has_nvml_free, std::size_t vram_floor_bytes,
                                     std::size_t headroom_bytes, std::size_t idx_bytes,
                                     std::size_t ws_bytes) noexcept {
@@ -151,4 +151,4 @@ struct PrunedHead {
     }
 };
 
-}  // namespace seppia::models
+}  // namespace seppia::nn

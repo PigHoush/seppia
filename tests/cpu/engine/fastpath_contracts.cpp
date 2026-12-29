@@ -5,7 +5,7 @@
 #include "engine/schedule.h"
 #include "pool_case.h"
 #include "inkling2_chat_fixture.h"
-#include "models/common/batch.h"
+#include "nn/batch.h"
 #include "nn/dispatch.h"
 #include "models/common/model.h"
 #include "models/common/registry.h"
@@ -166,18 +166,18 @@ void test_registered_model_family_contracts() {
             det.config = fam.default_config();
             const DrafterResolution r_mtp = resolve_drafter(
                 res, det, res.options.drafter, false, det.config.has_mtp, true);
-            const draft::Kind want =
+            const spec::Kind want =
                 (!fam.caps.default_drafter_requires_mtp || det.config.has_mtp)
                     ? fam.caps.default_drafter
-                    : draft::Kind::none;
+                    : spec::Kind::none;
             SEPPIA_TEST_EQ(r_mtp.kind, want);
-            if (want == draft::Kind::none) {
+            if (want == spec::Kind::none) {
                 SEPPIA_TEST_EQ(r_mtp.off_reason, std::string("no drafter found"));
             }
             const DrafterResolution r_no_embed = resolve_drafter(
                 res, det, res.options.drafter, false, det.config.has_mtp, false);
-            SEPPIA_TEST_EQ(r_no_embed.kind, draft::Kind::none);
-            if (want != draft::Kind::none) {
+            SEPPIA_TEST_EQ(r_no_embed.kind, spec::Kind::none);
+            if (want != spec::Kind::none) {
                 SEPPIA_TEST_EQ(r_no_embed.off_reason, std::string("no shared embeddings"));
             }
         }
@@ -422,7 +422,7 @@ void test_l2_persist_telemetry_strict_flag_and_http_exposure() {
 }
 
 void test_batch_spec_contract_invariants() {
-    models::BatchSpec ok{};
+    nn::BatchSpec ok{};
     ok.page_tokens = 16;
     ok.min_prefix_align_tokens = 16;
     ok.max_slots = 32;
@@ -433,14 +433,14 @@ void test_batch_spec_contract_invariants() {
     ok.kv_page_bytes = 65536;
     ok.supports_device_drafts = true;
     ok.supports_batch_trees = true;
-    SEPPIA_TEST_CHECK(models::validate_batch_spec(ok) == nullptr);
+    SEPPIA_TEST_CHECK(nn::validate_batch_spec(ok) == nullptr);
     SEPPIA_TEST_CHECK(ok.supports_batching());
 
     {
-        models::BatchSpec shrunk = ok;
+        nn::BatchSpec shrunk = ok;
         shrunk.max_slots = 4;
         shrunk.recommended_max_slots = 32;
-        SEPPIA_TEST_CHECK(models::validate_batch_spec(shrunk) == nullptr);
+        SEPPIA_TEST_CHECK(nn::validate_batch_spec(shrunk) == nullptr);
         testing::PoolCase in{};
         in.spec = shrunk;
         in.target_ctx_tokens = 1024;
@@ -448,36 +448,36 @@ void test_batch_spec_contract_invariants() {
         SEPPIA_TEST_CHECK(testing::resolve(in).max_slots <= shrunk.max_slots);
     }
     {
-        models::BatchSpec bad = ok;
+        nn::BatchSpec bad = ok;
         bad.supports_device_drafts = false;
         bad.supports_batch_trees = true;
-        SEPPIA_TEST_CHECK(models::validate_batch_spec(bad) != nullptr);
+        SEPPIA_TEST_CHECK(nn::validate_batch_spec(bad) != nullptr);
     }
     {
-        models::BatchSpec bad = ok;
+        nn::BatchSpec bad = ok;
         bad.recommended_max_slots = 0;
-        SEPPIA_TEST_CHECK(models::validate_batch_spec(bad) != nullptr);
+        SEPPIA_TEST_CHECK(nn::validate_batch_spec(bad) != nullptr);
     }
     {
-        models::BatchSpec bad = ok;
+        nn::BatchSpec bad = ok;
         bad.mapped_kv_pages = 2048;
-        SEPPIA_TEST_CHECK(models::validate_batch_spec(bad) != nullptr);
+        SEPPIA_TEST_CHECK(nn::validate_batch_spec(bad) != nullptr);
     }
     {
-        models::BatchSpec bad = ok;
+        nn::BatchSpec bad = ok;
         bad.kv_page_bytes = 0;
-        SEPPIA_TEST_CHECK(models::validate_batch_spec(bad) != nullptr);
+        SEPPIA_TEST_CHECK(nn::validate_batch_spec(bad) != nullptr);
     }
     {
-        models::BatchSpec bad = ok;
+        nn::BatchSpec bad = ok;
         bad.page_tokens = 12;
-        SEPPIA_TEST_CHECK(models::validate_batch_spec(bad) != nullptr);
+        SEPPIA_TEST_CHECK(nn::validate_batch_spec(bad) != nullptr);
     }
     {
-        models::BatchSpec serial{};
+        nn::BatchSpec serial{};
         serial.max_slots = 1;
         serial.recommended_max_slots = 1;
-        SEPPIA_TEST_CHECK(models::validate_batch_spec(serial) == nullptr);
+        SEPPIA_TEST_CHECK(nn::validate_batch_spec(serial) == nullptr);
         SEPPIA_TEST_CHECK(!serial.supports_batching());
     }
 }

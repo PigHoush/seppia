@@ -1306,7 +1306,7 @@ void test_gguf_nvfp4_scale_readers_and_unhappy_paths() {
 
 void test_footprint_nvfp4_and_alphabetical_ordering() {
     test::TempDir tmp("seppia_footprint_nvfp4");
-    const gpu::Profile profile{};
+    const mem::Profile profile{};
     ModelConfig cfg = ModelConfig::qwen4_35b_a3b();
     cfg.num_layers = 1;
     cfg.experts = 4;

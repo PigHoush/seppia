@@ -1,7 +1,7 @@
 #pragma once
 
 #include "core/math.h"
-#include "models/common/graph_key.h"
+#include "nn/step_key.h"
 #include "models/qwen4/kernels/ple_tree.h"
 #include "kernels/attn/gqa_qsa.h"
 #include "seppia/gpu_facts.h"
@@ -9,6 +9,7 @@
 #include "seppia/model_config.h"
 #include "seppia/types.h"
 #include "seppia/weights.h"
+#include "weights/io/wire_type.h"
 
 #include <algorithm>
 #include <array>
@@ -463,25 +464,25 @@ inline constexpr uint8_t k_step_flag_draft_ctx_proj = 1u << 5;
 inline constexpr uint8_t k_step_flag_batch_tree = 1u << 6;
 inline constexpr uint8_t k_step_flag_kv_resident = 1u << 7;
 
-constexpr bool step_key_paged(const models::StepKey& k) noexcept {
+constexpr bool step_key_paged(const nn::StepKey& k) noexcept {
     return (k.flags & k_step_flag_paged) != 0u;
 }
-constexpr bool step_key_uses_solo_stash(const models::StepKey& k, kv::Format format,
+constexpr bool step_key_uses_solo_stash(const nn::StepKey& k, kv::Format format,
                                         int full_layers) noexcept {
-    return k.step_kind == static_cast<uint8_t>(models::StepKind::solo_verify_only) &&
+    return k.step_kind == static_cast<uint8_t>(nn::StepKind::solo_verify_only) &&
            k.bucket_rows > k_qwen4_max_tree_nodes && step_key_paged(k) &&
            kv::is_sealed(format) && full_layers > 0;
 }
-constexpr bool step_key_sparse_qsa(const models::StepKey& k) noexcept {
+constexpr bool step_key_sparse_qsa(const nn::StepKey& k) noexcept {
     return (k.flags & k_step_flag_sparse_qsa) != 0u;
 }
-constexpr bool step_key_draft_ctx_proj(const models::StepKey& k) noexcept {
+constexpr bool step_key_draft_ctx_proj(const nn::StepKey& k) noexcept {
     return (k.flags & k_step_flag_draft_ctx_proj) != 0u;
 }
-constexpr bool step_key_batch_tree(const models::StepKey& k) noexcept {
+constexpr bool step_key_batch_tree(const nn::StepKey& k) noexcept {
     return (k.flags & k_step_flag_batch_tree) != 0u;
 }
-constexpr uint8_t step_key_ple_slot(const models::StepKey& k) noexcept {
+constexpr uint8_t step_key_ple_slot(const nn::StepKey& k) noexcept {
     return static_cast<uint8_t>(k.family_bits & 0xFFu);
 }
 

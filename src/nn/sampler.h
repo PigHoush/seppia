@@ -1,19 +1,19 @@
 #pragma once
 
-#include "cuda/arena.h"
 #include "core/check.h"
-#include "cuda/check.h"
 #include "core/math.h"
+#include "cuda/arena.h"
 #include "cuda/buffer.h"
+#include "cuda/check.h"
 #include "cuda/pinned_ring.h"
 #include "cuda/stream.h"
 #include "kernels/head/head.h"
 #include "kernels/head/pruned_unembed.h"
-#include "models/common/batch.h"
-#include "models/common/graph_key.h"
-#include "models/common/logprob.h"
+#include "nn/batch.h"
 #include "nn/dispatch.h"
-#include "seppia/engine.h"
+#include "nn/logprob.h"
+#include "nn/step_key.h"
+#include "seppia/sampling.h"
 #include "seppia/types.h"
 
 #include <cuda_runtime.h>
@@ -24,34 +24,11 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
-#include <functional>
 #include <span>
 #include <string>
 #include <vector>
 
-namespace seppia::models {
-
-class Model;
-
-enum class WarmHead { greedy, dense, topk, masked };
-
-struct WarmBatch {
-    int slots;
-    int rows;
-    WarmHead head = WarmHead::greedy;
-    bool record_taps = false;
-    bool use_tree = false;
-    bool allow_graph = true;
-    int first_slot = 0;
-};
-
-void prepare_batch(Model& runtime, WarmBatch batch);
-void prepare_decode(Model& runtime, int slots, bool fast_head, bool record_taps,
-                    int first_slot = 0, bool warm_dense = false);
-void prepare_verify(Model& runtime, int slots, int rows, bool fast_head, bool record_taps,
-                    bool use_tree, bool warm_dense = false);
-void prepare_solo(Model& runtime, int rows,
-                  const std::function<void(std::span<const int32_t>)>& dispatch);
+namespace seppia::nn {
 
 struct BitmaskBuf {
     uint32_t* host_words = nullptr;
@@ -72,7 +49,7 @@ void apply_batch_bitmask(const BitmaskBuf& bm, float* logits_dev, int vocab,
                          TokenConstraint* constraint, Stream stream);
 
 struct SamplerGraphKey {
-    nn::HeadSamplePath head_path = nn::HeadSamplePath::dense_logits;
+    HeadSamplePath head_path = HeadSamplePath::dense_logits;
     uint16_t pruned_top_k = 0;
     bool has_bitmask = false;
     bool has_modifiers = false;
@@ -83,11 +60,11 @@ struct SamplerGraphKey {
 };
 
 constexpr StepHeadKind head_kind_from_sampler(const SamplerGraphKey& sk) noexcept {
-    if (sk.head_path == nn::HeadSamplePath::pruned_argmax) return StepHeadKind::pruned_argmax;
-    if (sk.head_path == nn::HeadSamplePath::pruned_topk) return StepHeadKind::pruned_topk;
-    if (sk.head_path == nn::HeadSamplePath::s8tc_q6k_topk ||
-        sk.head_path == nn::HeadSamplePath::exl3_gemv_topk ||
-        sk.head_path == nn::HeadSamplePath::gemv_topk) {
+    if (sk.head_path == HeadSamplePath::pruned_argmax) return StepHeadKind::pruned_argmax;
+    if (sk.head_path == HeadSamplePath::pruned_topk) return StepHeadKind::pruned_topk;
+    if (sk.head_path == HeadSamplePath::s8tc_q6k_topk ||
+        sk.head_path == HeadSamplePath::exl3_gemv_topk ||
+        sk.head_path == HeadSamplePath::gemv_topk) {
         return sk.pruned_top_k == 1 ? StepHeadKind::pruned_argmax : StepHeadKind::pruned_topk;
     }
     return StepHeadKind::dense_logits;
@@ -120,13 +97,13 @@ class LogprobCapture {
     std::vector<TokenLogprob> stats_;
 };
 
-class Sampler {
+class SlotSampler {
   public:
-    Sampler() = default;
-    ~Sampler() noexcept;
+    SlotSampler() = default;
+    ~SlotSampler() noexcept;
 
-    Sampler(const Sampler&) = delete;
-    Sampler& operator=(const Sampler&) = delete;
+    SlotSampler(const SlotSampler&) = delete;
+    SlotSampler& operator=(const SlotSampler&) = delete;
 
     static std::size_t per_slot_state_bytes(int vocab_size) noexcept;
     static std::size_t per_verify_row_bytes(int vocab_size) noexcept;
@@ -150,7 +127,6 @@ class Sampler {
     }
 
     bool is_initialized() const noexcept { return vocab_size_ > 0 && max_slots_ > 0; }
-    bool using_pinned_staging() const noexcept { return host_pinned_.data() != nullptr; }
     int vocab_size() const noexcept { return vocab_size_; }
     int max_slots() const noexcept { return max_slots_; }
     int max_rows() const noexcept { return max_rows_; }
@@ -158,8 +134,6 @@ class Sampler {
     int bitmask_stride_words() const noexcept { return bitmask_stride_words_; }
 
     const SlotInput* slot_inputs_dev() const noexcept { return dev_slot_inputs_; }
-    const SlotSampling* slot_sampling_dev() const noexcept { return dev_slot_sampling_; }
-    const int32_t* draft_token_ids_dev() const noexcept { return dev_draft_token_ids_; }
     int32_t* sampled_tokens_dev() const noexcept { return dev_sampled_tokens_; }
     int32_t* slot_accepted_tokens_dev() const noexcept { return dev_slot_accepted_tokens_; }
     SlotError* slot_errors_dev() const noexcept { return dev_slot_errors_; }
@@ -192,14 +166,14 @@ class Sampler {
                           const BatchRequest& req, Stream stream,
                           const kernels::TreeSpec* slot_trees_dev = nullptr);
 
-    BatchResult download_and_commit(const BatchRequest& req, Stream stream,
-                                    const float* logits_dev = nullptr,
-                                    int64_t logits_stride_elems = 0);
+    BatchOut download_and_commit(const BatchRequest& req, Stream stream,
+                                 const float* logits_dev = nullptr,
+                                 int64_t logits_stride_elems = 0);
 
-    SlotSampleResult sample_single_logits(int slot_id, const float* logits_dev,
-                                          int64_t logits_stride_elems, const SlotSampling& sampling,
-                                          const uint32_t* bitmask_host, int bitmask_stride_words,
-                                          Stream stream);
+    SlotSample sample_single_logits(int slot_id, const float* logits_dev,
+                                    int64_t logits_stride_elems, const SlotSampling& sampling,
+                                    const uint32_t* bitmask_host, int bitmask_stride_words,
+                                    Stream stream);
 
     void commit_slot_tokens(int slot_id, std::span<const int32_t> tokens, Stream stream);
 
@@ -278,4 +252,4 @@ class Sampler {
     int dev_modifiers_dirty_slots_ = 0;
 };
 
-}  // namespace seppia::models
+}  // namespace seppia::nn

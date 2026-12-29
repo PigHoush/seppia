@@ -4,7 +4,7 @@
 
 namespace seppia::models {
 
-kv::Format resolve_default_kv_format(const gpu::Facts& facts, const gpu::Profile& profile,
+kv::Format resolve_default_kv_format(const gpu::Facts& facts, const mem::Profile& profile,
                                      std::uint32_t supported_kv_mask) noexcept {
     const bool has_fp8 = facts.cc_major > 0
                              ? facts.has_fp8

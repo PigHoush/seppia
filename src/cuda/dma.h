@@ -12,11 +12,11 @@
 
 namespace seppia::cuda {
 
-using dma::append_coalesced_plane_segments;
-using dma::Copy;
-using dma::PackPlan;
-using dma::Segment;
-using dma::total_segment_bytes;
+using core::append_coalesced_plane_segments;
+using core::Copy;
+using core::PackPlan;
+using core::Segment;
+using core::total_segment_bytes;
 
 class SegmentCursor {
   public:
@@ -81,7 +81,7 @@ class DeviceAliasCache {
 
 class DmaBatch {
   public:
-    static constexpr std::size_t k_max_wave_ops = dma::k_max_wave_ops;
+    static constexpr std::size_t k_max_wave_ops = core::k_max_wave_ops;
 
     DmaBatch() noexcept = default;
     ~DmaBatch() noexcept = default;

@@ -85,7 +85,7 @@ def build_consumer_cpp(headers: list[str], *, call_nominmax_check: bool = True) 
     facts.vram_bytes = std::size_t{{24}} << 30;
     facts.has_fp8 = true;
     const seppia::ModelConfig cfg = seppia::ModelConfig::qwen4_35b_a3b();
-    const seppia::gpu::Profile prof = seppia::gpu::pick(facts, seppia::gpu::Preset::auto_pick, {{}}, cfg);
+    const seppia::mem::Profile prof = seppia::mem::pick(facts, seppia::mem::Preset::auto_pick, {{}}, cfg);
     const seppia::weights::Policy pol = seppia::weights::resolve(
         prof.precision.dense, false, seppia::weights::LayerOverrides{{}}, cfg);
     seppia::weights::MoeShape shape{{}};

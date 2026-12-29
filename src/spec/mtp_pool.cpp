@@ -55,7 +55,7 @@ void MtpSlotPool::init(const MtpSlotPoolSpec& spec, int requested_slots,
     }
 
     int planned_slots = 1;
-    const draft::SlotCaps next_caps =
+    const spec::SlotCaps next_caps =
         plan_mtp_slot_caps(spec, requested_slots, usable_vram_bytes, planned_slots);
 
     const bool unchanged =
@@ -409,7 +409,7 @@ void MtpBatchStaging::drain_teardown() noexcept {
 }
 
 MtpBatchStaging::ObservePlan MtpBatchStaging::analyze_observe_slots(
-    std::span<const draft::ObserveSlot> slots, std::span<const int32_t> accepted_token_ids,
+    std::span<const spec::ObserveSlot> slots, std::span<const int32_t> accepted_token_ids,
     const MtpSlotPool& pool, int tap_row_stride_elems, int row_elems,
     bool extra_can_batch) const noexcept {
     ObservePlan out{};
@@ -495,7 +495,7 @@ void MtpBatchStaging::clear_warm_inputs(MtpSlotPool& pool, int touched_slots, St
     cuda::sync_setup(stream);
 }
 
-int MtpBatchStaging::stage_propose_inputs(std::span<const draft::ProposeSlot> slots,
+int MtpBatchStaging::stage_propose_inputs(std::span<const spec::ProposeSlot> slots,
                                           const FilteredBatch& batch, const MtpSlotPool& pool,
                                           std::span<const int64_t> rope_pos_deltas,
                                           int32_t sanitize_placeholder_id, Stream stream) {
@@ -508,7 +508,7 @@ int MtpBatchStaging::stage_propose_inputs(std::span<const draft::ProposeSlot> sl
     int max_end_cell = 0;
     for (int bi = 0; bi < batch.active_count; ++bi) {
         const int req_idx = batch.request_indices[static_cast<std::size_t>(bi)];
-        const draft::ProposeSlot& req = slots[static_cast<std::size_t>(req_idx)];
+        const spec::ProposeSlot& req = slots[static_cast<std::size_t>(req_idx)];
         const int abs_pos0 = req.token_pos - 1;
         const MtpSlotView& st = pool.slot(req.slot_id);
         const int steps_i = batch.effective_steps[static_cast<std::size_t>(bi)];
@@ -553,7 +553,7 @@ int MtpBatchStaging::stage_propose_inputs(std::span<const draft::ProposeSlot> sl
     return max_end_cell;
 }
 
-int MtpBatchStaging::stage_observe_batch(std::span<const draft::ObserveSlot> slots,
+int MtpBatchStaging::stage_observe_batch(std::span<const spec::ObserveSlot> slots,
                                          std::span<const int32_t> accepted_token_ids,
                                          const uint16_t* taps_bf16_dev, int row_elems,
                                          MtpSlotPool& pool,
@@ -650,7 +650,7 @@ void MtpBatchStaging::download_step_tokens(int exec_slots, int step_idx, int32_t
 }
 
 MtpBatchStaging::FilteredBatch MtpBatchStaging::filter_slots(
-    std::span<const draft::ProposeSlot> slots, const MtpSlotPool& pool,
+    std::span<const spec::ProposeSlot> slots, const MtpSlotPool& pool,
     int max_steps) const noexcept {
     FilteredBatch out{};
     if (!pool.initialized() || slots.empty() || max_steps <= 0) return out;
@@ -659,7 +659,7 @@ MtpBatchStaging::FilteredBatch MtpBatchStaging::filter_slots(
     const std::size_t scan_n = std::min<std::size_t>(slots.size(), k_max_batch_slots);
     uint64_t seen_slots = 0;
     for (std::size_t i = 0; i < scan_n; ++i) {
-        const draft::ProposeSlot& req = slots[i];
+        const spec::ProposeSlot& req = slots[i];
         if (req.slot_id < 0 || req.slot_id >= pool.slot_count() || req.max_draft_tokens <= 0) {
             continue;
         }
@@ -693,7 +693,7 @@ void MtpBatchStaging::upload_inputs(Stream stream) {
     h2d_in_flight_ = true;
 }
 
-draft::BatchProposeHandle MtpBatchStaging::launch_d2h_and_build_handle(const FilteredBatch& batch,
+spec::BatchProposeHandle MtpBatchStaging::launch_d2h_and_build_handle(const FilteredBatch& batch,
                                                                        Stream stream) {
     auto s = static_cast<cudaStream_t>(stream);
     MtpBatchParams* hp = host_params();
@@ -713,7 +713,7 @@ draft::BatchProposeHandle MtpBatchStaging::launch_d2h_and_build_handle(const Fil
     draft_in_flight_ = true;
     pending_slots_ = batch.active_count;
 
-    draft::BatchProposeHandle handle{};
+    spec::BatchProposeHandle handle{};
     handle.slot_count = batch.active_count;
     handle.max_draft_tokens = batch.max_effective_steps;
     handle.pending = true;
@@ -724,11 +724,11 @@ draft::BatchProposeHandle MtpBatchStaging::launch_d2h_and_build_handle(const Fil
     handle.has_slot_draft_counts = true;
     for (int bi = 0; bi < batch.active_count; ++bi) {
         const int req_idx = request_indices_[static_cast<std::size_t>(bi)];
-        if (bi < draft::k_max_handle_slots) {
+        if (bi < spec::k_max_handle_slots) {
             handle.draft_counts[static_cast<std::size_t>(bi)] =
                 static_cast<int8_t>(batch.effective_steps[static_cast<std::size_t>(bi)]);
         }
-        if (req_idx >= 0 && req_idx < draft::k_max_handle_slots) {
+        if (req_idx >= 0 && req_idx < spec::k_max_handle_slots) {
             handle.request_to_batch_idx[static_cast<std::size_t>(req_idx)] =
                 static_cast<int8_t>(bi);
         }
@@ -736,7 +736,7 @@ draft::BatchProposeHandle MtpBatchStaging::launch_d2h_and_build_handle(const Fil
     return handle;
 }
 
-void MtpBatchStaging::finish_outputs(const draft::BatchProposeHandle& handle,
+void MtpBatchStaging::finish_outputs(const spec::BatchProposeHandle& handle,
                                      std::span<int32_t> out_tokens,
                                      std::span<float> out_confidences,
                                      std::span<int32_t> out_counts, int slot_stride_tokens,
@@ -769,7 +769,7 @@ void MtpBatchStaging::finish_outputs(const draft::BatchProposeHandle& handle,
     pending_slots_ = 0;
 }
 
-void MtpBatchStaging::consume_device_draft(const draft::BatchProposeHandle& handle) noexcept {
+void MtpBatchStaging::consume_device_draft(const spec::BatchProposeHandle& handle) noexcept {
     if (!handle.pending) return;
     pending_slots_ = 0;
 }

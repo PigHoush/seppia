@@ -1,12 +1,12 @@
-#include "models/common/sampler.h"
+#include "nn/sampler.h"
 
 #include "core/check.h"
 #include "core/os.h"
-#include "models/common/logprob.h"
+#include "nn/logprob.h"
 
 #include <algorithm>
 
-namespace seppia::models {
+namespace seppia::nn {
 
 bool LogprobCapture::init(int vocab, int k, int rows, int stride, std::string* error_out) {
     ring_.reset();
@@ -71,4 +71,4 @@ std::span<const TokenLogprob> LogprobCapture::drain(std::span<const int32_t> tok
     return std::span<const TokenLogprob>(stats_);
 }
 
-}  // namespace seppia::models
+}  // namespace seppia::nn

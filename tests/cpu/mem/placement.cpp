@@ -44,20 +44,22 @@ void test_schedule() {
 
 void test_intervals() {
     const std::array ranges{Interval{17, 29, false}, Interval{0, 16, true}, Interval{30, 55, true}};
-    auto result = largest_fitting(ranges, [](int n) { return n == 28 || n == 22 || n < 16; });
+    auto result = largest_fitting(ranges, +[](int n) { return n == 28 || n == 22 || n < 16; });
     SEPPIA_TEST_EQ(result, 28);
-    SEPPIA_TEST_CHECK(!largest_fitting(ranges, [](int) { return false; }));
+    SEPPIA_TEST_CHECK(!largest_fitting(ranges, +[](int) { return false; }));
     int probes = 0;
     const auto full = std::array{Interval{0, std::numeric_limits<int>::max(), true}};
-    const auto last = largest_fitting(full, [&](int n) { ++probes; return n <= 512001; });
+    const auto fits_probe = [&](int n) { ++probes; return n <= 512001; };
+    const auto last = largest_fitting(full, fits_probe);
     SEPPIA_TEST_EQ(last, 512001);
     SEPPIA_TEST_CHECK(probes <= 32);
     for (int cap = 0; cap <= 56; ++cap) {
-        const auto limit = largest_fitting(ranges, [&](int n) { return n <= cap; });
+        const auto fits_cap = [&](int n) { return n <= cap; };
+        const auto limit = largest_fitting(ranges, fits_cap);
         SEPPIA_TEST_EQ(limit, std::min(cap, 55));
     }
     const auto bad = std::array{Interval{2, 0, false}};
-    SEPPIA_TEST_THROWS(largest_fitting(bad, [](int) { return true; }), std::invalid_argument);
+    SEPPIA_TEST_THROWS(largest_fitting(bad, +[](int) { return true; }), std::invalid_argument);
 }
 
 Choice prepare(uint64_t path, int id, std::size_t weights, std::size_t working) {

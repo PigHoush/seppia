@@ -1,12 +1,12 @@
 #include "cli/args.h"
 #include "cli/banner.h"
 #include "cli/doctor.h"
-#include "cli/plan_run.h"
+#include "cli/plan_format.h"
 #include "cli/sfumato_ui.h"
 #include "weights/io/safetensors.h"
 #include "gguf_writer.h"
 #include "spec/gate.h"
-#include "seppia/draft.h"
+#include "seppia/spec.h"
 #include "seppia/gpu.h"
 #include "seppia/kv.h"
 #include "mem/plan.h"
@@ -80,7 +80,7 @@ LiveStats make_pro6000_resident_stats() {
     s.total_layers = 40;
     s.kv_format = kv::Format::k8v4;
     s.max_ctx_tokens = 131072;
-    s.drafter = draft::Kind::hybrid;
+    s.drafter = spec::Kind::hybrid;
     s.drafter_is_auto = true;
     s.drafter_label = "Tree-DFlash2 (bf16 \xc2\xb7 T<=8 auto) + Suffix";
     return s;
@@ -103,7 +103,7 @@ LiveStats make_4090_spilled_stats() {
     s.spill.is_active = true;
     s.kv_format = kv::Format::k8v4;
     s.max_ctx_tokens = 65536;
-    s.drafter = draft::Kind::hybrid;
+    s.drafter = spec::Kind::hybrid;
     s.drafter_is_auto = true;
     s.drafter_label = "Adaptive MTP-2 (q4 \xc2\xb7 auto) + Suffix";
     s.parking.host = tier::Usage{.slots_used = 0, .used_bytes = 0, .budget_bytes = 32 * k_gib};
@@ -215,7 +215,7 @@ void test_dense_16g_embed_host_and_sub_tb_bw() {
     stats.embed_on_host = true;
     stats.kv_format = kv::Format::int8;
     stats.max_ctx_tokens = 32768;
-    stats.drafter = draft::Kind::suffix;
+    stats.drafter = spec::Kind::suffix;
     stats.drafter_label = "Suffix (auto)";
 
     const std::string tty = strip_ansi(cli::format_banner(stats, "http://127.0.0.1:8080", true));
@@ -234,7 +234,7 @@ void test_dense_16g_embed_host_and_sub_tb_bw() {
 
 void test_user_override_and_spec_off() {
     spec::AutoSpecInput user_in{};
-    user_in.drafter_kind = draft::Kind::hybrid;
+    user_in.drafter_kind = spec::Kind::hybrid;
     user_in.has_dflash2_checkpoint = true;
     user_in.checkpoint_block_size = 8;
     user_in.model_max_verify_nodes = 8;
@@ -257,7 +257,7 @@ void test_user_override_and_spec_off() {
     SEPPIA_TEST_CHECK(ascii_user.find("DFlash2 (int8 | T<=6 user) + Suffix") != std::string::npos);
 
     LiveStats off_user = make_pro6000_resident_stats();
-    off_user.drafter = draft::Kind::none;
+    off_user.drafter = spec::Kind::none;
     off_user.drafter_is_auto = false;
     off_user.drafter_label.clear();
     const std::string tty_off_user =
@@ -350,7 +350,7 @@ void test_plan_cli_json_and_text_fields() {
     const weights::safetensors::WriteTensor dwt{"fc.weight", weights::Storage::bf16, {16, 16}, dummy_embed};
     weights::safetensors::write_file(dflash_dir / "model.safetensors", std::span(&dwt, 1));
 
-    auto make_hw = [](const Options&) {
+    const engine::PlanHardware hw_96g = [] {
         mem::DeviceSnapshot dev{};
         dev.device_id = 0;
         dev.total_vram_bytes = 96 * k_gib;
@@ -374,8 +374,8 @@ void test_plan_cli_json_and_text_fields() {
         host.pin_limit_bytes = 64 * k_gib;
         host.pin_headroom_bytes = k_gib;
         host.page_bytes = 4096;
-        return cli::PlanHardware{{dev}, host};
-    };
+        return engine::PlanHardware{{dev}, host};
+    }();
 
     auto run_cli = [&](std::vector<std::string> args) {
         std::ostringstream out;
@@ -384,7 +384,7 @@ void test_plan_cli_json_and_text_fields() {
         argv.reserve(args.size());
         for (auto& a : args) argv.push_back(a.data());
         const int rc =
-            cli::run_plan(static_cast<int>(argv.size()), argv.data(), make_hw, out, err);
+            cli::run_plan(static_cast<int>(argv.size()), argv.data(), hw_96g, out, err);
         SEPPIA_TEST_EQ(rc, 0);
         return out.str();
     };
@@ -416,7 +416,7 @@ void test_plan_cli_json_and_text_fields() {
     const std::string text_off = run_cli({"seppia", model_dir.string(), "--drafter", "none"});
     SEPPIA_TEST_CHECK(text_off.find("spec: off (user)") != std::string::npos);
 
-    auto make_tiny_hw = [](const Options&) {
+    const engine::PlanHardware tiny_hw = [] {
         mem::DeviceSnapshot tiny{};
         tiny.device_id = 0;
         tiny.total_vram_bytes = std::size_t{128} << 20;
@@ -433,15 +433,15 @@ void test_plan_cli_json_and_text_fields() {
         host.mem.commit_available_bytes = 2 * k_gib;
         host.pin_limit_bytes = k_gib;
         host.page_bytes = 4096;
-        return cli::PlanHardware{{tiny}, host};
-    };
+        return engine::PlanHardware{{tiny}, host};
+    }();
     {
         std::ostringstream out_j;
         std::ostringstream err_j;
         std::vector<std::string> args_j{"seppia", model_dir.string(), "--json"};
         std::vector<char*> argv_j;
         for (auto& a : args_j) argv_j.push_back(a.data());
-        SEPPIA_TEST_EQ(cli::run_plan(static_cast<int>(argv_j.size()), argv_j.data(), make_tiny_hw,
+        SEPPIA_TEST_EQ(cli::run_plan(static_cast<int>(argv_j.size()), argv_j.data(), tiny_hw,
                                      out_j, err_j),
                        2);
         const auto j_bad = nlohmann::json::parse(out_j.str());
@@ -457,7 +457,7 @@ void test_plan_cli_json_and_text_fields() {
         std::vector<std::string> args_t{"seppia", model_dir.string()};
         std::vector<char*> argv_t;
         for (auto& a : args_t) argv_t.push_back(a.data());
-        SEPPIA_TEST_EQ(cli::run_plan(static_cast<int>(argv_t.size()), argv_t.data(), make_tiny_hw,
+        SEPPIA_TEST_EQ(cli::run_plan(static_cast<int>(argv_t.size()), argv_t.data(), tiny_hw,
                                      out_t, err_t),
                        2);
         SEPPIA_TEST_CHECK(out_t.str().find("INFEASIBLE") != std::string::npos);
@@ -558,33 +558,31 @@ void test_sidecar_mtp_plan_and_off_reason_banner() {
     }
 
     auto make_hw = [](std::size_t vram_bytes) {
-        return [vram_bytes](const Options&) {
-            mem::DeviceSnapshot dev{};
-            dev.device_id = 0;
-            dev.total_vram_bytes = vram_bytes;
-            dev.cuda_free_bytes = vram_bytes;
-            dev.is_blas_prewarmed = true;
-            dev.facts.cc_major = 8;
-            dev.facts.cc_minor = 9;
-            dev.facts.sms = 128;
-            dev.facts.vram_bytes = vram_bytes;
-            dev.facts.mem_bw_gbps = 1008;
-            dev.facts.has_fp8 = true;
-            dev.facts.has_l2_evict_first = true;
-            dev.facts.has_coop_launch = true;
+        mem::DeviceSnapshot dev{};
+        dev.device_id = 0;
+        dev.total_vram_bytes = vram_bytes;
+        dev.cuda_free_bytes = vram_bytes;
+        dev.is_blas_prewarmed = true;
+        dev.facts.cc_major = 8;
+        dev.facts.cc_minor = 9;
+        dev.facts.sms = 128;
+        dev.facts.vram_bytes = vram_bytes;
+        dev.facts.mem_bw_gbps = 1008;
+        dev.facts.has_fp8 = true;
+        dev.facts.has_l2_evict_first = true;
+        dev.facts.has_coop_launch = true;
 
-            mem::HostSnapshot host{};
-            host.mem.total_bytes = 64 * k_gib;
-            host.mem.available_bytes = 48 * k_gib;
-            host.mem.commit_available_bytes = 48 * k_gib;
-            host.pin_limit_bytes = 32 * k_gib;
-            host.pin_headroom_bytes = k_gib;
-            host.page_bytes = 4096;
-            return cli::PlanHardware{{dev}, host};
-        };
+        mem::HostSnapshot host{};
+        host.mem.total_bytes = 64 * k_gib;
+        host.mem.available_bytes = 48 * k_gib;
+        host.mem.commit_available_bytes = 48 * k_gib;
+        host.pin_limit_bytes = 32 * k_gib;
+        host.pin_headroom_bytes = k_gib;
+        host.page_bytes = 4096;
+        return engine::PlanHardware{{dev}, host};
     };
 
-    auto run_cli_rc = [](std::vector<std::string> args, const cli::PlanHardwareProbe& hw,
+    auto run_cli_rc = [](std::vector<std::string> args, const engine::PlanHardware& hw,
                          std::string& out_str) {
         std::ostringstream out;
         std::ostringstream err;
@@ -614,7 +612,7 @@ void test_sidecar_mtp_plan_and_off_reason_banner() {
         SEPPIA_TEST_CHECK(out_text.find("spec: off (no drafter found)") != std::string::npos);
 
         LiveStats banner_stats = make_pro6000_resident_stats();
-        banner_stats.drafter = draft::Kind::none;
+        banner_stats.drafter = spec::Kind::none;
         banner_stats.drafter_is_auto = true;
         banner_stats.drafter_label = j.at("spec").at("summary").get<std::string>();
         const std::string banner = cli::format_banner(banner_stats, "", false);
@@ -693,7 +691,7 @@ void test_sidecar_mtp_plan_and_off_reason_banner() {
         SEPPIA_TEST_CHECK(tight_text.find("spec: off (insufficient VRAM)") != std::string::npos);
 
         LiveStats banner_stats = make_pro6000_resident_stats();
-        banner_stats.drafter = draft::Kind::none;
+        banner_stats.drafter = spec::Kind::none;
         banner_stats.drafter_is_auto = true;
         banner_stats.drafter_label = jt.at("spec").at("summary").get<std::string>();
         const std::string banner = cli::format_banner(banner_stats, "", false);

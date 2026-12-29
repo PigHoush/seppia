@@ -79,6 +79,7 @@ int main() {
     return seppia::test::run("gpu_profile", [] {
     using namespace seppia;
     using namespace seppia::gpu;
+    using namespace seppia::mem;
 
     const Facts f3090 = make_3090();
     const Facts f4090 = make_4090();
@@ -103,7 +104,7 @@ int main() {
         SEPPIA_TEST_CHECK(p.precision.kv == kv::Format::k8v4);
         SEPPIA_TEST_CHECK(p.ctx == CtxLimit::auto_uncapped());
         SEPPIA_TEST_CHECK(p.prefill_chunk_tokens == 2048);
-        SEPPIA_TEST_CHECK(p.drafter == draft::Kind::dspark);
+        SEPPIA_TEST_CHECK(p.drafter == spec::Kind::dspark);
         SEPPIA_TEST_CHECK(p.is_embed_host);
         SEPPIA_TEST_CHECK(p.vision_mode == VisionMode::resident);
         SEPPIA_TEST_CHECK(p.precision.paths.l2_evict_first);
@@ -119,7 +120,7 @@ int main() {
         SEPPIA_TEST_CHECK(p.precision.kv == kv::Format::k8v4);
         SEPPIA_TEST_CHECK(p.ctx == CtxLimit::auto_uncapped());
         SEPPIA_TEST_CHECK(p.prefill_chunk_tokens == 2048);
-        SEPPIA_TEST_CHECK(p.drafter == draft::Kind::dspark);
+        SEPPIA_TEST_CHECK(p.drafter == spec::Kind::dspark);
         SEPPIA_TEST_CHECK(p.is_embed_host);
         SEPPIA_TEST_CHECK(p.vision_mode == VisionMode::resident);
         SEPPIA_TEST_CHECK(p.precision.paths.sliding_prefill == SlidingPrefillPath::split_1024_l2);
@@ -137,7 +138,7 @@ int main() {
         SEPPIA_TEST_CHECK(p.precision.kv == kv::Format::fp8);
         SEPPIA_TEST_CHECK(p.ctx == CtxLimit::auto_uncapped());
         SEPPIA_TEST_CHECK(p.prefill_chunk_tokens == 8192);
-        SEPPIA_TEST_CHECK(p.drafter == draft::Kind::dspark);
+        SEPPIA_TEST_CHECK(p.drafter == spec::Kind::dspark);
         SEPPIA_TEST_CHECK(!p.is_embed_host);
         SEPPIA_TEST_CHECK(p.vision_mode == VisionMode::resident);
         SEPPIA_TEST_CHECK(p.precision.paths.moe_mma == MoeMmaPath::block_scaled_120a);

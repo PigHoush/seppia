@@ -2,16 +2,16 @@
 
 #include "engine/kv_pool.h"
 #include "mem/plan.h"
-#include "models/common/batch.h"
-#include "seppia/draft.h"
+#include "nn/batch.h"
+#include "seppia/spec.h"
 #include "seppia/engine.h"
+#include "seppia/function_ref.h"
 #include "seppia/kv.h"
 #include "seppia/vision.h"
 
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
-#include <functional>
 #include <optional>
 #include <span>
 #include <vector>
@@ -22,14 +22,14 @@ class Model;
 
 namespace seppia::engine {
 
-models::PoolConfig target_pool(const models::BatchSpec& limits, const draft::SlotCaps& draft,
+mem::PoolConfig target_pool(const nn::BatchSpec& limits, const spec::SlotCaps& draft,
                                const mem::MemoryPlan& layout, const Options& options,
                                int prefill_chunk_tokens,
-                               const std::function<bool(const models::PoolConfig&)>& accepts = {},
+                               FunctionRef<bool(const mem::PoolConfig&)> accepts = {},
                                bool prepare_only = false);
-void bind_pool(models::Model& runtime, draft::Drafter* drafter, const models::PoolConfig& pool);
-void validate_bound_pool(const models::Model& runtime, const draft::Drafter* drafter,
-                         const models::PoolConfig& pool);
+void bind_pool(models::Model& runtime, spec::Drafter* drafter, const mem::PoolConfig& pool);
+void validate_bound_pool(const models::Model& runtime, const spec::Drafter* drafter,
+                         const mem::PoolConfig& pool);
 
 constexpr int max_prompt_tokens(int admissible_ctx_tokens, int reserved_kv_pages, int page_tokens,
                                 kv::Format kv_fmt, bool has_checkpoints) noexcept {
@@ -43,7 +43,7 @@ constexpr int max_prompt_tokens(int admissible_ctx_tokens, int reserved_kv_pages
     return usable_ctx > 1 ? static_cast<int>(usable_ctx - 1) : 0;
 }
 
-constexpr bool clamp_pool_to_pages(models::PoolConfig& pool, kv::Format kv_fmt, int page_tokens,
+constexpr bool clamp_pool_to_pages(mem::PoolConfig& pool, kv::Format kv_fmt, int page_tokens,
                                    int provable_max_pages) noexcept {
     if (page_tokens <= 0 || pool.reserved_kv_pages <= 0) return false;
     const int tail_pages = kv::checkpoint_tail_pages(kv_fmt, pool.checkpoint_slots > 0, page_tokens);

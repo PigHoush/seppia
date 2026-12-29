@@ -416,8 +416,8 @@ void ExpertTier::fetch_nvme_expert_to_slot(std::size_t layer_index, int plane_in
     compute_done_ev_.record(compute_stream);
     compute_done_ev_.wait(copy_stream_.get());
     std::byte* dst = pr.gpu_dst_base() + static_cast<std::size_t>(phys_slot) * pr.stride_bytes;
-    const dma::Copy copy{dst, staged, pr.stride_bytes};
-    dma_batch_.copy_async(std::span<const dma::Copy>(&copy, 1), copy_stream_.get());
+    const core::Copy copy{dst, staged, pr.stride_bytes};
+    dma_batch_.copy_async(std::span<const core::Copy>(&copy, 1), copy_stream_.get());
     copy_done_ev_.record(copy_stream_.get());
     nvme_stage_in_flight_ = true;
     copy_done_ev_.wait(compute_stream);
@@ -496,7 +496,7 @@ void ExpertTier::fetch_nvme_experts_batch(std::size_t layer_index,
     LayerRuntime& lr = layers_[layer_index];
     const int total_slots = lr.fetch_scratch_slots + lr.max_lru_slots;
 
-    std::vector<dma::Copy> direct_copies;
+    std::vector<core::Copy> direct_copies;
     std::vector<NvmeSeg> nvme_segs;
     direct_copies.reserve(items.size() * static_cast<std::size_t>(lr.plane_count));
     nvme_segs.reserve(items.size() * static_cast<std::size_t>(lr.plane_count) * 2u);
@@ -514,13 +514,13 @@ void ExpertTier::fetch_nvme_experts_batch(std::size_t layer_index,
                 pr.gpu_dst_base() + static_cast<std::size_t>(item.phys_slot) * pr.stride_bytes;
             if (ram_slot >= 0 && pr.ram_pinned &&
                 static_cast<std::size_t>(ram_slot + 1) * pr.stride_bytes <= pr.ram_pinned.bytes()) {
-                direct_copies.push_back(dma::Copy{
+                direct_copies.push_back(core::Copy{
                     dst, pr.ram_pinned.data() + static_cast<std::size_t>(ram_slot) * pr.stride_bytes,
                     pr.stride_bytes});
                 continue;
             }
             if (pr.external_host_src != nullptr) {
-                direct_copies.push_back(dma::Copy{
+                direct_copies.push_back(core::Copy{
                     dst,
                     pr.external_host_src +
                         static_cast<std::size_t>(item.expert_id) * pr.stride_bytes,
@@ -563,7 +563,7 @@ void ExpertTier::fetch_nvme_experts_batch(std::size_t layer_index,
         const std::size_t slab_cap =
             nvme_stage_pinned_ ? nvme_stage_pinned_.bytes() : nvme_stage_fallback_.size();
         bool sent_direct = direct_copies.empty();
-        std::vector<dma::Copy> chunk_copies;
+        std::vector<core::Copy> chunk_copies;
         coalesce_and_read_segments(
             nvme_segs, slab_cap,
             [&](std::size_t need, std::size_t req_align) -> std::byte* {
@@ -582,7 +582,7 @@ void ExpertTier::fetch_nvme_experts_batch(std::size_t layer_index,
                     sent_direct = true;
                 }
                 for (const NvmeSeg& s : chunk_segs) {
-                    chunk_copies.push_back(dma::Copy{s.dst_ptr, slab_ptr + s.slab_off, s.len});
+                    chunk_copies.push_back(core::Copy{s.dst_ptr, slab_ptr + s.slab_off, s.len});
                 }
                 wait_compute_once();
                 dma_batch_.copy_async(chunk_copies, copy_stream_.get());
@@ -755,24 +755,24 @@ SwapState ExpertTier::step_async_swap(Stream compute_stream) {
                          "ExpertTier::step_async_swap: no backing source for promote_expert");
             switch (src_kind) {
                 case PlaneSourceKind::external_host: {
-                    const dma::Copy copy{swap_stage_dev_.data(),
+                    const core::Copy copy{swap_stage_dev_.data(),
                                              pr.external_host_src + expert_off, pr.stride_bytes};
-                    dma_batch_.copy_async(std::span<const dma::Copy>(&copy, 1),
+                    dma_batch_.copy_async(std::span<const core::Copy>(&copy, 1),
                                           copy_stream_.get());
                     break;
                 }
                 case PlaneSourceKind::nvme_file: {
                     const std::byte* staged = stage_nvme_expert(pr, job.promote_expert);
-                    const dma::Copy copy{swap_stage_dev_.data(), staged, pr.stride_bytes};
-                    dma_batch_.copy_async(std::span<const dma::Copy>(&copy, 1),
+                    const core::Copy copy{swap_stage_dev_.data(), staged, pr.stride_bytes};
+                    dma_batch_.copy_async(std::span<const core::Copy>(&copy, 1),
                                           copy_stream_.get());
                     nvme_stage_in_flight_ = true;
                     break;
                 }
                 case PlaneSourceKind::ram_pinned: {
-                    const dma::Copy copy{swap_stage_dev_.data(),
+                    const core::Copy copy{swap_stage_dev_.data(),
                                              pr.ram_pinned.data() + expert_off, pr.stride_bytes};
-                    dma_batch_.copy_async(std::span<const dma::Copy>(&copy, 1),
+                    dma_batch_.copy_async(std::span<const core::Copy>(&copy, 1),
                                           copy_stream_.get());
                     break;
                 }
@@ -804,8 +804,8 @@ SwapState ExpertTier::step_async_swap(Stream compute_stream) {
             compute_done_ev_.wait(copy_stream_.get());
             std::byte* dst =
                 pr.gpu_dst_base() + static_cast<std::size_t>(job.dst_slot) * pr.stride_bytes;
-            const dma::Copy commit_copy{dst, swap_stage_dev_.data(), pr.stride_bytes};
-            dma_batch_.copy_async(std::span<const dma::Copy>(&commit_copy, 1),
+            const core::Copy commit_copy{dst, swap_stage_dev_.data(), pr.stride_bytes};
+            dma_batch_.copy_async(std::span<const core::Copy>(&commit_copy, 1),
                                   copy_stream_.get());
             copy_done_ev_.record(copy_stream_.get());
             copy_done_ev_.wait(compute_stream);

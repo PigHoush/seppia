@@ -24,7 +24,6 @@
 
 namespace {
 
-namespace draft = seppia::draft;
 namespace kd = seppia::models::inkling2::kernels;
 namespace history = seppia::cli::history;
 
@@ -767,8 +766,8 @@ void test_bind_verify_proposal() {
     const int32_t fake_sparse_ids[2] = {1, 2};
     const float fake_sparse_probs[2] = {0.6f, 0.4f};
 
-    draft::Proposal prop{};
-    prop.mode = draft::Mode::distribution;
+    seppia::spec::Proposal prop{};
+    prop.mode = seppia::spec::Mode::distribution;
     prop.tokens_dev = stale_dflash_tokens;
     prop.logits_dev = fake_logits;
     prop.confidences_dev = fake_logits;
@@ -781,9 +780,9 @@ void test_bind_verify_proposal() {
     prop.sparse_stride_elems = 2;
     prop.sparse_k_elems = 2;
 
-    const draft::Proposal host_bound =
+    const seppia::spec::Proposal host_bound =
         seppia::spec::bind_verify_proposal(prop, actual_input_tokens, 4, true);
-    SEPPIA_TEST_CHECK(host_bound.mode == draft::Mode::greedy_only);
+    SEPPIA_TEST_CHECK(host_bound.mode == seppia::spec::Mode::greedy_only);
     SEPPIA_TEST_CHECK(host_bound.tokens_dev == actual_input_tokens);
     SEPPIA_TEST_EQ(host_bound.max_tokens, 4);
     SEPPIA_TEST_EQ(host_bound.host_count, 4);
@@ -795,9 +794,9 @@ void test_bind_verify_proposal() {
     SEPPIA_TEST_EQ(host_bound.sparse_k_elems, 0);
     SEPPIA_TEST_CHECK(host_bound.tree_spec_dev == nullptr);
 
-    const draft::Proposal dev_bound =
+    const seppia::spec::Proposal dev_bound =
         seppia::spec::bind_verify_proposal(prop, actual_input_tokens, 3, false);
-    SEPPIA_TEST_CHECK(dev_bound.mode == draft::Mode::distribution);
+    SEPPIA_TEST_CHECK(dev_bound.mode == seppia::spec::Mode::distribution);
     SEPPIA_TEST_CHECK(dev_bound.tokens_dev == actual_input_tokens);
     SEPPIA_TEST_EQ(dev_bound.max_tokens, 3);
     SEPPIA_TEST_EQ(dev_bound.host_count, 3);
@@ -1081,12 +1080,12 @@ void test_consensus_suffix_tier0_tier1_tier2() {
             40, 200, 300,
         };
         pool.observe_slot(1, 0, pat);
-        const draft::ProposeSlot req{
+        const seppia::spec::ProposeSlot req{
             .slot_id = 1, .anchor_token_id = 300, .token_pos = 24, .max_draft_tokens = 4};
         std::array<int32_t, 4> toks{};
         std::array<float, 4> confs{};
         std::array<int32_t, 1> cnt{};
-        pool.propose_slots(std::span<const draft::ProposeSlot>(&req, 1), toks, confs, cnt, 4);
+        pool.propose_slots(std::span<const seppia::spec::ProposeSlot>(&req, 1), toks, confs, cnt, 4);
         SEPPIA_TEST_EQ(cnt[0], 3);
         SEPPIA_TEST_EQ(toks[0], 400);
         SEPPIA_TEST_EQ(toks[1], 401);
@@ -1223,7 +1222,7 @@ void test_consensus_suffix_tier0_tier1_tier2() {
                             pool.reset_slot(0);
                             pool.observe_slot(0, 0, seed_seq);
                         } else {
-                            const draft::ProposeSlot req{
+                            const seppia::spec::ProposeSlot req{
                                 .slot_id = t,
                                 .anchor_token_id = 300,
                                 .token_pos = 24,
@@ -1232,7 +1231,7 @@ void test_consensus_suffix_tier0_tier1_tier2() {
                             std::array<int32_t, 4> toks{};
                             std::array<float, 4> confs{};
                             std::array<int32_t, 1> cnt{};
-                            pool.propose_slots(std::span<const draft::ProposeSlot>(&req, 1), toks,
+                            pool.propose_slots(std::span<const seppia::spec::ProposeSlot>(&req, 1), toks,
                                                confs, cnt, 4);
                             if (cnt[0] < 0 || cnt[0] > 4) {
                                 errs.fetch_add(1, std::memory_order_relaxed);
@@ -1262,7 +1261,7 @@ void test_suffix_retain_slot_prefix_drops_tail() {
 
     const std::array<int32_t, 3> req2_probe_tail = {101, 102, 103};
     pool.observe_slot(0, 8, req2_probe_tail);
-    const draft::ProposeSlot req{
+    const seppia::spec::ProposeSlot req{
         .slot_id = 0,
         .anchor_token_id = 103,
         .token_pos = 11,
@@ -1271,18 +1270,18 @@ void test_suffix_retain_slot_prefix_drops_tail() {
     std::array<int32_t, 4> toks{};
     std::array<float, 4> confs{};
     std::array<int32_t, 1> cnt{-1};
-    pool.propose_slots(std::span<const draft::ProposeSlot>(&req, 1), toks, confs, cnt, 4);
+    pool.propose_slots(std::span<const seppia::spec::ProposeSlot>(&req, 1), toks, confs, cnt, 4);
     SEPPIA_TEST_EQ(cnt[0], 0);
 
     const std::array<int32_t, 3> req2_probe_prefix = {20, 30, 40};
     pool.observe_slot(0, 11, req2_probe_prefix);
-    const draft::ProposeSlot req_pfx{
+    const seppia::spec::ProposeSlot req_pfx{
         .slot_id = 0,
         .anchor_token_id = 40,
         .token_pos = 14,
         .max_draft_tokens = 4,
     };
-    pool.propose_slots(std::span<const draft::ProposeSlot>(&req_pfx, 1), toks, confs, cnt, 4);
+    pool.propose_slots(std::span<const seppia::spec::ProposeSlot>(&req_pfx, 1), toks, confs, cnt, 4);
     SEPPIA_TEST_CHECK(cnt[0] >= 3);
     SEPPIA_TEST_EQ(toks[0], 50);
     SEPPIA_TEST_EQ(toks[1], 60);

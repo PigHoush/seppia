@@ -6,13 +6,13 @@
 #include "kernels/blas/blas.h"
 #include "kernels/dense/dense.h"
 #include "kernels/moe/moe.h"
-#include "models/common/graph.h"
+#include "nn/step_graph_cache.h"
 #include "models/qwen4/internal.h"
 #include "models/qwen4/kernels.h"
 #include "nn/ctx.h"
 #include "nn/linear.h"
 #include "nn/moe.h"
-#include "seppia/draft.h"
+#include "seppia/spec.h"
 
 #include <cuda_bf16.h>
 
@@ -494,20 +494,20 @@ void append_exl3_module(std::vector<StEntry>& ts, const std::string& stem, int r
     ts.push_back({stem + ".mcg", "I32", {}, std::move(mcg_b)});
 }
 
-class TapControlDrafter final : public draft::Drafter {
+class TapControlDrafter final : public spec::Drafter {
   public:
-    draft::Kind kind() const noexcept override { return draft::Kind::dflash2; }
+    spec::Kind kind() const noexcept override { return spec::Kind::dflash2; }
     std::string_view display_name() const noexcept override { return "tap_control"; }
     bool has_taps() const noexcept override { return true; }
     std::span<const int> requested_tap_layers() const noexcept override { return ids_; }
     int last_tap_layer() const noexcept override { return 0; }
     int max_tokens() const noexcept override { return 1; }
     uint64_t fingerprint_hash() const noexcept override { return 1; }
-    draft::Proposal proposal_buffers() const noexcept override { return {}; }
+    spec::Proposal proposal_buffers() const noexcept override { return {}; }
     void reset(Stream) override {}
     void note_prompt(std::span<const int32_t>, const uint16_t*, int, Stream) override {}
-    draft::Proposal propose(int32_t, int, float, uint64_t, Stream) override { return {}; }
-    draft::Proposal advance(std::span<const int32_t>, const int32_t*, const uint16_t*, int, float,
+    spec::Proposal propose(int32_t, int, float, uint64_t, Stream) override { return {}; }
+    spec::Proposal advance(std::span<const int32_t>, const int32_t*, const uint16_t*, int, float,
                             uint64_t, Stream) override {
         return {};
     }
@@ -697,7 +697,7 @@ bool test_exl3_drafter_none_prefill_and_hc_head_parity(const GpuContext& ctx, bo
 
     {
         const int pages = math::ceil_div(prefill_len + 64, kernels::attn::k_kv_page_tokens);
-        models::PoolConfig pool{};
+        mem::PoolConfig pool{};
         pool.max_slots = 1;
         pool.reserved_kv_pages = pages;
         pool.initial_kv_pages = pages;
