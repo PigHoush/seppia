@@ -1,11 +1,5 @@
 #include "serve/reactor.h"
 
-#include "core/log.h"
-#include "core/os.h"
-#include "core/parse.h"
-#include "serve/routes.h"
-#include "text/pyjson.h"
-
 #include <algorithm>
 #include <array>
 #include <charconv>
@@ -16,11 +10,16 @@
 #include <exception>
 #include <limits>
 #include <mutex>
+#include <random>
 #include <thread>
 #include <unordered_map>
 #include <utility>
 #include <variant>
 #include <vector>
+
+#if defined(__linux__) && defined(__GLIBC__)
+#include <malloc.h>
+#endif
 
 namespace seppia::serve {
 namespace {
@@ -69,10 +68,70 @@ bool has_ctl_in_header_value(std::string_view val) noexcept {
     return false;
 }
 
+unsigned char ascii_lower_byte(unsigned char c) noexcept {
+    return (c >= 'A' && c <= 'Z') ? static_cast<unsigned char>(c + ('a' - 'A')) : c;
+}
+
+bool ascii_eq_ci(std::string_view a, std::string_view b) noexcept {
+    if (a.size() != b.size()) return false;
+    for (std::size_t i = 0; i < a.size(); ++i) {
+        if (ascii_lower_byte(static_cast<unsigned char>(a[i])) !=
+            ascii_lower_byte(static_cast<unsigned char>(b[i]))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+std::string_view trim_ows(std::string_view s) noexcept {
+    while (!s.empty() && (s.front() == ' ' || s.front() == '\t' || s.front() == '\r' ||
+                          s.front() == '\n')) {
+        s.remove_prefix(1);
+    }
+    while (!s.empty() && (s.back() == ' ' || s.back() == '\t' || s.back() == '\r' ||
+                          s.back() == '\n')) {
+        s.remove_suffix(1);
+    }
+    return s;
+}
+
+bool contains_ci(std::string_view haystack, std::string_view needle) noexcept {
+    if (needle.empty() || haystack.size() < needle.size()) return false;
+    for (std::size_t i = 0; i + needle.size() <= haystack.size(); ++i) {
+        if (ascii_eq_ci(haystack.substr(i, needle.size()), needle)) return true;
+    }
+    return false;
+}
+
+void trim_process_heap() noexcept {
+#if defined(__linux__) && defined(__GLIBC__)
+    (void)::malloc_trim(0);
+#endif
+}
+
 std::string json_quote_string(std::string_view s) {
     std::string out("\"");
     out.reserve(s.size() + 2);
-    text::py::append_json_escaped(out, s);
+    for (unsigned char c : s) {
+        switch (c) {
+            case '"': out += "\\\""; break;
+            case '\\': out += "\\\\"; break;
+            case '\b': out += "\\b"; break;
+            case '\f': out += "\\f"; break;
+            case '\n': out += "\\n"; break;
+            case '\r': out += "\\r"; break;
+            case '\t': out += "\\t"; break;
+            default:
+                if (c < 0x20) {
+                    char esc[8];
+                    std::snprintf(esc, sizeof(esc), "\\u%04x", static_cast<unsigned int>(c));
+                    out += esc;
+                } else {
+                    out.push_back(static_cast<char>(c));
+                }
+                break;
+        }
+    }
     out.push_back('"');
     return out;
 }
@@ -91,9 +150,9 @@ std::string format_http_response(const HttpResponse& response, bool keep_alive) 
     bool has_cl = false;
     bool has_conn = false;
     for (const auto& [k, v] : response.headers) {
-        if (parse::iequals_ascii(k, "Content-Type")) has_ct = true;
-        if (parse::iequals_ascii(k, "Content-Length")) has_cl = true;
-        if (parse::iequals_ascii(k, "Connection")) has_conn = true;
+        if (ascii_eq_ci(k, "Content-Type")) has_ct = true;
+        if (ascii_eq_ci(k, "Content-Length")) has_cl = true;
+        if (ascii_eq_ci(k, "Connection")) has_conn = true;
         out += k;
         out += ": ";
         out += v;
@@ -127,11 +186,11 @@ std::string format_sse_head(const std::vector<std::pair<std::string, std::string
     out += "Transfer-Encoding: chunked\r\n";
     out += keep_alive ? "Connection: keep-alive\r\n" : "Connection: close\r\n";
     for (const auto& [k, v] : headers) {
-        if (parse::iequals_ascii(k, "Content-Type") ||
-            parse::iequals_ascii(k, "Transfer-Encoding") ||
-            parse::iequals_ascii(k, "Content-Length") ||
-            parse::iequals_ascii(k, "Cache-Control") ||
-            parse::iequals_ascii(k, "Connection")) {
+        if (ascii_eq_ci(k, "Content-Type") ||
+            ascii_eq_ci(k, "Transfer-Encoding") ||
+            ascii_eq_ci(k, "Content-Length") ||
+            ascii_eq_ci(k, "Cache-Control") ||
+            ascii_eq_ci(k, "Connection")) {
             continue;
         }
         out += k;
@@ -168,10 +227,10 @@ std::string format_stream_head(int status, std::string_view content_type,
     }
     out += keep_alive ? "Connection: keep-alive\r\n" : "Connection: close\r\n";
     for (const auto& [k, v] : headers) {
-        if ((!content_type.empty() && parse::iequals_ascii(k, "Content-Type")) ||
-            parse::iequals_ascii(k, "Transfer-Encoding") ||
-            parse::iequals_ascii(k, "Content-Length") ||
-            parse::iequals_ascii(k, "Connection")) {
+        if ((!content_type.empty() && ascii_eq_ci(k, "Content-Type")) ||
+            ascii_eq_ci(k, "Transfer-Encoding") ||
+            ascii_eq_ci(k, "Content-Length") ||
+            ascii_eq_ci(k, "Connection")) {
             continue;
         }
         out += k;
@@ -209,7 +268,7 @@ ChunkDecodeStatus decode_chunked_incremental(Conn& c, std::size_t max_body_bytes
         if (const std::size_t semi = size_line.find(';'); semi != std::string_view::npos) {
             size_line = size_line.substr(0, semi);
         }
-        size_line = parse::trim_ascii(size_line);
+        size_line = trim_ows(size_line);
         if (size_line.empty()) return ChunkDecodeStatus::bad_request;
         uint64_t chunk_len = 0;
         const auto [ptr, ec] =
@@ -259,26 +318,35 @@ std::size_t conn_memory_bytes(const Conn& c) noexcept {
 
 std::string_view HttpRequest::header(std::string_view name) const noexcept {
     for (const auto& [k, v] : headers) {
-        if (parse::iequals_ascii(k, name)) return v;
+        if (ascii_eq_ci(k, name)) return v;
     }
     return {};
 }
 
 bool HttpRequest::has_header(std::string_view name) const noexcept {
     for (const auto& [k, v] : headers) {
-        if (parse::iequals_ascii(k, name)) return true;
+        if (ascii_eq_ci(k, name)) return true;
     }
     return false;
 }
 
 void HttpResponse::set_header(std::string name, std::string value) {
     for (auto& [k, v] : headers) {
-        if (parse::iequals_ascii(k, name)) {
+        if (ascii_eq_ci(k, name)) {
             v = std::move(value);
             return;
         }
     }
     headers.emplace_back(std::move(name), std::move(value));
+}
+
+std::string HttpRoutes::format_error_body(std::string_view, int status,
+                                          std::string_view message) const {
+    const char* kind = status == 503   ? "server_busy"
+                       : status >= 500 ? "server_error"
+                                       : "invalid_request_error";
+    return "{\"error\":{\"message\":" + json_quote_string(message) + ",\"type\":\"" +
+           std::string(kind) + "\",\"param\":null,\"code\":" + std::to_string(status) + "}}";
 }
 
 HttpHeadParse parse_http_request_head(std::string_view raw, std::size_t max_header_bytes,
@@ -345,14 +413,14 @@ HttpHeadParse parse_http_request_head(std::string_view raw, std::size_t max_head
                 return fail_head(400, "malformed HTTP header line");
             }
             const std::string_view key = line.substr(0, colon);
-            const std::string_view val = parse::trim_ascii(line.substr(colon + 1));
+            const std::string_view val = trim_ows(line.substr(colon + 1));
             if (!valid_header_name(key) || has_ctl_in_header_value(val)) {
                 return fail_head(400, "invalid HTTP header");
             }
-            if (parse::iequals_ascii(key, "Host")) {
+            if (ascii_eq_ci(key, "Host")) {
                 if (has_host) return fail_head(400, "duplicate Host header");
                 has_host = true;
-            } else if (parse::iequals_ascii(key, "Content-Length")) {
+            } else if (ascii_eq_ci(key, "Content-Length")) {
                 if (val.empty() || val[0] < '0' || val[0] > '9') {
                     return fail_head(400, "invalid Content-Length header");
                 }
@@ -369,17 +437,16 @@ HttpHeadParse parse_http_request_head(std::string_view raw, std::size_t max_head
                 }
                 parsed_cl = cl;
                 parsed.request.has_content_length = true;
-            } else if (parse::iequals_ascii(key, "Transfer-Encoding")) {
+            } else if (ascii_eq_ci(key, "Transfer-Encoding")) {
                 has_te = true;
                 parsed.request.has_transfer_encoding = true;
-                if (parse::ascii_lower(val) != "chunked") {
+                if (!ascii_eq_ci(val, "chunked")) {
                     return fail_head(400, "unsupported Transfer-Encoding");
                 }
                 parsed.chunked = true;
-            } else if (parse::iequals_ascii(key, "Connection")) {
-                const std::string low = parse::ascii_lower(val);
-                if (low.find("close") != std::string::npos) parsed.request.keep_alive = false;
-                else if (low.find("keep-alive") != std::string::npos) {
+            } else if (ascii_eq_ci(key, "Connection")) {
+                if (contains_ci(val, "close")) parsed.request.keep_alive = false;
+                else if (contains_ci(val, "keep-alive")) {
                     parsed.request.keep_alive = true;
                 }
             }
@@ -641,13 +708,18 @@ struct AsyncServer::Impl {
         if (opts.max_connections < 1) opts.max_connections = 1;
         max_connections_limit.store(opts.max_connections, std::memory_order_release);
         if (opts.parse_threads <= 0) {
-            const int cores = std::max(1, os::effective_cpu_count());
+            const int cores =
+                static_cast<int>(std::max<unsigned>(1u, std::thread::hardware_concurrency()));
             opts.parse_threads = std::min(8, cores);
         }
         opts.reactor_shards = std::clamp(opts.reactor_shards, 1, k_max_reactor_shards);
     }
 
     ~Impl() noexcept { stop(); }
+
+    void log_error(std::string_view message) const noexcept {
+        if (opts.on_error != nullptr) opts.on_error(message);
+    }
 
     bool bind(std::string_view host, int port) {
         std::unique_lock lk(life_mu);
@@ -840,25 +912,12 @@ struct AsyncServer::Impl {
     void send_error_and_close(Shard& shard, Conn& c, int status, std::string_view message,
                               std::string_view request_path = {}) {
         routes.on_reject(status);
-        const std::string safe_message =
-            log::is_zdr() ? log::sanitize_error_for_log(message) : std::string(message);
         HttpResponse response;
         response.status = status;
         response.close_connection = true;
         response.set_header("X-Request-Id", random_request_id());
         if (status == 503) response.set_header("Retry-After", "1");
-        if (route_protocol_for_path(request_path) == ApiProtocol::anthropic_messages) {
-            const char* kind = status == 413   ? "request_too_large"
-                               : status == 503 ? "overloaded_error"
-                                               : "invalid_request_error";
-            response.body = "{\"type\":\"error\",\"error\":{\"type\":\"" + std::string(kind) +
-                            "\",\"message\":" + json_quote_string(safe_message) + "}}";
-        } else {
-            const char* kind = status == 503 ? "server_busy" : "invalid_request_error";
-            response.body = "{\"error\":{\"message\":" + json_quote_string(safe_message) +
-                            ",\"type\":\"" + std::string(kind) +
-                            "\",\"param\":null,\"code\":" + std::to_string(status) + "}}";
-        }
+        response.body = routes.format_error_body(request_path, status, message);
         start_write_response(shard, c, response);
     }
 
@@ -958,11 +1017,11 @@ struct AsyncServer::Impl {
                             status = c.sse->pump(chunk);
                         }
                     } catch (const std::exception& e) {
-                        log::error(std::string("stream pump error: ") + e.what());
+                        log_error(std::string("stream pump error: ") + e.what());
                         close_conn(shard, conn_id);
                         return;
                     } catch (...) {
-                        log::error("stream pump error: unknown exception");
+                        log_error("stream pump error: unknown exception");
                         close_conn(shard, conn_id);
                         return;
                     }
@@ -1067,16 +1126,11 @@ struct AsyncServer::Impl {
             try {
                 response = routes.on_fast(request);
             } catch (const std::exception& e) {
-                const std::string safe_message =
-                    log::is_zdr() ? std::string("internal error") : std::string(e.what());
                 response.status = 500;
-                response.body = "{\"error\":{\"message\":" + json_quote_string(safe_message) +
-                                ",\"type\":\"server_error\",\"param\":null,\"code\":500}}";
+                response.body = routes.format_error_body(request.path, 500, e.what());
             } catch (...) {
                 response.status = 500;
-                response.body =
-                    "{\"error\":{\"message\":\"internal error\",\"type\":\"server_error\","
-                    "\"param\":null,\"code\":500}}";
+                response.body = routes.format_error_body(request.path, 500, "internal error");
             }
             start_write_response(shard, c, response);
             return;
@@ -1098,7 +1152,7 @@ struct AsyncServer::Impl {
                 struct TrimScope {
                     bool should_trim = false;
                     ~TrimScope() noexcept {
-                        if (should_trim) os::trim_heap();
+                        if (should_trim) trim_process_heap();
                     }
                 } trim_scope{request_body_bytes >= (std::size_t{64} << 10)};
                 if (handle.is_closed()) return;
@@ -1121,11 +1175,10 @@ struct AsyncServer::Impl {
                     HttpRequest local_request = std::move(request);
                     routes.on_async(std::move(local_request), handle);
                 } catch (const std::exception& e) {
-                    log::error(std::string("reactor handler error: ") + e.what());
-                    send_fallback(log::is_zdr() ? std::string("internal error")
-                                                : std::string(e.what()));
+                    log_error(std::string("reactor handler error: ") + e.what());
+                    send_fallback(std::string(e.what()));
                 } catch (...) {
-                    log::error("reactor handler error: unknown exception");
+                    log_error("reactor handler error: unknown exception");
                     send_fallback("internal error");
                 }
             });
@@ -1166,7 +1219,7 @@ struct AsyncServer::Impl {
                 c.phase = Conn::Phase::reading_body;
                 c.phase_started_at = SteadyClock::now();
                 if (c.pending_request.version == "HTTP/1.1" &&
-                    parse::iequals_ascii(c.pending_request.header("Expect"), "100-continue") &&
+                    ascii_eq_ci(c.pending_request.header("Expect"), "100-continue") &&
                     (c.chunked_body || c.read_buf.size() < c.expected_body_bytes)) {
                     c.write_buf.append("HTTP/1.1 100 Continue\r\n\r\n");
                     if (!flush_writes(shard, c)) return;
@@ -1647,9 +1700,9 @@ struct AsyncServer::Impl {
                 }
             }
         } catch (const std::exception& e) {
-            log::error(std::string("reactor loop error: ") + e.what());
+            log_error(std::string("reactor loop error: ") + e.what());
         } catch (...) {
-            log::error("reactor loop error: unknown exception");
+            log_error("reactor loop error: unknown exception");
         }
 
         if (shard_idx == 0 && listen_fd != os::k_invalid_socket) {
@@ -1674,7 +1727,8 @@ struct AsyncServer::Impl {
         }
         accept_stop_requested.store(false, std::memory_order_release);
         stop_requested.store(false, std::memory_order_release);
-        parse_pool = std::make_shared<TaskPool>(opts.parse_threads, "parse");
+        parse_pool = std::make_shared<TaskPool>(
+            opts.parse_threads, "parse", std::numeric_limits<std::size_t>::max(), opts.on_error);
         shards.clear();
         shards.reserve(static_cast<std::size_t>(opts.reactor_shards));
         for (int i = 0; i < opts.reactor_shards; ++i) {
@@ -1880,13 +1934,15 @@ int AsyncServer::max_connections() const noexcept {
 ServerStats AsyncServer::stats() const noexcept { return impl_->stats(); }
 
 std::string random_request_id() {
-    std::array<std::byte, 8> raw{};
     uint64_t val = 0;
-    if (os::try_random_bytes(raw)) {
-        std::memcpy(&val, raw.data(), sizeof(val));
-    } else {
+    try {
+        std::random_device rd;
+        val = (static_cast<uint64_t>(rd()) << 32) ^ static_cast<uint64_t>(rd());
+    } catch (...) {
         static std::atomic<uint64_t> seq{1};
-        val = seq.fetch_add(1, std::memory_order_relaxed) ^ os::process_id();
+        const uint64_t now = static_cast<uint64_t>(
+            std::chrono::steady_clock::now().time_since_epoch().count());
+        val = seq.fetch_add(1, std::memory_order_relaxed) ^ now;
     }
     char buf[24];
     std::snprintf(buf, sizeof(buf), "req_%016llx", static_cast<unsigned long long>(val));

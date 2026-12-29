@@ -1,7 +1,7 @@
 #pragma once
 
 #include "core/os_net.h"
-#include "serve/pipeline.h"
+#include "serve/task_pool.h"
 
 #include <atomic>
 #include <chrono>
@@ -27,6 +27,7 @@ struct AsyncServerOptions {
     std::size_t write_ring_bytes = 12288;
     int parse_threads = 0;
     int reactor_shards = 1;
+    TaskPool::ErrorLogFn on_error = nullptr;
 };
 
 struct ServerStats {
@@ -81,10 +82,14 @@ struct OnDisconnect {
     std::shared_ptr<SseStream> stream;
     NotifyFn notify = nullptr;
     std::weak_ptr<void> notify_ctx;
+    uint8_t disconnect_reason = 2;
 
     void invoke() noexcept {
-        if (cancel_reason) {
-            CancelToken::request(*cancel_reason, CancelReason::client_disconnect);
+        if (cancel_reason && disconnect_reason != 0) {
+            uint8_t expected = 0;
+            (void)cancel_reason->compare_exchange_strong(
+                expected, disconnect_reason, std::memory_order_acq_rel,
+                std::memory_order_acquire);
         }
         std::shared_ptr<SseStream> s = std::move(stream);
         NotifyFn fn = std::exchange(notify, nullptr);
@@ -198,6 +203,8 @@ struct HttpRoutes {
         (void)head;
         return 0;
     }
+    virtual std::string format_error_body(std::string_view path, int status,
+                                          std::string_view message) const;
     virtual void on_reject(int status) noexcept { (void)status; }
 };
 
