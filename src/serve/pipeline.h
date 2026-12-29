@@ -40,6 +40,7 @@ enum class PumpStatus : uint8_t {
     more = 0,
     eof_clean = 1,
     abort_close = 2,
+    wait = 3,
 };
 
 struct WriteBuf {
