@@ -1257,9 +1257,17 @@ void test_spilled_moe_decode_routing_sweep() {
             const bool active = live_slots < k_exp || fetch_scratch > 0;
             for (int tokens : {1, 8, 16, 20, 24, 32, 48}) {
                 for (int decode_limit : {8, 32}) {
-                    const bool use_prefill = q4::should_use_prefill_moe(
-                        false, tokens, decode_limit, active, live_slots, fetch_scratch, k_exp,
-                        k_tk);
+                    const bool use_prefill = nn::use_prefill_moe_path({
+                        .is_prefill = false,
+                        .tokens = tokens,
+                        .decode_limit = decode_limit,
+                        .cache_active = active,
+                        .live_slots = live_slots,
+                        .fetch_scratch_slots = fetch_scratch,
+                        .experts = k_exp,
+                        .top_k = k_tk,
+                        .max_chunked_tokens = 128,
+                    });
                     if (!use_prefill) {
                         SEPPIA_TEST_CHECK(!active || live_slots >= k_exp ||
                                           tokens * k_tk <= live_slots + fetch_scratch);
@@ -1298,16 +1306,31 @@ void test_spilled_moe_decode_routing_sweep() {
         8, 96, k_exp, 2, {.fused_s8tc = q4_s8tc, .aux_ready = false, .pdl = false}));
     SEPPIA_TEST_CHECK(!kernels::moe::can_split_moe_fill(
         8, 96, k_exp, 2, {.fused_s8tc = q4_s8tc, .aux_ready = true, .pdl = true}));
-    SEPPIA_TEST_CHECK(q4::should_use_prefill_moe(true, 1, 32, false, 256, 0, k_exp, k_tk));
-    SEPPIA_TEST_CHECK(!q4::should_use_prefill_moe(false, 16, 32, false, 256, 0, k_exp, k_tk));
-    SEPPIA_TEST_CHECK(q4::should_use_prefill_moe(false, 16, 32, true, 19, 64, k_exp, k_tk));
-    SEPPIA_TEST_CHECK(q4::should_use_prefill_moe(false, 32, 32, true, 191, 64, k_exp, k_tk));
-    SEPPIA_TEST_CHECK(!q4::should_use_prefill_moe(false, 32, 32, true, 192, 64, k_exp, k_tk));
-    SEPPIA_TEST_CHECK(q4::should_use_prefill_moe(false, 64, 32, false, 256, 0, k_exp, k_tk, false));
-    SEPPIA_TEST_CHECK(!q4::should_use_prefill_moe(false, 64, 32, false, 256, 0, k_exp, k_tk, true));
-    SEPPIA_TEST_CHECK(!q4::should_use_prefill_moe(false, 128, 32, false, 256, 0, k_exp, k_tk, true));
-    SEPPIA_TEST_CHECK(q4::should_use_prefill_moe(false, 129, 32, false, 256, 0, k_exp, k_tk, true));
-    SEPPIA_TEST_CHECK(q4::should_use_prefill_moe(true, 64, 32, false, 256, 0, k_exp, k_tk, true));
+    auto check_prefill = [&](bool is_prefill, int tokens, int decode_limit, bool cache_active,
+                             int live_slots, int fetch_scratch, bool allow_chunked = false) {
+        return nn::use_prefill_moe_path({
+            .is_prefill = is_prefill,
+            .tokens = tokens,
+            .decode_limit = decode_limit,
+            .cache_active = cache_active,
+            .live_slots = live_slots,
+            .fetch_scratch_slots = fetch_scratch,
+            .experts = k_exp,
+            .top_k = k_tk,
+            .allow_chunked_decode = allow_chunked,
+            .max_chunked_tokens = 128,
+        });
+    };
+    SEPPIA_TEST_CHECK(check_prefill(true, 1, 32, false, 256, 0));
+    SEPPIA_TEST_CHECK(!check_prefill(false, 16, 32, false, 256, 0));
+    SEPPIA_TEST_CHECK(check_prefill(false, 16, 32, true, 19, 64));
+    SEPPIA_TEST_CHECK(check_prefill(false, 32, 32, true, 191, 64));
+    SEPPIA_TEST_CHECK(!check_prefill(false, 32, 32, true, 192, 64));
+    SEPPIA_TEST_CHECK(check_prefill(false, 64, 32, false, 256, 0, false));
+    SEPPIA_TEST_CHECK(!check_prefill(false, 64, 32, false, 256, 0, true));
+    SEPPIA_TEST_CHECK(!check_prefill(false, 128, 32, false, 256, 0, true));
+    SEPPIA_TEST_CHECK(check_prefill(false, 129, 32, false, 256, 0, true));
+    SEPPIA_TEST_CHECK(check_prefill(true, 64, 32, false, 256, 0, true));
 }
 
 void test_device_drafts_need_gpu_side_token_tables() {

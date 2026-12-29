@@ -82,8 +82,7 @@ Model::Model(const RuntimeConfig& cfg, weights::edit::Plan edit_plan)
     state_->draft_join_event = cuda::Event::create();
     state_->ev_flush_gdn_h2d_done = cuda::Event::create();
     state_->prefill_draft_event = cuda::Event::create();
-    state_->prefill_tok_done[0] = cuda::Event::create();
-    state_->prefill_tok_done[1] = cuda::Event::create();
+    state_->ev_ple_prev_done = cuda::Event::create();
     state_->q8_workspace = cuda::DeviceBuffer(seppia::kernels::dense::q8_workspace_bytes());
     seppia::kernels::dense::init_q8_workspace(state_->q8_workspace.data(), state_->q8_workspace.bytes(),
                                       stream_.get());
@@ -218,12 +217,11 @@ Model::~Model() noexcept {
             cuda::drain_teardown(state_->ev_flush_gdn_h2d_done);
             state_->flush_gdn_h2d_in_flight = false;
         }
-        for (std::size_t i = 0; i < state_->prefill_tok_done.size(); ++i) {
-            if (state_->prefill_tok_in_flight[i]) {
-                cuda::drain_teardown(state_->prefill_tok_done[i]);
-                state_->prefill_tok_in_flight[i] = false;
-            }
+        if (state_->ple_prev_in_flight && state_->ev_ple_prev_done) {
+            cuda::drain_teardown(state_->ev_ple_prev_done);
+            state_->ple_prev_in_flight = false;
         }
+        state_->prefill_tok_ring.teardown();
     }
     if (state_ && state_->ple_copy_stream) {
         cuda::drain_teardown(state_->ple_copy_stream.get());
@@ -341,8 +339,6 @@ void Model::allocate_state(int ctx_tokens, int initial_ctx_tokens, int reserved_
     const int res_pages = use_kv_res ? cfg_.memory_plan.resident_pages : 0;
     const KvLayerBytes kv_alloc_b =
         use_kv_res ? single_layer_kv_bytes(fmt, res_pages * pt, model_) : max_b;
-    const std::size_t sb = sealed ? kv::seal_sink_visit_bytes(model_) : 0;
-    const std::size_t wb = sealed ? kv::seal_win_visit_bytes(model_) : 0;
 
     kv.max_pages = max_pages;
     kv.k_page_bytes = page_b.k;
@@ -389,8 +385,6 @@ void Model::allocate_state(int ctx_tokens, int initial_ctx_tokens, int reserved_
     }
 
     const int total_slots = std::max(1, state_->slots.max_slots + state_->slots.checkpoint_slots);
-    kv.sink_slot_stride_bytes = math::align_up(sb, k_align_bytes);
-    kv.win_slot_stride_bytes = math::align_up(wb, k_align_bytes);
     state_->qsa_tail_slot_stride = static_cast<int64_t>(qsa_tail_slot_stride_elems(model_));
     state_->gdn_conv_slot_stride =
         static_cast<int64_t>(math::align_up(gdn_conv_layer_elems(model_), std::size_t{64}));
@@ -401,33 +395,10 @@ void Model::allocate_state(int ctx_tokens, int initial_ctx_tokens, int reserved_
     state_->ple_conv_slot_stride =
         static_cast<int64_t>(ple_conv_slot_stride_elems(model_, state_->has_ple));
 
-    kv.k_sink_ptrs.assign(n_full_u, nullptr);
-    kv.v_sink_ptrs.assign(n_full_u, nullptr);
-    kv.k_win_ptrs.assign(n_full_u, nullptr);
-    kv.v_win_ptrs.assign(n_full_u, nullptr);
-    if (sealed && n_full_u > 0) {
-        const std::size_t sink_layer_b =
-            static_cast<std::size_t>(total_slots) * kv.sink_slot_stride_bytes;
-        const std::size_t win_layer_b =
-            static_cast<std::size_t>(total_slots) * kv.win_slot_stride_bytes;
-        Bump b = Bump::measure();
-        std::vector<std::size_t> ks_off(n_full_u);
-        std::vector<std::size_t> vs_off(n_full_u);
-        std::vector<std::size_t> kw_off(n_full_u);
-        std::vector<std::size_t> vw_off(n_full_u);
-        for (std::size_t fi = 0; fi < n_full_u; ++fi) {
-            ks_off[fi] = weights::bump_offset(b, sink_layer_b, k_align_bytes);
-            vs_off[fi] = weights::bump_offset(b, sink_layer_b, k_align_bytes);
-            kw_off[fi] = weights::bump_offset(b, win_layer_b, k_align_bytes);
-            vw_off[fi] = weights::bump_offset(b, win_layer_b, k_align_bytes);
-        }
-        state_->kv_fixed_arena.resize(b.used_bytes(k_align_bytes), stream_.get());
-        for (std::size_t fi = 0; fi < n_full_u; ++fi) {
-            kv.k_sink_ptrs[fi] = state_->kv_fixed_arena.at(ks_off[fi]);
-            kv.v_sink_ptrs[fi] = state_->kv_fixed_arena.at(vs_off[fi]);
-            kv.k_win_ptrs[fi] = state_->kv_fixed_arena.at(kw_off[fi]);
-            kv.v_win_ptrs[fi] = state_->kv_fixed_arena.at(vw_off[fi]);
-        }
+    {
+        cuda::Arena unused_stash;
+        kv.init_seal_buffers(total_slots, model_.kv_heads, model_.head_dim, 0,
+                             state_->kv_fixed_arena, unused_stash, {}, stream_.get());
     }
 
     {
@@ -972,52 +943,27 @@ void Model::reset_all_state() {
         drain_ple_staging();
         state_->ple_prefetch.drain();
     }
-    if (state_->gdn_arena) {
-        CUDA_CHECK(cudaMemsetAsync(state_->gdn_arena.data(), 0, state_->gdn_arena.capacity_bytes(),
-                                   stream_.get()));
-    }
-    if (state_->ple_state_arena) {
-        CUDA_CHECK(cudaMemsetAsync(state_->ple_state_arena.data(), 0,
-                                   state_->ple_state_arena.capacity_bytes(), stream_.get()));
-    }
-    if (state_->qsa_tail_arena) {
-        CUDA_CHECK(cudaMemsetAsync(state_->qsa_tail_arena.data(), 0,
-                                   state_->qsa_tail_arena.capacity_bytes(), stream_.get()));
-    }
+    auto zero_buf = [&](void* ptr, std::size_t bytes) {
+        if (ptr != nullptr && bytes > 0) CUDA_CHECK(cudaMemsetAsync(ptr, 0, bytes, stream_.get()));
+    };
+    zero_buf(state_->gdn_arena.data(), state_->gdn_arena.capacity_bytes());
+    zero_buf(state_->ple_state_arena.data(), state_->ple_state_arena.capacity_bytes());
+    zero_buf(state_->qsa_tail_arena.data(), state_->qsa_tail_arena.capacity_bytes());
     if (state_->step_in_dev != nullptr) {
-        CUDA_CHECK(cudaMemsetAsync(&state_->step_in_dev->prev_tree_commit.count, 0, sizeof(int32_t),
-                                   stream_.get()));
-        CUDA_CHECK(cudaMemsetAsync(state_->step_in_dev->prev_slot_accepted, 0,
-                                   sizeof(state_->step_in_dev->prev_slot_accepted), stream_.get()));
-        CUDA_CHECK(cudaMemsetAsync(&state_->step_in_dev->cur_gdn_bank, 0, sizeof(int32_t),
-                                   stream_.get()));
+        zero_buf(&state_->step_in_dev->prev_tree_commit.count, sizeof(int32_t));
+        zero_buf(state_->step_in_dev->prev_slot_accepted,
+                 sizeof(state_->step_in_dev->prev_slot_accepted));
+        zero_buf(&state_->step_in_dev->cur_gdn_bank, sizeof(int32_t));
     }
-    if (state_->kv.resident.is_active()) {
-        state_->kv.resident.reset_maps(stream_.get());
-    }
+    if (state_->kv.resident.is_active()) state_->kv.resident.reset_maps(stream_.get());
     for (int f = 0; f < state_->kv.num_layers; ++f) {
         const auto fi = static_cast<std::size_t>(f);
-        const std::size_t mapped_b = state_->kv.index_heaps[fi].mapped_bytes();
-        if (mapped_b > 0 && state_->kv.index_ptrs[fi] != nullptr) {
-            CUDA_CHECK(cudaMemsetAsync(state_->kv.index_ptrs[fi], 0, mapped_b, stream_.get()));
-        }
+        zero_buf(state_->kv.index_ptrs[fi], state_->kv.index_heaps[fi].mapped_bytes());
     }
-    if (state_->head_counters && state_->head_counter_bytes > 0) {
-        CUDA_CHECK(
-            cudaMemsetAsync(state_->head_counters, 0, state_->head_counter_bytes, stream_.get()));
-    }
-    if (state_->moe_counters && state_->moe_counter_bytes > 0) {
-        CUDA_CHECK(
-            cudaMemsetAsync(state_->moe_counters, 0, state_->moe_counter_bytes, stream_.get()));
-    }
-    if (state_->router_counters && state_->router_counter_bytes > 0) {
-        CUDA_CHECK(cudaMemsetAsync(state_->router_counters, 0, state_->router_counter_bytes,
-                                   stream_.get()));
-    }
-    if (state_->gdn_norm_counters && state_->gdn_norm_counter_bytes > 0) {
-        CUDA_CHECK(cudaMemsetAsync(state_->gdn_norm_counters, 0, state_->gdn_norm_counter_bytes,
-                                   stream_.get()));
-    }
+    zero_buf(state_->head_counters, state_->head_counter_bytes);
+    zero_buf(state_->moe_counters, state_->moe_counter_bytes);
+    zero_buf(state_->router_counters, state_->router_counter_bytes);
+    zero_buf(state_->gdn_norm_counters, state_->gdn_norm_counter_bytes);
     if (state_->host_slot_ple_prev.empty()) state_->host_slot_ple_prev.resize(1);
     state_->host_slot_ple_prev[0].fill(-1);
     state_->slots.clear_slot(0);

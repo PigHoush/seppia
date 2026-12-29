@@ -1,6 +1,7 @@
 #include "models/inkling2/names.h"
 #include "core/check.h"
 #include "core/checked.h"
+#include "models/common/schema.h"
 #include "models/inkling2/prompt.h"
 #include "weights/layout.h"
 #include "weights/nvfp4_reorder.h"
@@ -217,13 +218,13 @@ std::optional<int> parse_non_negative_int(std::string_view text) noexcept {
 
 std::optional<std::pair<int, std::string_view>> split_layer_prefix(
     std::string_view name, std::string_view prefix) noexcept {
-    if (!name.starts_with(prefix)) return std::nullopt;
-    const std::string_view rest = name.substr(prefix.size());
-    const std::size_t dot = rest.find('.');
-    if (dot == std::string_view::npos || dot == 0 || dot + 1 >= rest.size()) return std::nullopt;
-    const std::optional<int> layer = parse_non_negative_int(rest.substr(0, dot));
-    if (!layer || *layer >= seppia::models::inkling2::k_layers) return std::nullopt;
-    return std::pair{*layer, rest.substr(dot + 1)};
+    int layer = -1;
+    std::string_view rest;
+    if (!models::parse_layer_index_prefix(name, prefix, layer, rest) ||
+        layer >= seppia::models::inkling2::k_layers) {
+        return std::nullopt;
+    }
+    return std::pair{layer, rest};
 }
 
 std::optional<GptqPart> parse_gptq_part(std::string_view part) noexcept {
@@ -522,62 +523,61 @@ lora::AliasTable lora_aliases(std::string expected_arch, const ArchParams& arch)
         {"token_embd", embed, 0, false},
     };
 
-    auto add_rules = [&](std::initializer_list<std::string_view> aliases, std::string_view leaf,
-                         int row_off = 0, uint32_t mask = 0u) {
-        for (std::string_view a : aliases) {
-            t.layer_rules.push_back(lora::LayerAliasRule{
-                .alias = std::string(a),
-                .gguf_name = std::string(leaf),
-                .hf_name = std::string(leaf),
-                .layer_mask_bit = mask,
-                .row_offset = row_off,
-            });
-        }
+    struct RuleGroup {
+        std::array<std::string_view, 3> aliases;
+        std::string_view leaf;
+        int row_off = 0;
+        uint32_t mask = 0u;
     };
-
-    add_rules({"attn.wproj", "attn_qkv"}, "attn.wproj", 0);
-    add_rules({"attn.wq_du", "attn.wq", "attn_q"}, "attn.wproj", arch.seg_begin_of(Seg::q));
-    add_rules({"attn.gate_attn", "attn.wgate", "attn_gate"}, "attn.wproj",
-              arch.seg_begin_of(Seg::gate));
-    add_rules({"attn.wr_du", "attn.wr", "attn_rel"}, "attn.wproj", arch.seg_begin_of(Seg::rel));
-    add_rules({"attn.attn_sink_proj", "attn.wsink", "attn_sink_proj"}, "attn.wproj",
-              arch.seg_begin_of(Seg::sink));
-    add_rules({"attn.wk_dv", "attn.wk", "attn_k"}, "attn.wproj", arch.seg_begin_of(Seg::k));
-    add_rules({"attn.wv_dv", "attn.wv", "attn_v"}, "attn.wproj", arch.seg_begin_of(Seg::v));
-    add_rules({"attn.k_sconv.weight_proj", "attn.wk_dyn", "attn_k_conv_proj"}, "attn.wproj",
-              arch.seg_begin_of(Seg::k_dyn), k_bit_full);
-    add_rules({"attn.v_sconv.weight_proj", "attn.wv_dyn", "attn_v_conv_proj"}, "attn.wproj",
-              arch.seg_begin_of(Seg::v_dyn), k_bit_full);
-    add_rules({"attn.wo_ud", "attn.wo", "attn_output"}, "attn.wo");
-    add_rules({"mlp.gate", "mlp.router", "ffn_gate_inp"}, "mlp.router.weight");
-    add_rules({"mlp.experts.w1", "mlp.experts.gate_proj", "ffn_gate_exps"}, "mlp.experts.w1");
-    add_rules({"mlp.experts.w3", "mlp.experts.up_proj", "ffn_up_exps"}, "mlp.experts.w3");
-    add_rules({"mlp.experts.w2", "mlp.experts.down_proj", "ffn_down_exps"}, "mlp.experts.w2");
-
-    add_rules({"controllers.attn.down_weight", "loop.attn.down", "loop_q_ctrl_down"},
-              "loop.attn.down", 0, k_bit_loop);
-    add_rules({"controllers.attn.forget_weight", "loop.attn.forget", "loop_q_ctrl_forget"},
-              "loop.attn.forget", 0, k_bit_loop);
-    add_rules({"controllers.attn.gain_weight", "loop.attn.gain", "loop_q_ctrl_gain"},
-              "loop.attn.gain", 0, k_bit_loop);
-    add_rules({"controllers.k.down_weight", "loop.k.down", "loop_k_ctrl_down"}, "loop.k.down", 0,
-              k_bit_loop);
-    add_rules({"controllers.k.forget_weight", "loop.k.forget", "loop_k_ctrl_forget"},
-              "loop.k.forget", 0, k_bit_loop);
-    add_rules({"controllers.k.gain_weight", "loop.k.gain", "loop_k_ctrl_gain"}, "loop.k.gain", 0,
-              k_bit_loop);
-    add_rules({"controllers.v.down_weight", "loop.v.down", "loop_v_ctrl_down"}, "loop.v.down", 0,
-              k_bit_loop);
-    add_rules({"controllers.v.forget_weight", "loop.v.forget", "loop_v_ctrl_forget"},
-              "loop.v.forget", 0, k_bit_loop);
-    add_rules({"controllers.v.gain_weight", "loop.v.gain", "loop_v_ctrl_gain"}, "loop.v.gain", 0,
-              k_bit_loop);
-    add_rules({"controllers.mlp.down_weight", "loop.mlp.down", "loop_ffn_ctrl_down"},
-              "loop.mlp.down", 0, k_bit_loop);
-    add_rules({"controllers.mlp.forget_weight", "loop.mlp.forget", "loop_ffn_ctrl_forget"},
-              "loop.mlp.forget", 0, k_bit_loop);
-    add_rules({"controllers.mlp.gain_weight", "loop.mlp.gain", "loop_ffn_ctrl_gain"},
-              "loop.mlp.gain", 0, k_bit_loop);
+    const std::array<RuleGroup, 14> base_rules = {{
+        {{"attn.wproj", "attn_qkv", ""}, "attn.wproj", 0},
+        {{"attn.wq_du", "attn.wq", "attn_q"}, "attn.wproj", arch.seg_begin_of(Seg::q)},
+        {{"attn.gate_attn", "attn.wgate", "attn_gate"}, "attn.wproj", arch.seg_begin_of(Seg::gate)},
+        {{"attn.wr_du", "attn.wr", "attn_rel"}, "attn.wproj", arch.seg_begin_of(Seg::rel)},
+        {{"attn.attn_sink_proj", "attn.wsink", "attn_sink_proj"}, "attn.wproj",
+         arch.seg_begin_of(Seg::sink)},
+        {{"attn.wk_dv", "attn.wk", "attn_k"}, "attn.wproj", arch.seg_begin_of(Seg::k)},
+        {{"attn.wv_dv", "attn.wv", "attn_v"}, "attn.wproj", arch.seg_begin_of(Seg::v)},
+        {{"attn.k_sconv.weight_proj", "attn.wk_dyn", "attn_k_conv_proj"}, "attn.wproj",
+         arch.seg_begin_of(Seg::k_dyn), k_bit_full},
+        {{"attn.v_sconv.weight_proj", "attn.wv_dyn", "attn_v_conv_proj"}, "attn.wproj",
+         arch.seg_begin_of(Seg::v_dyn), k_bit_full},
+        {{"attn.wo_ud", "attn.wo", "attn_output"}, "attn.wo"},
+        {{"mlp.gate", "mlp.router", "ffn_gate_inp"}, "mlp.router.weight"},
+        {{"mlp.experts.w1", "mlp.experts.gate_proj", "ffn_gate_exps"}, "mlp.experts.w1"},
+        {{"mlp.experts.w3", "mlp.experts.up_proj", "ffn_up_exps"}, "mlp.experts.w3"},
+        {{"mlp.experts.w2", "mlp.experts.down_proj", "ffn_down_exps"}, "mlp.experts.w2"},
+    }};
+    auto add_rule = [&](std::string_view alias, std::string_view leaf, int row_off, uint32_t mask) {
+        if (alias.empty()) return;
+        t.layer_rules.push_back(lora::LayerAliasRule{
+            .alias = std::string(alias),
+            .gguf_name = std::string(leaf),
+            .hf_name = std::string(leaf),
+            .layer_mask_bit = mask,
+            .row_offset = row_off,
+        });
+    };
+    for (const RuleGroup& g : base_rules) {
+        for (std::string_view a : g.aliases) add_rule(a, g.leaf, g.row_off, g.mask);
+    }
+    constexpr std::array<std::pair<std::string_view, std::string_view>, 4> k_loop_targets = {{
+        {"attn", "q"},
+        {"k", "k"},
+        {"v", "v"},
+        {"mlp", "ffn"},
+    }};
+    constexpr std::array<std::string_view, 3> k_ctrl_parts = {"down", "forget", "gain"};
+    for (const auto& [name, gguf_tag] : k_loop_targets) {
+        for (std::string_view part : k_ctrl_parts) {
+            const std::string leaf = "loop." + std::string(name) + "." + std::string(part);
+            add_rule("controllers." + std::string(name) + "." + std::string(part) + "_weight", leaf,
+                     0, k_bit_loop);
+            add_rule(leaf, leaf, 0, k_bit_loop);
+            add_rule("loop_" + std::string(gguf_tag) + "_ctrl_" + std::string(part), leaf, 0,
+                     k_bit_loop);
+        }
+    }
     return t;
 }
 

@@ -20,6 +20,7 @@
 #include "nn/dispatch.h"
 #include "models/common/kv_lifecycle.h"
 #include "models/common/model.h"
+#include "models/common/prefill_stage.h"
 #include "nn/pruned_head.h"
 #include "nn/sampler.h"
 #include "spec/verify.h"
@@ -43,7 +44,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
-#include <functional>
 #include <memory>
 #include <span>
 #include <string_view>
@@ -51,6 +51,56 @@
 #include <vector>
 
 namespace seppia::models::inkling2 {
+
+inline std::size_t blas_ws_bytes(const ArchParams& arch) noexcept {
+    return arch.is_prod() ? seppia::kernels::blas::k_default_workspace_bytes
+                          : (std::size_t{2} << 20);
+}
+
+struct Layer;
+struct ResidualBlocks;
+struct BlockTables;
+
+struct AttnMixArgs {
+    int visit = 0;
+    int layer_idx = 0;
+    int pass = 0;
+    int rows = 0;
+    const Layer* layer = nullptr;
+    const ResidualBlocks* rb = nullptr;
+    const BlockTables* bt = nullptr;
+    const float* part = nullptr;
+    const float* y2 = nullptr;
+    float* hid = nullptr;
+    const float* base = nullptr;
+    const float* write = nullptr;
+    weights::edit::Visit prev_mlp_edit{};
+    bool msgs = false;
+    int* tap = nullptr;
+    uint16_t* taps = nullptr;
+    float* msgs_buf = nullptr;
+    uint16_t* xin = nullptr;
+    const nn::Workspace* blas_ws = nullptr;
+    const gpu::Paths* gate_paths = nullptr;
+    const gpu::Paths* mix_paths = nullptr;
+};
+
+struct MlpMixArgs {
+    int visit = 0;
+    int rows = 0;
+    const Layer* layer = nullptr;
+    const BlockTables* bt = nullptr;
+    const float* hid = nullptr;
+    bool boundary = false;
+    bool msgs = false;
+    const float* msgs_buf = nullptr;
+    const float* y = nullptr;
+    float* part = nullptr;
+    nn::Tensor<__nv_bfloat16> xm{};
+    const nn::Workspace* blas_ws = nullptr;
+    const gpu::Paths* gate_paths = nullptr;
+    const seppia::kernels::dense::MixRowCopy* copies = nullptr;
+};
 
 struct Layer {
     int idx = 0;
@@ -419,9 +469,7 @@ struct ScratchArena {
 
     ArchParams arch = ArchParams::production();
     cuda::Arena arena;
-    cuda::PinnedHost token_stage_host;
-    cuda::Event token_stage_done;
-    bool token_stage_busy = false;
+    models::PinnedTokenRing token_ring;
     bool enable_spec = false;
     int max_prefill_chunk = 0;
 
@@ -468,10 +516,6 @@ struct ScratchArena {
     cuda::Graph greedy_accept_graph;
     bool greedy_accept_forced = false;
     bool has_greedy_accept_graph = false;
-
-    ~ScratchArena() noexcept {
-        if (token_stage_busy) cuda::drain_teardown(token_stage_done);
-    }
 
     static std::unique_ptr<ScratchArena> create(const gpu::Facts& facts, const mem::Profile& profile,
                                                 const State& state, bool enable_spec,
@@ -699,7 +743,21 @@ class Model final : public models::Model {
 
   private:
     void init_segments();
+    nn::Ctx make_decode_ctx(Stream s = nullptr) const noexcept;
     nn::LmHead make_lm_head(const gpu::Paths* paths_override = nullptr) const noexcept;
+    void emit_mlp_mix(nn::Ctx& c, const MlpMixArgs& a) const;
+    void emit_moe_prefill_step(nn::Ctx& c, int rows, const Layer& layer,
+                               nn::Tensor<const __nv_bfloat16> xm,
+                               nn::Tensor<__nv_bfloat16> moe_sum, const nn::Workspace& blas_ws,
+                               const gpu::Paths& gemm_paths, const gpu::Paths& moe_paths) const;
+    void emit_attn_mix(nn::Ctx& c, const AttnMixArgs& a) const;
+    void emit_final_mix_and_taps(nn::Ctx& c, int rows, int prev_v, const BlockTables* bt,
+                                 const float* part, const float* y2, uint16_t* xf_dst,
+                                 uint16_t* taps_dst) const;
+    void emit_nonprod_paged_attn(nn::Ctx& c, int v, int bucket_slots, int max_rows,
+                                 const Layer& layer, const float* proj_f32,
+                                 const seppia::kernels::SlotInput* slots_dev, bool read_only_verify,
+                                 uint16_t* attn_out) const;
     models::ElasticKvArgs elastic_kv_args();
     nn::StepKey make_step_key(std::uint8_t step_kind, nn::HeadSamplePath head_path, int bucket_slots,
                                  int rows, std::uint8_t flags, int top_k = 0,

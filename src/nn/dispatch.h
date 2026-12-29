@@ -248,6 +248,7 @@ struct MoePrefillQuery {
     int experts = 0;
     int top_k = 0;
     bool allow_chunked_decode = false;
+    int max_chunked_tokens = 64;
 };
 
 constexpr bool fits_moe_decode_cache(bool cache_active, int live_slots, int fetch_scratch_slots,
@@ -261,7 +262,7 @@ constexpr bool use_prefill_moe_path(const MoePrefillQuery& q) noexcept {
     const bool fits = fits_moe_decode_cache(q.cache_active, q.live_slots, q.fetch_scratch_slots,
                                             q.experts, q.tokens, q.top_k);
     if (q.is_prefill || !fits) return true;
-    if (q.allow_chunked_decode && q.tokens <= 64) return false;
+    if (q.allow_chunked_decode && q.tokens <= q.max_chunked_tokens) return false;
     return q.tokens > q.decode_limit;
 }
 

@@ -207,10 +207,6 @@ void run_prefill_gates(nn::Ctx& c, const ArchParams& arch, const dense::GateRows
     }
 }
 
-std::size_t blas_ws_bytes(const ArchParams& arch) noexcept {
-    return arch.is_prod() ? blas::k_default_workspace_bytes : (std::size_t{2} << 20);
-}
-
 }  // namespace
 
 const float* Model::run_step(int m) {
@@ -289,6 +285,227 @@ const float* Model::step_logits(std::span<const int32_t> tokens, int pos) {
     return run_step(static_cast<int>(tokens.size()));
 }
 
+void Model::emit_attn_mix(nn::Ctx& c, const AttnMixArgs& a) const {
+    const auto vu = static_cast<std::size_t>(a.visit);
+    const Layer& layer = *a.layer;
+    const int h = arch_.hidden;
+    const std::size_t slab = static_cast<std::size_t>(a.rows) * static_cast<std::size_t>(h);
+    const float* attn_q = a.layer_idx > 0 ? layer.attn_query : nullptr;
+    const int attn_nq = a.layer_idx > 0 ? layer.attn_query_count : 1;
+    float* partial_out = a.hid != a.base ? a.hid : nullptr;
+    int& tap = *a.tap;
+    const bool is_tap = (tap < 3 && a.visit == arch_.tap_visits[static_cast<std::size_t>(tap)]);
+
+    if (a.msgs) {
+        auto mixf = c.alloc<float>(3 * a.rows, h);
+        if (!c.is_measuring()) {
+            const float* write = a.write;
+            dense::Mix msg_mix = make_msg_mix(arch_, a.rows, a.layer_idx, a.pass, *a.rb, a.bt,
+                                              a.part, a.y2, a.prev_mlp_edit,
+                                              weights_->message_queries, a.msgs_buf, write);
+            dense::Mix attn_mix =
+                make_mix_args(a.rows, a.bt->attn_blocks_dev[vu], a.bt->attn_nblocks[vu], a.base,
+                              write, a.prev_mlp_edit, partial_out, attn_q, attn_nq, nullptr,
+                              nullptr, mixf.data);
+            if (arch_.is_prod()) {
+                dense::mix_pair(attn_mix, msg_mix, *a.mix_paths, c.stream);
+            } else {
+                kernels::mix_pair(attn_mix, msg_mix, h, c.stream);
+            }
+        }
+        dense::GateRows grows{};
+        for (int g = 0; g < 3; ++g) {
+            grows.h[g] = mixf.data + (layer.full ? static_cast<std::size_t>(g) : 0u) * slab;
+            grows.msg[g] = a.msgs_buf + static_cast<std::size_t>(g) * slab;
+        }
+        run_prefill_gates(c, arch_, grows, 3, a.rows, layer.qkv_gate_down, layer.qkv_gate_forget,
+                          layer.qkv_gate_gain, layer.attn_norm3, a.xin, *a.blas_ws, *a.gate_paths,
+                          cfg_.facts.sms);
+    } else if (!c.is_measuring()) {
+        dense::Mix ap =
+            make_mix_args(a.rows, a.bt->attn_blocks_dev[vu], a.bt->attn_nblocks[vu], a.base,
+                          a.write, a.prev_mlp_edit, partial_out, attn_q, attn_nq, layer.attn_norm3,
+                          a.xin, nullptr);
+        if (arch_.is_prod()) {
+            dense::block_residual_prefill(ap, c.stream);
+        } else {
+            kernels::mix(ap, h, c.stream);
+        }
+    }
+
+    if (is_tap) {
+        if (!c.is_measuring() && a.taps != nullptr) {
+            if (arch_.is_prod()) {
+                dense::store_tap(a.hid, a.rows, a.taps + static_cast<std::size_t>(tap) * h,
+                                 static_cast<int64_t>(k_num_taps) * h, c.stream);
+            } else {
+                kernels::store_tap(a.hid, a.rows, h, a.taps + static_cast<std::size_t>(tap) * h,
+                                   static_cast<int64_t>(k_num_taps) * h, c.stream);
+            }
+        }
+        ++tap;
+    }
+}
+
+void Model::emit_mlp_mix(nn::Ctx& c, const MlpMixArgs& a) const {
+    const auto vu = static_cast<std::size_t>(a.visit);
+    const Layer& layer = *a.layer;
+    const int h = arch_.hidden;
+    const std::size_t slab = static_cast<std::size_t>(a.rows) * static_cast<std::size_t>(h);
+    const float* mbase = a.boundary ? nullptr : a.hid;
+    auto bind_copies = [&](dense::Mix& mp) noexcept {
+        if (a.copies != nullptr) {
+            mp.copies[0] = a.copies[0];
+            mp.copies[1] = a.copies[1];
+        }
+    };
+    if (a.msgs) {
+        auto mixm = c.alloc<float>(a.rows, h);
+        if (!c.is_measuring()) {
+            dense::Mix mp =
+                make_mix_args(a.rows, a.bt->mlp_blocks_dev[vu], a.bt->mlp_nblocks[vu], mbase, a.y,
+                              edit_plan_.attn_at(a.visit), a.part, layer.mlp_query, 1, nullptr,
+                              nullptr, mixm.data);
+            bind_copies(mp);
+            if (arch_.is_prod()) {
+                dense::block_residual_prefill(mp, c.stream);
+            } else {
+                kernels::mix(mp, h, c.stream);
+            }
+        }
+        dense::GateRows grows{};
+        grows.h[0] = mixm.data;
+        grows.msg[0] = a.msgs_buf + 3 * slab;
+        run_prefill_gates(c, arch_, grows, 1, a.rows, layer.mlp1_gate_down, layer.mlp1_gate_forget,
+                          layer.mlp1_gate_gain, layer.mlp_norm,
+                          reinterpret_cast<uint16_t*>(a.xm.data), *a.blas_ws, *a.gate_paths,
+                          cfg_.facts.sms);
+    } else if (!c.is_measuring()) {
+        dense::Mix mp = make_mix_args(a.rows, a.bt->mlp_blocks_dev[vu], a.bt->mlp_nblocks[vu],
+                                      mbase, a.y, edit_plan_.attn_at(a.visit), a.part,
+                                      layer.mlp_query, 1, layer.mlp_norm, a.xm.data, nullptr);
+        bind_copies(mp);
+        if (arch_.is_prod()) {
+            dense::block_residual_prefill(mp, c.stream);
+        } else {
+            kernels::mix(mp, h, c.stream);
+        }
+    }
+}
+
+void Model::emit_moe_prefill_step(nn::Ctx& c, int rows, const Layer& layer,
+                                  nn::Tensor<const __nv_bfloat16> xm,
+                                  nn::Tensor<__nv_bfloat16> moe_sum, const nn::Workspace& blas_ws,
+                                  const gpu::Paths& gemm_paths, const gpu::Paths& moe_paths) const {
+    const int h = arch_.hidden;
+    auto router_logits = c.alloc<float>(rows, arch_.experts);
+    if (!c.is_measuring()) {
+        blas::bf16_gemm(xm.data, h, layer.router_bf16, h, router_logits.data, arch_.experts, true,
+                        rows, arch_.experts, h, blas_ws.data, blas_ws.bytes, c.stream,
+                        gemm_paths.prefill_gemm, cfg_.facts.sms);
+    }
+    nn::MoE moe_layer{};
+    moe_layer.experts = layer.experts;
+    moe_layer.lora = layer.experts_lora.empty() ? nullptr : &layer.experts_lora;
+    moe_layer.router_w = reinterpret_cast<const Bf16*>(layer.router_bf16);
+    moe_layer.router_bias = layer.router_bias;
+    moe_layer.facts = &cfg_.facts;
+    moe_layer.paths = &moe_paths;
+    moe_layer.shape = nn::moe_shape(cfg_.model);
+    moe_layer.blas_workspace_bytes = blas_ws_bytes(arch_);
+    moe_layer.prefill(c, nn::MoePrefillArgs{
+                             .x = xm,
+                             .router_logits = router_logits.data,
+                             .out = moe_sum,
+                         });
+}
+
+void Model::emit_final_mix_and_taps(nn::Ctx& c, int rows, int prev_v, const BlockTables* bt,
+                                    const float* part, const float* y2, uint16_t* xf_dst,
+                                    uint16_t* taps_dst) const {
+    if (c.is_measuring()) return;
+    const int h = arch_.hidden;
+    dense::Mix fp = make_mix_args(rows, bt->final_blocks_dev, 4, part, y2,
+                                  edit_plan_.mlp_at(prev_v), nullptr, weights_->final_query, 1,
+                                  weights_->final_norm, xf_dst, nullptr);
+    if (arch_.is_prod()) {
+        dense::block_residual_prefill(fp, c.stream);
+    } else {
+        kernels::mix(fp, h, c.stream);
+    }
+    if (taps_dst != nullptr) {
+        CUDA_CHECK(cudaMemcpy2DAsync(
+            taps_dst + static_cast<std::size_t>(k_num_taps - 1) * h,
+            static_cast<std::size_t>(k_num_taps) * h * sizeof(uint16_t), xf_dst,
+            static_cast<std::size_t>(h) * sizeof(uint16_t),
+            static_cast<std::size_t>(h) * sizeof(uint16_t), static_cast<std::size_t>(rows),
+            cudaMemcpyDeviceToDevice, c.stream));
+    }
+}
+
+void Model::emit_nonprod_paged_attn(nn::Ctx& c, int v, int bucket_slots, int max_rows,
+                                    const Layer& layer, const float* proj_f32,
+                                    const seppia::kernels::SlotInput* slots_dev,
+                                    bool read_only_verify, uint16_t* attn_out) const {
+    const auto vu = static_cast<std::size_t>(v);
+    const int kv_dim = arch_.kv_dim();
+    auto tmp_k = c.alloc<uint16_t>(max_rows, kv_dim);
+    auto tmp_v = c.alloc<uint16_t>(max_rows, kv_dim);
+    if (c.is_measuring()) return;
+    kernels::AttnPagedStepArgs dp{};
+    dp.proj = proj_f32;
+    dp.slots_dev = slots_dev;
+    dp.bucket_slots = bucket_slots;
+    dp.max_rows = max_rows;
+    dp.q_scale = layer.q_scale;
+    dp.r_scale = layer.r_scale;
+    dp.rel_proj = layer.rel_proj;
+    dp.k_conv = layer.full ? layer.k_static : layer.k_conv;
+    dp.v_conv = layer.full ? layer.v_static : layer.v_conv;
+    dp.conv_k_state_base = state_->conv_k_at(v, 0);
+    dp.conv_v_state_base = state_->conv_v_at(v, 0);
+    dp.conv_slot_stride_elems = state_->conv_kv_slot_stride_elems;
+    dp.conv_k_stash = read_only_verify ? state_->conv_k_stash_at(v) : nullptr;
+    dp.conv_v_stash = read_only_verify ? state_->conv_v_stash_at(v) : nullptr;
+    dp.block_tables = state_->slots.dev_block_tables;
+    dp.max_pages_per_slot = state_->slots.max_pages_per_slot;
+    dp.read_only_verify = read_only_verify;
+    dp.tmp_k = tmp_k.data;
+    dp.tmp_v = tmp_v.data;
+    dp.out_bf16 = attn_out;
+    dp.arch = arch_;
+    if (layer.full) {
+        const int fi = arch_.full_index[vu];
+        const auto fiu = static_cast<std::size_t>(fi);
+        dp.k_cache = state_->kv.k_ptrs[fiu];
+        dp.v_cache = state_->kv.v_ptrs[fiu];
+        dp.k_page_stride_bytes = static_cast<int64_t>(state_->kv.k_page_bytes);
+        dp.v_page_stride_bytes = static_cast<int64_t>(state_->kv.v_page_bytes);
+        dp.k_sink_base = state_->k_sink_at(fi, 0);
+        dp.v_sink_base = state_->v_sink_at(fi, 0);
+        dp.sink_slot_stride_elems = state_->seal_sink_slot_stride_elems;
+        dp.k_win_base = state_->k_win_at(fi, 0);
+        dp.v_win_base = state_->v_win_at(fi, 0);
+        dp.win_slot_stride_elems = state_->seal_win_slot_stride_elems;
+        dp.kv_stash = read_only_verify ? state_->full_kv_stash_at(fi) : nullptr;
+        dp.format = state_->kv.format;
+        dp.full = true;
+        dp.log_scaling = true;
+    } else {
+        const int ri = arch_.ring_index[vu];
+        dp.k_cache = state_->k_ring_at(ri, 0);
+        dp.v_cache = state_->v_ring_at(ri, 0);
+        dp.ring_slot_stride_elems = state_->ring_slot_stride_elems;
+        dp.ring_pos_slot_stride_elems = state_->ring_pos_slot_stride_elems;
+        dp.kpos_base = state_->ring_pos_at(ri, 0);
+        dp.kv_stash = read_only_verify ? state_->sliding_kv_stash_at(ri) : nullptr;
+        dp.format = kv::Format::bf16;
+        dp.full = false;
+        dp.log_scaling = false;
+    }
+    kernels::attn_decode_paged(dp, c.stream);
+}
+
 void Model::decode_visit_attn(
     nn::Ctx& c, int v, int l, int p, int m, const Layer& layer, const ResidualBlocks& rb,
     const DecodeOut* out, const BlockTables* bt, const float* part, const float* y2, float* hid,
@@ -309,54 +526,33 @@ void Model::decode_visit_attn(
     if (!arch_.is_prod()) {
         auto blas_ws = c.alloc_ws(blas_ws_bytes(arch_));
         auto xin = c.alloc<uint16_t>(3 * m, h);
-        auto mixf = msgs ? c.alloc<float>(3 * m, h) : nn::Tensor<float>{};
         auto attn_out = c.alloc<uint16_t>(m, q_dim);
         auto proj_bf16 = c.alloc<uint16_t>(m, r_rows);
-        auto tmp_k = c.alloc<uint16_t>(m, kv_dim);
-        auto tmp_v = c.alloc<uint16_t>(m, kv_dim);
-        auto q_bf16 = c.alloc<uint16_t>(m, q_dim);
-        auto rel_bf16 = c.alloc<uint16_t>(m, arch_.q_heads * arch_.d_rel);
         auto wo_bf16 = c.alloc<uint16_t>(m, h);
 
-        if (msgs) {
-            if (!c.is_measuring()) {
-                dense::Mix msg_mix = make_msg_mix(arch_, m, l, p, rb, bt, part, y2, prev_mlp_edit,
-                                                  weights_->message_queries, msgs_buf, write);
-                const float* attn_q = l > 0 ? layer.attn_query : nullptr;
-                const int attn_nq = l > 0 ? layer.attn_query_count : 1;
-                float* partial_out = hid != base ? hid : nullptr;
-                dense::Mix ap = make_mix_args(m, bt->attn_blocks_dev[vu], bt->attn_nblocks[vu],
-                                              base, write, prev_mlp_edit, partial_out, attn_q,
-                                              attn_nq, nullptr, nullptr, mixf.data);
-                if (is_tap && record_taps && out != nullptr && out->taps != nullptr) {
-                    ap.new_bf16 = out->taps + static_cast<std::size_t>(tap) * h;
-                    ap.new_bf16_stride = static_cast<int64_t>(k_num_taps) * h;
-                }
-                kernels::mix_pair(ap, msg_mix, h, c.stream);
-            }
-            const std::size_t slab = static_cast<std::size_t>(m) * static_cast<std::size_t>(h);
-            dense::GateRows grows{};
-            for (int g = 0; g < 3; ++g) {
-                grows.h[g] = mixf.data + (layer.full ? static_cast<std::size_t>(g) : 0u) * slab;
-                grows.msg[g] = msgs_buf + static_cast<std::size_t>(g) * slab;
-            }
-            run_prefill_gates(c, arch_, grows, 3, m, layer.qkv_gate_down, layer.qkv_gate_forget,
-                              layer.qkv_gate_gain, layer.attn_norm3, xin.data, blas_ws, p_cfg,
-                              cfg_.facts.sms);
-        } else if (!c.is_measuring()) {
-            const float* attn_q = l > 0 ? layer.attn_query : nullptr;
-            const int attn_nq = l > 0 ? layer.attn_query_count : 1;
-            float* partial_out = hid != base ? hid : nullptr;
-            dense::Mix ap = make_mix_args(m, bt->attn_blocks_dev[vu], bt->attn_nblocks[vu], base,
-                                          write, prev_mlp_edit, partial_out, attn_q, attn_nq,
-                                          layer.attn_norm3, xin.data, nullptr);
-            if (is_tap && record_taps && out != nullptr && out->taps != nullptr) {
-                ap.new_bf16 = out->taps + static_cast<std::size_t>(tap) * h;
-                ap.new_bf16_stride = static_cast<int64_t>(k_num_taps) * h;
-            }
-            kernels::mix(ap, h, c.stream);
-        }
-        if (is_tap) ++tap;
+        emit_attn_mix(c, AttnMixArgs{
+                             .visit = v,
+                             .layer_idx = l,
+                             .pass = p,
+                             .rows = m,
+                             .layer = &layer,
+                             .rb = &rb,
+                             .bt = bt,
+                             .part = part,
+                             .y2 = y2,
+                             .hid = hid,
+                             .base = base,
+                             .write = write,
+                             .prev_mlp_edit = prev_mlp_edit,
+                             .msgs = msgs,
+                             .tap = &tap,
+                             .taps = (record_taps && out != nullptr) ? out->taps : nullptr,
+                             .msgs_buf = msgs_buf,
+                             .xin = xin.data,
+                             .blas_ws = &blas_ws,
+                             .gate_paths = &p_cfg,
+                             .mix_paths = &p_cfg,
+                         });
 
         const bool single = !layer.full && !msgs;
         const auto wproj_parts = make_wproj_parts(arch_);
@@ -368,44 +564,16 @@ void Model::decode_visit_attn(
         if (!c.is_measuring()) {
             dense::cast_bf16_to_f32(proj_bf16.data, static_cast<std::size_t>(m) * r_rows, proj_out,
                                     c.stream);
-            if (paged_slot != nullptr && layer.full) {
-                const int fi = arch_.full_index[vu];
-                const auto fiu = static_cast<std::size_t>(fi);
-                kernels::AttnPagedStepArgs dp{};
-                dp.proj = proj_out;
-                dp.slots_dev = paged_slot->slots_dev;
-                dp.bucket_slots = 1;
-                dp.max_rows = 1;
-                dp.q_scale = layer.q_scale;
-                dp.r_scale = layer.r_scale;
-                dp.rel_proj = layer.rel_proj;
-                dp.k_conv = layer.k_static;
-                dp.v_conv = layer.v_static;
-                dp.conv_k_state_base = state_->conv_k_at(v, 0);
-                dp.conv_v_state_base = state_->conv_v_at(v, 0);
-                dp.conv_slot_stride_elems = state_->conv_kv_slot_stride_elems;
-                dp.k_cache = state_->kv.k_ptrs[fiu];
-                dp.v_cache = state_->kv.v_ptrs[fiu];
-                dp.k_page_stride_bytes = static_cast<int64_t>(state_->kv.k_page_bytes);
-                dp.v_page_stride_bytes = static_cast<int64_t>(state_->kv.v_page_bytes);
-                dp.k_sink_base = state_->k_sink_at(fi, 0);
-                dp.v_sink_base = state_->v_sink_at(fi, 0);
-                dp.sink_slot_stride_elems = state_->seal_sink_slot_stride_elems;
-                dp.k_win_base = state_->k_win_at(fi, 0);
-                dp.v_win_base = state_->v_win_at(fi, 0);
-                dp.win_slot_stride_elems = state_->seal_win_slot_stride_elems;
-                dp.block_tables = state_->slots.dev_block_tables;
-                dp.max_pages_per_slot = state_->slots.max_pages_per_slot;
-                dp.format = state_->kv.format;
-                dp.full = true;
-                dp.log_scaling = true;
-                dp.read_only_verify = false;
-                dp.tmp_k = tmp_k.data;
-                dp.tmp_v = tmp_v.data;
-                dp.out_bf16 = attn_out.data;
-                dp.arch = arch_;
-                kernels::attn_decode_paged(dp, c.stream);
-            } else {
+        }
+        if (paged_slot != nullptr && layer.full) {
+            emit_nonprod_paged_attn(c, v, 1, 1, layer, proj_out, paged_slot->slots_dev, false,
+                                    attn_out.data);
+        } else {
+            auto tmp_k = c.alloc<uint16_t>(m, kv_dim);
+            auto tmp_v = c.alloc<uint16_t>(m, kv_dim);
+            auto q_bf16 = c.alloc<uint16_t>(m, q_dim);
+            auto rel_bf16 = c.alloc<uint16_t>(m, arch_.q_heads * arch_.d_rel);
+            if (!c.is_measuring()) {
                 kernels::AttnPrepArgs ap{};
                 ap.proj = proj_out;
                 ap.proj_is_f32 = true;
@@ -640,69 +808,37 @@ void Model::decode_visit_moe(nn::Ctx& c, int v, int m, int r_rows, const Layer& 
     const gpu::Paths& p_cfg = cfg_.profile.precision.paths;
     const int h = arch_.hidden;
     const int kv_dim = arch_.kv_dim();
-    const std::size_t slab = static_cast<std::size_t>(m) * static_cast<std::size_t>(h);
     auto xm = c.alloc<__nv_bfloat16>(m, h);
-    auto mixm = msgs ? c.alloc<float>(m, h) : nn::Tensor<float>{};
-    auto idx = c.alloc<int32_t>(m, arch_.top_k);
-    auto wts = c.alloc<float>(m, arch_.top_k);
 
     if (!arch_.is_prod()) {
         auto rt_scope = c.scope();
         auto blas_ws = c.alloc_ws(blas_ws_bytes(arch_));
-        auto router_logits = c.alloc<float>(m, arch_.experts);
         auto moe_sum = c.alloc<__nv_bfloat16>(m, h);
-        const float* mbase = boundary ? nullptr : hid;
-        if (msgs) {
-            if (!c.is_measuring()) {
-                dense::Mix mp = make_mix_args(m, bt->mlp_blocks_dev[vu], bt->mlp_nblocks[vu], mbase,
-                                              y, edit_plan_.attn_at(v), part, layer.mlp_query, 1,
-                                              nullptr, nullptr, mixm.data);
-                if (history) {
-                    mp.copies[0] = dense::MixRowCopy{proj_out + arch_.seg_begin_of(Seg::k), r_rows,
-                                                     out->hist_k + vu * m * kv_dim, kv_dim, kv_dim};
-                    mp.copies[1] = dense::MixRowCopy{proj_out + arch_.seg_begin_of(Seg::v), r_rows,
-                                                     out->hist_v + vu * m * kv_dim, kv_dim, kv_dim};
-                }
-                kernels::mix(mp, h, c.stream);
-            }
-            dense::GateRows grows{};
-            grows.h[0] = mixm.data;
-            grows.msg[0] = msgs_buf + 3 * slab;
-            run_prefill_gates(c, arch_, grows, 1, m, layer.mlp1_gate_down, layer.mlp1_gate_forget,
-                              layer.mlp1_gate_gain, layer.mlp_norm,
-                              reinterpret_cast<uint16_t*>(xm.data), blas_ws, p_cfg, cfg_.facts.sms);
-        } else if (!c.is_measuring()) {
-            dense::Mix mp = make_mix_args(m, bt->mlp_blocks_dev[vu], bt->mlp_nblocks[vu], mbase, y,
-                                          edit_plan_.attn_at(v), part, layer.mlp_query, 1,
-                                          layer.mlp_norm, xm.data, nullptr);
-            if (history) {
-                mp.copies[0] = dense::MixRowCopy{proj_out + arch_.seg_begin_of(Seg::k), r_rows,
-                                                 out->hist_k + vu * m * kv_dim, kv_dim, kv_dim};
-                mp.copies[1] = dense::MixRowCopy{proj_out + arch_.seg_begin_of(Seg::v), r_rows,
-                                                 out->hist_v + vu * m * kv_dim, kv_dim, kv_dim};
-            }
-            kernels::mix(mp, h, c.stream);
-        }
-        if (!c.is_measuring()) {
-            blas::bf16_gemm(xm.data, h, layer.router_bf16, h, router_logits.data, arch_.experts,
-                            true, m, arch_.experts, h, blas_ws.data, blas_ws.bytes, c.stream,
-                            p_cfg.prefill_gemm, cfg_.facts.sms);
-        }
-        nn::MoE moe_mod{};
-        moe_mod.experts = layer.experts;
-        moe_mod.lora = layer.experts_lora.empty() ? nullptr : &layer.experts_lora;
-        moe_mod.router_w = reinterpret_cast<const Bf16*>(layer.router_bf16);
-        moe_mod.router_bias = layer.router_bias;
-        moe_mod.facts = &cfg_.facts;
-        moe_mod.paths = &p_cfg;
-        moe_mod.shape = nn::moe_shape(cfg_.model);
-        moe_mod.blas_workspace_bytes = blas_ws_bytes(arch_);
-        moe_mod.prefill(c,
-                        nn::MoePrefillArgs{
-                            .x = xm,
-                            .router_logits = router_logits.data,
-                            .out = moe_sum,
+        const std::array<dense::MixRowCopy, 2> hist_copies = {{
+            {proj_out ? (proj_out + arch_.seg_begin_of(Seg::k)) : nullptr, r_rows,
+             (!c.is_measuring() && history) ? (out->hist_k + vu * m * kv_dim) : nullptr, kv_dim,
+             kv_dim},
+            {proj_out ? (proj_out + arch_.seg_begin_of(Seg::v)) : nullptr, r_rows,
+             (!c.is_measuring() && history) ? (out->hist_v + vu * m * kv_dim) : nullptr, kv_dim,
+             kv_dim},
+        }};
+        emit_mlp_mix(c, MlpMixArgs{
+                            .visit = v,
+                            .rows = m,
+                            .layer = &layer,
+                            .bt = bt,
+                            .hid = hid,
+                            .boundary = boundary,
+                            .msgs = msgs,
+                            .msgs_buf = msgs_buf,
+                            .y = y,
+                            .part = part,
+                            .xm = xm,
+                            .blas_ws = &blas_ws,
+                            .gate_paths = &p_cfg,
+                            .copies = history ? hist_copies.data() : nullptr,
                         });
+        emit_moe_prefill_step(c, m, layer, xm, moe_sum, blas_ws, p_cfg, p_cfg);
         if (!c.is_measuring()) {
             kernels::static_conv_decode(reinterpret_cast<const uint16_t*>(moe_sum.data), m, h,
                                     layer.mlp_conv, state_->conv_mlp_at(v, slot_id), y2,
@@ -711,6 +847,11 @@ void Model::decode_visit_moe(nn::Ctx& c, int v, int m, int r_rows, const Layer& 
         }
         return;
     }
+
+    const std::size_t slab = static_cast<std::size_t>(m) * static_cast<std::size_t>(h);
+    auto mixm = msgs ? c.alloc<float>(m, h) : nn::Tensor<float>{};
+    auto idx = c.alloc<int32_t>(m, arch_.top_k);
+    auto wts = c.alloc<float>(m, arch_.top_k);
     {
         auto rt_scope = c.scope();
         auto d_ws_buf = c.alloc_ws(dense_wb.scratch_bytes);
@@ -1044,7 +1185,6 @@ void Model::emit_batch_multi(nn::Ctx& c, const nn::BatchRequest& req, const nn::
     const bool record_taps = (key.flags & k_step_flag_record_taps) != 0u;
     const int h = arch_.hidden;
     const int q_dim = arch_.q_dim();
-    const int kv_dim = arch_.kv_dim();
     const int blk = std::max(1, arch_.block_layers);
     const auto wproj_parts = make_wproj_parts(arch_);
     const int max_rows = std::max(state_->slots.max_slots, state_->fitted_spec_verify_rows);
@@ -1091,7 +1231,6 @@ void Model::emit_batch_multi(nn::Ctx& c, const nn::BatchRequest& req, const nn::
 
         {
             auto asc = c.scope();
-            const std::size_t slab = static_cast<std::size_t>(R) * static_cast<std::size_t>(h);
             const float* attn_q = l > 0 ? layer.attn_query : nullptr;
             const int attn_nq = l > 0 ? layer.attn_query_count : 1;
             float* partial_out = hid != base ? hid : nullptr;
@@ -1135,71 +1274,44 @@ void Model::emit_batch_multi(nn::Ctx& c, const nn::BatchRequest& req, const nn::
                         dense::mix_pair_gates(ap, msg_mix, g, cfg_.facts, no_pdl_paths, c.stream);
                     }
                     if (is_tap) ++tap;
-                } else {
-                    if (msgs) {
-                        auto mixf = c.alloc<float>(3 * R, h);
-                        if (!c.is_measuring()) {
-                            dense::Mix msg_mix =
-                                make_msg_mix(arch_, R, l, p, rb, bt, part.data, y2.data,
-                                             prev_mlp_edit, weights_->message_queries,
-                                             msgs_buf.data, write);
-                            dense::Mix attn_mix = make_mix_args(
-                                R, bt->attn_blocks_dev[vu], bt->attn_nblocks[vu], base, write,
-                                prev_mlp_edit, partial_out, attn_q, attn_nq, nullptr, nullptr,
-                                mixf.data);
-                            if (arch_.is_prod()) {
-                                dense::mix_pair(attn_mix, msg_mix, no_pdl_paths, c.stream);
-                            } else {
-                                kernels::mix_pair(attn_mix, msg_mix, h, c.stream);
-                            }
-                        }
-                        dense::GateRows grows{};
-                        grows.h[0] = mixf.data;
-                        grows.h[1] = layer.full ? (mixf.data + slab) : mixf.data;
-                        grows.h[2] = layer.full ? (mixf.data + 2 * slab) : mixf.data;
-                        grows.msg[0] = msgs_buf.data;
-                        grows.msg[1] = msgs_buf.data + slab;
-                        grows.msg[2] = msgs_buf.data + 2 * slab;
-                        run_prefill_gates(c, arch_, grows, 3, R, layer.qkv_gate_down,
-                                          layer.qkv_gate_forget, layer.qkv_gate_gain,
-                                          layer.attn_norm3, xin.data, blas_ws, paths,
-                                          cfg_.facts.sms);
-                    } else if (!c.is_measuring()) {
+                } else if (!msgs && use_fused_decode_ops) {
+                    if (!c.is_measuring()) {
                         dense::Mix ap = make_mix_args(
                             R, bt->attn_blocks_dev[vu], bt->attn_nblocks[vu], base, write,
                             prev_mlp_edit, partial_out, attn_q, attn_nq, layer.attn_norm3, xin.data,
                             nullptr);
-                        if (use_fused_decode_ops) {
-                            if (is_tap && record_taps && state_->dev_batch_taps != nullptr) {
-                                ap.new_bf16 = state_->dev_batch_taps +
-                                              static_cast<std::size_t>(tap) * h;
-                                ap.new_bf16_stride = static_cast<int64_t>(k_num_taps) * h;
-                            }
-                            dense::mix(ap, no_pdl_paths, c.stream);
-                        } else if (arch_.is_prod()) {
-                            dense::block_residual_prefill(ap, c.stream);
-                        } else {
-                            kernels::mix(ap, h, c.stream);
+                        if (is_tap && record_taps && state_->dev_batch_taps != nullptr) {
+                            ap.new_bf16 =
+                                state_->dev_batch_taps + static_cast<std::size_t>(tap) * h;
+                            ap.new_bf16_stride = static_cast<int64_t>(k_num_taps) * h;
                         }
+                        dense::mix(ap, no_pdl_paths, c.stream);
                     }
-
-                    if (is_tap) {
-                        if (!use_fused_decode_ops && record_taps && !c.is_measuring() &&
-                            state_->dev_batch_taps != nullptr) {
-                            if (arch_.is_prod()) {
-                                dense::store_tap(
-                                    hid, R,
-                                    state_->dev_batch_taps + static_cast<std::size_t>(tap) * h,
-                                    static_cast<int64_t>(k_num_taps) * h, c.stream);
-                            } else {
-                                kernels::store_tap(
-                                    hid, R, h,
-                                    state_->dev_batch_taps + static_cast<std::size_t>(tap) * h,
-                                    static_cast<int64_t>(k_num_taps) * h, c.stream);
-                            }
-                        }
-                        ++tap;
-                    }
+                    if (is_tap) ++tap;
+                } else {
+                    emit_attn_mix(c, AttnMixArgs{
+                                         .visit = v,
+                                         .layer_idx = l,
+                                         .pass = p,
+                                         .rows = R,
+                                         .layer = &layer,
+                                         .rb = &rb,
+                                         .bt = bt,
+                                         .part = part.data,
+                                         .y2 = y2.data,
+                                         .hid = hid,
+                                         .base = base,
+                                         .write = write,
+                                         .prev_mlp_edit = prev_mlp_edit,
+                                         .msgs = msgs,
+                                         .tap = &tap,
+                                         .taps = record_taps ? state_->dev_batch_taps : nullptr,
+                                         .msgs_buf = msgs_buf.data,
+                                         .xin = xin.data,
+                                         .blas_ws = &blas_ws,
+                                         .gate_paths = &paths,
+                                         .mix_paths = &no_pdl_paths,
+                                     });
                 }
 
                 if (use_fused_decode_ops) {
@@ -1227,62 +1339,8 @@ void Model::emit_batch_multi(nn::Ctx& c, const nn::BatchRequest& req, const nn::
 
             auto attn_out = c.alloc<uint16_t>(R, q_dim);
             if (!arch_.is_prod()) {
-                auto tmp_k = c.alloc<uint16_t>(R, kv_dim);
-                auto tmp_v = c.alloc<uint16_t>(R, kv_dim);
-                if (!c.is_measuring()) {
-                    kernels::AttnPagedStepArgs dp{};
-                    dp.proj = proj_f32.data;
-                    dp.slots_dev = slots_dev;
-                    dp.bucket_slots = B;
-                    dp.max_rows = R;
-                    dp.q_scale = layer.q_scale;
-                    dp.r_scale = layer.r_scale;
-                    dp.rel_proj = layer.rel_proj;
-                    dp.k_conv = layer.full ? layer.k_static : layer.k_conv;
-                    dp.v_conv = layer.full ? layer.v_static : layer.v_conv;
-                    dp.conv_k_state_base = state_->conv_k_at(v, 0);
-                    dp.conv_v_state_base = state_->conv_v_at(v, 0);
-                    dp.conv_slot_stride_elems = state_->conv_kv_slot_stride_elems;
-                    dp.conv_k_stash = is_spec ? state_->conv_k_stash_at(v) : nullptr;
-                    dp.conv_v_stash = is_spec ? state_->conv_v_stash_at(v) : nullptr;
-                    dp.block_tables = state_->slots.dev_block_tables;
-                    dp.max_pages_per_slot = state_->slots.max_pages_per_slot;
-                    dp.read_only_verify = is_spec;
-                    dp.tmp_k = tmp_k.data;
-                    dp.tmp_v = tmp_v.data;
-                    dp.out_bf16 = attn_out.data;
-                    dp.arch = arch_;
-                    if (layer.full) {
-                        const int fi = arch_.full_index[vu];
-                        const auto fiu = static_cast<std::size_t>(fi);
-                        dp.k_cache = state_->kv.k_ptrs[fiu];
-                        dp.v_cache = state_->kv.v_ptrs[fiu];
-                        dp.k_page_stride_bytes = static_cast<int64_t>(state_->kv.k_page_bytes);
-                        dp.v_page_stride_bytes = static_cast<int64_t>(state_->kv.v_page_bytes);
-                        dp.k_sink_base = state_->k_sink_at(fi, 0);
-                        dp.v_sink_base = state_->v_sink_at(fi, 0);
-                        dp.sink_slot_stride_elems = state_->seal_sink_slot_stride_elems;
-                        dp.k_win_base = state_->k_win_at(fi, 0);
-                        dp.v_win_base = state_->v_win_at(fi, 0);
-                        dp.win_slot_stride_elems = state_->seal_win_slot_stride_elems;
-                        dp.kv_stash = is_spec ? state_->full_kv_stash_at(fi) : nullptr;
-                        dp.format = state_->kv.format;
-                        dp.full = true;
-                        dp.log_scaling = true;
-                    } else {
-                        const int ri = arch_.ring_index[vu];
-                        dp.k_cache = state_->k_ring_at(ri, 0);
-                        dp.v_cache = state_->v_ring_at(ri, 0);
-                        dp.ring_slot_stride_elems = state_->ring_slot_stride_elems;
-                        dp.ring_pos_slot_stride_elems = state_->ring_pos_slot_stride_elems;
-                        dp.kpos_base = state_->ring_pos_at(ri, 0);
-                        dp.kv_stash = is_spec ? state_->sliding_kv_stash_at(ri) : nullptr;
-                        dp.format = kv::Format::bf16;
-                        dp.full = false;
-                        dp.log_scaling = false;
-                    }
-                    kernels::attn_decode_paged(dp, c.stream);
-                }
+                emit_nonprod_paged_attn(c, v, B, R, layer, proj_f32.data, slots_dev, is_spec,
+                                        attn_out.data);
             } else if (!c.is_measuring()) {
                 attn::DecodePaged dp{};
                 dp.proj = proj_f32.data;
@@ -1338,41 +1396,23 @@ void Model::emit_batch_multi(nn::Ctx& c, const nn::BatchRequest& req, const nn::
 
         {
             auto msc = c.scope();
-            const std::size_t slab = static_cast<std::size_t>(R) * static_cast<std::size_t>(h);
             auto xm = c.alloc<__nv_bfloat16>(R, h);
-            const float* mbase = boundary ? nullptr : hid;
-            if (msgs) {
-                auto mixm = c.alloc<float>(R, h);
-                if (!c.is_measuring()) {
-                    dense::Mix mp = make_mix_args(
-                        R, bt->mlp_blocks_dev[vu], bt->mlp_nblocks[vu], mbase, y.data,
-                        edit_plan_.attn_at(v), part.data, layer.mlp_query, 1, nullptr, nullptr,
-                        mixm.data);
-                    if (arch_.is_prod()) {
-                        dense::block_residual_prefill(mp, c.stream);
-                    } else {
-                        kernels::mix(mp, h, c.stream);
-                    }
-                }
-                dense::GateRows grows{};
-                grows.h[0] = mixm.data;
-                grows.msg[0] = msgs_buf.data + 3 * slab;
-                run_prefill_gates(c, arch_, grows, 1, R, layer.mlp1_gate_down,
-                                  layer.mlp1_gate_forget, layer.mlp1_gate_gain, layer.mlp_norm,
-                                  reinterpret_cast<uint16_t*>(xm.data), blas_ws, paths,
-                                  cfg_.facts.sms);
-            } else if (!c.is_measuring()) {
-                dense::Mix mp = make_mix_args(
-                    R, bt->mlp_blocks_dev[vu], bt->mlp_nblocks[vu], mbase, y.data, edit_plan_.attn_at(v),
-                    part.data, layer.mlp_query, 1, layer.mlp_norm, xm.data, nullptr);
-                if (arch_.is_prod()) {
-                    dense::block_residual_prefill(mp, c.stream);
-                } else {
-                    kernels::mix(mp, h, c.stream);
-                }
-            }
+            emit_mlp_mix(c, MlpMixArgs{
+                                .visit = v,
+                                .rows = R,
+                                .layer = &layer,
+                                .bt = bt,
+                                .hid = hid,
+                                .boundary = boundary,
+                                .msgs = msgs,
+                                .msgs_buf = msgs_buf.data,
+                                .y = y.data,
+                                .part = part.data,
+                                .xm = xm,
+                                .blas_ws = &blas_ws,
+                                .gate_paths = &paths,
+                            });
 
-            auto router_logits = c.alloc<float>(R, arch_.experts);
             uint16_t* const mlp_stash_ptr =
                 vu < state_->batch_conv_mlp_stash.size() ? state_->batch_conv_mlp_stash[vu]
                                                          : nullptr;
@@ -1381,26 +1421,7 @@ void Model::emit_batch_multi(nn::Ctx& c, const nn::BatchRequest& req, const nn::
                     ? nn::Tensor<__nv_bfloat16>{reinterpret_cast<__nv_bfloat16*>(mlp_stash_ptr), R,
                                                 h}
                     : c.alloc<__nv_bfloat16>(R, h);
-            if (!c.is_measuring()) {
-                blas::bf16_gemm(xm.data, h, layer.router_bf16, h, router_logits.data, arch_.experts,
-                                true, R, arch_.experts, h, blas_ws.data, blas_ws.bytes, c.stream,
-                                paths.prefill_gemm, cfg_.facts.sms);
-            }
-            nn::MoE moe_layer{};
-            moe_layer.experts = layer.experts;
-            moe_layer.lora = layer.experts_lora.empty() ? nullptr : &layer.experts_lora;
-            moe_layer.router_w = reinterpret_cast<const Bf16*>(layer.router_bf16);
-            moe_layer.router_bias = layer.router_bias;
-            moe_layer.facts = &cfg_.facts;
-            moe_layer.paths = &no_pdl_paths;
-            moe_layer.shape = nn::moe_shape(cfg_.model);
-            moe_layer.blas_workspace_bytes = blas_ws_bytes(arch_);
-            moe_layer.prefill(c,
-                      nn::MoePrefillArgs{
-                          .x = xm,
-                          .router_logits = router_logits.data,
-                          .out = moe_sum,
-                      });
+            emit_moe_prefill_step(c, R, layer, xm, moe_sum, blas_ws, paths, no_pdl_paths);
             if (!c.is_measuring()) {
                 dense::static_conv_slots(reinterpret_cast<const uint16_t*>(moe_sum.data), h, h,
                                          layer.mlp_conv, state_->conv_mlp_at(v, 0),
@@ -1412,24 +1433,8 @@ void Model::emit_batch_multi(nn::Ctx& c, const nn::BatchRequest& req, const nn::
     }
 
     auto xf = c.alloc<uint16_t>(R, h);
-    if (!c.is_measuring()) {
-        dense::Mix fp = make_mix_args(R, bt->final_blocks_dev, 4, part.data, y2.data,
-                                      edit_plan_.mlp_at(prev_v), nullptr, weights_->final_query, 1,
-                                      weights_->final_norm, xf.data, nullptr);
-        if (arch_.is_prod()) {
-            dense::block_residual_prefill(fp, c.stream);
-        } else {
-            kernels::mix(fp, h, c.stream);
-        }
-        if (record_taps && state_->dev_batch_taps != nullptr) {
-            CUDA_CHECK(cudaMemcpy2DAsync(
-                state_->dev_batch_taps + static_cast<std::size_t>(k_num_taps - 1) * h,
-                static_cast<std::size_t>(k_num_taps) * h * sizeof(uint16_t), xf.data,
-                static_cast<std::size_t>(h) * sizeof(uint16_t),
-                static_cast<std::size_t>(h) * sizeof(uint16_t), static_cast<std::size_t>(R),
-                cudaMemcpyDeviceToDevice, c.stream));
-        }
-    }
+    emit_final_mix_and_taps(c, R, prev_v, bt, part.data, y2.data, xf.data,
+                            record_taps ? state_->dev_batch_taps : nullptr);
 
     emit_batch_head_and_commit(c, req, key, xf.data);
 }
@@ -1527,9 +1532,6 @@ void Model::forward_step(nn::Ctx& c, const nn::StepKey& key, const nn::BatchRequ
     }
 
     SEPPIA_CHECK(batch_req != nullptr, "inkling2::forward_step: batch_req required");
-    if (!c.is_measuring()) {
-        step_io_.emit_mapped_in(state_->dev_batch_in, c.stream);
-    }
     if (key.step_kind == k_step_batch_solo) {
         DecodeOut solo_out{};
         solo_out.m = 1;
@@ -1558,37 +1560,29 @@ cuda::GraphOutcome Model::dispatch_step_graph(const nn::StepKey& key, bool allow
     const Stream s = stream_.get();
     const bool use_batch_arena =
         (key.step_kind == k_step_batch_solo || key.step_kind == k_step_batch_multi);
-    void* const arena_base =
-        use_batch_arena ? state_->batch_scratch_arena.data() : scratch_->decode_base;
-    const std::size_t arena_bytes =
-        use_batch_arena ? state_->batch_scratch_arena.capacity_bytes() : scratch_->decode_bytes;
-
-    const models::StepRunConfig run_cfg{
+    models::StepLaunch launch{
+        .graphs = &step_graphs_,
         .stream = s,
+        .scratch_ptr =
+            use_batch_arena ? state_->batch_scratch_arena.data() : scratch_->decode_base,
+        .scratch_bytes = use_batch_arena ? state_->batch_scratch_arena.capacity_bytes()
+                                         : scratch_->decode_bytes,
+        .q8_ws = {state_->q8_workspace.data(), state_->q8_workspace.bytes()},
+        .step_io = use_batch_arena ? step_io_.ref(state_->dev_batch_in, state_->dev_batch_out)
+                                   : models::StepIoRef{},
         .allow_graph = allow_graph,
         .graphs_enabled = cfg_.use_cuda_graphs,
-        .is_spec_metric = is_spec_metric,
-        .q8_workspace = state_->q8_workspace.data(),
-        .q8_workspace_bytes = state_->q8_workspace.bytes(),
+        .metric = is_spec_metric ? models::StepMetric::spec : models::StepMetric::decode,
         .fallback_note_tag = fallback_note ? fallback_note : "decode_graph_fallback",
     };
-    auto emit = [&] {
-        nn::Ctx c = nn::Ctx::over(arena_base, arena_bytes, s, {},
-                                  {state_->q8_workspace.data(), state_->q8_workspace.bytes()});
-        forward_step(c, key, batch_req, tree_spec_dev);
-    };
-    if (use_batch_arena) {
-        return models::run_step_graph(step_graphs_, key, run_cfg, step_io_, state_->dev_batch_in,
-                                     state_->dev_batch_out, emit);
-    }
-    return models::run_step_graph(step_graphs_, key, run_cfg, emit);
+    auto emit = [&](nn::Ctx& c) { forward_step(c, key, batch_req, tree_spec_dev); };
+    return models::run_graphed_step(launch, key, emit);
 }
 
 void Model::run_decode(int m, const int64_t* pos_dev, bool history, bool record_taps,
                                  Stream s, const uint64_t* tree_mask_dev,
                                  const int8_t* pos_delta_dev, bool emit_logits) {
-    nn::Ctx c = nn::Ctx::over(scratch_->decode_base, scratch_->decode_bytes, s, {},
-                              {state_->q8_workspace.data(), state_->q8_workspace.bytes()});
+    nn::Ctx c = make_decode_ctx(s);
     decode_pass(c, m, &scratch_->out(m), &scratch_->tables(m), pos_dev, history, record_taps,
                 tree_mask_dev, pos_delta_dev, emit_logits);
 }
@@ -1865,30 +1859,8 @@ bool Model::prefill_embed_chunk(nn::Ctx& c, int t_len, const ResidualBlocks& rb,
     auto ids = c.alloc<int64_t>(t_len, 1);
     if (c.is_measuring()) return true;
 
-    const std::size_t tok_bytes = static_cast<std::size_t>(t_len) * sizeof(int32_t);
-    if (scratch_->token_stage_host && scratch_->token_stage_host.bytes() >= sizeof(int32_t)) {
-        const std::size_t cap_bytes =
-            (scratch_->token_stage_host.bytes() / sizeof(int32_t)) * sizeof(int32_t);
-        const auto* src = reinterpret_cast<const std::byte*>(chunk_tokens.data());
-        auto* dst = reinterpret_cast<std::byte*>(tokens_i32.data);
-        for (std::size_t off = 0; off < tok_bytes; off += cap_bytes) {
-            const std::size_t chunk = std::min(cap_bytes, tok_bytes - off);
-            if (scratch_->token_stage_busy) {
-                cuda::sync_stage(scratch_->token_stage_done);
-                scratch_->token_stage_busy = false;
-            }
-            std::memcpy(scratch_->token_stage_host.data(), src + off, chunk);
-            CUDA_CHECK(cudaMemcpyAsync(dst + off, scratch_->token_stage_host.data(), chunk,
-                                       cudaMemcpyHostToDevice, c.stream));
-            scratch_->token_stage_done.record(c.stream);
-            scratch_->token_stage_busy = true;
-        }
-    } else {
-        perf::state().note("pageable_h2d", "inkling2::prefill: token stage fell back to pageable");
-        CUDA_CHECK(cudaMemcpyAsync(tokens_i32.data, chunk_tokens.data(), tok_bytes,
-                                   cudaMemcpyHostToDevice, c.stream));
-        cuda::sync_setup(c.stream);
-    }
+    scratch_->token_ring.upload(tokens_i32.data, chunk_tokens, c.stream,
+                                "inkling2::prefill: token stage fell back to pageable");
 
     VramLoan vis_loan;
     std::vector<cuda::DeviceBuffer> encoded_imgs;
@@ -1955,10 +1927,6 @@ void Model::prefill_visit_attn(
     const int h = arch_.hidden;
     const int q_dim = arch_.q_dim();
     const int kv_dim = arch_.kv_dim();
-    const std::size_t slab = static_cast<std::size_t>(t_len) * static_cast<std::size_t>(h);
-    const float* attn_q = l > 0 ? layer.attn_query : nullptr;
-    const int attn_nq = l > 0 ? layer.attn_query_count : 1;
-    float* partial_out = hid != base ? hid : nullptr;
 
     const int r_rows = arch_.proj_rows(layer.full);
     const bool single = !layer.full && !msgs;
@@ -1968,52 +1936,29 @@ void Model::prefill_visit_attn(
     {
         auto proj_scope = c.scope();
         auto xin = c.alloc<uint16_t>((single ? 1 : 3) * t_len, h);
-        if (msgs) {
-            auto mixf = c.alloc<float>(3 * t_len, h);
-            if (!c.is_measuring()) {
-                dense::Mix msg_mix = make_msg_mix(arch_, t_len, l, p, rb, bt, part, y2,
-                                                  prev_mlp_edit, weights_->message_queries,
-                                                  msgs_buf, write);
-                dense::Mix attn_mix = make_mix_args(
-                    t_len, bt->attn_blocks_dev[vu], bt->attn_nblocks[vu], base, write,
-                    prev_mlp_edit, partial_out, attn_q, attn_nq, nullptr, nullptr, mixf.data);
-                if (arch_.is_prod()) {
-                    dense::mix_pair(attn_mix, msg_mix, no_pdl_paths, c.stream);
-                } else {
-                    kernels::mix_pair(attn_mix, msg_mix, h, c.stream);
-                }
-            }
-            dense::GateRows grows{};
-            for (int g = 0; g < 3; ++g) {
-                grows.h[g] = mixf.data + (layer.full ? static_cast<std::size_t>(g) : 0u) * slab;
-                grows.msg[g] = msgs_buf + static_cast<std::size_t>(g) * slab;
-            }
-            run_prefill_gates(c, arch_, grows, 3, t_len, layer.qkv_gate_down, layer.qkv_gate_forget,
-                              layer.qkv_gate_gain, layer.attn_norm3, xin.data, blas_ws, paths,
-                              cfg_.facts.sms);
-        } else if (!c.is_measuring()) {
-            dense::Mix ap = make_mix_args(t_len, bt->attn_blocks_dev[vu], bt->attn_nblocks[vu],
-                                          base, write, prev_mlp_edit, partial_out, attn_q, attn_nq,
-                                          layer.attn_norm3, xin.data, nullptr);
-            if (arch_.is_prod()) {
-                dense::block_residual_prefill(ap, c.stream);
-            } else {
-                kernels::mix(ap, h, c.stream);
-            }
-        }
-
-        if (tap < 3 && v == arch_.tap_visits[static_cast<std::size_t>(tap)]) {
-            if (record_taps && !c.is_measuring()) {
-                if (arch_.is_prod()) {
-                    dense::store_tap(hid, t_len, taps + static_cast<std::size_t>(tap) * h,
-                                     static_cast<int64_t>(k_num_taps) * h, c.stream);
-                } else {
-                    kernels::store_tap(hid, t_len, h, taps + static_cast<std::size_t>(tap) * h,
-                                   static_cast<int64_t>(k_num_taps) * h, c.stream);
-                }
-            }
-            ++tap;
-        }
+        emit_attn_mix(c, AttnMixArgs{
+                             .visit = v,
+                             .layer_idx = l,
+                             .pass = p,
+                             .rows = t_len,
+                             .layer = &layer,
+                             .rb = &rb,
+                             .bt = bt,
+                             .part = part,
+                             .y2 = y2,
+                             .hid = hid,
+                             .base = base,
+                             .write = write,
+                             .prev_mlp_edit = prev_mlp_edit,
+                             .msgs = msgs,
+                             .tap = &tap,
+                             .taps = record_taps ? taps : nullptr,
+                             .msgs_buf = msgs_buf,
+                             .xin = xin.data,
+                             .blas_ws = &blas_ws,
+                             .gate_paths = &paths,
+                             .mix_paths = &no_pdl_paths,
+                         });
 
         const DensePart single_part{0, r_rows, 0};
         const int n_wproj_parts = single ? 1 : (layer.full ? 5 : 3);
@@ -2444,62 +2389,25 @@ void Model::prefill_visit_moe(nn::Ctx& c, int v, int t_len, const Layer& layer,
                                         const gpu::Paths& paths, const WideVerifyRuntime* wide,
                                         int slot_id) {
     auto mlp_scope = c.scope();
-    const auto vu = static_cast<std::size_t>(v);
     const int h = arch_.hidden;
-    const std::size_t slab = static_cast<std::size_t>(t_len) * static_cast<std::size_t>(h);
     auto xm = c.alloc<__nv_bfloat16>(t_len, h);
-    const float* mbase = boundary ? nullptr : hid;
-    if (msgs) {
-        auto mixm = c.alloc<float>(t_len, h);
-        if (!c.is_measuring()) {
-            dense::Mix mp = make_mix_args(t_len, bt->mlp_blocks_dev[vu], bt->mlp_nblocks[vu], mbase,
-                                          y, edit_plan_.attn_at(v), part, layer.mlp_query, 1, nullptr,
-                                          nullptr, mixm.data);
-            if (arch_.is_prod()) {
-                dense::block_residual_prefill(mp, c.stream);
-            } else {
-                kernels::mix(mp, h, c.stream);
-            }
-        }
-        dense::GateRows grows{};
-        grows.h[0] = mixm.data;
-        grows.msg[0] = msgs_buf + 3 * slab;
-        run_prefill_gates(c, arch_, grows, 1, t_len, layer.mlp1_gate_down, layer.mlp1_gate_forget,
-                          layer.mlp1_gate_gain, layer.mlp_norm,
-                          reinterpret_cast<uint16_t*>(xm.data), blas_ws, paths, cfg_.facts.sms);
-    } else if (!c.is_measuring()) {
-        dense::Mix mp = make_mix_args(t_len, bt->mlp_blocks_dev[vu], bt->mlp_nblocks[vu], mbase, y,
-                                      edit_plan_.attn_at(v), part, layer.mlp_query, 1, layer.mlp_norm,
-                                      xm.data, nullptr);
-        if (arch_.is_prod()) {
-            dense::block_residual_prefill(mp, c.stream);
-        } else {
-            kernels::mix(mp, h, c.stream);
-        }
-    }
-
-    auto router_logits = c.alloc<float>(t_len, arch_.experts);
+    emit_mlp_mix(c, MlpMixArgs{
+                        .visit = v,
+                        .rows = t_len,
+                        .layer = &layer,
+                        .bt = bt,
+                        .hid = hid,
+                        .boundary = boundary,
+                        .msgs = msgs,
+                        .msgs_buf = msgs_buf,
+                        .y = y,
+                        .part = part,
+                        .xm = xm,
+                        .blas_ws = &blas_ws,
+                        .gate_paths = &paths,
+                    });
     auto moe_sum = c.alloc<__nv_bfloat16>(t_len, h);
-    if (!c.is_measuring()) {
-        blas::bf16_gemm(xm.data, h, layer.router_bf16, h, router_logits.data, arch_.experts, true,
-                        t_len, arch_.experts, h, blas_ws.data, blas_ws.bytes, c.stream,
-                        paths.prefill_gemm, cfg_.facts.sms);
-    }
-    nn::MoE moe_layer{};
-    moe_layer.experts = layer.experts;
-    moe_layer.lora = layer.experts_lora.empty() ? nullptr : &layer.experts_lora;
-    moe_layer.router_w = reinterpret_cast<const Bf16*>(layer.router_bf16);
-    moe_layer.router_bias = layer.router_bias;
-    moe_layer.facts = &cfg_.facts;
-    moe_layer.paths = &paths;
-    moe_layer.shape = nn::moe_shape(cfg_.model);
-    moe_layer.blas_workspace_bytes = blas_ws_bytes(arch_);
-    moe_layer.prefill(c,
-                      nn::MoePrefillArgs{
-                          .x = xm,
-                          .router_logits = router_logits.data,
-                          .out = moe_sum,
-                      });
+    emit_moe_prefill_step(c, t_len, layer, xm, moe_sum, blas_ws, paths, paths);
     if (!c.is_measuring()) {
         dense::static_conv(reinterpret_cast<const uint16_t*>(moe_sum.data), h, t_len, h,
                            layer.mlp_conv, state_->conv_mlp_at(v, slot_id), y2, c.stream);
@@ -2587,25 +2495,8 @@ bool Model::run_chunk_pass(nn::Ctx& c, int max_chunk, int t_len, int pos0,
     if (wide == nullptr) {
         xf_io = c.alloc<uint16_t>(t_len, h).data;
     }
-    if (c.is_measuring()) return true;
-
-    dense::Mix fp = make_mix_args(t_len, bt->final_blocks_dev, 4, part.data, y2.data,
-                                  edit_plan_.mlp_at(prev_v), nullptr, weights_->final_query, 1,
-                                  weights_->final_norm, xf_io, nullptr);
-    if (arch_.is_prod()) {
-        dense::block_residual_prefill(fp, c.stream);
-    } else {
-        kernels::mix(fp, h, c.stream);
-    }
-
-    if (record_taps) {
-        CUDA_CHECK(cudaMemcpy2DAsync(
-            taps_io + static_cast<std::size_t>(k_num_taps - 1) * h,
-            static_cast<std::size_t>(k_num_taps) * h * sizeof(uint16_t), xf_io,
-            static_cast<std::size_t>(h) * sizeof(uint16_t),
-            static_cast<std::size_t>(h) * sizeof(uint16_t), static_cast<std::size_t>(t_len),
-            cudaMemcpyDeviceToDevice, c.stream));
-    }
+    emit_final_mix_and_taps(c, t_len, prev_v, bt, part.data, y2.data, xf_io,
+                            record_taps ? taps_io : nullptr);
     return true;
 }
 
@@ -2629,12 +2520,16 @@ bool Model::prefill_chunk(nn::Ctx& c, int max_chunk, int t_len, int pos0,
             spec::sanitize_tokens(chunk_tokens, sanitized, arch_.image_placeholder_token_id);
             draft_toks = sanitized;
         }
-        if (block_table != nullptr || slot_id > 0) {
-            drafter->observe_slot(slot_id, pos0, draft_toks, record_taps ? taps_ptr : nullptr,
-                                  c.stream);
-        } else {
-            drafter->note_prompt(draft_toks, record_taps ? taps_ptr : nullptr, pos0, c.stream);
-        }
+        models::notify_drafter_prefill(models::DrafterPrefillArgs{
+            .drafter = drafter,
+            .tokens = draft_toks,
+            .taps_dev = record_taps ? taps_ptr : nullptr,
+            .tap_row_elems = k_num_taps * arch_.hidden,
+            .slot_id = slot_id,
+            .pos0 = pos0,
+            .force_slot_api = (block_table != nullptr),
+            .stream = c.stream,
+        });
     }
 
     if (emit_last_logits) {
@@ -2662,10 +2557,6 @@ std::size_t Model::measure_prefill_scratch(int max_chunk) {
         peak = std::max(peak, m.total_bytes());
     }
     return peak;
-}
-
-std::size_t blas_ws_bytes(const ArchParams& arch) noexcept {
-    return arch.is_prod() ? blas::k_default_workspace_bytes : (std::size_t{2} << 20);
 }
 
 }  // namespace seppia::models::inkling2

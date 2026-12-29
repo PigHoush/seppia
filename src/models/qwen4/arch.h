@@ -5,6 +5,7 @@
 #include "models/qwen4/kernels/ple_tree.h"
 #include "kernels/attn/gqa_qsa.h"
 #include "seppia/gpu_facts.h"
+#include "nn/dispatch.h"
 #include "seppia/kv.h"
 #include "seppia/model_config.h"
 #include "seppia/types.h"
@@ -378,24 +379,6 @@ constexpr Fp8BlockExpertPlanes fp8_block_expert_planes(int num_experts, int inte
     return p;
 }
 
-constexpr bool moe_cache_fits_decode(bool cache_active, int live_slots, int fetch_scratch_slots,
-                                     int experts, int tokens, int top_k) noexcept {
-    if (!cache_active || live_slots >= experts) return true;
-    return static_cast<int64_t>(tokens) * top_k <=
-           static_cast<int64_t>(live_slots) + fetch_scratch_slots;
-}
-
-constexpr bool should_use_prefill_moe(bool is_prefill, int tokens, int decode_limit,
-                                      bool cache_active, int live_slots, int fetch_scratch_slots,
-                                      int experts, int top_k,
-                                      bool allow_chunked_decode = false) noexcept {
-    const bool fits_cache =
-        moe_cache_fits_decode(cache_active, live_slots, fetch_scratch_slots, experts, tokens, top_k);
-    if (is_prefill || !fits_cache) return true;
-    if (allow_chunked_decode && tokens <= 128) return false;
-    return tokens > decode_limit;
-}
-
 inline constexpr int k_max_step_rows = 128;
 inline constexpr int k_tight_gdn_stash_rows = 48;
 
@@ -572,8 +555,7 @@ constexpr bool supports_device_drafts(bool embed_on_host, bool has_ple, bool ple
 
 constexpr bool dense_no_splitk_non_fp8(const weights::Dense& w, int tokens, int eff_sms) noexcept {
     if (w.layout == weights::DenseLayout::s8tc_16x32) {
-        return (((w.rows + 15) / 16) * ((tokens + 7) / 8)) >=
-               ((tokens <= 8) ? (3 * eff_sms) : eff_sms);
+        return tokens > 32 || ((w.rows + 15) / 16) >= eff_sms || (w.cols >> 5) < 32;
     }
     return ((w.rows + 15) / 16) >= eff_sms;
 }

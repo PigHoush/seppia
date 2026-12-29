@@ -515,14 +515,7 @@ nn::BatchOut Model::step_batch(const nn::BatchRequest& req) {
 
     for (int b = 0; b < req.active_slots; ++b) {
         const nn::SlotInput& si = req.slots[static_cast<std::size_t>(b)];
-        if (si.slot_id >= 0 && si.new_page_id >= 0 && si.new_logical_page >= 0 &&
-            si.new_logical_page < state_->slots.max_pages_per_slot) {
-            auto& pages = state_->slots.host_slot_pages[static_cast<std::size_t>(si.slot_id)];
-            if (static_cast<int>(pages.size()) <= si.new_logical_page) {
-                pages.resize(static_cast<std::size_t>(si.new_logical_page + 1), -1);
-            }
-            pages[static_cast<std::size_t>(si.new_logical_page)] = si.new_page_id;
-        }
+        state_->slots.record_page(si.slot_id, si.new_logical_page, si.new_page_id);
     }
 
     const float* const logits_for_logprobs =
@@ -530,10 +523,8 @@ nn::BatchOut Model::step_batch(const nn::BatchRequest& req) {
     nn::BatchOut res = sampler_.download_and_commit(
         step_req, s, logits_for_logprobs, arch_.logits_stride);
     res.was_graph_capture = (replay.status == cuda::GraphReplay::captured);
-    if (step_req.record_taps && state_->dev_batch_taps != nullptr) {
-        res.verified_taps_bf16_dev = state_->dev_batch_taps;
-        res.tap_row_stride_elems = k_num_taps * arch_.hidden;
-    }
+    models::attach_batch_taps(res, step_req.record_taps, state_->dev_batch_taps, k_num_taps,
+                              nullptr, arch_.hidden);
     return res;
 }
 

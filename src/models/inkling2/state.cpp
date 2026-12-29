@@ -726,13 +726,9 @@ std::unique_ptr<ScratchArena> ScratchArena::create(const gpu::Facts& facts,
                                cudaMemcpyHostToDevice, stream));
     cuda::sync_setup(stream);
 
-    constexpr std::size_t k_token_stage_max_bytes = std::size_t{2} << 20;
-    const std::size_t tok_stage_bytes = std::min(
-        static_cast<std::size_t>(sc->max_prefill_chunk) * sizeof(int32_t), k_token_stage_max_bytes);
-    if (auto pin = cuda::try_pin(tok_stage_bytes); pin && pin->is_pinned()) {
-        sc->token_stage_host = std::move(*pin);
-        sc->token_stage_done = cuda::Event::create(cudaEventDisableTiming);
-    }
+    constexpr int k_token_ring_max_tokens = 256 * 1024;
+    sc->token_ring.init(std::min(sc->max_prefill_chunk, k_token_ring_max_tokens),
+                        "inkling2: prefill token ring fell back to pageable");
     {
         const std::size_t host_bm_bytes = math::align_up(k_align_bytes + bitmask_bytes, k_align_bytes);
         auto pin = cuda::try_pin(host_bm_bytes);

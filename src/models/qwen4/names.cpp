@@ -2,12 +2,13 @@
 
 #include "core/checked.h"
 #include "models/common/adapter_stage.h"
-#include "weights/exl3.h"
 #include "models/common/footprint.h"
-#include "weights/layout.h"
+#include "models/common/schema.h"
 #include "models/qwen4/arch.h"
+#include "weights/exl3.h"
+#include "weights/layout.h"
 
-#include <initializer_list>
+#include <array>
 #include <optional>
 #include <utility>
 #include <vector>
@@ -67,86 +68,94 @@ lora::AliasTable build_alias_table(const weights::checkpoint::Bundle& bundle, bo
         {"hyper_connection_mixer.input_mix_weight_down", hc_dn, 0, false},
     };
 
-    auto add_rules = [&](std::initializer_list<std::string_view> aliases, std::string_view gguf_n,
-                         std::string_view hf_n, std::uint32_t mask, std::string_view fused = {},
-                         int fused_off = 0, bool fuse_gguf = true, bool fuse_hf = false) {
-        for (std::string_view a : aliases) {
-            t.layer_rules.push_back(lora::LayerAliasRule{
-                .alias = std::string(a),
-                .gguf_name = std::string(gguf_n),
-                .hf_name = std::string(hf_n),
-                .fused_name = std::string(fused),
-                .fused_row_offset = fused_off,
-                .fuse_on_gguf = fuse_gguf,
-                .fuse_on_hf = fuse_hf,
-                .layer_mask_bit = mask,
-            });
-        }
-    };
+    const std::array<models::AliasPairSpec, 20> pairs = {{
+        {"attn_q", "self_attn.q_proj", "attn_q.weight", "self_attn.q_proj.weight",
+         "attn_qkv.weight", 0, k_layer_full},
+        {"attn_k", "self_attn.k_proj", "attn_k.weight", "self_attn.k_proj.weight",
+         "attn_qkv.weight", d.q_rows, k_layer_full},
+        {"attn_v", "self_attn.v_proj", "attn_v.weight", "self_attn.v_proj.weight",
+         "attn_qkv.weight", d.q_rows + d.kv_rows, k_layer_full},
+        {"attn_output", "self_attn.o_proj", "attn_output.weight", "self_attn.o_proj.weight", {}, 0,
+         k_layer_full},
+        {"indexer.q_proj", "self_attn.indexer.q_proj", "indexer.q_proj.weight",
+         "self_attn.indexer.index_qk_proj.weight", {}, 0, k_layer_full},
+        {"attn_qkv", "linear_attn.in_proj_qkv", "attn_qkv.weight",
+         "linear_attn.in_proj_qkv.weight", "attn_qkv_gate.weight", 0, k_layer_gdn},
+        {"attn_gate", "linear_attn.in_proj_z", "attn_gate.weight", "linear_attn.in_proj_z.weight",
+         "attn_qkv_gate.weight", d.gdn_qkv_dim, k_layer_gdn},
+        {"ssm_beta", "linear_attn.in_proj_b", "ssm_beta.weight", "linear_attn.in_proj_b.weight",
+         "ssm_beta_alpha.weight", 0, k_layer_gdn},
+        {"ssm_alpha", "linear_attn.in_proj_a", "ssm_alpha.weight", "linear_attn.in_proj_a.weight",
+         "ssm_beta_alpha.weight", d.gdn_v_heads, k_layer_gdn},
+        {"ssm_out", "linear_attn.out_proj", "ssm_out.weight", "linear_attn.out_proj.weight", {}, 0,
+         k_layer_gdn},
+        {"ffn_gate_shexp", "mlp.shared_expert.gate_proj", "ffn_gate_shexp.weight",
+         "mlp.shared_expert.gate_proj.weight"},
+        {"ffn_up_shexp", "mlp.shared_expert.up_proj", "ffn_up_shexp.weight",
+         "mlp.shared_expert.up_proj.weight"},
+        {"ffn_down_shexp", "mlp.shared_expert.down_proj", "ffn_down_shexp.weight",
+         "mlp.shared_expert.down_proj.weight"},
+        {"ffn_gate_inp_shexp", "mlp.shared_expert_gate", "ffn_gate_inp_shexp.weight",
+         "mlp.shared_expert_gate.weight"},
+        {"hc_attn_up", "attn_hyper_connection.input_mix_weight_up", "hc_attn_up.weight",
+         "attn_hyper_connection.input_mix_weight_up.weight"},
+        {"hc_attn_down", "attn_hyper_connection.input_mix_weight_down", "hc_attn_down.weight",
+         "attn_hyper_connection.input_mix_weight_down.weight", "hc_attn_down_inject.weight", 0},
+        {"hc_attn_inject", "attn_hyper_connection.block_inject_weight", "hc_attn_inject.weight",
+         "attn_hyper_connection.block_inject_weight.weight", "hc_attn_down_inject.weight",
+         d.hc_lowrank},
+        {"hc_ffn_up", "mlp_hyper_connection.input_mix_weight_up", "hc_ffn_up.weight",
+         "mlp_hyper_connection.input_mix_weight_up.weight"},
+        {"hc_ffn_down", "mlp_hyper_connection.input_mix_weight_down", "hc_ffn_down.weight",
+         "mlp_hyper_connection.input_mix_weight_down.weight", "hc_ffn_down_inject.weight", 0},
+        {"hc_ffn_inject", "mlp_hyper_connection.block_inject_weight", "hc_ffn_inject.weight",
+         "mlp_hyper_connection.block_inject_weight.weight", "hc_ffn_down_inject.weight",
+         d.hc_lowrank},
+    }};
+    models::append_lora_alias_pairs(t, pairs);
 
-    add_rules({"attn_q", "self_attn.q_proj"}, "attn_q.weight", "self_attn.q_proj.weight",
-              k_layer_full, "attn_qkv.weight", 0);
-    add_rules({"attn_k", "self_attn.k_proj"}, "attn_k.weight", "self_attn.k_proj.weight",
-              k_layer_full, "attn_qkv.weight", d.q_rows);
-    add_rules({"attn_v", "self_attn.v_proj"}, "attn_v.weight", "self_attn.v_proj.weight",
-              k_layer_full, "attn_qkv.weight", d.q_rows + d.kv_rows);
-    add_rules({"attn_output", "self_attn.o_proj"}, "attn_output.weight", "self_attn.o_proj.weight",
-              k_layer_full);
-    add_rules({"indexer.q_proj", "self_attn.indexer.q_proj"}, "indexer.q_proj.weight",
-              "self_attn.indexer.index_qk_proj.weight", k_layer_full);
-    add_rules({"indexer.k_proj", "self_attn.indexer.k_proj"}, "indexer.k_proj.weight",
-              "self_attn.indexer.index_qk_proj.weight", k_layer_full,
-              "self_attn.indexer.index_qk_proj.weight", d.idx_q_rows, false, true);
-
-    add_rules({"attn_qkv", "linear_attn.in_proj_qkv"}, "attn_qkv.weight",
-              "linear_attn.in_proj_qkv.weight", k_layer_gdn, "attn_qkv_gate.weight", 0);
-    add_rules({"attn_gate", "linear_attn.in_proj_z"}, "attn_gate.weight",
-              "linear_attn.in_proj_z.weight", k_layer_gdn, "attn_qkv_gate.weight", d.gdn_qkv_dim);
-    add_rules({"linear_attn.in_proj_qkvz"}, "", "", k_layer_gdn, "attn_qkv_gate.weight", 0);
-    add_rules({"ssm_beta", "linear_attn.in_proj_b"}, "ssm_beta.weight",
-              "linear_attn.in_proj_b.weight", k_layer_gdn, "ssm_beta_alpha.weight", 0);
-    add_rules({"ssm_alpha", "linear_attn.in_proj_a"}, "ssm_alpha.weight",
-              "linear_attn.in_proj_a.weight", k_layer_gdn, "ssm_beta_alpha.weight", d.gdn_v_heads);
-    add_rules({"ssm_out", "linear_attn.out_proj"}, "ssm_out.weight", "linear_attn.out_proj.weight",
-              k_layer_gdn);
-
-    add_rules({"ffn_gate_shexp", "mlp.shared_expert.gate_proj", "mlp.gate_proj"},
-              "ffn_gate_shexp.weight", "mlp.shared_expert.gate_proj.weight", 0u);
-    add_rules({"ffn_up_shexp", "mlp.shared_expert.up_proj", "mlp.up_proj"}, "ffn_up_shexp.weight",
-              "mlp.shared_expert.up_proj.weight", 0u);
-    add_rules({"ffn_down_shexp", "mlp.shared_expert.down_proj", "mlp.down_proj"},
-              "ffn_down_shexp.weight", "mlp.shared_expert.down_proj.weight", 0u);
-    add_rules({"ffn_gate_inp_shexp", "mlp.shared_expert_gate"}, "ffn_gate_inp_shexp.weight",
-              "mlp.shared_expert_gate.weight", 0u);
-
-    auto add_hc = [&](std::string_view g_pfx, std::string_view h_pfx) {
-        const std::string gp(g_pfx);
-        const std::string hp(h_pfx);
-        const std::string fused = gp + "_down_inject.weight";
-        add_rules({gp + "_up", hp + ".input_mix_weight_up"}, gp + "_up.weight",
-                  hp + ".input_mix_weight_up.weight", 0u);
-        add_rules({gp + "_down", hp + ".input_mix_weight_down"}, gp + "_down.weight",
-                  hp + ".input_mix_weight_down.weight", 0u, fused, 0);
-        add_rules({gp + "_inject", hp + ".block_inject_weight"}, gp + "_inject.weight",
-                  hp + ".block_inject_weight.weight", 0u, fused, d.hc_lowrank);
-    };
-    add_hc("hc_attn", "attn_hyper_connection");
-    add_hc("hc_ffn", "mlp_hyper_connection");
-    auto add_expert = [&](std::initializer_list<std::string_view> aliases, std::string_view leaf) {
-        for (std::string_view a : aliases) {
-            t.layer_rules.push_back(lora::LayerAliasRule{
-                .alias = std::string(a),
-                .gguf_name = std::string(leaf),
-                .hf_name = std::string(leaf),
-                .force_gguf_prefix = true,
-            });
-        }
-    };
-    add_expert({"ffn_gate_exps", "mlp.experts.gate_proj", "mlp.experts.w1"},
-               "ffn_gate_exps.weight");
-    add_expert({"ffn_up_exps", "mlp.experts.up_proj", "mlp.experts.w3"}, "ffn_up_exps.weight");
-    add_expert({"ffn_down_exps", "mlp.experts.down_proj", "mlp.experts.w2"},
-               "ffn_down_exps.weight");
+    for (std::string_view a : {"indexer.k_proj", "self_attn.indexer.k_proj"}) {
+        t.layer_rules.push_back(lora::LayerAliasRule{
+            .alias = std::string(a),
+            .gguf_name = "indexer.k_proj.weight",
+            .hf_name = "self_attn.indexer.index_qk_proj.weight",
+            .fused_name = "self_attn.indexer.index_qk_proj.weight",
+            .fused_row_offset = d.idx_q_rows,
+            .fuse_on_gguf = false,
+            .fuse_on_hf = true,
+            .layer_mask_bit = k_layer_full,
+        });
+    }
+    t.layer_rules.push_back(lora::LayerAliasRule{
+        .alias = "linear_attn.in_proj_qkvz",
+        .fused_name = "attn_qkv_gate.weight",
+        .fuse_on_gguf = true,
+        .layer_mask_bit = k_layer_gdn,
+    });
+    for (const auto& [alias, gguf_n, hf_n] :
+         std::array<std::array<std::string_view, 3>, 3>{{
+             {"mlp.gate_proj", "ffn_gate_shexp.weight", "mlp.shared_expert.gate_proj.weight"},
+             {"mlp.up_proj", "ffn_up_shexp.weight", "mlp.shared_expert.up_proj.weight"},
+             {"mlp.down_proj", "ffn_down_shexp.weight", "mlp.shared_expert.down_proj.weight"},
+         }}) {
+        t.layer_rules.push_back(lora::LayerAliasRule{
+            .alias = std::string(alias),
+            .gguf_name = std::string(gguf_n),
+            .hf_name = std::string(hf_n),
+        });
+    }
+    constexpr std::array<models::ExpertAliasSpec, 9> k_expert_aliases = {{
+        {"ffn_gate_exps", "ffn_gate_exps.weight"},
+        {"mlp.experts.gate_proj", "ffn_gate_exps.weight"},
+        {"mlp.experts.w1", "ffn_gate_exps.weight"},
+        {"ffn_up_exps", "ffn_up_exps.weight"},
+        {"mlp.experts.up_proj", "ffn_up_exps.weight"},
+        {"mlp.experts.w3", "ffn_up_exps.weight"},
+        {"ffn_down_exps", "ffn_down_exps.weight"},
+        {"mlp.experts.down_proj", "ffn_down_exps.weight"},
+        {"mlp.experts.w2", "ffn_down_exps.weight"},
+    }};
+    models::append_lora_expert_aliases(t, k_expert_aliases);
     return t;
 }
 

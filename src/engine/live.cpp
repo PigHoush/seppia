@@ -770,6 +770,7 @@ class LiveEngine final : public Engine {
         if (observe("committed") != base) {
             throw std::logic_error("expert fill displaced a protected arena");
         }
+        if (auto* moe = runtime_->moe()) moe->refresh_stats();
         refresh_vram_cache();
         worker_perf_scope_ = std::move(scope);
     }

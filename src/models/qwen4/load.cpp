@@ -535,7 +535,7 @@ std::unique_ptr<Weights> load_checkpoint_weights(const RuntimeConfig& cfg, const
             .moe_pinned = host_pool,
         };
         if (ld.is_gguf()) {
-            lw.moe.router_w = reinterpret_cast<const __nv_bfloat16*>(
+            lw.moe.router_w = reinterpret_cast<const Bf16*>(
                 ld.load_bf16_matrix(gp + "ffn_gate_inp.weight", experts, hidden));
             lw.moe.experts = ld.load_moe_experts(moe_spec);
             lw.moe.shared_gate = ld.load_dense(gp + "ffn_gate_shexp.weight", sh_inter, hidden);
@@ -545,7 +545,7 @@ std::unique_ptr<Weights> load_checkpoint_weights(const RuntimeConfig& cfg, const
                 ld.load_dense(gp + "ffn_gate_inp_shexp.weight", 1, hidden, bf16_cfg);
         } else {
             const std::string mp = hp + "mlp.";
-            lw.moe.router_w = reinterpret_cast<const __nv_bfloat16*>(
+            lw.moe.router_w = reinterpret_cast<const Bf16*>(
                 ld.load_bf16_matrix(mp + "gate.weight", experts, hidden));
             lw.moe.experts = ld.load_moe_experts(moe_spec);
             const DenseLoadConfig shared_cfg{.allow_nvfp4_swizzle = false, .force_a16 = true};
@@ -805,7 +805,7 @@ std::unique_ptr<MtpWeights> load_mtp_weights(const RuntimeConfig& cfg, const Mod
         lw.qsa.k_norm =
             ld.load_norm_f32(gp + "attn_k_norm.weight", static_cast<std::size_t>(head_dim), false);
 
-        lw.moe.router_w = reinterpret_cast<const __nv_bfloat16*>(
+        lw.moe.router_w = reinterpret_cast<const Bf16*>(
                 ld.load_bf16_matrix(gp + "ffn_gate_inp.weight", experts, hidden));
         lw.moe.experts = ld.load_moe_experts(MoeLoadSpec{
             .layer = mtp_idx,
@@ -854,7 +854,7 @@ std::unique_ptr<MtpWeights> load_mtp_weights(const RuntimeConfig& cfg, const Mod
             ld.load_norm_f32(ap + "k_norm.weight", static_cast<std::size_t>(head_dim), true);
 
         const std::string mp = lp + "mlp.";
-        lw.moe.router_w = reinterpret_cast<const __nv_bfloat16*>(
+        lw.moe.router_w = reinterpret_cast<const Bf16*>(
                 ld.load_bf16_matrix(mp + "gate.weight", experts, hidden));
         lw.moe.experts = ld.load_moe_experts(MoeLoadSpec{
             .layer = 0,

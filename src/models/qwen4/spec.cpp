@@ -59,116 +59,39 @@ std::pair<const int32_t*, const float*> slice_topk_rows(nn::Ctx& c, const State&
     return {p_ids.data, p_vals.data};
 }
 
-int stage_ple_tree_async(State& st, const Weights& w, const void* src_spec,
-                         const seppia::kernels::TreeSpec* dev_tree_spec,
-                         seppia::kernels::TreeSpec* fallback_host_buf,
-                         std::span<const int32_t> prev_tokens, int tree_m, Stream compute_stream) {
-    perf::Range nvtx_range("stage_ple_tree_async");
-    if (!st.has_ple || tree_m <= 0) return 0;
-    SEPPIA_CHECK(tree_m <= k_qwen4_max_tree_nodes && tree_m <= st.ple_max_stage_tokens,
-                 "qwen4: tree_m exceeds PLE staging capacity");
-    const int slot = st.ple_ring.next_slot();
-    const auto idx = static_cast<std::size_t>(slot);
-    st.ple_prefetch.wait_slot(slot);
-    const Stream copy_stream = st.ple_copy_stream.get();
-
-    seppia::kernels::TreeSpec* const ring_buf = st.host_tree_spec_ring[idx];
-    seppia::kernels::TreeSpec* const host_tree_buf = ring_buf != nullptr ? ring_buf : fallback_host_buf;
-    if (ring_buf != nullptr && st.ple_ring.has_tree_spec_d2h_pending(slot) &&
-        st.tree_spec_shadow_src[idx] == src_spec) {
-        if (!st.tree_spec_d2h_ev[idx].is_ready()) cuda::sync_stage(st.tree_spec_d2h_ev[idx]);
-        st.ple_ring.set_tree_spec_d2h_pending(slot, false);
-        st.tree_spec_shadow_src[idx] = nullptr;
-    } else {
-        if (st.ple_ring.has_tree_spec_d2h_pending(slot)) {
-            if (!st.tree_spec_d2h_ev[idx].is_ready()) cuda::sync_stage(st.tree_spec_d2h_ev[idx]);
-            st.ple_ring.set_tree_spec_d2h_pending(slot, false);
-            st.tree_spec_shadow_src[idx] = nullptr;
-        }
-        st.tree_spec_ready_ev[idx].record(compute_stream);
-        st.tree_spec_ready_ev[idx].wait(copy_stream);
-        CUDA_CHECK(cudaMemcpyAsync(host_tree_buf, dev_tree_spec, sizeof(seppia::kernels::TreeSpec),
-                                   cudaMemcpyDeviceToHost, copy_stream));
-        st.tree_spec_d2h_ev[idx].record(copy_stream);
-        if (!st.tree_spec_d2h_ev[idx].is_ready()) cuda::sync_stage(st.tree_spec_d2h_ev[idx]);
+nn::StepHeadKind pick_solo_head_kind(const Weights& w, const State& st,
+                                     const seppia::kernels::head::SamplingParams& sp,
+                                     bool has_modifiers, bool constrained) noexcept {
+    if (constrained || has_modifiers) return nn::StepHeadKind::dense_logits;
+    if (sp.temperature <= 0.0f) {
+        const bool fast =
+            seppia::kernels::dense::supports_s8tc_q6k_topk(w.lm_head, k_max_decode_m, 1) ||
+            seppia::kernels::dense::exl3_supports_gemv_topk(w.lm_head, 1, 1) ||
+            st.pruned_head.ready;
+        return fast ? nn::StepHeadKind::pruned_argmax : nn::StepHeadKind::dense_logits;
     }
-
-    if (st.ple_ring.is_host_in_flight(slot)) {
-        if (!st.ple_host_done[idx].is_ready()) cuda::sync_stage(st.ple_host_done[idx]);
-        st.ple_ring.set_host_in_flight(slot, false);
+    if (sp.top_k >= 1 && sp.top_k <= k_graph_top_k) {
+        const bool fast = seppia::kernels::dense::supports_s8tc_q6k_topk(
+                              w.lm_head, k_max_decode_m, k_graph_top_k) ||
+                          st.pruned_head.ready;
+        if (fast) return nn::StepHeadKind::pruned_topk;
     }
-
-    const PleParams& pp = w.ple_table.params;
-    const std::size_t n_rows =
-        static_cast<std::size_t>(tree_m) * static_cast<std::size_t>(pp.n_heads);
-    constexpr std::size_t k_max_tree_rows =
-        static_cast<std::size_t>(k_qwen4_max_tree_nodes) * static_cast<std::size_t>(k_max_ple_heads);
-    std::array<int32_t, k_max_tree_rows> row_ids{};
-    const std::span<int32_t> ids(row_ids.data(), n_rows);
-    hash_tokens(
-        pp, std::span<const int32_t>(host_tree_buf->tokens, static_cast<std::size_t>(tree_m)),
-        prev_tokens, ids,
-        std::span<const int8_t>(host_tree_buf->parent, static_cast<std::size_t>(tree_m)));
-
-    std::byte* const host_dst = st.ple_host_ring[idx].data();
-    const bool use_dedup = can_map_ple(w.ple_table.storage, pp.head_dim) &&
-                           static_cast<bool>(st.ple_inv_host[idx]) &&
-                           static_cast<bool>(st.ple_inv_dev[idx]);
-    std::size_t unique_count = n_rows;
-    if (use_dedup) {
-        std::array<uint64_t, k_max_tree_rows> in_u64{};
-        std::array<uint64_t, k_max_tree_rows> uniq_u64{};
-        for (std::size_t i = 0; i < n_rows; ++i) {
-            in_u64[i] = static_cast<uint64_t>(std::max<int32_t>(0, ids[i]));
-        }
-        auto* const inv_host = reinterpret_cast<uint16_t*>(st.ple_inv_host[idx].data());
-        unique_count = weights::dedup_row_ids_u64(
-            std::span<const uint64_t>(in_u64.data(), n_rows),
-            std::span<uint64_t>(uniq_u64.data(), n_rows),
-            std::span<uint16_t>(inv_host, n_rows));
-        w.ple_table.host.gather_rows_u64(
-            std::span<const uint64_t>(uniq_u64.data(), unique_count), host_dst);
-        if (st.ple_ring.is_dev_in_use(slot)) {
-            st.ple_consumed_event[idx].wait(copy_stream);
-            st.ple_ring.set_dev_in_use(slot, false);
-        }
-        st.ple_dev_raw[idx].copy_from_host_async(
-            host_dst, unique_count * st.ple_row_bytes, copy_stream);
-        st.ple_inv_dev[idx].copy_from_host_async(
-            inv_host, n_rows * sizeof(uint16_t), copy_stream);
-    } else {
-        w.ple_table.host.gather_rows_raw(ids, host_dst);
-        if (st.ple_ring.is_dev_in_use(slot)) {
-            st.ple_consumed_event[idx].wait(copy_stream);
-            st.ple_ring.set_dev_in_use(slot, false);
-        }
-        st.ple_dev_raw[idx].copy_from_host_async(host_dst, n_rows * st.ple_row_bytes, copy_stream);
-    }
-    st.ple_ready_event[idx].record(copy_stream);
-    st.ple_host_done[idx].record(copy_stream);
-    st.ple_ring.set_host_in_flight(slot, true);
-    st.ple_ring.activate_slot(slot, tree_m, static_cast<int>(unique_count), use_dedup);
-    st.ple_ready_event[idx].wait(compute_stream);
-    return slot;
+    return nn::StepHeadKind::dense_logits;
 }
 
-void commit_solo_seal_wide_slots(State& st, const ModelConfig& model, int keep_tokens,
-                                 Stream stream) {
-    static_assert(k_max_step_rows <= kv::k_seal_eff_tail_tokens - kv::k_seal_block_tokens + 1);
+template <class T>
+void upload_flush_staged(State& st, T* host_pinned, T* dev_dst, const T& val, Stream stream,
+                         bool arm_event = true) {
     if (st.flush_gdn_h2d_in_flight && st.ev_flush_gdn_h2d_done) {
         cuda::sync_stage(st.ev_flush_gdn_h2d_done);
         st.flush_gdn_h2d_in_flight = false;
     }
-    *st.host_flush_gdn_accepted_pinned = keep_tokens;
-    CUDA_CHECK(cudaMemcpyAsync(st.dev_flush_gdn_accepted, st.host_flush_gdn_accepted_pinned,
-                               sizeof(int32_t), cudaMemcpyHostToDevice, stream));
-    if (st.ev_flush_gdn_h2d_done) {
+    *host_pinned = val;
+    CUDA_CHECK(cudaMemcpyAsync(dev_dst, host_pinned, sizeof(T), cudaMemcpyHostToDevice, stream));
+    if (arm_event && st.ev_flush_gdn_h2d_done) {
         st.ev_flush_gdn_h2d_done.record(stream);
         st.flush_gdn_h2d_in_flight = true;
     }
-    spec::commit_gqa_batch(make_gqa_commit_target(st, model), st.dev_flush_gdn_slots,
-                           st.dev_flush_gdn_accepted, nullptr, 1, false, st.slots.dev_block_tables,
-                           st.slots.max_pages_per_slot, stream);
 }
 
 }  // namespace
@@ -181,6 +104,61 @@ class Qwen4Verify final : public models::ModelVerify {
     const uint16_t* taps_ptr() const noexcept {
         return rt_.wants_raw_hc_ ? reinterpret_cast<const uint16_t*>(rt_.state_->dev_hc_mid)
                                  : (drafter_.has_taps() ? rt_.state_->dev_taps : nullptr);
+    }
+
+    int stage_ple_tree_async(const void* src_spec, const seppia::kernels::TreeSpec* dev_tree_spec,
+                             seppia::kernels::TreeSpec* fallback_host_buf,
+                             std::span<const int32_t> prev_tokens, int tree_m,
+                             Stream compute_stream) {
+        perf::Range nvtx_range("stage_ple_tree_async");
+        State& st = *rt_.state_;
+        const Weights& w = *rt_.weights_;
+        if (!st.has_ple || tree_m <= 0) return 0;
+        SEPPIA_CHECK(tree_m <= k_qwen4_max_tree_nodes && tree_m <= st.ple_max_stage_tokens,
+                     "qwen4: tree_m exceeds PLE staging capacity");
+        const int slot = st.ple_ring.next_slot();
+        const auto idx = static_cast<std::size_t>(slot);
+        st.ple_prefetch.wait_slot(slot);
+        const Stream copy_stream = st.ple_copy_stream.get();
+
+        seppia::kernels::TreeSpec* const ring_buf = st.host_tree_spec_ring[idx];
+        seppia::kernels::TreeSpec* const host_tree_buf =
+            ring_buf != nullptr ? ring_buf : fallback_host_buf;
+        if (ring_buf != nullptr && st.ple_ring.has_tree_spec_d2h_pending(slot) &&
+            st.tree_spec_shadow_src[idx] == src_spec) {
+            if (!st.tree_spec_d2h_ev[idx].is_ready()) cuda::sync_stage(st.tree_spec_d2h_ev[idx]);
+            st.ple_ring.set_tree_spec_d2h_pending(slot, false);
+            st.tree_spec_shadow_src[idx] = nullptr;
+        } else {
+            if (st.ple_ring.has_tree_spec_d2h_pending(slot)) {
+                if (!st.tree_spec_d2h_ev[idx].is_ready()) cuda::sync_stage(st.tree_spec_d2h_ev[idx]);
+                st.ple_ring.set_tree_spec_d2h_pending(slot, false);
+                st.tree_spec_shadow_src[idx] = nullptr;
+            }
+            st.tree_spec_ready_ev[idx].record(compute_stream);
+            st.tree_spec_ready_ev[idx].wait(copy_stream);
+            CUDA_CHECK(cudaMemcpyAsync(host_tree_buf, dev_tree_spec,
+                                       sizeof(seppia::kernels::TreeSpec), cudaMemcpyDeviceToHost,
+                                       copy_stream));
+            st.tree_spec_d2h_ev[idx].record(copy_stream);
+            if (!st.tree_spec_d2h_ev[idx].is_ready()) cuda::sync_stage(st.tree_spec_d2h_ev[idx]);
+        }
+
+        const PleParams& pp = w.ple_table.params;
+        const std::size_t n_rows =
+            static_cast<std::size_t>(tree_m) * static_cast<std::size_t>(pp.n_heads);
+        constexpr std::size_t k_max_tree_rows =
+            static_cast<std::size_t>(k_qwen4_max_tree_nodes) *
+            static_cast<std::size_t>(k_max_ple_heads);
+        std::array<int32_t, k_max_tree_rows> row_ids{};
+        const std::span<int32_t> ids(row_ids.data(), n_rows);
+        hash_tokens(
+            pp, std::span<const int32_t>(host_tree_buf->tokens, static_cast<std::size_t>(tree_m)),
+            prev_tokens, ids,
+            std::span<const int8_t>(host_tree_buf->parent, static_cast<std::size_t>(tree_m)));
+        rt_.stage_ple_rows_deduped(slot, ids, tree_m, copy_stream);
+        st.ple_ready_event[idx].wait(compute_stream);
+        return slot;
     }
 
     StepInDev& stage_deferred_in(int round_pos, int next_bank, int active_rows) {
@@ -207,15 +185,9 @@ class Qwen4Verify final : public models::ModelVerify {
         const bool ple_uva = st.has_ple && w.ple_uva.active();
         const bool greedy = (sp.temperature <= 0.0f);
         const bool exl3_greedy = seppia::kernels::dense::exl3_supports_gemv_topk(w.lm_head, 1, 1);
-        const bool fast_greedy =
-            !has_modifiers && greedy &&
-            (seppia::kernels::dense::supports_s8tc_q6k_topk(w.lm_head, k_max_decode_m, 1) ||
-             exl3_greedy || st.pruned_head.ready);
-        const bool fast_topk =
-            !has_modifiers && !greedy && sp.top_k >= 1 && sp.top_k <= k_graph_top_k &&
-            (seppia::kernels::dense::supports_s8tc_q6k_topk(w.lm_head, k_max_decode_m,
-                                                            k_graph_top_k) ||
-             st.pruned_head.ready);
+        const nn::StepHeadKind head_kind = pick_solo_head_kind(w, st, sp, has_modifiers, false);
+        const bool fast_greedy = (head_kind == nn::StepHeadKind::pruned_argmax);
+        const bool fast_topk = (head_kind == nn::StepHeadKind::pruned_topk);
         const bool dense_tree =
             !has_modifiers && st.dev_logits != nullptr && st.head_scratch != nullptr;
         const int tree_top_k = greedy ? 1 : sp.top_k;
@@ -302,22 +274,10 @@ class Qwen4Verify final : public models::ModelVerify {
             rt.flush_pending_gdn_if_needed(stream);
             const int32_t anchor = req.tokens.empty() ? 0 : req.tokens[0];
             const std::array<int32_t, 1> tok_arr{anchor};
-            const bool greedy = (req.sampling.temperature <= 0.0f);
-            const bool use_fast_greedy =
-                !req.constrain_round && !req.has_modifiers && greedy &&
-                (seppia::kernels::dense::supports_s8tc_q6k_topk(w.lm_head, k_max_decode_m, 1) ||
-                 seppia::kernels::dense::exl3_supports_gemv_topk(w.lm_head, 1, 1) ||
-                 st.pruned_head.ready);
-            const bool use_fast_topk =
-                !req.constrain_round && !req.has_modifiers && !greedy && req.sampling.top_k >= 1 &&
-                req.sampling.top_k <= k_graph_top_k &&
-                (seppia::kernels::dense::supports_s8tc_q6k_topk(w.lm_head, k_max_decode_m,
-                                                                k_graph_top_k) ||
-                 st.pruned_head.ready);
             const nn::StepHeadKind head_kind =
-                use_fast_greedy ? nn::StepHeadKind::pruned_argmax
-                                : (use_fast_topk ? nn::StepHeadKind::pruned_topk
-                                                 : nn::StepHeadKind::dense_logits);
+                pick_solo_head_kind(w, st, req.sampling, req.has_modifiers, req.constrain_round);
+            const bool use_fast_greedy = (head_kind == nn::StepHeadKind::pruned_argmax);
+            const bool use_fast_topk = (head_kind == nn::StepHeadKind::pruned_topk);
             rt.set_inputs(tok_arr, req.pos);
             rt.ensure_kv_capacity(req.pos + 1);
             rt.stage_embed_if_host(tok_arr);
@@ -423,7 +383,7 @@ class Qwen4Verify final : public models::ModelVerify {
                     st.host_batch_slot_trees_pinned != nullptr ? st.host_batch_slot_trees_pinned
                                                                : &in.tree_spec;
                 tree_ple_slot = stage_ple_tree_async(
-                    st, w, req.tree_spec_dev, st.dev_tree_spec, host_tree_buf,
+                    req.tree_spec_dev, st.dev_tree_spec, host_tree_buf,
                     std::span<const int32_t>(in.ple_prev,
                                              static_cast<std::size_t>(ple_prev_count(w))),
                     tree_m, stream);
@@ -547,22 +507,10 @@ class Qwen4Verify final : public models::ModelVerify {
                                        cudaMemcpyHostToDevice, stream));
         }
 
-        const bool greedy = (req.sampling.temperature <= 0.0f);
-        const bool use_fast_greedy =
-            !req.constrain_round && !req.has_modifiers && greedy &&
-            (seppia::kernels::dense::supports_s8tc_q6k_topk(w.lm_head, k_max_decode_m, 1) ||
-             seppia::kernels::dense::exl3_supports_gemv_topk(w.lm_head, 1, 1) ||
-             st.pruned_head.ready);
-        const bool use_fast_topk =
-            !req.constrain_round && !req.has_modifiers && !greedy && req.sampling.top_k >= 1 &&
-            req.sampling.top_k <= k_graph_top_k &&
-            (seppia::kernels::dense::supports_s8tc_q6k_topk(w.lm_head, k_max_decode_m,
-                                                            k_graph_top_k) ||
-             st.pruned_head.ready);
         const nn::StepHeadKind head_kind =
-            use_fast_greedy ? nn::StepHeadKind::pruned_argmax
-                            : (use_fast_topk ? nn::StepHeadKind::pruned_topk
-                                             : nn::StepHeadKind::dense_logits);
+            pick_solo_head_kind(w, st, req.sampling, req.has_modifiers, req.constrain_round);
+        const bool use_fast_greedy = (head_kind == nn::StepHeadKind::pruned_argmax);
+        const bool use_fast_topk = (head_kind == nn::StepHeadKind::pruned_topk);
         const bool overlap_ctx_proj = need_taps && rt.can_overlap_draft_ctx_proj(exec_rows);
         const uint8_t step_flags = rt.current_step_flags(
             paged_slot0, rt.wants_sparse_qsa(req.pos + exec_rows), overlap_ctx_proj);
@@ -573,22 +521,17 @@ class Qwen4Verify final : public models::ModelVerify {
             step_key_uses_solo_stash(verify_key, st.kv.format, st.kv.num_layers);
         if (last_solo_seal_wide_) {
             SEPPIA_CHECK(st.has_solo_stash(exec_rows), "qwen4: missing verification stash");
-            if (st.flush_gdn_h2d_in_flight && st.ev_flush_gdn_h2d_done) {
-                cuda::sync_stage(st.ev_flush_gdn_h2d_done);
-                st.flush_gdn_h2d_in_flight = false;
-            }
-            st.host_flush_gdn_slots_pinned[0] = seppia::kernels::SlotInput{
-                .slot_id = 0,
-                .token_id = step_tokens[0],
-                .seq_tokens = req.pos,
-                .new_page_id = -1,
-                .new_logical_page = -1,
-                .draft_tokens = exec_rows - 1,
-                .offset_rows = 0,
-            };
-            CUDA_CHECK(cudaMemcpyAsync(st.dev_flush_gdn_slots, st.host_flush_gdn_slots_pinned,
-                                       sizeof(seppia::kernels::SlotInput), cudaMemcpyHostToDevice,
-                                       stream));
+            upload_flush_staged(st, st.host_flush_gdn_slots_pinned, st.dev_flush_gdn_slots,
+                                seppia::kernels::SlotInput{
+                                    .slot_id = 0,
+                                    .token_id = step_tokens[0],
+                                    .seq_tokens = req.pos,
+                                    .new_page_id = -1,
+                                    .new_logical_page = -1,
+                                    .draft_tokens = exec_rows - 1,
+                                    .offset_rows = 0,
+                                },
+                                stream, false);
         }
 
         const cuda::GraphOutcome replay =
@@ -731,24 +674,20 @@ class Qwen4Verify final : public models::ModelVerify {
         const bool is_mega = (sc.path == spec::VerifyPath::mega);
         if (!is_mega) {
             if (is_tree) {
-                if (st.flush_gdn_h2d_in_flight && st.ev_flush_gdn_h2d_done) {
-                    cuda::sync_stage(st.ev_flush_gdn_h2d_done);
-                    st.flush_gdn_h2d_in_flight = false;
-                }
-                *st.host_flush_tree_commit_pinned = sc.tree_commit;
-                CUDA_CHECK(cudaMemcpyAsync(st.dev_flush_tree_commit,
-                                           st.host_flush_tree_commit_pinned,
-                                           sizeof(seppia::kernels::TreeCommit),
-                                           cudaMemcpyHostToDevice, stream));
-                if (st.ev_flush_gdn_h2d_done) {
-                    st.ev_flush_gdn_h2d_done.record(stream);
-                    st.flush_gdn_h2d_in_flight = true;
-                }
+                upload_flush_staged(st, st.host_flush_tree_commit_pinned, st.dev_flush_tree_commit,
+                                    sc.tree_commit, stream);
             }
             rt.commit_solo_non_gdn_deferred(sc.keep_rows, sc.round_pos, is_tree,
                                             sc.record_taps && rt.num_taps_ > 0, stream);
             if (last_solo_seal_wide_) {
-                commit_solo_seal_wide_slots(st, rt.model_, sc.keep_rows, stream);
+                static_assert(k_max_step_rows <=
+                              kv::k_seal_eff_tail_tokens - kv::k_seal_block_tokens + 1);
+                upload_flush_staged(st, st.host_flush_gdn_accepted_pinned,
+                                    st.dev_flush_gdn_accepted, sc.keep_rows, stream);
+                spec::commit_gqa_batch(
+                    st.kv.gqa_commit_target(st.seal_kv_stash, gqa_shape_of(rt.model_)),
+                    st.dev_flush_gdn_slots, st.dev_flush_gdn_accepted, nullptr, 1, false,
+                    st.slots.dev_block_tables, st.slots.max_pages_per_slot, stream);
             }
         } else if (last_snap_mega_rollback_ && sc.truncated) {
             rt.rollback_mega_truncated_state(sc.tree_commit, sc.keep_rows, sc.raw_accepted_rows,

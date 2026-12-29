@@ -64,13 +64,7 @@ void parse_json(const JsonProbeView& view, ModelConfig& cfg) {
     if (auto it = text.find("ple_layer_ids"); it != text.end() && it->is_array()) {
         cfg.ple_layer_idx = (!it->empty() && (*it)[0].is_number_integer()) ? ((*it)[0].get<int>() - 1) : -1;
     }
-    if (auto it = text.find("eos_token_id"); it != text.end()) {
-        if (it->is_number_integer()) {
-            cfg.ple_eos_token_id = it->get<int>();
-        } else if (it->is_array() && !it->empty() && (*it)[0].is_number_integer()) {
-            cfg.ple_eos_token_id = (*it)[0].get<int>();
-        }
-    }
+    cfg.ple_eos_token_id = json_int_or_first(text, "eos_token_id", cfg.ple_eos_token_id);
     cfg.ple_image_token_id =
         json_int(root, "image_token_id", json_int(text, "image_token_id", cfg.ple_image_token_id));
     if (text.contains("mtp") && text["mtp"].is_object()) {

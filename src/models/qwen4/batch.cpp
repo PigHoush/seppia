@@ -17,33 +17,6 @@
 namespace seppia::models::qwen4 {
 namespace {
 
-void stage_batch_host_embed(const Weights& w, const ModelConfig& model, State& st, int exec_rows,
-                            Stream stream) {
-    if (!w.embed_on_host || st.dev_batch_embed_stage == nullptr) return;
-    const std::size_t row_bytes = static_cast<std::size_t>(model.hidden) * sizeof(uint16_t);
-    const auto* embed_base = static_cast<const std::byte*>(w.embed.data);
-    if (st.host_batch_embed_stage_pinned != nullptr) {
-        auto* dst = reinterpret_cast<std::byte*>(st.host_batch_embed_stage_pinned);
-        for (int row = 0; row < exec_rows; ++row) {
-            const int32_t tid =
-                std::clamp(st.host_batch_tokens_pinned[row], 0, model.vocab_size - 1);
-            std::memcpy(dst + static_cast<std::size_t>(row) * row_bytes,
-                        embed_base + static_cast<std::size_t>(tid) * row_bytes, row_bytes);
-        }
-        CUDA_CHECK(cudaMemcpyAsync(st.dev_batch_embed_stage, st.host_batch_embed_stage_pinned,
-                                   static_cast<std::size_t>(exec_rows) * row_bytes,
-                                   cudaMemcpyHostToDevice, stream));
-        return;
-    }
-    for (int row = 0; row < exec_rows; ++row) {
-        const int32_t tid = std::clamp(st.host_batch_tokens_pinned[row], 0, model.vocab_size - 1);
-        CUDA_CHECK(cudaMemcpyAsync(
-            st.dev_batch_embed_stage + static_cast<std::size_t>(row) * model.hidden,
-            embed_base + static_cast<std::size_t>(tid) * row_bytes, row_bytes,
-            cudaMemcpyHostToDevice, stream));
-    }
-}
-
 void stage_batch_tokens_and_trees(const spec::BatchStepPlan& plan, State& st,
                                   nn::SlotSampler& sampler, StepInDev& in, int next_gdn_bank,
                                   Stream stream) {
@@ -292,7 +265,7 @@ nn::BatchOut Model::step_solo_linear_t1(const nn::BatchRequest& req, bool use_uv
     wait_step_in_consumed();
     if (slot0.new_page_id >= 0 && slot0.new_logical_page >= 0 &&
         slot0.new_logical_page < state_->slots.max_pages_per_slot) {
-        record_host_slot_page(*state_, 0, slot0.new_logical_page, slot0.new_page_id);
+        state_->slots.record_page(0, slot0.new_logical_page, slot0.new_page_id);
         if (state_->slots.dev_block_tables != nullptr) {
             state_->host_batch_tokens_pinned[0] = slot0.new_page_id;
             CUDA_CHECK(cudaMemcpyAsync(state_->slots.dev_block_tables + slot0.new_logical_page,
@@ -392,15 +365,11 @@ nn::BatchOut Model::step_solo_linear_t1(const nn::BatchRequest& req, bool use_uv
         state_->pending_spill_settle_rows = 0;
     }
     result.was_graph_capture = (replay.status == cuda::GraphReplay::captured);
-    if (req.record_taps) {
-        if (wants_raw_hc_ && state_->dev_hc_mid != nullptr) {
-            result.verified_taps_bf16_dev = reinterpret_cast<const uint16_t*>(state_->dev_hc_mid);
-            result.tap_row_stride_elems = eff_hc_count(model_) * model_.hidden;
-        } else if (num_taps_ > 0 && state_->dev_taps != nullptr) {
-            result.verified_taps_bf16_dev = state_->dev_taps;
-            result.tap_row_stride_elems = num_taps_ * model_.hidden;
-        }
-    }
+    models::attach_batch_taps(result, req.record_taps, wants_raw_hc_ ? nullptr : state_->dev_taps,
+                              wants_raw_hc_ ? 0 : num_taps_,
+                              wants_raw_hc_ ? state_->dev_hc_mid : nullptr,
+                              wants_raw_hc_ ? (eff_hc_count(model_) * model_.hidden)
+                                            : model_.hidden);
     if (!result.slot_accepted_tokens.empty() && result.slot_accepted_tokens[0] > 0) {
         if (state_->has_ple) shift_slot_ple_prev(0, tok_arr);
         state_->cur_pos = slot0.seq_tokens + result.slot_accepted_tokens[0];
@@ -409,22 +378,72 @@ nn::BatchOut Model::step_solo_linear_t1(const nn::BatchRequest& req, bool use_uv
     return result;
 }
 
+void Model::stage_batch_host_embed(int exec_rows, Stream stream) {
+    if (!weights_->embed_on_host || state_->dev_batch_embed_stage == nullptr) return;
+    const std::size_t row_bytes = static_cast<std::size_t>(model_.hidden) * sizeof(uint16_t);
+    const auto* embed_base = static_cast<const std::byte*>(weights_->embed.data);
+    if (state_->host_batch_embed_stage_pinned != nullptr) {
+        auto* dst = reinterpret_cast<std::byte*>(state_->host_batch_embed_stage_pinned);
+        for (int row = 0; row < exec_rows; ++row) {
+            const int32_t tid =
+                std::clamp(state_->host_batch_tokens_pinned[row], 0, model_.vocab_size - 1);
+            std::memcpy(dst + static_cast<std::size_t>(row) * row_bytes,
+                        embed_base + static_cast<std::size_t>(tid) * row_bytes, row_bytes);
+        }
+        CUDA_CHECK(cudaMemcpyAsync(state_->dev_batch_embed_stage,
+                                   state_->host_batch_embed_stage_pinned,
+                                   static_cast<std::size_t>(exec_rows) * row_bytes,
+                                   cudaMemcpyHostToDevice, stream));
+        return;
+    }
+    for (int row = 0; row < exec_rows; ++row) {
+        const int32_t tid =
+            std::clamp(state_->host_batch_tokens_pinned[row], 0, model_.vocab_size - 1);
+        CUDA_CHECK(cudaMemcpyAsync(
+            state_->dev_batch_embed_stage + static_cast<std::size_t>(row) * model_.hidden,
+            embed_base + static_cast<std::size_t>(tid) * row_bytes, row_bytes,
+            cudaMemcpyHostToDevice, stream));
+    }
+}
+
+void Model::upload_slot_ple_prev_table(std::span<const int32_t> slot_ids, Stream stream) {
+    if (state_->ple_prev_in_flight && state_->ev_ple_prev_done) {
+        cuda::sync_stage(state_->ev_ple_prev_done);
+        state_->ple_prev_in_flight = false;
+    }
+    SEPPIA_CHECK(state_->host_slot_ple_prev_pinned != nullptr && state_->dev_slot_ple_prev != nullptr,
+                 "qwen4::upload_slot_ple_prev_table: PLE prev staging buffer not initialized");
+    const int n_prev = ple_prev_count(*weights_);
+    const int slots = std::max(1, state_->slots.max_slots);
+    std::fill_n(state_->host_slot_ple_prev_pinned,
+                static_cast<std::size_t>(slots) * k_max_ple_ngram, int32_t{-1});
+    if (n_prev > 0) {
+        for (int32_t sid : slot_ids) {
+            if (sid < 0 || sid >= slots) continue;
+            const auto su = static_cast<std::size_t>(sid);
+            std::copy_n(state_->host_slot_ple_prev[su].data(), n_prev,
+                        state_->host_slot_ple_prev_pinned + su * k_max_ple_ngram);
+        }
+    }
+    CUDA_CHECK(cudaMemcpyAsync(state_->dev_slot_ple_prev, state_->host_slot_ple_prev_pinned,
+                               static_cast<std::size_t>(slots) * k_max_ple_ngram * sizeof(int32_t),
+                               cudaMemcpyHostToDevice, stream));
+    if (state_->ev_ple_prev_done) {
+        state_->ev_ple_prev_done.record(stream);
+        state_->ple_prev_in_flight = true;
+    }
+}
+
 void Model::stage_batch_ple(const spec::BatchStepPlan& plan,
                             std::span<const nn::SlotInput> active_slot_span, bool use_uva_ple,
                             Stream stream) {
     if (use_uva_ple) {
-        const int prev_cnt = ple_prev_count(*weights_);
+        std::array<int32_t, nn::k_max_active_slots> slot_ids{};
+        std::size_t n = 0;
         for (const nn::SlotInput& sl : active_slot_span) {
-            if (sl.slot_id < 0) continue;
-            int32_t* dst = state_->host_slot_ple_prev_pinned +
-                           static_cast<std::size_t>(sl.slot_id) * k_max_ple_ngram;
-            const auto& src = state_->host_slot_ple_prev[static_cast<std::size_t>(sl.slot_id)];
-            std::copy_n(src.data(), prev_cnt, dst);
+            if (sl.slot_id >= 0 && n < slot_ids.size()) slot_ids[n++] = sl.slot_id;
         }
-        CUDA_CHECK(cudaMemcpyAsync(
-            state_->dev_slot_ple_prev, state_->host_slot_ple_prev_pinned,
-            static_cast<std::size_t>(state_->slots.max_slots) * k_max_ple_ngram * sizeof(int32_t),
-            cudaMemcpyHostToDevice, stream));
+        upload_slot_ple_prev_table({slot_ids.data(), n}, stream);
         return;
     }
     if (!state_->has_ple) return;
@@ -524,7 +543,7 @@ nn::BatchOut Model::step_batch(const nn::BatchRequest& req) {
 
     sampler_.stage_request(plan.effective_req, stream);
     stage_batch_tokens_and_trees(plan, *state_, sampler_, in, next_gdn_bank, stream);
-    stage_batch_host_embed(*weights_, model_, *state_, plan.exec_rows, stream);
+    stage_batch_host_embed(plan.exec_rows, stream);
     stage_batch_ple(plan, active_slot_span, use_uva_ple, stream);
 
     const nn::SamplerGraphKey sk = sampler_.pick_graph_key(
@@ -568,23 +587,20 @@ nn::BatchOut Model::step_batch(const nn::BatchRequest& req) {
     nn::BatchOut result = sampler_.download_and_commit(plan.effective_req, stream,
                                                       logits_for_logprobs, model_.vocab_size);
     state_->step_io.in_flight = false;
+    state_->ple_prev_in_flight = false;
     if (weights_->spill_moe != nullptr && state_->pending_spill_settle_rows > 0) {
         weights_->spill_moe->settle_accepted(state_->pending_spill_settle_rows);
         state_->pending_spill_settle_rows = 0;
     }
     result.was_graph_capture = (replay.status == cuda::GraphReplay::captured);
-    if (req.record_taps) {
-        if (wants_raw_hc_ && plan.exec_rows <= k_max_step_rows && state_->dev_hc_mid != nullptr) {
-            result.verified_taps_bf16_dev = reinterpret_cast<const uint16_t*>(state_->dev_hc_mid);
-            result.tap_row_stride_elems = eff_hc_count(model_) * model_.hidden;
-        } else if (num_taps_ > 0 && state_->dev_batch_taps != nullptr) {
-            result.verified_taps_bf16_dev = state_->dev_batch_taps;
-            result.tap_row_stride_elems = num_taps_ * model_.hidden;
-        }
-    }
+    const bool raw_hc_taps = wants_raw_hc_ && plan.exec_rows <= k_max_step_rows;
+    models::attach_batch_taps(result, req.record_taps, raw_hc_taps ? nullptr : state_->dev_batch_taps,
+                              raw_hc_taps ? 0 : num_taps_,
+                              raw_hc_taps ? state_->dev_hc_mid : nullptr,
+                              raw_hc_taps ? (eff_hc_count(model_) * model_.hidden) : model_.hidden);
 
     for (const nn::SlotInput& sl : active_slot_span) {
-        record_host_slot_page(*state_, sl.slot_id, sl.new_logical_page, sl.new_page_id);
+        state_->slots.record_page(sl.slot_id, sl.new_logical_page, sl.new_page_id);
     }
     if (state_->num_gdn > 0) {
         const std::size_t conv_stride = static_cast<std::size_t>(state_->gdn_conv_slot_stride);

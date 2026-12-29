@@ -22,6 +22,10 @@
 #include "models/common/kv_lifecycle.h"
 #include "models/common/kv_resident.h"
 #include "models/common/model.h"
+#include "models/common/prefill_stage.h"
+#include "models/common/reclaim.h"
+#include "nn/gdn.h"
+#include "nn/moe.h"
 #include "nn/pruned_head.h"
 #include "nn/sampler.h"
 #include "moe/spill.h"
@@ -52,7 +56,6 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
-#include <initializer_list>
 #include <memory>
 #include <optional>
 #include <span>
@@ -99,24 +102,7 @@ struct StepOutDev {
 };
 static_assert(std::is_trivially_copyable_v<StepOutDev>);
 
-class Qwen4L2SuspendScope {
-  public:
-    Qwen4L2SuspendScope(Stream main_stream, Stream aux_stream, Stream bg_stream) noexcept
-        : main_aux_(main_stream, aux_stream), bg_(bg_stream, nullptr) {}
-
-  private:
-    cuda::L2SuspendScope main_aux_;
-    cuda::L2SuspendScope bg_;
-};
-
-struct PrefillSlotSlice {
-    int32_t slot_id = 0;
-    int offset = 0;
-    int tokens = 0;
-    int start_pos = 0;
-    const int32_t* block_table = nullptr;
-};
-static_assert(std::is_trivially_copyable_v<PrefillSlotSlice>);
+using nn::PrefillSlotSlice;
 
 struct BatchStepSlots {
     const seppia::kernels::SlotInput* slots_dev = nullptr;
@@ -183,16 +169,6 @@ inline bool hc_down_is_dp4a(const HcWeights& hc, int tokens) noexcept {
     return seppia::kernels::dense::can_prepare_q8_1(w, tokens);
 }
 
-inline bool any_dp4a_weight(int tokens, std::initializer_list<const weights::Dense*> ws) noexcept {
-    if (tokens <= 0 || tokens > seppia::kernels::dense::k_max_batch_decode_m) return false;
-    for (const weights::Dense* w : ws) {
-        if (w != nullptr && w->data != nullptr && seppia::kernels::dense::can_prepare_q8_1(*w, tokens)) {
-            return true;
-        }
-    }
-    return false;
-}
-
 inline seppia::kernels::gdn::Shape make_gdn_shape(const ModelConfig& model,
                                                   std::size_t num_gdn_layers, std::size_t l2_bytes,
                                                   seppia::kernels::gdn::HeadMap head_map,
@@ -204,23 +180,6 @@ inline seppia::kernels::gdn::Shape make_gdn_shape(const ModelConfig& model,
                                             seppia::kernels::gdn::GateAct::sigmoid, active_slots,
                                             l2_persist_enabled);
 }
-
-struct GdnWeights {
-    weights::Dense qkv{};
-    weights::Dense z{};
-    weights::Dense qkv_z{};
-    weights::Dense b{};
-    weights::Dense a{};
-    weights::Dense ba{};
-    const float* conv_w = nullptr;
-    const float* a_log = nullptr;
-    const float* dt_bias = nullptr;
-    const float* norm_w = nullptr;
-    weights::Dense out{};
-    bool qkv_z_has_ba = false;
-    bool a_is_neg_exp = false;
-    seppia::kernels::gdn::HeadMap head_map = seppia::kernels::gdn::HeadMap::grouped;
-};
 
 struct QsaWeights {
     weights::Dense q{};
@@ -248,28 +207,16 @@ struct PleWeights {
     bool valid() const noexcept { return key.data != nullptr && value.data != nullptr; }
 };
 
-struct MoeWeights {
-    const __nv_bfloat16* router_w = nullptr;
-    weights::Expert experts{};
-    seppia::kernels::moe::ExpertLora expert_lora{};
-    seppia::kernels::moe::cache::Table cache{};
-    int spill_index = -1;
-    weights::Dense shared_gate{};
-    weights::Dense shared_up{};
-    weights::Dense shared_down{};
-    weights::Dense shared_gate_inp{};
-};
-
 struct LayerWeights {
     int idx = 0;
     bool full_attn = false;
     bool has_ple = false;
     HcWeights hc_attn{};
     HcWeights hc_mlp{};
-    GdnWeights gdn{};
+    nn::GdnLayerWeights gdn{};
     QsaWeights qsa{};
     PleWeights ple{};
-    MoeWeights moe{};
+    nn::MoeLayerWeights moe{};
 };
 
 struct Weights {
@@ -380,12 +327,9 @@ struct State {
     int32_t* host_flush_gdn_accepted_pinned = nullptr;
     seppia::kernels::TreeSpec* host_batch_slot_trees_pinned = nullptr;
     seppia::kernels::TreeCommit* host_flush_tree_commit_pinned = nullptr;
-    int prefill_tok_ring_cap = 0;
-    std::array<int32_t*, 2> host_prefill_tokens_pinned = {nullptr, nullptr};
-    std::array<int32_t*, 2> host_prefill_ple_prev_pinned = {nullptr, nullptr};
-    std::array<cuda::Event, 2> prefill_tok_done;
-    std::array<bool, 2> prefill_tok_in_flight = {false, false};
-    int prefill_tok_ring_slot = 0;
+    models::PinnedTokenRing prefill_tok_ring;
+    cuda::Event ev_ple_prev_done;
+    bool ple_prev_in_flight = false;
     int32_t* dev_slot_ple_prev = nullptr;
     int32_t* dev_batch_tokens = nullptr;
     seppia::kernels::TreeSpec* dev_batch_slot_trees = nullptr;
@@ -505,39 +449,8 @@ inline void fill_ple_prev_slot0(const State& st, const Weights& w, int32_t* dst)
     for (int i = 0; i < n_prev; ++i) dst[i] = src[static_cast<std::size_t>(i)];
 }
 
-inline void record_host_slot_page(State& st, int slot_id, int logical_page, int page_id) {
-    if (slot_id < 0 || page_id < 0 || logical_page < 0 ||
-        logical_page >= st.slots.max_pages_per_slot ||
-        static_cast<std::size_t>(slot_id) >= st.slots.host_slot_pages.size()) {
-        return;
-    }
-    auto& pages = st.slots.host_slot_pages[static_cast<std::size_t>(slot_id)];
-    if (static_cast<int>(pages.size()) <= logical_page) {
-        pages.resize(static_cast<std::size_t>(logical_page + 1), -1);
-    }
-    pages[static_cast<std::size_t>(logical_page)] = page_id;
-}
-
-inline spec::GqaCommitTarget make_gqa_commit_target(const State& st,
-                                                    const ModelConfig& model) noexcept {
-    return spec::GqaCommitTarget{
-        .format = st.kv.format,
-        .num_full_layers = st.kv.num_layers,
-        .shape = {model.q_heads, model.kv_heads, model.head_dim},
-        .kv_k = st.kv.k_ptrs.data(),
-        .kv_v = st.kv.v_ptrs.data(),
-        .kv_aux = st.kv.aux_ptrs.data(),
-        .kv_k_sink = st.kv.k_sink_ptrs.data(),
-        .kv_v_sink = st.kv.v_sink_ptrs.data(),
-        .kv_k_win = st.kv.k_win_ptrs.data(),
-        .kv_v_win = st.kv.v_win_ptrs.data(),
-        .seal_kv_stash = kv::is_sealed(st.kv.format) ? st.seal_kv_stash.data() : nullptr,
-        .k_page_stride_bytes = static_cast<int64_t>(st.kv.k_page_bytes),
-        .v_page_stride_bytes = static_cast<int64_t>(st.kv.v_page_bytes),
-        .aux_page_stride_bytes = static_cast<int64_t>(st.kv.aux_page_bytes),
-        .sink_slot_stride_bytes = static_cast<int64_t>(st.kv.sink_slot_stride_bytes),
-        .win_slot_stride_bytes = static_cast<int64_t>(st.kv.win_slot_stride_bytes),
-    };
+inline seppia::kernels::attn::GqaShape gqa_shape_of(const ModelConfig& m) noexcept {
+    return {m.q_heads, m.kv_heads, m.head_dim};
 }
 
 std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfig& model,
@@ -685,6 +598,9 @@ class Model final : public models::Model {
                        const nn::QuantAct* prefill_act = nullptr, bool is_prefill = true) const;
     void shift_slot_ple_prev(int slot_id, std::span<const int32_t> tokens) noexcept;
     void stage_embed_if_host(std::span<const int32_t> tokens);
+    void stage_batch_host_embed(int exec_rows, Stream stream);
+    void upload_slot_ple_prev_table(std::span<const int32_t> slot_ids, Stream stream);
+    ReclaimTargets make_reclaim_targets(bool include_prefill_scratch = false) noexcept;
     void wait_step_in_consumed() noexcept;
 
     HcPrefillCache init_hc_prefill_cache(nn::Ctx& c, int tokens, int mode_tokens = -1) const;

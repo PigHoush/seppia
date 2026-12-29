@@ -79,11 +79,24 @@ void PinnedTokenRing::init(int cap_tokens, const char* fallback_note) {
 
 void PinnedTokenRing::upload(std::int32_t* dst_dev, std::span<const std::int32_t> tokens,
                              Stream stream, const char* fallback_note) {
-    const int n_tok = static_cast<int>(tokens.size());
-    if (n_tok <= 0) return;
+    const std::array<std::span<const std::int32_t>, 1> one{tokens};
+    upload_slices(dst_dev, one, stream, fallback_note);
+}
+
+void PinnedTokenRing::upload_slices(std::int32_t* dst_dev,
+                                    std::span<const std::span<const std::int32_t>> slices,
+                                    Stream stream, const char* fallback_note) {
+    std::size_t total = 0;
+    for (const auto slice : slices) total += slice.size();
+    if (total == 0) return;
+
     if (is_ready()) {
-        for (int off = 0; off < n_tok; off += cap_tokens_) {
-            const int chunk = std::min(cap_tokens_, n_tok - off);
+        std::size_t slice_idx = 0;
+        std::size_t slice_off = 0;
+        std::size_t dev_off = 0;
+        while (dev_off < total) {
+            const std::size_t chunk =
+                std::min(static_cast<std::size_t>(cap_tokens_), total - dev_off);
             const auto ring_idx = static_cast<std::size_t>(next_slot_ & 1);
             next_slot_ ^= 1;
             if (in_flight_[ring_idx] && done_[ring_idx]) {
@@ -91,22 +104,46 @@ void PinnedTokenRing::upload(std::int32_t* dst_dev, std::span<const std::int32_t
                 in_flight_[ring_idx] = false;
             }
             std::int32_t* const host_toks = slots_[ring_idx];
-            std::memcpy(host_toks, tokens.data() + off,
-                        static_cast<std::size_t>(chunk) * sizeof(std::int32_t));
-            CUDA_CHECK(cudaMemcpyAsync(dst_dev + off, host_toks,
-                                       static_cast<std::size_t>(chunk) * sizeof(std::int32_t),
-                                       cudaMemcpyHostToDevice, stream));
+            std::size_t packed = 0;
+            while (packed < chunk && slice_idx < slices.size()) {
+                const auto cur = slices[slice_idx];
+                const std::size_t avail = cur.size() - slice_off;
+                if (avail == 0) {
+                    ++slice_idx;
+                    slice_off = 0;
+                    continue;
+                }
+                const std::size_t take = std::min(chunk - packed, avail);
+                std::memcpy(host_toks + packed, cur.data() + slice_off,
+                            take * sizeof(std::int32_t));
+                packed += take;
+                slice_off += take;
+                if (slice_off == cur.size()) {
+                    ++slice_idx;
+                    slice_off = 0;
+                }
+            }
+            CUDA_CHECK(cudaMemcpyAsync(dst_dev + dev_off, host_toks,
+                                       chunk * sizeof(std::int32_t), cudaMemcpyHostToDevice,
+                                       stream));
             if (done_[ring_idx]) {
                 done_[ring_idx].record(stream);
                 in_flight_[ring_idx] = true;
             }
+            dev_off += chunk;
         }
         return;
     }
+
     perf::state().note("pageable_h2d", fallback_note);
-    CUDA_CHECK(cudaMemcpyAsync(dst_dev, tokens.data(),
-                               static_cast<std::size_t>(n_tok) * sizeof(std::int32_t),
-                               cudaMemcpyHostToDevice, stream));
+    std::size_t dev_off = 0;
+    for (const auto slice : slices) {
+        if (slice.empty()) continue;
+        CUDA_CHECK(cudaMemcpyAsync(dst_dev + dev_off, slice.data(),
+                                   slice.size() * sizeof(std::int32_t), cudaMemcpyHostToDevice,
+                                   stream));
+        dev_off += slice.size();
+    }
     cuda::sync_setup(stream);
 }
 

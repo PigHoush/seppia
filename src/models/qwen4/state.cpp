@@ -94,8 +94,9 @@ nn::BatchSpec Model::build_batch_spec() const noexcept {
     s.spec_verify_row_bytes = measure_spec_verify_row_bytes();
     if (state_ != nullptr && state_->batch_pool_initialized && state_->slots.max_slots >= 2 &&
         state_->slots.dev_block_tables != nullptr && state_->dev_batch_logits != nullptr &&
-        state_->host_prefill_tokens_pinned[0] != nullptr) {
-        s.packed_prefill_cap_tokens = std::min(prefill_chunk_cap(), state_->prefill_tok_ring_cap);
+        state_->prefill_tok_ring.is_ready()) {
+        s.packed_prefill_cap_tokens =
+            std::min(prefill_chunk_cap(), state_->prefill_tok_ring.capacity_tokens());
     }
     s.has_offloaded_experts =
         (weights_ != nullptr &&
@@ -422,19 +423,16 @@ void Model::allocate_batch_state(const mem::PoolConfig& cfg) {
         if (state_->has_ple && state_->ple_max_stage_tokens > 0) {
             ring_cap = std::min(ring_cap, state_->ple_max_stage_tokens);
         }
-        state_->prefill_tok_ring_cap = ring_cap;
-
-        for (std::size_t i = 0; i < state_->prefill_tok_done.size(); ++i) {
-            if (state_->prefill_tok_in_flight[i]) {
-                cuda::sync_stage(state_->prefill_tok_done[i]);
-                state_->prefill_tok_in_flight[i] = false;
-            }
+        state_->prefill_tok_ring.init(
+            ring_cap, "qwen4: prefill token staging ring fell back to pageable host RAM");
+        if (state_->ple_prev_in_flight && state_->ev_ple_prev_done) {
+            cuda::sync_stage(state_->ev_ple_prev_done);
+            state_->ple_prev_in_flight = false;
         }
         if (state_->flush_gdn_h2d_in_flight && state_->ev_flush_gdn_h2d_done) {
             cuda::sync_stage(state_->ev_flush_gdn_h2d_done);
             state_->flush_gdn_h2d_in_flight = false;
         }
-        state_->prefill_tok_ring_slot = 0;
 
         Bump hb = Bump::measure();
         const std::size_t ho_toks =
@@ -450,22 +448,14 @@ void Model::allocate_batch_state(const mem::PoolConfig& cfg) {
                                              sizeof(__nv_bfloat16),
                                      k_align)
                 : 0;
-        const std::size_t flush_slots_b = sizeof(seppia::kernels::SlotInput);
-        const std::size_t flush_acc_b = sizeof(int32_t);
         const std::size_t batch_trees_b =
             static_cast<std::size_t>(nn::k_max_active_slots) * sizeof(seppia::kernels::TreeSpec);
-        const std::size_t ho_flush_slots = weights::bump_offset(hb, flush_slots_b, k_align);
-        const std::size_t ho_flush_acc = weights::bump_offset(hb, flush_acc_b, k_align);
+        const std::size_t ho_flush_slots =
+            weights::bump_offset(hb, sizeof(seppia::kernels::SlotInput), k_align);
+        const std::size_t ho_flush_acc = weights::bump_offset(hb, sizeof(int32_t), k_align);
         const std::size_t ho_batch_trees = weights::bump_offset(hb, batch_trees_b, k_align);
-        const std::size_t ho_flush_tc = weights::bump_offset(hb, sizeof(seppia::kernels::TreeCommit), k_align);
-        const std::size_t prefill_tok_bytes = static_cast<std::size_t>(ring_cap) * sizeof(int32_t);
-        const std::size_t prefill_ple_bytes = static_cast<std::size_t>(slots) *
-                                              static_cast<std::size_t>(k_max_ple_ngram) *
-                                              sizeof(int32_t);
-        const std::size_t ho_prefill_tok0 = weights::bump_offset(hb, prefill_tok_bytes, k_align);
-        const std::size_t ho_prefill_tok1 = weights::bump_offset(hb, prefill_tok_bytes, k_align);
-        const std::size_t ho_prefill_ple0 = weights::bump_offset(hb, prefill_ple_bytes, k_align);
-        const std::size_t ho_prefill_ple1 = weights::bump_offset(hb, prefill_ple_bytes, k_align);
+        const std::size_t ho_flush_tc =
+            weights::bump_offset(hb, sizeof(seppia::kernels::TreeCommit), k_align);
         const std::size_t hbytes = hb.used_bytes(k_align);
         auto pinned = cuda::try_pin(hbytes);
         if (!pinned) {
@@ -486,12 +476,6 @@ void Model::allocate_batch_state(const mem::PoolConfig& cfg) {
             reinterpret_cast<seppia::kernels::TreeSpec*>(hbase + ho_batch_trees);
         state_->host_flush_tree_commit_pinned =
             reinterpret_cast<seppia::kernels::TreeCommit*>(hbase + ho_flush_tc);
-        state_->host_prefill_tokens_pinned[0] = reinterpret_cast<int32_t*>(hbase + ho_prefill_tok0);
-        state_->host_prefill_tokens_pinned[1] = reinterpret_cast<int32_t*>(hbase + ho_prefill_tok1);
-        state_->host_prefill_ple_prev_pinned[0] =
-            reinterpret_cast<int32_t*>(hbase + ho_prefill_ple0);
-        state_->host_prefill_ple_prev_pinned[1] =
-            reinterpret_cast<int32_t*>(hbase + ho_prefill_ple1);
     }
 
     state_->pending_gdn.init(slots, stream_.get());

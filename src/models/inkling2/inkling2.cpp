@@ -42,10 +42,6 @@ void append_proj_layout(std::vector<int>& out, bool full, bool single_input,
     }
 }
 
-std::size_t head_blas_ws_bytes(const ArchParams& arch) noexcept {
-    return arch.is_prod() ? seppia::kernels::blas::k_default_workspace_bytes : (std::size_t{2} << 20);
-}
-
 }  // namespace
 
 Model::Model(const RuntimeConfig& cfg, weights::edit::Plan edit_plan)
@@ -189,12 +185,18 @@ Model::~Model() {
     cuda::trim_device_mem_pools(stream_.get());
 }
 
+nn::Ctx Model::make_decode_ctx(Stream s) const noexcept {
+    return nn::Ctx::over(scratch_->decode_base, scratch_->decode_bytes,
+                         s != nullptr ? s : stream_.get(), {},
+                         {state_->q8_workspace.data(), state_->q8_workspace.bytes()});
+}
+
 nn::LmHead Model::make_lm_head(const gpu::Paths* paths_override) const noexcept {
     return nn::LmHead{
         .w = weights_->unembed,
         .facts = &cfg_.facts,
         .paths = paths_override != nullptr ? paths_override : &cfg_.profile.precision.paths,
-        .blas_workspace_bytes = head_blas_ws_bytes(arch_),
+        .blas_workspace_bytes = blas_ws_bytes(arch_),
         .output_multiplier = 1.0f,
         .softcap = k_logit_softcap,
         .valid_vocab = arch_.vocab_unpadded,
@@ -333,9 +335,7 @@ void Model::prepare_single_stream_graphs() {
             run_decode(m, scratch_->pos_dev, hist, record_taps, stream_.get());
         }
         if (pruned_head_.ready) {
-            nn::Ctx c = nn::Ctx::over(scratch_->decode_base, scratch_->decode_bytes, stream_.get(),
-                                      {},
-                                      {state_->q8_workspace.data(), state_->q8_workspace.bytes()});
+            nn::Ctx c = make_decode_ctx();
             const auto h = pruned_head_.handle();
             make_lm_head().topk(
                 c, {reinterpret_cast<const __nv_bfloat16*>(out.xf), m, arch_.hidden},
@@ -349,8 +349,7 @@ void Model::prepare_single_stream_graphs() {
         if (slot == 0 && (pruned_head_.ready ||
                           (weights_->unembed.format == weights::QuantFormat::bf16 &&
                            seppia::kernels::dense::supports_gemv_topk(weights_->unembed, 1, 1)))) {
-            nn::Ctx c = nn::Ctx::over(scratch_->decode_base, scratch_->decode_bytes, stream_.get(),
-                                      {}, {state_->q8_workspace.data(), state_->q8_workspace.bytes()});
+            nn::Ctx c = make_decode_ctx();
             emit_topk_head1(c, 1, pruned_head_.ready);
         }
         cuda::sync_setup(stream_.get());
@@ -361,8 +360,7 @@ void Model::prepare_single_stream_graphs() {
         const nn::StepKey dense_key =
             make_step_key(k_step_solo_decode, nn::HeadSamplePath::dense_logits, 1, m, base_flags);
         (void)cuda::prepare_graph(step_graphs_, dense_key, stream_.get(), [&] {
-            nn::Ctx c = nn::Ctx::over(scratch_->decode_base, scratch_->decode_bytes, stream_.get(),
-                                      {}, {state_->q8_workspace.data(), state_->q8_workspace.bytes()});
+            nn::Ctx c = make_decode_ctx();
             forward_step(c, dense_key);
         });
 
@@ -372,9 +370,7 @@ void Model::prepare_single_stream_graphs() {
             const nn::StepKey greedy_key =
                 make_step_key(k_step_solo_decode, nn::HeadSamplePath::pruned_argmax, 1, 1, g_flags);
             (void)cuda::prepare_graph(step_graphs_, greedy_key, stream_.get(), [&] {
-                nn::Ctx c = nn::Ctx::over(
-                    scratch_->decode_base, scratch_->decode_bytes, stream_.get(), {},
-                    {state_->q8_workspace.data(), state_->q8_workspace.bytes()});
+                nn::Ctx c = make_decode_ctx();
                 forward_step(c, greedy_key);
             });
         }
@@ -511,9 +507,7 @@ void Model::prepare_single_stream_graphs() {
                 ctrl::set_step_inputs(zero_toks.data(), 1, 0, scratch_->token_dev,
                                       scratch_->pos_dev, stream_.get());
                 (void)cuda::prepare_graph(step_graphs_, tree_key, stream_.get(), [&] {
-                    nn::Ctx c = nn::Ctx::over(
-                        scratch_->decode_base, scratch_->decode_bytes, stream_.get(), {},
-                        {state_->q8_workspace.data(), state_->q8_workspace.bytes()});
+                    nn::Ctx c = make_decode_ctx();
                     forward_step(c, tree_key, nullptr, tree_spec);
                 });
                 dflash_tree_.warmed = true;
@@ -566,7 +560,7 @@ void Model::init_segments() {
 }
 
 void Model::argmax_logits(const float* logits_dev, int rows, int32_t* out_dev, Stream s) {
-    nn::Ctx c = nn::Ctx::over(scratch_->decode_base, scratch_->decode_bytes, s);
+    nn::Ctx c = make_decode_ctx(s);
     nn::Sampler sampler{};
     head::Workspace hws{};
     hws.counters = scratch_->head_counters;
@@ -577,7 +571,7 @@ void Model::argmax_logits(const float* logits_dev, int rows, int32_t* out_dev, S
 void Model::verify_logits(const float* logits_dev, int m, const spec::Proposal& prop,
                           const head::SamplingParams& sp, head::SamplerRng& rng,
                           const int32_t* forced_target_dev, head::Acceptance* out_dev, Stream s) {
-    nn::Ctx c = nn::Ctx::over(scratch_->decode_base, scratch_->decode_bytes, s);
+    nn::Ctx c = make_decode_ctx(s);
     nn::Sampler sampler{sp};
     head::Workspace hws{};
     hws.counters = scratch_->head_counters;

@@ -6,7 +6,6 @@
 #include "models/common/probe.h"
 #include "models/inkling2/arch.h"
 #include "models/inkling2/names.h"
-#include "models/inkling2/names.h"
 #include "models/inkling2/prompt.h"
 
 #include <array>
@@ -159,27 +158,30 @@ void parse_gguf(const weights::gguf::File& file, std::string_view pfx, ModelConf
     const bool is_prod_vocab =
         (cfg.vocab_size == k_vocab_unpadded || cfg.vocab_padded == k_vocab_padded);
     if (is_prod_vocab) {
-        require_gguf_eq("block_count", cfg.num_layers, k_layers);
-        require_gguf_eq("embedding_length", cfg.hidden, k_hidden);
-        require_gguf_eq("attention.head_count", cfg.q_heads, k_q_heads);
-        require_gguf_eq("attention.head_count_kv", cfg.kv_heads, k_kv_heads);
-        require_gguf_eq("attention.key_length", cfg.head_dim, k_head_dim);
-        require_gguf_eq("attention.value_length", v_len, k_head_dim);
-        require_gguf_eq("attention.key_length_swa", k_len_swa, k_head_dim);
-        require_gguf_eq("attention.value_length_swa", v_len_swa, k_head_dim);
-        require_gguf_eq("expert_feed_forward_length", cfg.inter_size, k_inter);
-        require_gguf_eq("expert_count", cfg.experts, k_experts);
-        require_gguf_eq("expert_used_count", cfg.top_k, k_top_k);
-        require_gguf_eq("attention.relative_length", cfg.d_rel, k_d_rel);
-        require_gguf_eq("attention.relative_extent", cfg.rel_extent, k_rel_extent);
-        require_gguf_eq("attention.sliding_window", cfg.sliding_window, k_window);
-        require_gguf_eq("shortconv.l_cache", conv_k, k_conv_k);
-        require_gguf_eq("attn_res.block_size", block_layers, k_block_layers);
-        require_gguf_eq("loop.start", cfg.loop_start, k_loop_start);
-        require_gguf_eq("loop.end", cfg.loop_end, k_loop_end);
-        require_gguf_eq("loop.count", cfg.loop_passes, k_loop_passes);
-        require_gguf_eq("loop.gate_rank", cfg.gate_rank, k_gate_rank);
-        require_gguf_eq("vocab_size_unpadded", cfg.vocab_size, k_vocab_unpadded);
+        const std::array<std::tuple<std::string_view, int, int>, 21> checks = {{
+            {"block_count", cfg.num_layers, k_layers},
+            {"embedding_length", cfg.hidden, k_hidden},
+            {"attention.head_count", cfg.q_heads, k_q_heads},
+            {"attention.head_count_kv", cfg.kv_heads, k_kv_heads},
+            {"attention.key_length", cfg.head_dim, k_head_dim},
+            {"attention.value_length", v_len, k_head_dim},
+            {"attention.key_length_swa", k_len_swa, k_head_dim},
+            {"attention.value_length_swa", v_len_swa, k_head_dim},
+            {"expert_feed_forward_length", cfg.inter_size, k_inter},
+            {"expert_count", cfg.experts, k_experts},
+            {"expert_used_count", cfg.top_k, k_top_k},
+            {"attention.relative_length", cfg.d_rel, k_d_rel},
+            {"attention.relative_extent", cfg.rel_extent, k_rel_extent},
+            {"attention.sliding_window", cfg.sliding_window, k_window},
+            {"shortconv.l_cache", conv_k, k_conv_k},
+            {"attn_res.block_size", block_layers, k_block_layers},
+            {"loop.start", cfg.loop_start, k_loop_start},
+            {"loop.end", cfg.loop_end, k_loop_end},
+            {"loop.count", cfg.loop_passes, k_loop_passes},
+            {"loop.gate_rank", cfg.gate_rank, k_gate_rank},
+            {"vocab_size_unpadded", cfg.vocab_size, k_vocab_unpadded},
+        }};
+        for (const auto& [k, got, want] : checks) require_gguf_eq(k, got, want);
         if (cfg.vocab_padded < cfg.vocab_size || cfg.vocab_padded > k_vocab_padded) {
             throw std::runtime_error("inkling2 gguf: unsupported vocab_size=" +
                                      std::to_string(cfg.vocab_padded) + " (expected " +

@@ -24,6 +24,9 @@ class PinnedTokenRing {
     void init(int cap_tokens, const char* fallback_note);
     void upload(std::int32_t* dst_dev, std::span<const std::int32_t> tokens, Stream stream,
                 const char* fallback_note);
+    void upload_slices(std::int32_t* dst_dev,
+                       std::span<const std::span<const std::int32_t>> slices, Stream stream,
+                       const char* fallback_note);
     void drain();
     void teardown() noexcept;
 
