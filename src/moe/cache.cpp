@@ -286,11 +286,11 @@ std::size_t MoeCache::live_reclaimable_bytes() const noexcept {
         if (plane.heap.is_fallback() || plane.layer_index >= layers.size()) continue;
         const std::size_t mapped = plane.heap.mapped_bytes();
         const std::size_t gran = plane.heap.granularity_bytes();
-        const std::size_t floor_slots =
+        const std::size_t plane_floor_slots =
             static_cast<std::size_t>(std::max(0, layers[plane.layer_index].floor_slots)) +
             static_cast<std::size_t>(std::max(0, plane.fetch_scratch_slots));
         const std::size_t floor_raw =
-            std::max(mem::sat_mul(floor_slots, plane.stride_bytes), plane.heap.used_bytes());
+            std::max(mem::sat_mul(plane_floor_slots, plane.stride_bytes), plane.heap.used_bytes());
         const std::size_t floor_bytes = gran > 1 ? mem::align_up_sat(floor_raw, gran) : floor_raw;
         reclaimable = mem::sat_add(reclaimable, mem::sat_sub(mapped, floor_bytes));
     }
