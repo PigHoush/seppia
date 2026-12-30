@@ -610,7 +610,7 @@ bool run_decode_case(const GpuContext& ctx, Rng& rng, kv::Format fmt, int p0, in
         }
         for (int ti = 0; ti < m; ++ti) {
             const int qpos = p0 + (tree ? static_cast<int>(pdelta[ti]) : ti);
-            const int m_cut_row = kv::seal_decode_boundary(p0, qpos);
+            const int m_cut_row = kv::seal_boundary(p0);
             std::vector<std::array<double, k_d>> k_all(p0 + m), v_all(p0 + m);
             for (int t = 0; t < p0; ++t) {
                 k_all[t] = read_3region_row_cut(hk_before, ha_before, hks_before, hkw_before, fmt,
